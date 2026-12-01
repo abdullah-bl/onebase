@@ -8,10 +8,12 @@ import { isPlainObject } from "../values";
 import type { CallRecord } from "./calllog";
 import { tableMount } from "./catalog";
 import { OnebaseError } from "./database";
+import { hookState, readProgress } from "./hooks";
 import { RateLimiter } from "./http";
 import type { Runtime } from "./runtime";
 
-export type DashboardAssets = { js: string; css: string };
+/** The dashboard's script, stylesheet and fonts (file name → base64 woff2; names carry a content hash). */
+export type DashboardAssets = { js: string; css: string; fonts?: Record<string, string> };
 
 const MIN_ADMIN_KEY = 16;
 /** Wrong admin keys allowed per client before it has to wait. The right key always works. */
@@ -78,11 +80,11 @@ export const ADMIN_SECURITY_HEADERS: Record<string, string> = {
   "Referrer-Policy": "no-referrer",
 };
 
-const HTML = (version: string) => `<!doctype html>
+const HTML = (version: string, font?: string) => `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>OneBase dashboard</title><meta name="robots" content="noindex">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='5' fill='%232563eb'/%3E%3Ccircle cx='16' cy='16' r='10.5' fill='none' stroke='%232563eb' stroke-width='2.4' opacity='.6'/%3E%3C/svg%3E">
-<link rel="stylesheet" href="/_admin/app.css?v=${version}">
+<link rel="stylesheet" href="/_admin/app.css?v=${version}">${font ? `<link rel="preload" href="/_admin/fonts/${font}" as="font" type="font/woff2" crossorigin>` : ""}
 <script>${THEME_SCRIPT}</script>
 </head><body><div id="app"></div><script type="module" src="/_admin/app.js?v=${version}"></script></body></html>`;
 
@@ -95,6 +97,8 @@ export function createAdmin(opts: { runtime: Runtime; key: string; assets: Dashb
   const { runtime } = opts;
   // Assets are cached for an hour: their URL has to change whenever they do, even within one release.
   const assetsVersion = Bun.hash(opts.assets.js + opts.assets.css).toString(36);
+  const fonts = new Map(Object.entries(opts.assets.fonts ?? {}).map(([name, b64]) => [name, Buffer.from(b64, "base64")]));
+  const preload = Object.keys(opts.assets.fonts ?? {}).find((name) => name.startsWith("plex-sans"));
   const keyDigest = digest(opts.key);
   const authorized = (req: Request) => {
     const header = req.headers.get("Authorization") ?? "";
@@ -130,6 +134,25 @@ export function createAdmin(opts: { runtime: Runtime; key: string; assets: Dashb
       };
     });
   };
+
+  /** Mounted components: what each is, how it's mounted, and the app tables it follows (with each hook's backfill state). */
+  const components = () =>
+    runtime.adminRead(async (_db, tx) => {
+      const out = [];
+      for (const mount of runtime.mounts.values()) {
+        const follows = [];
+        for (const hook of mount.hooks) follows.push({ table: hook.table, state: hookState(await readProgress(tx, hook.key), hook.fingerprint) });
+        out.push({
+          name: mount.name,
+          component: mount.definition.name,
+          auth: Boolean(mount.options.auth),
+          expose: [...(mount.options.expose ?? [])],
+          httpPrefix: mount.httpPrefix,
+          follows,
+        });
+      }
+      return out;
+    });
 
   const crons = () =>
     runtime.adminRead(async (_db, tx) => {
@@ -176,6 +199,8 @@ export function createAdmin(opts: { runtime: Runtime; key: string; assets: Dashb
     },
 
     tables,
+
+    components,
 
     documents: async ({ table, cursor = null, numItems = 50, order = "desc", filter, id }) => {
       if (typeof table !== "string") throw new OnebaseError("table is required.");
@@ -451,10 +476,16 @@ export function createAdmin(opts: { runtime: Runtime; key: string; assets: Dashb
   const handle = async (req: Request, url: URL, client: string): Promise<Response> => {
     const path = url.pathname;
     if (path === "/_admin" || path === "/_admin/") {
-      return new Response(HTML(assetsVersion), { headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" } });
+      return new Response(HTML(assetsVersion, preload), { headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" } });
     }
     if (path === "/_admin/app.js") return new Response(opts.assets.js, { headers: { "Content-Type": "text/javascript; charset=utf-8", "Cache-Control": "public, max-age=3600" } });
     if (path === "/_admin/app.css") return new Response(opts.assets.css, { headers: { "Content-Type": "text/css; charset=utf-8", "Cache-Control": "public, max-age=3600" } });
+    if (path.startsWith("/_admin/fonts/")) {
+      const font = fonts.get(path.slice(14));
+      if (!font) return new Response("Not found", { status: 404 });
+      // The name holds the file's hash, so it never changes under the same URL.
+      return new Response(font, { headers: { "Content-Type": "font/woff2", "Cache-Control": "public, max-age=31536000, immutable" } });
+    }
     if (!path.startsWith("/_admin/api/")) return new Response("Not found", { status: 404 });
     if (!authorized(req)) {
       const retryMs = wrongKeys.take(client);

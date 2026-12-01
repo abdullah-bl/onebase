@@ -5,13 +5,13 @@ description: Browse and edit data, run functions, and watch logs, jobs and files
 
 # Dashboard
 
-Every onebase server includes a dashboard at **`/_admin`**. It's built into the binary (about 100 KB) and updates live. Press **⌘K** (Ctrl+K) anywhere to jump to a page, table or function.
+Every onebase server includes a dashboard at **`/_admin`**. It's built into the binary (about 220 KB, its IBM Plex fonts included) and updates live. Press **⌘K** (Ctrl+K) anywhere to jump to a page, table or function.
 
 | Page | What you can do |
 |---|---|
 | **Overview** | What needs attention (failed jobs and crons, failing or slow functions (slow means above the function's [`expectedMs`](./functions.md#time-limits) if it declares one), overdue jobs, tables outside the schema), calls and p95 latency over the last minute, 15 minutes or hour, per-function health, what runs next, table sizes, and the setup, with a rollback button when a deployment is live |
 | **Data** | Browse any table, filter (`{"author": "ali"}`) or look up an id, add and edit documents (or double-click a value to change just that field), delete or export a selection |
-| **Schema** | Every table as a card with its fields, types and indexes, and a line from each `v.id()` field to the table it points to. Hover a table to follow its links |
+| **Schema** | Every table as a card with its fields, types and indexes, and an arrow from each `v.id()` field to the table it points to. Your tables come first, then one area per [component](./components.md), with a dashed line to each app table it follows. Click a field that holds an object to see its fields. Hover a table to follow its links, search for a table or field, hide components, and zoom or fit the diagram to the window |
 | **Functions** | Run any function, internal ones included, with JSON arguments (prefilled from its validator), optionally as a signed-in user. Also shows its numbers for the last hour and its latest calls |
 | **Logs** | The last 1,000 calls, live: duration, source, errors and each call's `console.log` output. Filter by function, type, source or text |
 | **Scheduler** | Pending, failed and finished jobs (run now, cancel, retry) and every cron with its next and last run (run now) |

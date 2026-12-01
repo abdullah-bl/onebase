@@ -8,6 +8,9 @@ import { SubscriptionManager } from "../src/engine/sync";
 import { tool } from "../src/mcp";
 import { cronJobs, defineSchema, defineTable, httpAction, internalMutation, mutation, query } from "../src/server";
 import { v } from "../src/values";
+import { defineComponents } from "../src/components";
+import { aggregate } from "../src/components/aggregate";
+import { rateLimiter } from "../src/components/rate-limiter";
 
 const schema = defineSchema({
   notes: defineTable({ text: v.string(), done: v.boolean() }),
@@ -106,6 +109,19 @@ describe("dashboard admin API", () => {
       expect(res.headers.get("content-security-policy")).toBe(csp);
       expect(res.headers.get("x-frame-options")).toBe("DENY");
     }
+  });
+
+  test("serves its own fonts, cached for good under hashed names", async () => {
+    const css = await (await fetch(`${base}/_admin/app.css`)).text();
+    const names = [...css.matchAll(/fonts\/(plex-[a-z0-9-]+\.woff2)/g)].map((m) => m[1]!);
+    expect(names.length).toBeGreaterThanOrEqual(4);
+    const res = await fetch(`${base}/_admin/fonts/${names[0]}`);
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toBe("font/woff2");
+    expect(res.headers.get("cache-control")).toContain("immutable");
+    expect(new TextDecoder().decode((await res.arrayBuffer()).slice(0, 4))).toBe("wOF2");
+    expect((await fetch(`${base}/_admin/fonts/nope.woff2`)).status).toBe(404);
+    expect(await (await fetch(`${base}/_admin`)).text()).toContain(`/_admin/fonts/plex-sans-`);
   });
 
   test("the dashboard keeps the key out of localStorage", async () => {
@@ -453,5 +469,37 @@ describe("recent calls", () => {
     expect(heard).toEqual([1, 2, 3, 4, 5]);
     expect(log.totals.calls).toBe(5);
     expect(log.metrics().ranges["1h"].calls).toBe(5);
+  });
+});
+
+describe("dashboard admin API: components", () => {
+  const KEY = "test-admin-key-0123456789";
+  let app: Awaited<ReturnType<typeof startApp>>;
+  let dataDir: string;
+
+  beforeAll(async () => {
+    process.env.ONEBASE_ADMIN_KEY = KEY;
+    dataDir = mkdtempSync(join(tmpdir(), "onebase-admin-components-"));
+    const components = defineComponents({
+      counts: aggregate({ table: "notes", sortKey: (d: { text: string }) => d.text }),
+      limiter: rateLimiter({ rates: { send: { kind: "fixed window", rate: 1, period: 1000 } } }),
+    });
+    app = await startApp({ schema, modules: {}, components: components as any, dataDir, port: 0, hostname: "127.0.0.1", dev: false, quiet: true });
+  });
+
+  afterAll(async () => {
+    delete process.env.ONEBASE_ADMIN_KEY;
+    await app.close();
+    rmSync(dataDir, { recursive: true, force: true });
+  });
+
+  test("lists each mount, what it is, and the app tables it follows", async () => {
+    await app.runtime.hooksReady();
+    const res = await fetch(`http://127.0.0.1:${app.server.port}/_admin/api/components`, { method: "POST", headers: { Authorization: `Bearer ${KEY}` }, body: "{}" });
+    const { value } = (await res.json()) as any;
+    expect(value).toEqual([
+      { name: "counts", component: "aggregate", auth: false, expose: [], httpPrefix: "/counts", follows: [{ table: "notes", state: "ready" }] },
+      { name: "limiter", component: "rateLimiter", auth: false, expose: [], httpPrefix: "/limiter", follows: [] },
+    ]);
   });
 });

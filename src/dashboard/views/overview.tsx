@@ -394,7 +394,7 @@ function Upcoming({ scheduler, go }: { scheduler: SchedulerSummary | null; go: G
       {!scheduler ? (
         <div class="skeleton" style="height:90px" />
       ) : entries.length === 0 ? (
-        <p class="inline-empty muted">Nothing scheduled. Use <code>ctx.scheduler</code> or <code>crons.ts</code>.</p>
+        <p class="inline-empty muted"><span>Nothing scheduled. Use <code>ctx.scheduler</code> or <code>crons.ts</code>.</span></p>
       ) : (
         <ul class="rows compact">
           {entries.map((e) => (
@@ -423,7 +423,7 @@ function Tables({ overview, go }: { overview: Overview | null; go: Go }) {
       {!overview ? (
         <div class="skeleton" style="height:150px" />
       ) : tables.length === 0 ? (
-        <p class="inline-empty muted">No tables yet. They appear when a function writes a document or <code>schema.ts</code> declares one.</p>
+        <p class="inline-empty muted"><span>No tables yet. They appear when a function writes a document or <code>schema.ts</code> declares one.</span></p>
       ) : (
         <>
           <ul class="rows compact">

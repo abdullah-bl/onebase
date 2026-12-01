@@ -210,7 +210,8 @@ export function DataView({ table: selected, doc, go }: { table?: string; doc?: s
   }, [selected]);
 
   useEffect(() => {
-    if (!selected && tables?.length) go(`data/${tables[0]!.name}`);
+    // Start on the app's first table; a component's only when the app has none.
+    if (!selected && tables?.length) go(`data/${encodeURIComponent((tables.find((t) => t.component === null) ?? tables[0]!).name)}`);
   }, [tables, selected]);
 
   const columns = useMemo(() => {

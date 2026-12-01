@@ -179,7 +179,7 @@ export function FunctionsView({ name: selected, go }: { name?: string; go: (rout
 
             <label class="check">
               <input type="checkbox" checked={asUser} onChange={(e) => setAsUser((e.target as HTMLInputElement).checked)} />
-              Run as a signed-in user (<code>ctx.auth.getUserIdentity()</code>)
+              <span>Run as a signed-in user (<code>ctx.auth.getUserIdentity()</code>)</span>
             </label>
             {asUser && (
               <textarea class="code-input tiny" spellcheck={false} value={identity} onInput={(e) => setIdentity((e.target as HTMLTextAreaElement).value)} />

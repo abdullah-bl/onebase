@@ -229,7 +229,8 @@ test("ctx.auth sets and checks passwords and ends sessions from a worker", async
         export const kick = action({ args: { id: v.id("users") }, handler: (ctx, { id }) => ctx.auth.endSessions(id) });
       `,
     },
-    { actionWorkers: 1 },
+    // Hashing a password three times can outlast the file's 300ms limit on a slow CI machine.
+    { actionWorkers: 1, timeLimits: { actionMs: 0 } },
   );
   const id = (await rt.runMutation("users:add", { email: "worker@example.com" })) as string;
   const token = await rt.auth!.sessionFor(id);

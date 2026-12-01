@@ -6,6 +6,7 @@ import { useEffect, useState } from "preact/hooks";
 import { AuthError, call, connected, getKey, on, setKey, startEvents } from "./api";
 import { Palette } from "./palette";
 import { Icon, Toasts, errorText, useLive } from "./ui";
+import { ComponentsView } from "./views/components";
 import { DataView } from "./views/data";
 import { SchemaView } from "./views/schema";
 import { EnvView } from "./views/env";
@@ -19,6 +20,7 @@ const NAV = [
   { id: "overview", label: "Overview" },
   { id: "data", label: "Data" },
   { id: "schema", label: "Schema" },
+  { id: "components", label: "Components" },
   { id: "functions", label: "Functions" },
   { id: "logs", label: "Logs" },
   { id: "scheduler", label: "Scheduler" },
@@ -177,6 +179,7 @@ function App() {
         {page === "scheduler" && <SchedulerView state={rest[0]} go={go} />}
         {page === "files" && <FilesView />}
         {page === "schema" && <SchemaView go={go} />}
+        {page === "components" && <ComponentsView name={rest[0]} go={go} />}
         {page === "env" && <EnvView />}
         {!NAV.some((n) => n.id === page) && <OverviewView go={go} />}
       </main>

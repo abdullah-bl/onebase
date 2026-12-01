@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startApp } from "../src/app";
+import { describeConfig } from "../src/engine/admin";
 import { CallLog } from "../src/engine/calllog";
 import { SubscriptionManager } from "../src/engine/sync";
 import { tool } from "../src/mcp";
@@ -498,8 +499,27 @@ describe("dashboard admin API: components", () => {
     const res = await fetch(`http://127.0.0.1:${app.server.port}/_admin/api/components`, { method: "POST", headers: { Authorization: `Bearer ${KEY}` }, body: "{}" });
     const { value } = (await res.json()) as any;
     expect(value).toEqual([
-      { name: "counts", component: "aggregate", auth: false, expose: [], httpPrefix: "/counts", follows: [{ table: "notes", state: "ready" }] },
-      { name: "limiter", component: "rateLimiter", auth: false, expose: [], httpPrefix: "/limiter", follows: [] },
+      expect.objectContaining({ name: "counts", component: "aggregate", auth: false, expose: [], httpPrefix: "/counts", follows: [{ table: "notes", state: "ready" }], routes: [] }),
+      expect.objectContaining({ name: "limiter", component: "rateLimiter", auth: false, expose: [], httpPrefix: "/limiter", follows: [] }),
     ]);
+    // Configuration comes back as JSON, with functions named rather than dropped.
+    expect(value[0].config.sortKey).toBe("ƒ sortKey");
+    expect(value[1].functions).toContainEqual({ name: "components/limiter:limit", type: "mutation", internal: false });
+    expect(value[0].functions.some((f: any) => f.internal)).toBe(true);
+    expect(value[1].config).toEqual({ rates: { send: { kind: "fixed window", rate: 1, period: 1000 } } });
+  });
+
+  test("describes any configuration as JSON", () => {
+    const deep: any = {};
+    let at = deep;
+    for (let i = 0; i < 10; i++) at = at.next = {};
+    const out: any = describeConfig({ fn: function named() {}, n: 10n, when: new Date(0), list: Array.from({ length: 60 }, (_, i) => i), deep, gone: undefined });
+    expect(out.fn).toBe("ƒ named");
+    expect(out.n).toBe("10n");
+    expect(out.when).toBe("1970-01-01T00:00:00.000Z");
+    expect(out.list).toHaveLength(51);
+    expect(out.list.at(-1)).toBe("… 10 more");
+    expect(JSON.stringify(out.deep)).toContain('"…"');
+    expect(out.gone).toBeNull();
   });
 });

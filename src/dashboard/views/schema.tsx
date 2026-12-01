@@ -264,7 +264,11 @@ export function SchemaView({ go }: { go: (route: string) => void }) {
       data-group={key(g.id)}
     >
       <header class="schema-group-head" onMouseEnter={() => g.id !== "app" && setHover(g.id)} onMouseLeave={() => setHover(null)}>
-        <strong>{g.label}</strong>
+        {g.mount ? (
+          <a class="schema-group-name" href={`#/components/${encodeURIComponent(g.mount.name)}`} title={`Open the ${g.mount.name} component`}>{g.label}</a>
+        ) : (
+          <strong>{g.label}</strong>
+        )}
         {g.mount && <span class="badge">{g.mount.component}</span>}
         {g.id !== "app" && !g.mount && <span class="schema-note-inline">no longer mounted</span>}
         {g.mount?.follows.map((f) => (

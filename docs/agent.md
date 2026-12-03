@@ -106,6 +106,14 @@ await ctx.components.bot.generateText({
 });
 ```
 
+A tool can also carry fixed `args`, merged in over what the model sent, so one function can serve several tools — say, one mutation behind every command:
+
+```ts
+tools: commands.map((c) => ({ name: c.toolName, kind: "mutation", fn: internal.agent.runCommand, args: { command: c.name }, description: c.description, schema: c.schema })),
+```
+
+The model doesn't see `args`, and can't override them or `caller`.
+
 What a tool throws goes back to the model as an error result (`is_error` on Claude), so "you can't do that" reaches the conversation instead of failing it. Work that needs someone else's approval fits the same shape: the tool records a pending request as the caller and tells the model it's waiting.
 
 ### Images and PDFs
@@ -187,7 +195,7 @@ All three return the same shape to the component: `text`, `toolCalls` (with the 
 { input: 1200, output: 340, cacheRead: 9800, cacheWrite: 0, cost: 0.0123 } // cost: OpenRouter only
 ```
 
-Attachments become base64 `image` and `document` blocks, tool results become `tool_result` blocks paired by id (`is_error` when the tool threw), and a tool's `schema` is sent as its `input_schema` (JSON Schema; the `{ city: "string" }` shorthand is expanded).
+Attachments become base64 `image` and `document` blocks, tool results become `tool_result` blocks paired by id (`is_error` when the tool threw; cut to `toolResultChars` when you set it), and a tool's `schema` is sent as its `input_schema` (JSON Schema; the `{ city: "string" }` shorthand is expanded).
 
 For a one-off call outside a thread — reading a menu photo, writing a report — use `callModel` with the same settings:
 

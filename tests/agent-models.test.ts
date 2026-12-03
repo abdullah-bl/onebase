@@ -82,6 +82,13 @@ const modules = {
     fromEnv: chatFromEnv({ maxRetries: 0 }),
   },
   tools: {
+    run: internalMutation({
+      args: { command: v.string(), note: v.optional(v.string()), caller: v.optional(v.any()) },
+      handler: async (ctx, { command, note, caller }) => {
+        await ctx.db.insert("log", { text: `${caller?.userId ?? "nobody"} ran ${command}${note ? ` (${note})` : ""}` });
+        return { ok: true };
+      },
+    }),
     price: internalMutation({
       args: { item: v.string(), caller: v.optional(v.object({ kind: v.literal("user"), userId: v.string() })) },
       handler: async (ctx, { item, caller }) => {
@@ -100,6 +107,18 @@ const modules = {
         ctx.components.bot.generateText({
           ...args,
           tools: [{ name: "price", kind: "mutation", fn: internal.tools.price, description: "The price of a menu item", schema: { type: "object", properties: { item: { type: "string" } }, required: ["item"] } }],
+        }),
+    }),
+    generateBound: action({
+      args: { threadId: v.string(), prompt: v.string() },
+      handler: (ctx: any, args) =>
+        ctx.components.bot.generateText({
+          ...args,
+          caller: { kind: "user", userId: "u1" },
+          tools: [
+            { name: "pause", kind: "mutation", fn: internal.tools.run, args: { command: "product.pause" }, schema: { type: "object", properties: { note: { type: "string" } } } },
+            { name: "resume", kind: "mutation", fn: internal.tools.run, args: { command: "product.resume" } },
+          ],
         }),
     }),
     messages: query({ args: { threadId: v.string(), userId: v.optional(v.string()) }, handler: (ctx: any, args) => ctx.components.bot.listMessages({ ...args, paginationOpts: { numItems: 50, cursor: null } }) }),
@@ -282,6 +301,19 @@ describe("agent models", () => {
     }
   });
 
+  test("a tool's fixed args let one function serve several tools, and the model can't change them", async () => {
+    const threadId = await start("anthropic");
+    replies = [
+      { content: [{ type: "tool_use", id: "toolu_a", name: "pause", input: { note: "until 5", command: "staff.set_pin" } }, { type: "tool_use", id: "toolu_b", name: "resume", input: {} }], stop_reason: "tool_use" },
+      { content: [{ type: "text", text: "Done." }] },
+    ];
+    await runtime.runAction("admin:generateBound", { threadId, prompt: "pause one, resume the other" });
+    expect(await log()).toEqual(["u1 ran product.pause (until 5)", "u1 ran product.resume"]);
+    // The fixed args stay out of what the model is told about the tool.
+    expect(seen[0]!.body.tools.map((t: any) => t.name)).toEqual(["pause", "resume"]);
+    expect(JSON.stringify(seen[0]!.body.tools)).not.toContain("product.pause");
+  });
+
   test("userId makes a thread private to its user", async () => {
     const threadId = await start("anthropic", "owner");
     await expect(generate({ threadId, prompt: "hi", userId: "someone-else" })).rejects.toThrow("belongs to someone else");
@@ -329,6 +361,18 @@ describe("toAnthropicMessages", () => {
       { keepThinking: false },
     );
     expect(messages[1]).toEqual({ role: "assistant", content: [{ type: "text", text: "hello" }] });
+  });
+
+  test("toolResultChars cuts long results and says so", () => {
+    const { messages } = toAnthropicMessages(
+      [
+        { role: "user", text: "menu?" },
+        { role: "assistant", text: null, toolCalls: [{ id: "t", name: "menu" }] },
+        { role: "tool", text: null, toolResults: [{ id: "t", name: "menu", result: "x".repeat(50) }] },
+      ],
+      { toolResultChars: 10 },
+    );
+    expect(messages[2]!.content[0].content).toBe(`${"x".repeat(10)}\n[cut: 40 more characters]`);
   });
 
   test("tool schemas: JSON Schema as is, the shorthand expanded", () => {

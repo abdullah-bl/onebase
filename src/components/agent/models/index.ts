@@ -41,6 +41,8 @@ export type ModelOptions = {
   headers?: Record<string, string>;
   /** Retries on 408/409/429/5xx and connection errors (default 2). */
   maxRetries?: number;
+  /** Longest tool result sent back to the model, in characters; longer ones are cut and say so. Default: no limit. */
+  toolResultChars?: number;
 };
 
 /** What the ready-made chat fns put in `usage`: token counts, and OpenRouter's cost when it reports one. */
@@ -127,7 +129,7 @@ const takesFallbacks = (model: string) => /^claude-(opus-5|fable-5|mythos-5|sonn
 export async function callModel(s: Settings, args: ChatArgs): Promise<ChatResult & { usage: ModelUsage; model: string }> {
   const model = args.model ?? s.model;
   const claude = isClaude(s.provider, model);
-  const { system, messages } = toAnthropicMessages(args.messages, { keepThinking: claude });
+  const { system, messages } = toAnthropicMessages(args.messages, { keepThinking: claude, toolResultChars: s.toolResultChars });
   const instructions = [args.instructions, ...system].filter((x): x is string => !!x?.trim()).join("\n\n");
   const params: Record<string, unknown> = {
     model,
@@ -180,10 +182,10 @@ const attachmentBlock = (a: Attachment) =>
     ? { type: "image", source: { type: "base64", media_type: a.mediaType, data: a.data } }
     : { type: "document", source: { type: "base64", media_type: a.mediaType, data: a.data }, ...(a.title ? { title: a.title } : {}) };
 
-const resultContent = (r: { result?: unknown; error?: string } | undefined) => {
+const resultContent = (r: { result?: unknown; error?: string } | undefined, max?: number) => {
   if (!r) return "The tool didn't run.";
-  if (r.error !== undefined) return r.error || "The tool failed.";
-  return typeof r.result === "string" ? r.result || "(empty)" : JSON.stringify(r.result ?? null);
+  const out = r.error !== undefined ? r.error || "The tool failed." : typeof r.result === "string" ? r.result || "(empty)" : JSON.stringify(r.result ?? null);
+  return max !== undefined && out.length > max ? `${out.slice(0, max)}\n[cut: ${out.length - max} more characters]` : out;
 };
 
 const isObject = (x: unknown): x is Record<string, unknown> => typeof x === "object" && x !== null && !Array.isArray(x);
@@ -194,7 +196,7 @@ const isObject = (x: unknown): x is Record<string, unknown> => typeof x === "obj
  * need); tool results follow their calls by id; system messages join the system prompt; calls
  * a crash left without results are dropped so the conversation stays valid.
  */
-export function toAnthropicMessages(history: ChatMessage[], opts: { keepThinking?: boolean } = {}): { system: string[]; messages: { role: "user" | "assistant"; content: any[] }[] } {
+export function toAnthropicMessages(history: ChatMessage[], opts: { keepThinking?: boolean; toolResultChars?: number } = {}): { system: string[]; messages: { role: "user" | "assistant"; content: any[] }[] } {
   const system: string[] = [];
   const out: { role: "user" | "assistant"; content: any[] }[] = [];
   const push = (role: "user" | "assistant", content: any[]) => {
@@ -234,7 +236,7 @@ export function toAnthropicMessages(history: ChatMessage[], opts: { keepThinking
           "user",
           calls.map((_c, j) => {
             const r = results!.find((x) => x.id !== undefined && x.id === ids[j]) ?? (results![j]?.id === undefined ? results![j] : undefined);
-            return { type: "tool_result", tool_use_id: ids[j], content: resultContent(r), ...(r?.error !== undefined || !r ? { is_error: true } : {}) };
+            return { type: "tool_result", tool_use_id: ids[j], content: resultContent(r, opts.toolResultChars), ...(r?.error !== undefined || !r ? { is_error: true } : {}) };
           }),
         );
         i++;

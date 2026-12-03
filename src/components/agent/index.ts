@@ -1,24 +1,19 @@
-// AI agents with threads: message history, tool calling, usage tracking and resumable text
-// streams. The model call is yours — an app action registered once per mount — so any provider
-// works and the component stays out of the key business.
+// AI agents with threads: message history, tool calling as the person acting, usage tracking and
+// resumable text streams. The model call is an app action registered once per mount: a ready-made
+// one from ./models (Anthropic or OpenRouter), or your own against any provider.
 //
 //   // onebase/components.ts
 //   export default defineComponents({
 //     bot: agent({ instructions: "You are helpful.", embeddingDimensions: 1536 }),
 //   });
 //
-//   // onebase/ai.ts — your provider call
-//   export const chat = internalAction({
-//     args: { messages: v.array(v.any()), tools: v.optional(v.array(v.any())), instructions: v.optional(v.string()) },
-//     handler: async (ctx, { messages, tools, instructions }) => {
-//       // call your LLM here; return { text } or { toolCalls: [{ name, args }], usage }
-//       return { text: "Hello!" };
-//     },
-//   });
+//   // onebase/ai.ts
+//   import { chatFromEnv } from "onebase/components/agent/models";
+//   export const chat = chatFromEnv(); // or an internalAction of your own returning { text } or { toolCalls, usage }
 //   // once, from a mutation: await ctx.components.bot.setChat({ chat: internal.ai.chat });
 //
-//   // in an action
-//   const { text } = await ctx.components.bot.generateText({ threadId, prompt, tools: [weatherTool] });
+//   // in an action: tools get `caller` as an argument
+//   const { text } = await ctx.components.bot.generateText({ threadId, userId, caller: { kind: "user", userId }, prompt, tools: [weatherTool] });
 
 import type { FunctionHandle, FunctionReference, FunctionType } from "../../api";
 import { componentServer, defineComponent, splitMountOptions, type ComponentFn, type Mount, type MountOptions } from "..";
@@ -49,12 +44,58 @@ const storable =(value: unknown): unknown => {
   }
 };
 
+/** An image or PDF sent with a user message, base64-encoded (no data: prefix). */
+export type Attachment =
+  | { type: "image"; mediaType: "image/jpeg" | "image/png" | "image/gif" | "image/webp"; data: string }
+  | { type: "document"; mediaType: "application/pdf"; data: string; title?: string };
+/** A tool call the model made. `id` is the provider's, when it gives one. */
+export type ToolCall = { id?: string; name: string; args?: unknown };
+/** What a tool call gave back: `result`, or `error` (the message of what the tool threw). */
+export type ToolResult = { id?: string; name: string; result?: unknown; error?: string };
 /** One message as the chat fn sees it. */
-export type ChatMessage = { role: "user" | "assistant" | "system" | "tool"; text: string | null; name?: string; toolCalls?: unknown; toolResults?: unknown };
-/** What a tool passed to generateText() looks like to the chat fn. */
+export type ChatMessage = {
+  role: "user" | "assistant" | "system" | "tool";
+  text: string | null;
+  name?: string;
+  /** Assistant: the tool calls it made. */
+  toolCalls?: ToolCall[];
+  /** Tool: the results, in the order of the calls before them. */
+  toolResults?: ToolResult[];
+  /** User: images and PDFs sent with the text. */
+  attachments?: Attachment[];
+  /** Assistant: the reply exactly as the chat fn returned it in `content` (its provider's own blocks, thinking included), to send back unchanged. */
+  content?: unknown;
+};
+/** What a tool passed to generateText() looks like to the chat fn. `schema` is a JSON Schema for its input. */
 export type ChatTool = { name: string; description?: string; schema?: unknown };
+/** What the chat fn gets: the conversation, the tools, and the call's options. */
+export type ChatArgs = { messages: ChatMessage[]; tools?: ChatTool[]; instructions?: string; model?: string; maxTokens?: number };
+/**
+ * What the chat fn returns. `finishReason` "refusal" or "max_tokens" ends the generation even with
+ * tool calls (a cut-off call can't be run). `content` is stored with the reply and handed back on
+ * later calls, for providers whose replies must go back whole (Claude's thinking blocks).
+ */
+export type ChatResult = { text?: string | null; toolCalls?: ToolCall[]; usage?: unknown; finishReason?: string | null; content?: unknown };
 
-type RegisteredChat = { text?: string | null; toolCalls?: { name: string; args?: unknown }[]; usage?: unknown; finishReason?: string | null };
+type RegisteredChat = ChatResult;
+
+const attachmentValidator = v.union(
+  v.object({ type: v.literal("image"), mediaType: v.union(v.literal("image/jpeg"), v.literal("image/png"), v.literal("image/gif"), v.literal("image/webp")), data: v.string() }),
+  v.object({ type: v.literal("document"), mediaType: v.literal("application/pdf"), data: v.string(), title: v.optional(v.string()) }),
+);
+
+/** Adds up the numbers in two usage objects, key by key (nested objects too). */
+export function addUsage(a: unknown, b: unknown): unknown {
+  if (b === undefined || b === null) return a;
+  if (a === undefined || a === null) return b;
+  if (typeof a === "number" && typeof b === "number") return a + b;
+  if (typeof a !== "object" || typeof b !== "object" || Array.isArray(a) || Array.isArray(b)) return b;
+  const out: Record<string, unknown> = { ...(a as Record<string, unknown>) };
+  for (const [k, val] of Object.entries(b as Record<string, unknown>)) out[k] = k in out ? addUsage(out[k], val) : val;
+  return out;
+}
+
+const isPlainObject = (x: unknown): x is Record<string, unknown> => typeof x === "object" && x !== null && !Array.isArray(x);
 
 /**
  * Mounts an agent: `agent({ instructions, embeddingDimensions })`. Register its callbacks once
@@ -88,6 +129,8 @@ export function agent<const E extends keyof AgentApi = never>(opts: Config & Mou
       toolCalls: v.optional(v.any()),
       toolResults: v.optional(v.any()),
       usage: v.optional(v.any()),
+      attachments: v.optional(v.array(attachmentValidator)),
+      content: v.optional(v.any()),
       error: v.optional(v.string()),
       embedding: v.optional(v.array(v.number())),
     })
@@ -132,7 +175,7 @@ export function agent<const E extends keyof AgentApi = never>(opts: Config & Mou
     return handle;
   }
 
-  /** Registers the app's chat fn: an action taking `{ messages, tools, instructions }` and returning `{ text }` or `{ toolCalls, usage }`. */
+  /** Registers the app's chat fn: an action taking `{ messages, tools, instructions, model?, maxTokens? }` and returning `{ text }` or `{ toolCalls, usage }`. */
   const setChat = mutation({
     args: { chat: v.string() },
     handler: async (ctx, { chat }) => {
@@ -173,6 +216,22 @@ export function agent<const E extends keyof AgentApi = never>(opts: Config & Mou
   });
 
   const threadView = (t: any) => ({ id: t._id as string, title: t.title ?? null, userId: t.userId ?? null, status: t.status as "active" | "archived", lastMessageAt: t.lastMessageAt as number });
+
+  /** Throws unless the thread exists and, when `userId` is given, was created for that user. */
+  async function ownedThread(ctx: { db: any }, threadId: string, userId: string | undefined, fn: string) {
+    const thread = await ctx.db.get(threadId as GenericId<"threads">);
+    if (!thread || thread.lastMessageAt === undefined) throw new Error(`${fn}: no such thread.`);
+    if (userId !== undefined && thread.userId !== userId) throw new Error(`${fn}: the thread belongs to someone else.`);
+    return thread;
+  }
+
+  const checkThread = internalQuery({
+    args: { threadId: v.string(), userId: v.optional(v.string()) },
+    handler: async (ctx, { threadId, userId }) => {
+      await ownedThread(ctx, threadId, userId, "generateText");
+      return null;
+    },
+  });
 
   const getThread = query({
     args: { threadId: v.string() },
@@ -245,7 +304,7 @@ export function agent<const E extends keyof AgentApi = never>(opts: Config & Mou
   }
 
   const saveMessage = mutation({
-    args: { threadId: v.string(), role: v.union(v.literal("user"), v.literal("assistant"), v.literal("system"), v.literal("tool")), text: v.optional(v.string()), name: v.optional(v.string()), toolCalls: v.optional(v.any()), toolResults: v.optional(v.any()), usage: v.optional(v.any()) },
+    args: { threadId: v.string(), role: v.union(v.literal("user"), v.literal("assistant"), v.literal("system"), v.literal("tool")), text: v.optional(v.string()), name: v.optional(v.string()), toolCalls: v.optional(v.any()), toolResults: v.optional(v.any()), usage: v.optional(v.any()), attachments: v.optional(v.array(attachmentValidator)), content: v.optional(v.any()) },
     handler: async (ctx, args) => {
       const order = await nextOrder(ctx, args.threadId);
       const id = await ctx.db.insert("messages", { ...args, order });
@@ -264,12 +323,15 @@ export function agent<const E extends keyof AgentApi = never>(opts: Config & Mou
     toolCalls: m.toolCalls ?? null,
     toolResults: m.toolResults ?? null,
     usage: m.usage ?? null,
+    attachments: m.attachments ?? null,
+    content: m.content ?? null,
     error: m.error ?? null,
   });
 
   const listMessages = query({
-    args: { threadId: v.string(), paginationOpts: paginationOptsValidator },
-    handler: async (ctx, { threadId, paginationOpts }) => {
+    args: { threadId: v.string(), userId: v.optional(v.string()), paginationOpts: paginationOptsValidator },
+    handler: async (ctx, { threadId, userId, paginationOpts }) => {
+      if (userId !== undefined) await ownedThread(ctx, threadId, userId, "listMessages");
       const page = await ctx.db.query("messages").withIndex("by_thread_order", (q: any) => q.eq("threadId", threadId)).paginate(paginationOpts);
       return { ...page, page: page.page.map(messageView) };
     },
@@ -281,7 +343,11 @@ export function agent<const E extends keyof AgentApi = never>(opts: Config & Mou
       const rows = await ctx.db.query("messages").withIndex("by_thread_order", (q: any) => q.eq("threadId", threadId)).order("desc").take(limit);
       // A window that opens on tool results has lost the call they answer, and model APIs can reject that.
       const first = rows.reverse().findIndex((m: any) => m.role !== "tool");
-      return rows.slice(first === -1 ? rows.length : first).map((m: any) => ({ role: m.role, text: m.text ?? null, name: m.name, toolCalls: m.toolCalls, toolResults: m.toolResults }));
+      return rows.slice(first === -1 ? rows.length : first).map((m: any) => {
+        const out: ChatMessage = { role: m.role, text: m.text ?? null };
+        for (const k of ["name", "toolCalls", "toolResults", "attachments", "content"] as const) if (m[k] !== undefined) (out as any)[k] = m[k];
+        return out;
+      });
     },
   });
 
@@ -342,17 +408,28 @@ export function agent<const E extends keyof AgentApi = never>(opts: Config & Mou
 
   // ---- Generation ----
 
-  /** Runs the chat loop: saves the prompt, calls the model, runs tools, saves the reply. */
+  /**
+   * Runs the chat loop: saves the prompt, calls the model, runs tools, saves the reply. With a
+   * `caller`, every tool gets it as its `caller` argument (anything the model wrote there is
+   * dropped), so a tool can act as that person and record who acted.
+   */
   const generateText = action({
     args: {
       threadId: v.string(),
       prompt: v.optional(v.string()),
+      attachments: v.optional(v.array(attachmentValidator)),
       tools: v.optional(v.array(v.object({ name: v.string(), kind: v.union(v.literal("query"), v.literal("mutation"), v.literal("action")), fn: v.string(), description: v.optional(v.string()), schema: v.optional(v.any()) }))),
+      caller: v.optional(v.any()),
+      userId: v.optional(v.string()),
+      instructions: v.optional(v.string()),
+      model: v.optional(v.string()),
+      maxTokens: v.optional(v.number()),
       maxSteps: v.optional(v.number()),
     },
     handler: async (ctx, args) => {
       const chat = await requireChat(ctx);
       const maxSteps = args.maxSteps ?? config.maxSteps ?? 10;
+      await ctx.runQuery(checkThread, { threadId: args.threadId, userId: args.userId });
       const tools = args.tools ?? [];
       const byName = new Map(tools.map((t) => [t.name, t]));
       const run = async (kind: FunctionType, fn: string, fnArgs: unknown): Promise<unknown> => {
@@ -360,38 +437,56 @@ export function agent<const E extends keyof AgentApi = never>(opts: Config & Mou
         if (kind === "mutation") return ctx.runMutation(fn as FunctionHandle<"mutation">, fnArgs as any);
         return ctx.runAction(fn as FunctionHandle<"action">, fnArgs as any);
       };
+      const toolArgs = (input: unknown): Record<string, unknown> => {
+        // The model never chooses who is acting: its own `caller` goes, the app's goes in.
+        const { caller: _ignored, ...rest } = isPlainObject(input) ? input : {};
+        return args.caller === undefined ? rest : { ...rest, caller: args.caller };
+      };
+      const chatArgs: Omit<ChatArgs, "messages"> = { tools: tools.map(({ name, description, schema: s }) => ({ name, description, schema: s })) };
+      const instructions = args.instructions ?? config.instructions;
+      if (instructions !== undefined) chatArgs.instructions = instructions;
+      if (args.model !== undefined) chatArgs.model = args.model;
+      if (args.maxTokens !== undefined) chatArgs.maxTokens = args.maxTokens;
 
-      if (args.prompt !== undefined) {
-        const id = await ctx.runMutation(saveMessage, { threadId: args.threadId, role: "user", text: args.prompt });
+      if (args.prompt !== undefined || args.attachments?.length) {
+        const id = await ctx.runMutation(saveMessage, { threadId: args.threadId, role: "user", text: args.prompt ?? "", ...(args.attachments?.length ? { attachments: args.attachments } : {}) });
         await ctx.scheduler.runAfter(0, embedMessage, { messageId: id });
       }
 
+      let usage: unknown = undefined;
       for (let step = 0; step < maxSteps; step++) {
         const messages = await ctx.runQuery(history, { threadId: args.threadId, limit: config.maxHistory ?? 50 });
-        const response = storable(await ctx.runAction(chat, { messages, tools: tools.map(({ name, description, schema: s }) => ({ name, description, schema: s })), instructions: config.instructions })) as RegisteredChat;
+        const response = storable(await ctx.runAction(chat, { messages, ...chatArgs })) as RegisteredChat;
         if (!response || (typeof response !== "object")) throw new Error("agent: the chat fn must return an object.");
-        const toolCalls = Array.isArray(response.toolCalls) ? response.toolCalls : [];
+        usage = addUsage(usage, response.usage ?? undefined);
+        const finishReason = response.finishReason ?? null;
+        // A refused or cut-off reply ends here: a cut-off tool call has partial arguments.
+        const stopped = finishReason === "refusal" || finishReason === "max_tokens";
+        const toolCalls = !stopped && Array.isArray(response.toolCalls) ? response.toolCalls : [];
+        const reply = { threadId: args.threadId, role: "assistant" as const, usage: response.usage ?? undefined };
 
         if (toolCalls.length === 0) {
-          const messageId = await ctx.runMutation(saveMessage, { threadId: args.threadId, role: "assistant", text: response.text ?? "", usage: response.usage ?? undefined });
+          const text = response.text ?? "";
+          const messageId = await ctx.runMutation(saveMessage, { ...reply, text, ...(!stopped && response.content != null ? { content: response.content } : {}) });
           await ctx.scheduler.runAfter(0, embedMessage, { messageId });
-          return { threadId: args.threadId, messageId, text: response.text ?? "" };
+          return { threadId: args.threadId, messageId, text, finishReason, usage: usage ?? null, steps: step + 1 };
         }
 
-        const toolResults: { name: string; result?: unknown; error?: string }[] = [];
+        const toolResults: ToolResult[] = [];
         for (const call of toolCalls) {
+          const id = call.id !== undefined ? { id: call.id } : {};
           const tool = byName.get(call.name);
           if (!tool) {
-            toolResults.push({ name: call.name, error: `Unknown tool "${call.name}".` });
+            toolResults.push({ ...id, name: call.name, error: `Unknown tool "${call.name}".` });
             continue;
           }
           try {
-            toolResults.push({ name: call.name, result: storable(await run(tool.kind, tool.fn, call.args ?? {})) });
+            toolResults.push({ ...id, name: call.name, result: storable(await run(tool.kind, tool.fn, toolArgs(call.args))) });
           } catch (err) {
-            toolResults.push({ name: call.name, error: message(err) });
+            toolResults.push({ ...id, name: call.name, error: message(err) });
           }
         }
-        await ctx.runMutation(saveMessage, { threadId: args.threadId, role: "assistant", text: response.text ?? undefined, toolCalls, usage: response.usage ?? undefined });
+        await ctx.runMutation(saveMessage, { ...reply, text: response.text ?? undefined, toolCalls, ...(response.content != null ? { content: response.content } : {}) });
         await ctx.runMutation(saveMessage, { threadId: args.threadId, role: "tool", name: toolCalls.map((c) => c.name).join(","), toolResults });
       }
       throw new Error(`agent: the chat fn kept calling tools for ${maxSteps} steps without a final answer. Raise maxSteps or check your chat fn.`);
@@ -471,7 +566,7 @@ export function agent<const E extends keyof AgentApi = never>(opts: Config & Mou
     functions: {
       setChat, setEmbedder, createThread, getThread, listThreads, deleteThread, saveMessage, listMessages, generateText, searchMessages,
       createStream, addDelta, finishStream, cancelStream, streamStatus, getStreamChunks,
-      threadRow, messageRow, history, settingRow, embedMessage, setEmbedding, purgeRest,
+      threadRow, checkThread, messageRow, history, settingRow, embedMessage, setEmbedding, purgeRest,
     },
   });
 
@@ -480,12 +575,40 @@ export function agent<const E extends keyof AgentApi = never>(opts: Config & Mou
 
 // ---- Types for the app ----
 
-export type AgentMessage = { id: string; threadId: string; order: number; role: "user" | "assistant" | "system" | "tool"; text: string | null; name: string | null; toolCalls: unknown; toolResults: unknown; usage: unknown; error: string | null };
+export type AgentMessage = { id: string; threadId: string; order: number; role: "user" | "assistant" | "system" | "tool"; text: string | null; name: string | null; toolCalls: ToolCall[] | null; toolResults: ToolResult[] | null; usage: unknown; attachments: Attachment[] | null; content: unknown; error: string | null };
 export type AgentThread = { id: string; title: string | null; userId: string | null; status: "active" | "archived"; lastMessageAt: number };
 export type AgentTool<Kind extends FunctionType = FunctionType> = { name: string; kind: Kind; fn: FunctionReference<Kind, any, any, any>; description?: string; schema?: unknown };
-export type GenerateResult = { threadId: string; messageId: string; text: string };
+export type GenerateResult = {
+  threadId: string;
+  messageId: string;
+  text: string;
+  /** The chat fn's finishReason for the last reply ("refusal", "max_tokens", ...), or null. */
+  finishReason: string | null;
+  /** Every step's usage added up, key by key. */
+  usage: unknown;
+  /** Model calls this generation made. */
+  steps: number;
+};
+export type GenerateArgs<Caller = unknown> = {
+  threadId: string;
+  prompt?: string;
+  /** Images and PDFs sent with the prompt; stored with it, so later turns still see them. */
+  attachments?: Attachment[];
+  tools?: AgentTool[];
+  /** Who is acting. Every tool gets it as its `caller` argument. */
+  caller?: Caller;
+  /** Refuses unless the thread was created with this userId. */
+  userId?: string;
+  /** This call's system prompt, in place of the mount's instructions. */
+  instructions?: string;
+  /** Passed to the chat fn: the model for this call. */
+  model?: string;
+  /** Passed to the chat fn: the reply's token limit. */
+  maxTokens?: number;
+  maxSteps?: number;
+};
 
-type ChatFn = FunctionReference<"action", any, { messages: ChatMessage[]; tools: ChatTool[]; instructions?: string }, RegisteredChat>;
+type ChatFn = FunctionReference<"action", any, ChatArgs, RegisteredChat>;
 type EmbedFn = FunctionReference<"action", any, { texts: string[] }, number[][]>;
 
 export type AgentApi = {
@@ -495,9 +618,9 @@ export type AgentApi = {
   getThread: ComponentFn<"query", (args: { threadId: string }) => Promise<AgentThread | null>>;
   listThreads: ComponentFn<"query", (args: { userId?: string; status?: "active" | "archived"; paginationOpts: { numItems: number; cursor: string | null } }) => Promise<{ page: AgentThread[]; isDone: boolean; continueCursor: string }>>;
   deleteThread: ComponentFn<"mutation", (args: { threadId: string }) => Promise<boolean>>;
-  saveMessage: ComponentFn<"mutation", (args: { threadId: string; role: ChatMessage["role"]; text?: string; name?: string; toolCalls?: unknown; toolResults?: unknown }) => Promise<string>>;
-  listMessages: ComponentFn<"query", (args: { threadId: string; paginationOpts: { numItems: number; cursor: string | null } }) => Promise<{ page: AgentMessage[]; isDone: boolean; continueCursor: string }>>;
-  generateText: ComponentFn<"action", (args: { threadId: string; prompt?: string; tools?: AgentTool[]; maxSteps?: number }) => Promise<GenerateResult>>;
+  saveMessage: ComponentFn<"mutation", (args: { threadId: string; role: ChatMessage["role"]; text?: string; name?: string; toolCalls?: ToolCall[]; toolResults?: ToolResult[]; usage?: unknown; attachments?: Attachment[]; content?: unknown }) => Promise<string>>;
+  listMessages: ComponentFn<"query", (args: { threadId: string; userId?: string; paginationOpts: { numItems: number; cursor: string | null } }) => Promise<{ page: AgentMessage[]; isDone: boolean; continueCursor: string }>>;
+  generateText: ComponentFn<"action", (args: GenerateArgs) => Promise<GenerateResult>>;
   searchMessages: ComponentFn<"action", (args: { threadId: string; query: string; limit?: number }) => Promise<(AgentMessage & { score: number })[]>>;
   createStream: ComponentFn<"mutation", (args: { threadId?: string }) => Promise<{ streamId: string }>>;
   addDelta: ComponentFn<"mutation", (args: { streamId: string; text: string }) => Promise<number>>;

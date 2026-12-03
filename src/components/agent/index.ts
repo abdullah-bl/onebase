@@ -418,7 +418,7 @@ export function agent<const E extends keyof AgentApi = never>(opts: Config & Mou
       threadId: v.string(),
       prompt: v.optional(v.string()),
       attachments: v.optional(v.array(attachmentValidator)),
-      tools: v.optional(v.array(v.object({ name: v.string(), kind: v.union(v.literal("query"), v.literal("mutation"), v.literal("action")), fn: v.string(), description: v.optional(v.string()), schema: v.optional(v.any()) }))),
+      tools: v.optional(v.array(v.object({ name: v.string(), kind: v.union(v.literal("query"), v.literal("mutation"), v.literal("action")), fn: v.string(), description: v.optional(v.string()), schema: v.optional(v.any()), args: v.optional(v.any()) }))),
       caller: v.optional(v.any()),
       userId: v.optional(v.string()),
       instructions: v.optional(v.string()),
@@ -437,10 +437,13 @@ export function agent<const E extends keyof AgentApi = never>(opts: Config & Mou
         if (kind === "mutation") return ctx.runMutation(fn as FunctionHandle<"mutation">, fnArgs as any);
         return ctx.runAction(fn as FunctionHandle<"action">, fnArgs as any);
       };
-      const toolArgs = (input: unknown): Record<string, unknown> => {
-        // The model never chooses who is acting: its own `caller` goes, the app's goes in.
+      for (const t of tools) if (t.args !== undefined && !isPlainObject(t.args)) throw new Error(`generateText: tool "${t.name}" has args that aren't an object.`);
+      const toolArgs = (tool: { args?: unknown }, input: unknown): Record<string, unknown> => {
+        // The model never chooses who is acting or what's bound: its own `caller` goes, and the
+        // tool's fixed args and the app's caller go in over what it sent.
         const { caller: _ignored, ...rest } = isPlainObject(input) ? input : {};
-        return args.caller === undefined ? rest : { ...rest, caller: args.caller };
+        const out = { ...rest, ...(tool.args as Record<string, unknown> | undefined) };
+        return args.caller === undefined ? out : { ...out, caller: args.caller };
       };
       const chatArgs: Omit<ChatArgs, "messages"> = { tools: tools.map(({ name, description, schema: s }) => ({ name, description, schema: s })) };
       const instructions = args.instructions ?? config.instructions;
@@ -481,7 +484,7 @@ export function agent<const E extends keyof AgentApi = never>(opts: Config & Mou
             continue;
           }
           try {
-            toolResults.push({ ...id, name: call.name, result: storable(await run(tool.kind, tool.fn, toolArgs(call.args))) });
+            toolResults.push({ ...id, name: call.name, result: storable(await run(tool.kind, tool.fn, toolArgs(tool, call.args))) });
           } catch (err) {
             toolResults.push({ ...id, name: call.name, error: message(err) });
           }
@@ -577,7 +580,16 @@ export function agent<const E extends keyof AgentApi = never>(opts: Config & Mou
 
 export type AgentMessage = { id: string; threadId: string; order: number; role: "user" | "assistant" | "system" | "tool"; text: string | null; name: string | null; toolCalls: ToolCall[] | null; toolResults: ToolResult[] | null; usage: unknown; attachments: Attachment[] | null; content: unknown; error: string | null };
 export type AgentThread = { id: string; title: string | null; userId: string | null; status: "active" | "archived"; lastMessageAt: number };
-export type AgentTool<Kind extends FunctionType = FunctionType> = { name: string; kind: Kind; fn: FunctionReference<Kind, any, any, any>; description?: string; schema?: unknown };
+export type AgentTool<Kind extends FunctionType = FunctionType> = {
+  name: string;
+  kind: Kind;
+  fn: FunctionReference<Kind, any, any, any>;
+  description?: string;
+  /** JSON Schema for the input the model writes. */
+  schema?: unknown;
+  /** Fixed arguments every call gets, over what the model sent: lets one function serve several tools. */
+  args?: Record<string, unknown>;
+};
 export type GenerateResult = {
   threadId: string;
   messageId: string;

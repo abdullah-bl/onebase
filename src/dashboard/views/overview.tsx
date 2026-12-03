@@ -28,7 +28,6 @@ const RANGE_LABEL: Record<Range, string> = { "1m": "minute", "15m": "15 minutes"
 
 // What counts as worth interrupting someone: a real share of calls failing, or calls slow enough to feel.
 const MIN_ERROR_SHARE = 0.01;
-const SLOW_MS = { query: 1000, mutation: 1000, action: 10_000, http: 5000 };
 const MIN_SLOW_CALLS = 5;
 const MAX_ATTENTION = 5;
 const TOP_FUNCTIONS = 8;
@@ -116,11 +115,11 @@ function attention(overview: Overview | null, metrics: Metrics | null, scheduler
         detail: `${f.errors.toLocaleString()} of ${f.calls.toLocaleString()} in the last hour. ${f.lastError ?? ""}`,
         actions: [{ label: "See errors", primary: true, run: () => go(logsFor(f.name, true)) }],
       });
-    } else if (f.p95 !== null && f.p95 >= SLOW_MS[f.type] && f.calls - f.cached >= MIN_SLOW_CALLS) {
+    } else if (f.p95 !== null && f.slow && f.calls - f.cached >= MIN_SLOW_CALLS) {
       items.push({
         key: `slow-${f.name}`,
         level: "warning",
-        title: `${f.name} is slow: ${duration(f.p95)} at p95`,
+        title: f.expectedMs ? `${f.name} is slower than expected: ${duration(f.p95)} at p95 (expected ${duration(f.expectedMs)})` : `${f.name} is slow: ${duration(f.p95)} at p95`,
         detail: `Slowest call ${duration(f.maxMs)}, over ${(f.calls - f.cached).toLocaleString()} runs in the last hour.`,
         actions: [{ label: "See calls", run: () => go(logsFor(f.name)) }],
       });
@@ -327,7 +326,7 @@ function FunctionHealth({ metrics, go }: { metrics: Metrics | null; go: Go }) {
                     </td>
                     <td class="num muted">{f.cached ? percent(f.cached, f.calls) : "–"}</td>
                     <td class="num">{f.p50 === null ? "–" : duration(f.p50)}</td>
-                    <td class={`num ${f.p95 !== null && f.p95 >= SLOW_MS[f.type] ? "slow" : ""}`}>{f.p95 === null ? "–" : duration(f.p95)}</td>
+                    <td class={`num ${f.slow ? "slow" : ""}`} title={f.expectedMs ? `Expected up to ${duration(f.expectedMs)}` : undefined}>{f.p95 === null ? "–" : duration(f.p95)}</td>
                   </tr>
                 ))}
               </tbody>
@@ -395,7 +394,7 @@ function Upcoming({ scheduler, go }: { scheduler: SchedulerSummary | null; go: G
       {!scheduler ? (
         <div class="skeleton" style="height:90px" />
       ) : entries.length === 0 ? (
-        <p class="inline-empty muted">Nothing scheduled. Use <code>ctx.scheduler</code> or <code>crons.ts</code>.</p>
+        <p class="inline-empty muted"><span>Nothing scheduled. Use <code>ctx.scheduler</code> or <code>crons.ts</code>.</span></p>
       ) : (
         <ul class="rows compact">
           {entries.map((e) => (
@@ -424,7 +423,7 @@ function Tables({ overview, go }: { overview: Overview | null; go: Go }) {
       {!overview ? (
         <div class="skeleton" style="height:150px" />
       ) : tables.length === 0 ? (
-        <p class="inline-empty muted">No tables yet. They appear when a function writes a document or <code>schema.ts</code> declares one.</p>
+        <p class="inline-empty muted"><span>No tables yet. They appear when a function writes a document or <code>schema.ts</code> declares one.</span></p>
       ) : (
         <>
           <ul class="rows compact">

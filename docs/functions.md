@@ -29,7 +29,7 @@ export const byAuthor = query({
 });
 ```
 
-A subscribed query re-runs only when a write could change its result. Identical subscriptions (same function, arguments and user) share a single execution.
+A subscribed query re-runs only when a write could change its result. Identical subscriptions (same function, arguments and user) share a single execution. A query that never calls `ctx.auth.getUserIdentity()` is the same for everyone, so all its subscribers share one, whoever they are.
 
 ### Repeated reads
 
@@ -38,6 +38,42 @@ One-off reads (`client.query()` and `POST /api/query`) reuse an earlier result w
 This applies on SQLite only. With Postgres, MySQL or Turso, other instances learn about commits a moment later, so every read runs. `POST /api/run` and `ctx.runQuery` always run the query too.
 
 A query that reads the clock or a random source (`Date.now()`, `new Date()`, `Math.random()`, `performance.now()`, `crypto.randomUUID()` or `crypto.getRandomValues()`) runs for every read, so its one-off results stay as fresh as before. onebase can't see other things a query might depend on, such as a file, an environment variable or a module-level variable. A result based on those stays until a write or deploy drops it, which is also how a subscribed query behaves.
+
+### Live queries on worker threads
+
+After a write, every live query it affects runs again. The write only waits for its own client's queries. The rest re-run in the background, but on the main thread. With many per-user subscriptions to one query, say 2,000 users each watching their own feed, that can be tens of milliseconds of main-thread work per write.
+
+On SQLite, a large fan-out moves to worker threads. A round of background re-runs starts on the main thread; if it is still going after 4 milliseconds, the rest of it is sent to query workers. So a write that a handful of queries depend on is handled exactly as before, with no thread in between and no worker started, while one that thousands depend on stops taking the main thread's time. The first worker starts the first time a round runs that long, and the main thread carries on until it has loaded your code.
+
+Each worker loads its own copy of your code and opens its own read-only connection to the database file. A re-run is sent to a worker only after the write that caused it has committed, so it always sees that write. Everything else still runs on the main thread:
+
+- a subscription's first result
+- the queries a write waits for
+- one-off reads
+- re-runs after a deploy
+
+`ONEBASE_QUERY_WORKERS` sets how many workers there may be. The default is 2, or 1 on a machine with two cores and none with one. `0` keeps every query on the main thread. More than 2 gets a very large fan-out to its subscribers sooner, but takes little more off the main thread.
+
+A query on a worker can do everything a query can, with the same results and errors. Like action workers, each has its own copy of your modules, so a module-level variable a query reads isn't shared with the main thread. It also gets the same read limit and the same time limit. One that runs past its time limit is stopped with its worker, even in the middle of `while (true) {}`. A new worker takes its place.
+
+Two cases run on the main thread from then on: a query that uses a function handle, and every query if the workers can't load your code (with a warning). After a deploy, or a change to environment variables, no result from the old code is delivered: queries running on the old code's workers run again on the new code.
+
+Each worker costs about 15–30 MB of memory once it has started; workers beyond the first stop again after 30 idle seconds. Measured with `bun scripts/bench-query-workers.ts`: 2,000 per-user subscribers to one query, on a 20-core machine.
+
+| Query | Workers | Main thread busy per write | Longest stall | Until all are updated |
+| --- | --- | --- | --- | --- |
+| Reads ~50 documents, filters in JS | 0 | 100 ms | 8 ms | 86 ms |
+| | 1 | 20 ms | 4 ms | 84 ms |
+| | 2 (default) | 26 ms | 4 ms | 48 ms |
+| | 4 | 25 ms | 4 ms | 36 ms |
+| Two indexed reads | 0 | 36 ms | 7 ms | 37 ms |
+| | 2 (default) | 27 ms | 4 ms | 33 ms |
+
+With 10 subscribers (`SUBSCRIBERS=10`) the numbers are the same with and without workers, because none is started: every subscriber is updated in under a millisecond.
+
+The write itself returns in 1–3 ms either way. Finding the affected queries and sending each subscriber its result stay on the main thread, so the cheaper the query, the less workers save.
+
+Workers are off in dev mode, for in-memory databases, and for code passed to the runtime in memory. Postgres, MySQL and libSQL always run queries on the main thread.
 
 ## Mutations
 
@@ -133,11 +169,27 @@ A query or mutation may run for 10 seconds, and an action (including an HTTP act
 
 An action's worker is stopped when its time is up, even in the middle of `while (true) {}`. Other actions running on the same worker finish first if the worker still responds. If it doesn't, they fail too, since they were stuck behind it.
 
-Queries and mutations run on the main thread, and JavaScript can't stop a function in the middle of an `await`. So a query or mutation keeps running until it next yields. Anything it then tries fails with the same error, so it can't read or write any more, call other functions, or schedule them. Code that never yields, such as `while (true) {}`, can't be stopped this way and blocks the whole server. The same goes for actions with `ONEBASE_ACTION_WORKERS=0`.
+Queries and mutations run on the main thread, and JavaScript can't stop a function in the middle of an `await`. So a query or mutation keeps running until it next yields. Anything it then tries fails with the same error, so it can't read or write any more, call other functions, or schedule them. Code that never yields, such as `while (true) {}`, can't be stopped this way and blocks the whole server. (A background re-run on a [query worker](#live-queries-on-worker-threads) is the exception: its worker is stopped.) The same goes for actions with `ONEBASE_ACTION_WORKERS=0`.
+
+**The watchdog.** For that last case, `onebase serve` runs a second thread that only watches whether the main one is still turning. When it has been stuck for 30 seconds, the process prints which function started last and stops itself, so whatever runs it (systemd, Docker, Fly) starts a fresh one: a server that would have hung until someone noticed is back in seconds. It stops with `SIGKILL`, since a stuck server can't shut down politely; nothing committed is lost. `ONEBASE_WATCHDOG` sets the wait (`2m`) or turns it off (`off`). Under `onebase dev` the server stops and comes back the next time you save a file.
 
 The limit counts from when the call gets its database snapshot (a query), the write lock (a mutation) or a worker (an action), not from when it was queued. A mutation called from a mutation shares its caller's limit; one called from an action gets its own.
 
 Change the limits with `ONEBASE_QUERY_TIMEOUT`, `ONEBASE_MUTATION_TIMEOUT` and `ONEBASE_ACTION_TIMEOUT`, e.g. `30s`, `2m`, or `off`. Keep mutations short: while one runs, every other write waits for it.
+
+**Expected duration.** The [dashboard](./dashboard.md) lists a function as slow when its p95 passes 1 second for a query or mutation, or 10 seconds for an action. Some work is long by nature, such as an action that streams a language model's answer. For that work, say how long a call normally takes, in milliseconds. The dashboard then flags the function only when it is slower than that:
+
+```ts
+export const answer = internalAction({
+  args: { turnId: v.id("turns") },
+  expectedMs: 3 * 60_000, // a full answer from the local model
+  handler: async (ctx, { turnId }) => { /* ... */ },
+});
+```
+
+`expectedMs` changes only the dashboard's warning, not the time limit. Keep it below the limit: a call that reaches the limit is stopped, so a larger value could never be passed, and the server warns about it at startup. An [HTTP action](./http-actions.md) takes it as a second argument, `httpAction(handler, { expectedMs })`, and an [MCP tool](./mcp.md) takes it next to `args`.
+
+`expectedMs: Infinity` turns the warning off. It is for a wrapper that lasts as long as the function it runs. The work queue's and workflows' runners set it; the function they run has its own metrics, which show whether it is slow.
 
 ## Read and write limits
 

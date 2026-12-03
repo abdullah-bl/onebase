@@ -52,7 +52,7 @@ Deploying 5 source file(s) (6.0 KB) and 1 static file(s) from public/ (7.7 KB) t
 What happens:
 
 1. **On your machine:** `codegen` and `doctor` run, and doctor errors stop the deploy. Your functions and the npm packages they import are bundled into one module. The `public/` folder is included (pick another folder with `--public ./dist`).
-2. **On the server:** the new code is loaded, and auth config and crons are checked. When `schema.ts` changed, every document is checked against the new schema, in the same transaction that updates the indexes, like a Convex push. If any check fails, nothing changes and the old code keeps running.
+2. **On the server:** the new code is loaded, and auth config and crons are checked. When `schema.ts` changed, every document is checked against the new schema, in the same transaction that updates the indexes, like a Convex push. If any check fails, nothing changes and the old code keeps running. On SQLite that check doesn't hold up the server: documents are read 500 at a time before the transaction, with requests served in between, and the transaction only looks again at documents written meanwhile.
 3. **The swap:** new calls use the new code, and calls already running finish with the old code. The replaced deployment's module is dropped from the module cache, so its memory is freed once those calls finish. Connected clients stay connected, and their live queries re-run on the new code.
 
 Two more forms:
@@ -134,14 +134,20 @@ Every flag also has an environment variable, and environment variables can come 
 | `--backup` | `ONEBASE_BACKUP` | none (see [Backups](./backups.md)) |
 | `--backup-every` | `ONEBASE_BACKUP_EVERY` | `1h` |
 | `--backup-keep` | `ONEBASE_BACKUP_KEEP` | `24` |
-| `--cors` | `ONEBASE_CORS` | any origin; comma-separated list of allowed browser origins |
+| `--backup-keep-daily` | `ONEBASE_BACKUP_KEEP_DAILY` | `7` |
+| `--cors` | `ONEBASE_CORS` | any origin for function calls, and only your own site (`--url`) and `localhost` for sign-in; comma-separated list of allowed browser origins, or `*` for any origin everywhere |
 | `--rate-limit` | `ONEBASE_RATE_LIMIT` | off; per-IP limit on calls, e.g. `100/10s` or `600/m` |
 | `--max-upload` | `ONEBASE_MAX_UPLOAD` | 1gb; largest upload (and any request body), e.g. `512mb` or `2gb` |
 | `--trust-proxy` | `ONEBASE_TRUST_PROXY=1` | off; read the client IP from `X-Forwarded-For` (set it behind a proxy) |
 | `--proxy-hops <n>` | `ONEBASE_TRUST_PROXY=<n>` | 1; how many proxies append to `X-Forwarded-For` |
 | `--no-dashboard` | `ONEBASE_DASHBOARD=off` | dashboard on at `/_admin` (see [Dashboard](./dashboard.md)) |
+| `--admin-host` | `ONEBASE_ADMIN_HOST` | any host; a host name such as `admin.example.com` to serve the dashboard and admin API only there |
+| | `ONEBASE_SECRET_KEY` | off; a secret of 32 or more characters that encrypts stored environment variables and backups |
+| | `ONEBASE_DB_POOL` | `10`; Postgres connections each instance may hold |
+| | `ONEBASE_WRITE_CONCURRENCY` | `1`; Postgres only: mutations one instance runs at once (see [Databases](./databases.md#several-instances)) |
+| | `ONEBASE_LOG_FORMAT=json` | coloured text; `json` writes one JSON object per line (`time`, `level`, `msg`) |
 | `--no-deploy` | `ONEBASE_DEPLOY=off` | deploys on (see [onebase deploy](#onebase-deploy)) |
-| | `ONEBASE_ADMIN_KEY` | generated into `<data>/admin.key` |
+| | `ONEBASE_ADMIN_KEY` | generated into `<data>/admin.key`; your own needs at least 16 characters |
 
 ### .env files
 
@@ -178,7 +184,7 @@ It talks to `ONEBASE_DEPLOY_URL` with `ONEBASE_DEPLOY_KEY`, like [`onebase deplo
 - **Local code:** a server running its own `onebase/` folder (or a binary's built-in code) can't load it again. Values read inside a function apply at once; values read when the code loads apply after a restart. At startup, stored values are set before the code loads.
 - **The server's own environment wins:** a variable set in the server's environment or `.env` files overrides a stored one with the same name. `onebase env list` and the dashboard mark those as overridden, so a change that can't take effect doesn't go unnoticed.
 - **Not for server settings:** `ONEBASE_*` names are refused, since the server reads them when it starts. Set those in its environment.
-- **Where they're kept:** in the database (the `_env` table), as plain text, so [backups](./backups.md) include them. Anyone with the admin key can read them. Names are letters, digits and `_`; values can be up to 64 KB.
+- **Where they're kept:** in the database (the `_env` table), so [backups](./backups.md) include them. They are plain text unless the server has `ONEBASE_SECRET_KEY` (at least 32 characters), which encrypts each value in the database; values saved earlier are encrypted the next time the server starts. Every instance needs the same key, and a server without it refuses to start on encrypted values instead of running half-configured. Anyone with the admin key can read them. Names are letters, digits and `_`; values can be up to 64 KB.
 
 ## Behind a reverse proxy
 
@@ -228,18 +234,28 @@ sudo systemctl enable --now onebase
 
 ## Docker
 
-```dockerfile
-FROM debian:bookworm-slim
-WORKDIR /app
-COPY onebase-linux-x64 /usr/local/bin/onebase
-COPY onebase/ ./onebase/
-COPY public/ ./public/
-VOLUME /app/onebase_data
-EXPOSE 8090
-CMD ["onebase", "serve"]
+Each release publishes an image for amd64 and arm64: `ghcr.io/abdullah-bl/onebase:<tag>` (and `:latest`). It runs a bare server as a non-root user, with a health check, and keeps everything in the `/app/onebase_data` volume. Push your code to it with `onebase deploy`:
+
+```bash
+docker run -d -p 8090:8090 -v onebase_data:/app/onebase_data -e ONEBASE_ADMIN_KEY=… ghcr.io/abdullah-bl/onebase:latest
 ```
 
-Pass settings with `docker run --env-file .env`, or mount a `.env` into `/app`. To ship code with `onebase deploy` instead of baking it into the image, leave out the two `COPY` lines for `onebase/` and `public/`. The deployment lives in the database on the volume, so it survives a new container.
+To check that an image or a release binary was built by this repository's release workflow:
+
+```bash
+gh attestation verify oci://ghcr.io/abdullah-bl/onebase:latest --repo abdullah-bl/onebase
+gh attestation verify onebase-linux-x64 --repo abdullah-bl/onebase
+```
+
+To bake your code into an image instead, build on the published one:
+
+```dockerfile
+FROM ghcr.io/abdullah-bl/onebase:latest
+COPY onebase/ ./onebase/
+COPY public/ ./public/
+```
+
+Pass settings with `docker run --env-file .env`, or mount a `.env` into `/app`. A pushed deployment lives in the database on the volume, so it survives a new container.
 
 ## Upgrading onebase
 
@@ -252,7 +268,7 @@ onebase upgrade           # or: onebase upgrade 0.3.0
 systemctl restart onebase # or however you run it
 ```
 
-`onebase upgrade` downloads the release for your platform from [GitHub](https://github.com/abdullah-bl/onebase/releases), checks it against the release's `SHA256SUMS`, makes sure it runs, and only then swaps it in. The old binary stays next to it as `onebase.old`. The running server keeps the old version until it restarts, and clients reconnect by themselves after a restart, replaying any mutations they queued meanwhile.
+`onebase upgrade` downloads the release for your platform from [GitHub](https://github.com/abdullah-bl/onebase/releases), checks it against the release's `SHA256SUMS`, checks its signed build attestation, makes sure it runs, and only then swaps it in. The attestation is what says who built the binary: it proves that GitHub Actions built this exact file from this repository's release workflow at the release's tag, which a checksum stored next to the binary can't. The check needs to reach GitHub's API and Sigstore; on a machine that can't, check the download elsewhere with `gh attestation verify` and pass `--no-verify`. Releases before 0.3.0 weren't signed, so only their checksum is checked. The old binary stays next to it as `onebase.old`. The running server keeps the old version until it restarts, and clients reconnect by themselves after a restart, replaying any mutations they queued meanwhile.
 
 - **Docker:** pull the newer image and recreate the container: `docker compose pull && docker compose up -d`. The deployment and data live on the volume.
 - **Several instances** (Postgres, MySQL or Turso): restart them one at a time, so some instance always serves. Don't run two processes on one SQLite file: restarting is a few seconds of downtime there.
@@ -267,5 +283,11 @@ systemctl restart onebase # or however you run it
 - **Before deploying:** run `onebase doctor` (`onebase deploy` runs it for you), and try a risky schema change with `onebase deploy --dry-run`.
 - **Behind a proxy:** pass `--trust-proxy` so `--rate-limit` and sign-in lockouts count real client IPs. The client is taken from the right end of `X-Forwarded-For` (what your proxy appended), so set `--proxy-hops` to the number of proxies that append to it, e.g. `2` for a CDN in front of a load balancer. Counting the wrong number lets clients choose their own address (too many) or counts everyone as the proxy (too few).
 - **Dashboard:** keep the admin key secret, or block `/_admin` at the proxy (see [Dashboard](./dashboard.md)).
+- **A frontend on another origin:** list it in `--cors`. Without it, browsers on other sites can call your functions but can't read a sign-in answer, which carries the session token. The server logs the origin it turned away.
+- **Dashboard on its own host:** point a second name at the server (`admin.example.com`) and start it with `--admin-host admin.example.com`. The dashboard keeps the admin key in the browser, and on its own origin a script injected into your app can't reach it. Deploy to that host too: `ONEBASE_DEPLOY_URL=https://admin.example.com`.
+- **Metrics:** `GET /_admin/api/metrics` with `Authorization: Bearer <admin key>` answers in the Prometheus text format: calls and errors, open connections, live queries (and how many are waiting for a background re-run), time writes spent queued, the longest the server's thread was held up since the last scrape, memory and scheduled jobs by state.
+- **Logs:** `ONEBASE_LOG_FORMAT=json` for a log collector.
+- **Health checks:** `GET /api/health` answers 200 when the database answers, and 503 when it doesn't or the server is shutting down. The Docker image checks it by itself.
+- **Stopping:** on `SIGTERM` or `SIGINT` the server stops taking connections and gives running calls and jobs up to 10 seconds to finish. Give it that long before a kill: `TimeoutStopSec=15` in systemd, `stop_grace_period: 15s` in Compose.
 - **Errors:** in production (no `--dev`), unexpected errors reach clients as `Server Error`. Use `OneBaseError` for messages users should see.
 - **Memory:** expect about 40 MB at startup with SQLite; Postgres adds a few MB for its connection pool.

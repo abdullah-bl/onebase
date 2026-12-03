@@ -23,6 +23,8 @@ export type ReadSet = {
   ranges: ReadRange[];
   /** The query also read the clock or a random source, so its result can't be reused (see guard.ts). */
   impure?: boolean;
+  /** The query asked who is calling, so its result belongs to that identity alone. */
+  identity?: boolean;
 };
 export type Write = { table: string; id: string; before: Doc | null; after: Doc | null };
 
@@ -1024,6 +1026,7 @@ export class DatabaseImpl {
       await this.tx.run("DELETE FROM _mcp_tokens WHERE connection_id = ?", [c.id]);
     }
     await this.tx.run("DELETE FROM _mcp_connections WHERE user_id = ?", [userId]);
+    await this.tx.run('DELETE FROM _auth_attempts WHERE "key" = ?', [`verify:${userId}`]);
     const email = typeof doc.email === "string" ? doc.email.toLowerCase() : "";
     if (email) {
       for (const purpose of ["verify", "reset", "signin"]) await this.tx.run("DELETE FROM _auth_codes WHERE kind = ?", [`${purpose}:${email}`]);

@@ -190,7 +190,7 @@ export function EnvView() {
         {vars === null && !error ? (
           <div class="skeleton" style="height:120px;margin:14px 16px" />
         ) : vars?.length === 0 ? (
-          <Empty title="No variables yet">Add one above, paste a .env file, or run onebase env set NAME value.</Empty>
+          <Empty title="No variables yet">Add one above, paste a <code>.env</code> file, or run <code>onebase env set NAME value</code>.</Empty>
         ) : (
           <div class="grid-wrap flat">
             <table class="tbl">

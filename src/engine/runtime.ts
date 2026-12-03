@@ -9,14 +9,17 @@ import type { SchemaDefinition } from "../schema";
 import { isRegisteredFunction, type CronJob, type HttpAction, type HttpRouter, type RegisteredFunction, type UserIdentity } from "../server";
 import { OneBaseError, describeValue, isPlainObject, validate, type AnyValidator } from "../values";
 import { ActionPool, defaultActionWorkers, defaultWorkerEntry } from "./action-pool";
+import { defaultQueryWorkers, QUERY_WORKERS_AFTER_MS, QueryPool } from "./query-pool";
 import type { CodeSource } from "./action-wire";
-import { indexCode, lookupRoute, type MountCode } from "./code";
-import { buildCatalog, storedTable, TableScope, tableMount, validatesTable, type Catalog } from "./catalog";
+import { checkArgs, checkReturn, indexCode, lookupFunction, lookupRoute, type MountCode } from "./code";
+import { buildCatalog, TableScope, tableMount, validatesTable, type Catalog } from "./catalog";
 import { CronRunner } from "./crons";
+import { Scheduler } from "./scheduler";
+import type { Watchdog } from "./watchdog";
 import { BACKFILL_BATCH, backfilled, coalesce, hookState, readProgress, writeProgress, type HookProgress, type ResolvedHook } from "./hooks";
 import { applySchema, DatabaseImpl, OnebaseError, readerView, writerView, type ReadSet, type VectorSearchQuery, type Write } from "./database";
 import { isIdForTable, newId } from "./dialect";
-import { envNumber, savepoint, SerialQueue, type Driver, type Exec } from "./driver";
+import { envNumber, savepoint, Semaphore, SerialQueue, SqliteDriver, type Driver, type Exec, type Row } from "./driver";
 import {
   CONFIRMED,
   DIRECT_UPLOAD_DEFAULT_SECONDS,
@@ -30,7 +33,7 @@ import {
   type FileMetadata,
 } from "./files";
 import { DEFAULT_MAX_BODY_BYTES } from "./http";
-import { CallLog, type CallSource } from "./calllog";
+import { addLine, CallLog, callLines, type CallSource } from "./calllog";
 import { CallBudget, DEFAULT_CALL_LIMITS, type CallLimits } from "./limits";
 import { currentFunction, installGuards } from "./guard";
 import { AuthError, AuthService, SESSION_PREFIX } from "./auth";
@@ -40,7 +43,8 @@ import { compareVersions, compatibleVersions, VERSION } from "../version";
 import { isMcpToken, McpService } from "./mcp";
 import { isMcpTool, type McpDefinition } from "../mcp";
 import { createAuthenticate, type AuthConfig, type AuthenticateCtx } from "./jwt";
-import { checkEnvVar, processEnvVars, readEnvVars, writeEnvVars, type EnvVars, type StoredEnvVar } from "./env-vars";
+import { checkEnvVar, encryptStoredEnvVars, processEnvVars, readEnvVars, writeEnvVars, type EnvVars, type StoredEnvVar } from "./env-vars";
+import { secretKey } from "./secrets";
 import {
   activeDeployment,
   activeDeploymentId,
@@ -158,6 +162,19 @@ export type RuntimeOptions = {
   actionWorkers?: number;
   /** The workers' program (default: onebase's own; a binary from `onebase build` has its own). */
   actionWorkerEntry?: string | URL;
+  /**
+   * Worker threads that re-run live queries in the background, each with its own read-only
+   * connection (default: $ONEBASE_QUERY_WORKERS, else up to 2, by the machine's cores). 0 keeps
+   * every query on the main thread. Only for SQLite on a file, outside dev mode, and code with a
+   * `source`. See query-pool.ts.
+   */
+  queryWorkers?: number;
+  /**
+   * How long a round of background re-runs works on the main thread before the rest of it goes to
+   * the query workers (default: QUERY_WORKERS_AFTER_MS). 0 sends every background re-run to a
+   * worker, even while the first one is still loading the code.
+   */
+  queryWorkersAfterMs?: number;
   /** How much one query or mutation may read and write (default: DEFAULT_CALL_LIMITS). */
   callLimits?: Partial<CallLimits>;
   /** Applies stored environment variables to process.env (default: the process's one). */
@@ -261,14 +278,33 @@ export type CallOptions = {
   source?: CallSource;
 };
 
+/** Documents that don't match the schema: how many, and the first few. */
+type InvalidDocuments = { invalid: number; examples: string[] };
+/** A document check done ahead of a deploy's transaction: the schema it was for, and what was written during and after it. */
+type PrecheckedDocuments = { fingerprint: string; touched: Set<string>; overflowed: boolean };
+/** Past this many documents written during a precheck, the deploy checks everything again in its transaction. */
+const MAX_PRECHECK_WRITES = 100_000;
+
 /** What changed in a commit: exact writes, or (when too large to broadcast) just the tables. */
-export type CommitEvent = { writes: Write[]; tables?: undefined } | { tables: string[]; writes?: undefined };
+export type CommitEvent = ({ writes: Write[]; tables?: undefined } | { tables: string[]; writes?: undefined }) & { settle?: Settle };
+
+/**
+ * Which live queries a write waits for before it returns: the ones subscribed by an owner (a
+ * connection, so its client gets the result and its updates together), "all", or none.
+ */
+export type Settle = object | "all" | undefined;
 
 export const consoleLogger: Logger = {
   info: (m) => console.log(m),
   warn: (m) => console.warn(`\x1b[33mwarn\x1b[0m ${m}`),
   error: (m) => console.error(`\x1b[31merror\x1b[0m ${m}`),
 };
+
+/** One JSON object per line, for log collectors: {"time","level","msg"}. */
+export const jsonLogger: Logger = (() => {
+  const line = (level: string) => (msg: string) => void process.stdout.write(`${JSON.stringify({ time: new Date().toISOString(), level, msg })}\n`);
+  return { info: line("info"), warn: line("warn"), error: line("error") };
+})();
 
 /** Errors whose message is safe and useful to show to callers. */
 function isUserFacing(err: unknown): boolean {
@@ -296,8 +332,6 @@ type TxState = {
   hookCursors: Map<string, number>;
 };
 
-/** Scheduled jobs one instance runs at the same time. */
-const MAX_RUNNING_JOBS = 20;
 /** Commit broadcasts above this size only list the tables (Postgres NOTIFY caps payloads at 8000 bytes). */
 const MAX_BROADCAST = 7000;
 /** Ended sessions per broadcast message; more go in extra messages, so the cap above holds. */
@@ -330,7 +364,15 @@ export class Runtime {
   readonly calls = new CallLog();
   readonly startedAt = Date.now();
   /** Live counts reported by the HTTP layer, for the dashboard. */
-  readonly stats = { connections: 0, subscriptions: () => 0 };
+  readonly stats = {
+    connections: 0,
+    subscriptions: () => 0,
+    /** Live-query work so far: runs, background re-runs, entries shared or split, and re-runs still waiting. */
+    sync: () => ({ runs: 0, background: 0, shared: 0, split: 0, waiting: 0 }),
+    /** Write transactions started, and the time they spent waiting for the writer before that. */
+    writes: 0,
+    writeWaitMs: 0,
+  };
   siteUrl: string;
   private readonly customAuthenticate: Authenticate | null;
   private readonly loadCode: RuntimeOptions["loadCode"];
@@ -344,15 +386,26 @@ export class Runtime {
   actionPool: ActionPool | null = null;
   private readonly actionWorkers: number;
   private readonly actionWorkerEntry: string | URL;
+  /** Re-runs the current code's live queries on worker threads; null: on the main thread. */
+  queryPool: QueryPool | null = null;
+  private readonly queryWorkers: number;
+  /** See RuntimeOptions.queryWorkersAfterMs. */
+  readonly queryWorkersAfterMs: number;
+  /** Live-query re-runs answered by a query worker, for /api/metrics. */
+  queryWorkerRuns = 0;
+  /**
+   * Goes up each time the code is replaced (deploy, rollback, environment variables). A query
+   * result from an older generation ran old code and must not be delivered.
+   */
+  codeGeneration = 0;
   private schedulerStarted = false;
   /** Mutations from this process run one at a time; other instances are handled by the driver. */
-  private readonly mutations = new SerialQueue();
+  private readonly mutations: { run<T>(fn: () => Promise<T>): Promise<T> };
   /** Deploys and rollbacks, one at a time, so the code running is always the one recorded. */
   private readonly deploys = new SerialQueue();
   private commitListeners: ((event: CommitEvent) => Promise<void>)[] = [];
-  private schedulerTimer: ReturnType<typeof setTimeout> | null = null;
-  private runningJobs = 0;
-  private heartbeat: ReturnType<typeof setInterval> | null = null;
+  /** Scheduled jobs: the timer, claims, leases and recovery (scheduler.ts). */
+  private readonly scheduler = new Scheduler(this);
   private uploadSweeper: ReturnType<typeof setInterval> | null = null;
   readonly maxUploadBytes: number;
   private lastCreationTime = 0;
@@ -360,6 +413,15 @@ export class Runtime {
   /** Signs function handles; loaded from the database by init(). */
   private handleKey: Buffer | null = null;
   private stopped = false;
+  /** A deploy's document check in progress: every write adds the ids it touched (see precheckDocuments). */
+  private precheck: PrecheckedDocuments | null = null;
+  /** Set by the server: told which function starts, to name it if the thread gets stuck (watchdog.ts). */
+  watchdog: Watchdog | null = null;
+  private draining = false;
+  /** True once a shutdown has begun. */
+  get shuttingDown() {
+    return this.draining || this.stopped;
+  }
   private readonly envVars: EnvVars;
   private readonly driverReady: boolean;
   /** The code being run, so a change of environment variables can prepare it again. */
@@ -368,6 +430,10 @@ export class Runtime {
   constructor(opts: RuntimeOptions) {
     installGuards();
     this.driver = opts.driver;
+    // Postgres decides which transactions conflict (and those are retried), so this process's
+    // mutations needn't queue behind each other there: $ONEBASE_WRITE_CONCURRENCY run at once.
+    const writers = this.driver.kind === "postgres" ? Math.max(1, Math.floor(envNumber("ONEBASE_WRITE_CONCURRENCY") ?? 1)) : 1;
+    this.mutations = writers > 1 ? new Semaphore(writers) : new SerialQueue();
     this.customAuthenticate = opts.authenticate ?? null;
     this.dev = opts.dev ?? false;
     this.log = opts.log ?? consoleLogger;
@@ -377,6 +443,8 @@ export class Runtime {
     this.loadTimeoutMs = opts.loadTimeoutMs ?? 30_000;
     this.actionWorkers = opts.actionWorkers ?? envNumber("ONEBASE_ACTION_WORKERS") ?? defaultActionWorkers();
     this.actionWorkerEntry = opts.actionWorkerEntry ?? defaultWorkerEntry();
+    this.queryWorkers = Math.floor(opts.queryWorkers ?? envNumber("ONEBASE_QUERY_WORKERS") ?? defaultQueryWorkers());
+    this.queryWorkersAfterMs = opts.queryWorkersAfterMs ?? QUERY_WORKERS_AFTER_MS;
     this.timeLimits = { ...DEFAULT_TIME_LIMITS };
     for (const [key, ms] of Object.entries(opts.timeLimits ?? {}) as [keyof TimeLimits, number | undefined][]) {
       if (ms === undefined) continue; // unset: keep the default
@@ -417,6 +485,11 @@ export class Runtime {
       this.log.warn(`This database was last opened by onebase ${storage.previous}, newer than this ${VERSION}. It runs, but go back to ${storage.previous} when you can.`);
     }
     this.handleKey = await this.loadHandleKey();
+    // Values saved before $ONEBASE_SECRET_KEY was set are encrypted now.
+    if (secretKey()) {
+      const sealed = await this.withWriter(encryptStoredEnvVars);
+      if (sealed) this.log.info(`Encrypted ${sealed} stored environment variable(s) with $ONEBASE_SECRET_KEY.`);
+    }
     // Before a deployment loads, so its top level sees them. Local code was loaded already
     // (startApp reads them first when it can); prepare it again in case they changed anything.
     if (this.envVars.apply(await this.driver.read(readEnvVars)).length) this.setCode(this.prepare(this.current.code), null);
@@ -478,51 +551,123 @@ export class Runtime {
   }
 
   /**
+   * The tables whose documents are validated, and a fingerprint of their validators. With
+   * schemaValidation off only component tables are checked; turning it back on changes the
+   * fingerprint, so everything is checked again then.
+   */
+  private checkedTables(catalog: Catalog) {
+    const tables = Object.entries(catalog.tables).filter(([t]) => validatesTable(catalog, t)) as [string, { validator: AnyValidator }][];
+    const fingerprint = new Bun.CryptoHasher("sha256").update(JSON.stringify(tables.map(([t, d]) => [t, d.validator]))).digest("hex");
+    return { tables, fingerprint };
+  }
+
+  private checkRows(table: string, def: { validator: AnyValidator }, rows: Row[], found: InvalidDocuments) {
+    for (const row of rows) {
+      const errors = validate(def.validator, this.driver.dialect.parseDoc(row.doc), "document");
+      if (!errors.length) continue;
+      found.invalid++;
+      if (found.examples.length < 5) found.examples.push(`${table} ${row.id}: ${errors.slice(0, 3).join("; ")}`);
+    }
+  }
+
+  /** Checks a table 500 documents at a time, read with `all`; `between` runs after each batch. */
+  private async checkTable(
+    table: string,
+    def: { validator: AnyValidator },
+    found: InvalidDocuments,
+    all: (sql: string, params: unknown[]) => Promise<Row[]>,
+    between?: () => Promise<void>,
+  ) {
+    const d = this.driver.dialect;
+    let after: [number, string] = [-1, ""];
+    for (;;) {
+      const rows = await all(
+        `SELECT id, ct, doc FROM documents WHERE tbl = ? AND (ct, id) > (${d.placeholder("ct")}, ${d.placeholder("id")}) ORDER BY ct, id LIMIT 500`,
+        [table, ...after],
+      );
+      this.checkRows(table, def, rows, found);
+      if (rows.length < 500) break;
+      after = [Number(rows[rows.length - 1]!.ct), rows[rows.length - 1]!.id as string];
+      await between?.();
+    }
+  }
+
+  private schemaMismatch({ invalid, examples }: InvalidDocuments) {
+    return new OnebaseError(
+      `schema.ts doesn't match ${invalid} existing document${invalid === 1 ? "" : "s"}:\n  - ${examples.join("\n  - ")}` +
+        (invalid > examples.length ? `\n  - … and ${invalid - examples.length} more` : "") +
+        `\nMake the schema accept the data (v.optional(...), v.union(...)), or fix the data: start with ` +
+        `defineSchema({ ... }, { schemaValidation: false }), update the documents in a mutation (or the dashboard), then turn validation back on.`,
+    );
+  }
+
+  /**
+   * A deploy's document check, without the write lock. Checking every document inside the
+   * deploy's transaction would hold up every write (and, with one thread, every request) for as
+   * long as the scan takes. So the scan happens first, a batch at a time with requests served in
+   * between, while the ids of documents written meanwhile are collected; the transaction then
+   * only re-checks those (checkDocuments).
+   *
+   * Returns null when there is nothing to gain: no schema, an unchanged one, or a shared database,
+   * where other instances write too and their writes can't be collected in time. The caller must
+   * call endPrecheck() once its transaction is over.
+   */
+  private async precheckDocuments(catalog: Catalog | null): Promise<PrecheckedDocuments | null> {
+    if (!catalog || this.driver.shared) return null;
+    const { tables, fingerprint } = this.checkedTables(catalog);
+    const stored = await this.driver.read((tx) => tx.get("SELECT value FROM _meta WHERE \"key\" = 'schema'"));
+    if (stored?.value === fingerprint) return null;
+    const prechecked: PrecheckedDocuments = { fingerprint, touched: new Set(), overflowed: false };
+    this.precheck = prechecked;
+    const found: InvalidDocuments = { invalid: 0, examples: [] };
+    const read = (sql: string, params: unknown[]) => this.driver.read((tx) => tx.all(sql, params));
+    const breathe = () => new Promise<void>((resolve) => setImmediate(resolve));
+    try {
+      for (const [table, def] of tables) await this.checkTable(table, def, found, read, breathe);
+    } catch (err) {
+      this.endPrecheck();
+      throw err;
+    }
+    if (found.invalid) {
+      this.endPrecheck();
+      throw this.schemaMismatch(found);
+    }
+    return prechecked;
+  }
+
+  private endPrecheck() {
+    this.precheck = null;
+  }
+
+  /**
    * When schema.ts (or a component's schema) changes, every stored document is checked against
    * it, like a Convex deploy. The schema's fingerprint is saved once the data matches (unless
    * `record` is false, for a dry run), so unchanged schemas cost nothing. Returns warnings about
    * data the schema ignores.
    */
-  private async checkDocuments(tx: Exec, catalog: Catalog | null, record = true): Promise<string[]> {
+  private async checkDocuments(tx: Exec, catalog: Catalog | null, record = true, prechecked: PrecheckedDocuments | null = null): Promise<string[]> {
     if (!catalog) {
       if (record) await tx.run("DELETE FROM _meta WHERE \"key\" = 'schema'");
       return [];
     }
-    // With schemaValidation off only component tables are checked; turning it back on changes
-    // the fingerprint, so everything is checked again then.
-    const tables = Object.entries(catalog.tables).filter(([t]) => validatesTable(catalog, t)) as [string, { validator: AnyValidator }][];
-    const fingerprint = new Bun.CryptoHasher("sha256").update(JSON.stringify(tables.map(([t, d]) => [t, d.validator]))).digest("hex");
+    const { tables, fingerprint } = this.checkedTables(catalog);
     const stored = await tx.get("SELECT value FROM _meta WHERE \"key\" = 'schema'");
     if (stored?.value === fingerprint) return [];
 
-    const d = this.driver.dialect;
-    const examples: string[] = [];
-    let invalid = 0;
-    for (const [table, def] of tables) {
-      let after: [number, string] = [-1, ""];
-      for (;;) {
-        const rows = await tx.all(
-          `SELECT id, ct, doc FROM documents WHERE tbl = ? AND (ct, id) > (${d.placeholder("ct")}, ${d.placeholder("id")}) ORDER BY ct, id LIMIT 500`,
-          [table, ...after],
-        );
-        for (const row of rows) {
-          const errors = validate(def.validator, d.parseDoc(row.doc), "document");
-          if (!errors.length) continue;
-          invalid++;
-          if (examples.length < 5) examples.push(`${table} ${row.id}: ${errors.slice(0, 3).join("; ")}`);
-        }
-        if (rows.length < 500) break;
-        after = [Number(rows[rows.length - 1]!.ct), rows[rows.length - 1]!.id];
+    const found: InvalidDocuments = { invalid: 0, examples: [] };
+    if (prechecked?.fingerprint === fingerprint && !prechecked.overflowed) {
+      // Every document was checked a moment ago without the write lock (precheckDocuments). Only
+      // the ones written since then need another look, which is what keeps this transaction short.
+      const byTable = new Map(tables);
+      for (const id of prechecked.touched) {
+        const row = await tx.get("SELECT id, tbl, doc FROM documents WHERE id = ?", [id]);
+        const def = row ? byTable.get(row.tbl as string) : undefined;
+        if (def) this.checkRows(row!.tbl as string, def, [row!], found);
       }
+    } else {
+      for (const [table, def] of tables) await this.checkTable(table, def, found, (sql, params) => tx.all(sql, params));
     }
-    if (invalid) {
-      throw new OnebaseError(
-        `schema.ts doesn't match ${invalid} existing document${invalid === 1 ? "" : "s"}:\n  - ${examples.join("\n  - ")}` +
-          (invalid > examples.length ? `\n  - … and ${invalid - examples.length} more` : "") +
-          `\nMake the schema accept the data (v.optional(...), v.union(...)), or fix the data: start with ` +
-          `defineSchema({ ... }, { schemaValidation: false }), update the documents in a mutation (or the dashboard), then turn validation back on.`,
-      );
-    }
+    if (found.invalid) throw this.schemaMismatch(found);
     const known = new Set(Object.keys(catalog.tables));
     const orphans = (await tx.all("SELECT DISTINCT tbl FROM documents"))
       .map((r) => r.tbl as string)
@@ -655,7 +800,14 @@ export class Runtime {
     this.mcp = prepared.mcp;
     this.crons = prepared.crons;
     this.functions.clear();
-    for (const [name, fn] of prepared.functions) this.functions.set(name, fn);
+    for (const [name, fn] of prepared.functions) {
+      this.functions.set(name, fn);
+      // A call that long is stopped first, so the slow warning could never show.
+      const limit = this.timeLimits[`${fn.type}Ms`];
+      if (limit && fn.expectedMs !== undefined && Number.isFinite(fn.expectedMs) && fn.expectedMs > limit) {
+        this.log.warn(`${name} expects calls to take ${formatMs(fn.expectedMs)}, more than the ${fn.type} time limit (${formatMs(limit)}). The dashboard can never flag it as slow.`);
+      }
+    }
     this.deployment = deployment;
     // Actions already running on the old code's workers finish there.
     this.actionPool?.retire();
@@ -663,6 +815,23 @@ export class Runtime {
     this.actionPool =
       source && this.actionWorkers > 0 && !this.stopped
         ? new ActionPool({ size: this.actionWorkers, entry: this.actionWorkerEntry, source, log: this.log, functions: () => prepared.functions.keys() })
+        : null;
+    this.codeGeneration++;
+    // Queries running on the old code's workers are dropped: their results would be old-code results.
+    this.queryPool?.stop("the code was replaced");
+    const driver = this.driver;
+    this.queryPool =
+      source && this.queryWorkers > 0 && !this.stopped && !this.dev && driver instanceof SqliteDriver && driver.reader !== driver.writer
+        ? new QueryPool({
+            size: this.queryWorkers,
+            entry: this.actionWorkerEntry, // the same program serves both kinds of worker
+            source,
+            path: driver.path,
+            siteUrl: () => this.siteUrl,
+            callLimits: this.callLimits,
+            log: this.log,
+            functions: () => prepared.functions.keys(),
+          })
         : null;
   }
 
@@ -827,8 +996,10 @@ export class Runtime {
         ? `The onebase CLI that pushed this didn't send its version, so it's older than this server (${VERSION}). Update it, so a version mismatch can be caught.`
         : versionWarning(builtWith);
     const schema = opts.dryRun ? this.dryRunSchema(opts.schema) : prepared!.catalog;
+    // The long part of a schema change, done before the transaction (and, for a dry run, instead of a long read).
+    const prechecked = await this.precheckDocuments(schema);
     const apply = async (tx: Exec) => {
-      const warnings = await this.checkDocuments(tx, schema, !opts.dryRun);
+      const warnings = await this.checkDocuments(tx, schema, !opts.dryRun, prechecked);
       if (opts.dryRun) return { indexes: { created: [], dropped: [] }, warnings };
       const indexes = await applySchema(tx, this.driver.dialect, schema);
       if (opts.save) await saveDeployment(tx, stored);
@@ -837,7 +1008,7 @@ export class Runtime {
       return { indexes, warnings };
     };
     // Queued with this process's mutations, so none of them runs between the check and the swap.
-    const { indexes, warnings } = opts.dryRun ? await this.driver.read(apply) : await this.withWriter(apply);
+    const { indexes, warnings } = await (opts.dryRun ? this.driver.read(apply) : this.withWriter(apply)).finally(() => this.endPrecheck());
     const deployment = toDeployment(stored);
     if (!opts.dryRun) {
       await this.install(prepared!, deployment);
@@ -954,8 +1125,19 @@ export class Runtime {
   /** Runs `fn` in a write transaction, queued behind this process's mutations. */
   withWriter<T>(fn: (tx: Exec) => Promise<T>): Promise<T> {
     // A pipelined driver keeps the order itself, and lets queued writes share a commit.
-    if (this.driver.pipelined) return this.driver.write(fn);
-    return this.mutations.run(() => this.driver.write(fn));
+    const asked = performance.now();
+    let counted = false;
+    const timed = (tx: Exec) => {
+      // Once per write: a retry after a conflict isn't more time in the queue.
+      if (!counted) {
+        counted = true;
+        this.stats.writes++;
+        this.stats.writeWaitMs += performance.now() - asked;
+      }
+      return fn(tx);
+    };
+    if (this.driver.pipelined) return this.driver.write(timed);
+    return this.mutations.run(() => this.driver.write(timed));
   }
 
   withReader<T>(fn: (tx: Exec) => Promise<T>): Promise<T> {
@@ -1072,33 +1254,7 @@ export class Runtime {
     // from server code (a client never calls through one).
     const viaHandle = isFunctionHandle(ref);
     if (viaHandle && !allowInternal) throw new OnebaseError("Function handles can only be called from other functions.");
-    const fn = this.functions.get(name);
-    if (!fn) {
-      const [mod] = name.split(":");
-      const sameModule = [...this.functions.keys()].filter((k) => k.startsWith(`${mod}:`));
-      const hint = sameModule.length
-        ? ` Functions in "${mod}": ${sameModule.join(", ")}.`
-        : ` Known functions: ${[...this.functions.keys()].join(", ") || "(none)"}.`;
-      throw new OnebaseError(`Function "${name}" not found.${hint}`);
-    }
-    if (expected && fn.type !== expected) {
-      throw new OnebaseError(`"${name}" is a ${fn.type}, not a ${expected}. Call it with use${cap(fn.type)} / run${cap(fn.type)}.`);
-    }
-    if (fn.visibility === "internal" && !allowInternal) {
-      throw new OnebaseError(`"${name}" is internal and can only be called from other functions (ctx.run*, scheduler).`);
-    }
-    const info = this.componentFunctions.get(name);
-    const target = info?.mount ?? null;
-    if (!viaHandle && caller !== "system" && caller !== target) {
-      if (caller) {
-        throw new OnebaseError(
-          target
-            ? `Component "${caller.name}" can't call component "${target.name}"'s "${name}"; only the app can.`
-            : `Component "${caller.name}" can't call the app's "${name}"; components only run their own functions.`,
-        );
-      }
-      if (info?.internal) throw new OnebaseError(`"${name}" is internal to component "${target!.name}"; call its public functions instead.`);
-    }
+    const { fn, mount: target } = lookupFunction(this.functions, this.componentFunctions, name, { expected, allowInternal, caller, viaHandle });
     return { name, fn, mount: target };
   }
 
@@ -1144,23 +1300,11 @@ export class Runtime {
   }
 
   private checkArgs(name: string, fn: RegisteredFunction, args: unknown): Record<string, unknown> {
-    const value = args ?? {};
-    if (!isPlainObject(value)) throw new OnebaseError(`Arguments to "${name}" must be an object, got ${describeValue(args)}.`);
-    if (fn.args) {
-      // A component's v.id("t") names its own table, stored as "<mount>.t".
-      const mount = this.componentFunctions.get(name)?.mount.name ?? null;
-      const errors = validate(fn.args, value, "args", { idTable: (table) => storedTable(mount, table) });
-      if (errors.length) throw new OnebaseError(`Invalid arguments for "${name}":\n  - ${errors.join("\n  - ")}`);
-    }
-    return value;
+    return checkArgs(name, fn, args, this.componentFunctions.get(name)?.mount.name ?? null);
   }
 
   private checkReturn(name: string, fn: RegisteredFunction, value: unknown): unknown {
-    if (fn.returns) {
-      const errors = validate(fn.returns, value === null ? null : value, "return value");
-      if (errors.length) throw new OnebaseError(`"${name}" returned an invalid value:\n  - ${errors.join("\n  - ")}`);
-    }
-    return value === undefined ? null : value;
+    return checkReturn(name, fn, value);
   }
 
   /** Converts any thrown error into what a client may see. */
@@ -1173,8 +1317,45 @@ export class Runtime {
 
   // ---- Contexts ----
 
-  private authFor(identity: UserIdentity | null) {
-    return { getUserIdentity: async () => identity };
+  /** `reads`: a query's read set, which records that the query asked who is calling. */
+  private authFor(identity: UserIdentity | null, reads?: ReadSet) {
+    return {
+      getUserIdentity: async () => {
+        if (reads) reads.identity = true;
+        return identity;
+      },
+    };
+  }
+
+  private builtInAuth(call: string): AuthService {
+    if (!this.auth) throw new OnebaseError(`ctx.auth.${call} needs built-in sign-in: add methods: [password(), ...] to auth.config.ts.`);
+    return this.auth;
+  }
+
+  /**
+   * What ctx.auth has in the app's own mutations besides who is calling: signing a user out
+   * everywhere, in the mutation's transaction, so it commits with the mutation's writes.
+   */
+  private authInMutation(state: TxState) {
+    const actionsOnly = (call: string) => async () => {
+      throw new OnebaseError(`ctx.auth.${call} hashes a password, which is too slow for a mutation. Call it from an action.`);
+    };
+    return {
+      endSessions: async (userId: string) => this.builtInAuth("endSessions").endSessions(userId, { tx: state.tx, revoke: (ids) => void state.revoked.push(...ids) }),
+      setPassword: actionsOnly("setPassword"),
+      verifyPassword: actionsOnly("verifyPassword"),
+    };
+  }
+
+  /** And in its actions: also setting and checking passwords, each call its own transaction. */
+  private authInAction(identity: UserIdentity | null) {
+    return {
+      endSessions: async (userId: string) => this.builtInAuth("endSessions").endSessions(userId),
+      // Someone changing their own password stays signed in where they did it; every other session ends.
+      setPassword: async (userId: string, newPassword: string) =>
+        this.builtInAuth("setPassword").setPassword(userId, newPassword, identity?.tokenIdentifier === `onebase|${userId}` ? (identity.sessionId as string | undefined) : undefined),
+      verifyPassword: async (userId: string, password: string) => this.builtInAuth("verifyPassword").verifyPassword(userId, password),
+    };
   }
 
   private warn = (message: string) => this.log.warn(message);
@@ -1461,7 +1642,7 @@ export class Runtime {
   }
 
   /** What a component's functions get besides their database. */
-  private componentBase(mount: MountRuntime, identity: UserIdentity | null, tx: Exec | null) {
+  private componentBase(mount: MountRuntime, identity: UserIdentity | null, tx: Exec | null, reads?: ReadSet) {
     const status = async (table?: string) => {
       const hook = table === undefined ? mount.hooks[0] : mount.hooks.find((h) => h.table === table);
       if (!hook) throw new OnebaseError(`Component "${mount.name}" has no table hook${table === undefined ? "" : ` on "${table}"`}.`);
@@ -1469,7 +1650,7 @@ export class Runtime {
       const state = hookState(progress, hook.fingerprint);
       return { table: hook.table, state, ready: state === "ready" };
     };
-    return { auth: this.authFor(identity), config: mount.config, component: { mount: mount.name }, hooks: { status } };
+    return { auth: this.authFor(identity, reads), config: mount.config, component: { mount: mount.name }, hooks: { status } };
   }
 
   /**
@@ -1485,8 +1666,8 @@ export class Runtime {
       return this.invoke(name, fn, this.queryCtx(db, id, target, state), args, db.readSet);
     };
     const scoped = readerView(db.withScope(mount?.scope ?? TableScope.app));
-    if (mount) return { db: scoped, ...this.componentBase(mount, id, db.tx), runQuery };
-    return { db: scoped, auth: this.authFor(id), storage: this.storageReader(db.tx, db.readSet), runQuery, components: this.componentsProxy("query", { runQuery }) };
+    if (mount) return { db: scoped, ...this.componentBase(mount, id, db.tx, db.readSet), runQuery };
+    return { db: scoped, auth: this.authFor(id, db.readSet), storage: this.storageReader(db.tx, db.readSet), runQuery, components: this.componentsProxy("query", { runQuery }) };
   }
 
   private mutationCtx(state: TxState, identity: UserIdentity | null, mount: MountRuntime | null = null): any {
@@ -1506,7 +1687,7 @@ export class Runtime {
     if (mount) return { db, ...this.componentBase(mount, id, state.tx), scheduler, runQuery, runMutation };
     return {
       db,
-      auth: this.authFor(id),
+      auth: { ...this.authFor(id), ...this.authInMutation(state) },
       storage: this.storageWriter(state),
       scheduler,
       runQuery,
@@ -1519,11 +1700,13 @@ export class Runtime {
   private async nestedMutation(state: TxState, name: string, fn: RegisteredFunction, identity: UserIdentity | null, mount: MountRuntime | null, args: unknown) {
     const mark = state.writes.length;
     const commitMark = state.afterCommit.length;
+    const revokedMark = state.revoked.length;
     try {
       return await savepoint(state.tx, () => this.invoke(name, fn, this.mutationCtx(state, identity, mount), args));
     } catch (err) {
       state.writes.length = mark;
       state.afterCommit.length = commitMark;
+      state.revoked.length = revokedMark; // those sessions are back, so nobody is signed out
       // Hooks that saw writes now rolled back saw them inside this savepoint, so their own writes went too.
       for (const [key, cursor] of state.hookCursors) if (cursor > mark) state.hookCursors.set(key, mark);
       throw err;
@@ -1564,7 +1747,7 @@ export class Runtime {
     const guardAll = <T extends Record<string, any>>(obj: T): T =>
       Object.fromEntries(Object.entries(obj).map(([k, v]) => [k, typeof v === "function" ? deadline.guard(v) : v])) as T;
     const runQuery = deadline.guard((ref: FunctionLike, args?: unknown) => this.runQuery(ref, args, opts).then((r) => r.value));
-    const runMutation = deadline.guard((ref: FunctionLike, args?: unknown) => this.runMutation(ref, args, opts));
+    const runMutation = deadline.guard((ref: FunctionLike, args?: unknown) => this.runMutation(ref, args, { ...opts, settle: "none" }));
     const runAction = deadline.guard((ref: FunctionLike, args?: unknown) => this.runAction(ref, args, opts));
     const vectorSearch = deadline.guard(async (table: string, index: string, query: VectorSearchQuery) => {
       const { results } = await this.driver.read((tx) => this.newDb(tx, {}, mount?.scope).vectorSearch(table, index, query));
@@ -1573,7 +1756,7 @@ export class Runtime {
     const ctx: Record<string, unknown> = mount
       ? { ...this.componentBase(mount, id, null), scheduler: guardAll(this.schedulerFor(null, mount)), runQuery, runMutation, runAction, vectorSearch }
       : {
-          auth: this.authFor(id),
+          auth: { ...this.authFor(id), ...guardAll(this.authInAction(id)) },
           storage: guardAll(this.storageForActions()),
           scheduler: guardAll(this.schedulerFor(null)),
           runQuery,
@@ -1658,6 +1841,7 @@ export class Runtime {
     const checked = this.checkArgs(name, fn, args);
     const caller = this.componentFunctions.get(name)?.mount ?? null;
     const handle = (ref: unknown) => this.createHandle(ref, caller);
+    this.watchdog?.enter(name);
     const result = await currentFunction.run({ type: fn.type, name, handle, reads }, () => fn.handler(ctx, checked));
     return this.checkReturn(name, fn, result);
   }
@@ -1691,6 +1875,8 @@ export class Runtime {
     request: Request,
     identity: UserIdentity | null,
     mount: MountRuntime | null = null,
+    /** The route's declared normal duration, if any. */
+    expectedMs?: number,
   ) {
     const name = `${request.method} ${new URL(request.url).pathname}`;
     const handle = (ref: unknown) => this.createHandle(ref, mount);
@@ -1707,27 +1893,71 @@ export class Runtime {
       return this.withinLimit("action", name, (deadline) =>
         currentFunction.run({ type: "action", name, handle }, async () => handler(this.actionCtx(identity, mount, deadline), request)),
       );
-    });
+    }, expectedMs);
   }
 
   // ---- Entry points ----
 
   /** Runs a query against a committed snapshot and reports what it read. */
-  async runQuery(ref: FunctionLike, args: unknown, opts: CallOptions = {}): Promise<{ value: unknown; readSet: ReadSet }> {
+  async runQuery(ref: FunctionLike, args: unknown, opts: CallOptions & { /** Filled in as the query runs, so it's known even if the query throws. */ readSet?: ReadSet } = {}): Promise<{ value: unknown; readSet: ReadSet }> {
     const { name, fn, mount } = this.resolve(ref, "query", opts.allowInternal ?? false, this.callerOf(opts));
-    return this.calls.track(name, "query", opts.source ?? "function", () =>
-      // The limit starts once the query has a snapshot: time spent waiting for one isn't its fault.
-      this.driver.read((tx) =>
-        this.withinLimit("query", name, async (deadline) => {
-          const readSet: ReadSet = { ids: new Set(), ranges: [] };
-          const budget = new CallBudget(name, "query", this.callLimits);
-          const db = this.newDb(deadline.exec(tx), { readSet, budget });
-          const value = await this.invoke(name, fn, this.queryCtx(db, opts.identity ?? null, mount), args, readSet);
-          budget.check(); // a limit error the function caught still fails the query
-          return { value, readSet };
-        }),
-      ),
+    return this.calls.track(name, "query", opts.source ?? "function", () => this.queryHere(name, fn, mount, args, opts), fn.expectedMs);
+  }
+
+  /** runQuery() without the call record, on this thread's reader connection. */
+  private queryHere(name: string, fn: RegisteredFunction, mount: MountRuntime | null, args: unknown, opts: CallOptions & { readSet?: ReadSet }) {
+    // The limit starts once the query has a snapshot: time spent waiting for one isn't its fault.
+    return this.driver.read((tx) =>
+      this.withinLimit("query", name, async (deadline) => {
+        const readSet: ReadSet = opts.readSet ?? { ids: new Set(), ranges: [] };
+        const budget = new CallBudget(name, "query", this.callLimits);
+        const db = this.newDb(deadline.exec(tx), { readSet, budget });
+        const value = await this.invoke(name, fn, this.queryCtx(db, opts.identity ?? null, mount), args, readSet);
+        budget.check(); // a limit error the function caught still fails the query
+        return { value, readSet };
+      }),
     );
+  }
+
+  /**
+   * Runs a live query's background re-run on a query worker (see query-pool.ts), answering with its
+   * value as JSON. Null when it runs on the main thread instead: there are no query workers, or this
+   * query was seen needing the main thread. `opts.readSet` is filled in as by runQuery().
+   */
+  runQueryOnWorker(name: string, args: unknown, opts: CallOptions & { readSet: ReadSet }): Promise<{ json: string; readSet: ReadSet }> | null {
+    const pool = this.queryPool;
+    if (!pool || !pool.accepts(name)) return null;
+    // Loading the code takes a worker tens of milliseconds. Unless told to always use workers,
+    // the main thread carries on meanwhile instead of making subscribers wait for that.
+    if (this.queryWorkersAfterMs > 0 && !pool.warm) {
+      pool.warmUp();
+      return null;
+    }
+    const generation = this.codeGeneration;
+    const { fn, mount } = this.resolve(name, "query", opts.allowInternal ?? false, this.callerOf(opts));
+    return this.calls.track(name, "query", opts.source ?? "function", async () => {
+      const outcome = await pool.run({ name, args, identity: opts.identity ?? null }, this.timeLimits.queryMs);
+      const lines = callLines();
+      if (lines) for (const line of outcome.lines) addLine(lines, line.level, line.text);
+      if ("mainThread" in outcome) {
+        if (generation !== this.codeGeneration) throw new OnebaseError(`${name} was stopped: the code was replaced while it ran.`);
+        const { value, readSet } = await this.queryHere(name, fn, mount, args, opts);
+        return { json: JSON.stringify(value) ?? "null", readSet };
+      }
+      const into = opts.readSet;
+      for (const id of outcome.readSet.ids) into.ids.add(id);
+      into.ranges.push(...outcome.readSet.ranges);
+      if (outcome.readSet.impure) into.impure = true;
+      if (outcome.readSet.identity) into.identity = true;
+      if (!outcome.ok) throw outcome.error;
+      this.queryWorkerRuns++;
+      return { json: outcome.json, readSet: into };
+    }, fn.expectedMs);
+  }
+
+  /** Background re-runs to keep in flight at once on query workers (0: there are none). */
+  get queryWorkerSlots(): number {
+    return this.queryPool?.slots ?? 0;
   }
 
   async runMutation(
@@ -1737,6 +1967,11 @@ export class Runtime {
       inTransaction?: (tx: Exec) => Promise<unknown>;
       /** Called just before the transaction commits (again if it's retried). */
       beforeCommit?: () => void;
+      /**
+       * The live queries to wait for before returning. Default "all": when this resolves, every
+       * subscriber has the new results. The server's own callers pass a connection or "none".
+       */
+      settle?: object | "all" | "none";
     } = {},
   ): Promise<unknown> {
     const { name, fn, mount } = this.resolve(ref, "mutation", opts.allowInternal ?? false, this.callerOf(opts));
@@ -1747,8 +1982,9 @@ export class Runtime {
           await opts.inTransaction?.(state.tx);
           return value;
         },
-        { beforeCommit: opts.beforeCommit, limit: name },
+        { beforeCommit: opts.beforeCommit, limit: name, settle: opts.settle === "none" ? undefined : (opts.settle ?? "all") },
       ),
+      fn.expectedMs,
     );
   }
 
@@ -1763,6 +1999,7 @@ export class Runtime {
       scope?: TableScope;
       /** The function this runs, under the mutation time limit; none for the system's own writes. */
       limit?: string;
+      settle?: Settle;
     } = {},
   ): Promise<T> {
     const { beforeCommit, scope = TableScope.app, limit } = opts;
@@ -1776,6 +2013,12 @@ export class Runtime {
       // Nothing commits before every table hook has seen every write.
       await this.flushHooks(state);
       budget?.check(); // a limit error the function caught still rolls the mutation back
+      // Before the commit, in the writer: a deploy's transaction, queued behind this one, sees every id.
+      const precheck = this.precheck;
+      if (precheck && state.writes.length) {
+        if (precheck.touched.size + state.writes.length > MAX_PRECHECK_WRITES) precheck.overflowed = true;
+        else for (const w of state.writes) precheck.touched.add(w.id);
+      }
       if (this.driver.shared && this.driver.publish && (state.writes.length || state.scheduled || state.revoked.length)) {
         for (const message of this.broadcastMessages(state)) await this.driver.publish(tx, message);
       }
@@ -1789,7 +2032,7 @@ export class Runtime {
     if (revoked.length) this.notifyRevoked(revoked);
     for (const fn of afterCommit) await fn();
     if (scheduled) this.pokeScheduler();
-    if (writes.length) await this.notifyCommit({ writes });
+    if (writes.length) await this.notifyCommit({ writes, settle: opts.settle });
     return value;
   }
 
@@ -1847,11 +2090,11 @@ export class Runtime {
         pool.runAction(thread, call, { ctx: this.actionCtx(identity, mount, deadline), handle }, deadline),
       );
       return this.checkReturn(name, fn, value);
-    });
+    }, fn.expectedMs);
   }
 
   /** Runs any function by name, whatever its type. */
-  async call(ref: FunctionLike, args: unknown, opts: CallOptions = {}): Promise<unknown> {
+  async call(ref: FunctionLike, args: unknown, opts: CallOptions & { settle?: object | "all" | "none" } = {}): Promise<unknown> {
     const { fn } = this.resolve(ref, null, opts.allowInternal ?? false, this.callerOf(opts));
     if (fn.type === "query") return (await this.runQuery(ref, args, opts)).value;
     if (fn.type === "mutation") return this.runMutation(ref, args, opts);
@@ -1926,17 +2169,8 @@ export class Runtime {
   // ---- Scheduler ----
 
   async startScheduler() {
-    await this.withWriter((tx) => tx.run("DELETE FROM _scheduled WHERE state <> 'pending' AND run_at < ?", [Date.now() - 7 * 86400_000]));
-    await this.recoverInterruptedJobs();
-    this.pokeScheduler();
-    // With a shared database, pick up jobs left by instances that went away.
-    // Also catch up on a deploy whose broadcast was missed (say, while reconnecting).
-    if (this.driver.shared) {
-      this.heartbeat = setInterval(() => {
-        void this.recoverInterruptedJobs().then(() => this.pokeScheduler());
-        void this.syncDeployment();
-      }, 30_000);
-    }
+    // On each heartbeat (shared databases), also catch up on a deploy whose broadcast was missed (say, while reconnecting).
+    await this.scheduler.start(() => void this.syncDeployment());
     this.schedulerStarted = true;
     // Unconfirmed direct uploads: at startup, then every 10 minutes. Never fails startup.
     const sweep = () =>
@@ -1955,110 +2189,38 @@ export class Runtime {
     await this.cronRunner.start().catch((err) => this.log.error(`Crons: ${err instanceof Error ? err.message : String(err)}`));
   }
 
-  pokeScheduler() {
-    if (this.stopped) return;
-    void this.withReader((tx) => tx.get("SELECT MIN(run_at) AS at FROM _scheduled WHERE state = 'pending'"))
-      .then((next) => {
-        if (this.stopped) return;
-        if (this.schedulerTimer) clearTimeout(this.schedulerTimer);
-        this.schedulerTimer = null;
-        if (next?.at === null || next?.at === undefined) return;
-        const delay = Math.min(Math.max(0, Number(next.at) - Date.now()), 2 ** 31 - 1);
-        this.schedulerTimer = setTimeout(() => void this.runDueJobs(), delay);
-      })
-      .catch((err) => this.log.error(`Scheduler: ${err instanceof Error ? err.message : String(err)}`));
-  }
-
   /**
-   * Jobs left `running` by a process that died mid-job (a crash, SIGKILL, a lost machine) go back
-   * to pending and run again (docs/scheduling.md): a migration's or workflow's next step continues
-   * on its own. A mutation job never committed (it's marked done in its own transaction), so it
-   * still runs exactly once; an action may run a second time, as documented.
-   *
-   * With a database only this process uses, every running job at startup is such a leftover. With
-   * a shared one, a job counts as abandoned once it was claimed (run_at is set to the claim time)
-   * longer ago than its time limit allows, plus a minute.
+   * Before a shutdown: starts no more scheduled jobs or crons, then waits for the calls and jobs
+   * already running, up to `ms`. Resolves to whether everything finished.
    */
-  async recoverInterruptedJobs(now = Date.now()) {
-    if (this.stopped) return;
-    const limitOf = (ms: number) => (ms > 0 ? ms : 60 * 60_000) + 60_000;
-    const cutoff = (type: string | undefined) =>
-      !this.driver.shared ? Infinity : now - limitOf(type === "mutation" ? this.timeLimits.mutationMs : this.timeLimits.actionMs);
-    try {
-      const recovered = await this.withWriter(async (tx) => {
-        const jobs = (await tx.all("SELECT id, fn, run_at FROM _scheduled WHERE state = 'running'")) as { id: string; fn: string; run_at: number }[];
-        let n = 0;
-        for (const job of jobs) {
-          const type = this.functions.get(job.fn)?.type;
-          if (Number(job.run_at) >= cutoff(type)) continue;
-          n += (await tx.run("UPDATE _scheduled SET state = 'pending', run_at = ? WHERE id = ? AND state = 'running'", [now, job.id])).changes;
-        }
-        return n;
-      });
-      if (recovered) this.log.info(`Scheduler: recovered ${recovered} job(s) interrupted by a stopped server.`);
-    } catch (err) {
-      this.log.error(`Scheduler: ${err instanceof Error ? err.message : String(err)}`);
+  async drain(ms: number): Promise<boolean> {
+    this.draining = true;
+    this.cronRunner?.stop();
+    this.scheduler.drain();
+    const until = Date.now() + ms;
+    while (this.calls.active > 0 || this.scheduler.running > 0) {
+      if (Date.now() >= until) return false;
+      await new Promise((r) => setTimeout(r, 20));
     }
+    return true;
   }
 
-  private async runDueJobs() {
-    // Every slot is taken: a finishing job pokes the scheduler again.
-    const free = MAX_RUNNING_JOBS - this.runningJobs;
-    if (free <= 0) return;
-    // Claim each job with a conditional update so that no two runs (or instances) take the same one.
-    const due = await this.withWriter(async (tx) => {
-      const jobs = (await tx.all(
-        "SELECT id, fn, args FROM _scheduled WHERE state = 'pending' AND run_at <= ? ORDER BY run_at LIMIT ?",
-        [Date.now(), free],
-      )) as { id: string; fn: string; args: string }[];
-      const claimed = [];
-      for (const job of jobs) {
-        // run_at becomes the claim time, so a job its instance never finished can be told apart (recoverInterruptedJobs).
-        const { changes } = await tx.run("UPDATE _scheduled SET state = 'running', run_at = ? WHERE id = ? AND state = 'pending'", [Date.now(), job.id]);
-        if (changes === 1) claimed.push(job);
-      }
-      return claimed;
-    }).catch((err) => {
-      this.log.error(`Scheduler: ${err instanceof Error ? err.message : String(err)}`);
-      return [];
-    });
-    // Jobs run on their own, so a slow or stuck one never holds up the jobs due after it.
-    for (const job of due) {
-      this.runningJobs++;
-      void this.runJob(job).finally(() => {
-        this.runningJobs--;
-        this.pokeScheduler();
-      });
-    }
-    this.pokeScheduler();
+  /** Re-arms the scheduler's timer: call it after a job was added or made due. */
+  pokeScheduler() {
+    this.scheduler.poke();
   }
 
-  private async runJob(job: { id: string; fn: string; args: string }) {
-    const setState = (tx: Exec, state: string, error: string | null = null) =>
-      tx.run("UPDATE _scheduled SET state = ?, error = ? WHERE id = ?", [state, error, job.id]);
-    try {
-      const args = JSON.parse(job.args);
-      const fn = this.functions.get(job.fn);
-      if (fn?.type === "mutation") {
-        // Exactly once: the job is marked done in the mutation's own transaction.
-        await this.runMutation(job.fn, args, { allowInternal: true, source: "scheduler", inTransaction: (tx) => setState(tx, "done") });
-      } else {
-        await this.call(job.fn, args, { allowInternal: true, source: "scheduler" });
-        await this.withWriter((tx) => setState(tx, "done"));
-      }
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      this.log.error(`Scheduled ${job.fn} failed: ${message}`);
-      await this.withWriter((tx) => setState(tx, "failed", message)).catch(() => {});
-    }
+  /** Puts jobs a stopped server left running back in the queue (see Scheduler.recoverInterrupted). */
+  recoverInterruptedJobs(now = Date.now()) {
+    return this.scheduler.recoverInterrupted(now);
   }
 
   stop() {
     this.stopped = true;
     this.actionPool?.stop();
+    this.queryPool?.stop();
     this.cronRunner?.stop();
-    if (this.schedulerTimer) clearTimeout(this.schedulerTimer);
-    if (this.heartbeat) clearInterval(this.heartbeat);
+    this.scheduler.stop();
     if (this.uploadSweeper) clearInterval(this.uploadSweeper);
   }
 }

@@ -68,8 +68,10 @@ Options (each $NAME can also come from a .env file):
   --files <s3url>   Keep uploaded files in S3/R2/MinIO: s3://bucket/prefix ($ONEBASE_FILES)
   --backup <s3url>  Back up SQLite to s3://bucket/prefix ($ONEBASE_BACKUP)
   --backup-every <d>  Backup interval, e.g. 15m, 1h, 1d (default: 1h, or $ONEBASE_BACKUP_EVERY)
-  --backup-keep <n>   Snapshots to keep (default: 24, or $ONEBASE_BACKUP_KEEP)
-  --cors <origins>  Browser origins allowed to call the API, comma-separated (default: any; $ONEBASE_CORS)
+  --backup-keep <n>   Newest snapshots to keep (default: 24, or $ONEBASE_BACKUP_KEEP)
+  --backup-keep-daily <n>  Also keep the newest snapshot of each of the last n days (default: 7, or $ONEBASE_BACKUP_KEEP_DAILY)
+  --cors <origins>  Browser origins allowed to call the API, comma-separated (default: any, but sign-in only from
+                    your site and localhost; $ONEBASE_CORS)
   --rate-limit <r>  Per-IP limit on function calls, e.g. 100/10s or 600/m (default: off; $ONEBASE_RATE_LIMIT)
   --max-upload <s>  Largest upload (any request body), e.g. 1gb or 512mb (default: 1gb; $ONEBASE_MAX_UPLOAD)
   --trust-proxy     Take the client IP from X-Forwarded-For (when behind a reverse proxy; $ONEBASE_TRUST_PROXY=1)
@@ -77,10 +79,13 @@ Options (each $NAME can also come from a .env file):
                     $ONEBASE_TRUST_PROXY=<n> sets both). The client is the n-th entry from the right.
   --at <time>       restore: snapshot to use, e.g. 20261022T0300 (default: newest)
   --force           restore: overwrite an existing database
+  --admin-host <h>  Serve the dashboard and admin API only on this host name, e.g. admin.example.com, so they
+                    don't share an origin with your app ($ONEBASE_ADMIN_HOST)
   --no-dashboard    Don't serve the dashboard or admin API at /_admin, which also turns off deploys ($ONEBASE_DASHBOARD=off)
   --no-deploy       Refuse onebase deploy and run the local code, not what was pushed ($ONEBASE_DEPLOY=off)
   --from-file <f>   env set: set every variable in this .env file
   --check           upgrade: only say whether a newer release exists
+  --no-verify       upgrade: don't check the release's signed build attestation
   --dry-run         deploy: check the code against the server's data without changing anything
   --rollback        deploy: go back to the previous deployment
   --env-file <path> Read this .env file instead of the defaults (repeatable)
@@ -129,6 +134,7 @@ function options(argv: string[]) {
       backup: { type: "string" },
       "backup-every": { type: "string" },
       "backup-keep": { type: "string" },
+      "backup-keep-daily": { type: "string" },
       cors: { type: "string" },
       "rate-limit": { type: "string" },
       "trust-proxy": { type: "boolean" },
@@ -137,9 +143,11 @@ function options(argv: string[]) {
       at: { type: "string" },
       force: { type: "boolean", default: false },
       "no-dashboard": { type: "boolean" },
+      "admin-host": { type: "string" },
       "no-deploy": { type: "boolean" },
       "dry-run": { type: "boolean", default: false },
       check: { type: "boolean", default: false },
+      "no-verify": { type: "boolean", default: false },
       rollback: { type: "boolean", default: false },
       "env-file": { type: "string", multiple: true },
       "from-file": { type: "string" },
@@ -176,12 +184,14 @@ function options(argv: string[]) {
     backup: values.backup ?? env.ONEBASE_BACKUP,
     "backup-every": values["backup-every"] ?? env.ONEBASE_BACKUP_EVERY ?? "1h",
     "backup-keep": values["backup-keep"] ?? env.ONEBASE_BACKUP_KEEP ?? "24",
+    "backup-keep-daily": values["backup-keep-daily"] ?? env.ONEBASE_BACKUP_KEEP_DAILY ?? "7",
     cors: values.cors ?? env.ONEBASE_CORS,
     "rate-limit": values["rate-limit"] ?? env.ONEBASE_RATE_LIMIT,
     "trust-proxy": values["trust-proxy"] ?? (enabled(env.ONEBASE_TRUST_PROXY) || /^[1-9]\d*$/.test(env.ONEBASE_TRUST_PROXY ?? "")),
     "proxy-hops": values["proxy-hops"] ?? (/^[1-9]\d*$/.test(env.ONEBASE_TRUST_PROXY ?? "") ? env.ONEBASE_TRUST_PROXY : undefined),
     "max-upload": values["max-upload"] ?? env.ONEBASE_MAX_UPLOAD,
     "no-dashboard": values["no-dashboard"] ?? off("ONEBASE_DASHBOARD", env.ONEBASE_DASHBOARD),
+    "admin-host": values["admin-host"] ?? env.ONEBASE_ADMIN_HOST,
     "no-deploy": values["no-deploy"] ?? off("ONEBASE_DEPLOY", env.ONEBASE_DEPLOY),
   };
 }
@@ -232,21 +242,26 @@ function proxyHops(trust: boolean | undefined, hops: string | undefined): number
 function serverOptions(opts: ReturnType<typeof options>) {
   const keep = Number(opts["backup-keep"]);
   if (!Number.isInteger(keep) || keep < 1) throw new Error(`--backup-keep must be a positive integer.`);
+  const keepDaily = Number(opts["backup-keep-daily"]);
+  if (!Number.isInteger(keepDaily) || keepDaily < 0) throw new Error(`--backup-keep-daily must be 0 or a positive integer.`);
   return {
     db: opts.db,
     files: opts.files,
-    backup: opts.backup ? { url: opts.backup, everyMs: duration(opts["backup-every"]), keep } : undefined,
+    backup: opts.backup ? { url: opts.backup, everyMs: duration(opts["backup-every"]), keep, keepDaily } : undefined,
     cors: opts.cors ? opts.cors.split(",").map((o) => o.trim()).filter(Boolean) : undefined,
     rateLimit: opts["rate-limit"] ? parseRateLimit(opts["rate-limit"]) : null,
     trustProxy: proxyHops(opts["trust-proxy"], opts["proxy-hops"]),
     maxBodyBytes: opts["max-upload"] ? parseSize(opts["max-upload"]) : undefined,
     dashboard: !opts["no-dashboard"],
+    adminHost: opts["admin-host"]?.trim() || undefined,
     deploys: !opts["no-deploy"],
     timeLimits: {
       queryMs: timeLimit("ONEBASE_QUERY_TIMEOUT"),
       mutationMs: timeLimit("ONEBASE_MUTATION_TIMEOUT"),
       actionMs: timeLimit("ONEBASE_ACTION_TIMEOUT"),
     },
+    // Stops a server whose one thread is stuck, so its supervisor restarts it.
+    watchdogMs: timeLimit("ONEBASE_WATCHDOG") ?? 30_000,
     callLimits: {
       documentsRead: callLimit(CALL_LIMIT_ENV.documentsRead),
       documentsWritten: callLimit(CALL_LIMIT_ENV.documentsWritten),
@@ -281,7 +296,7 @@ async function backupCommand(opts: ReturnType<typeof options>) {
   const driver = new SqliteDriver(dbPath);
   try {
     const blobs = opts.files ? undefined : new LocalBlobs(join(opts.data, "files"));
-    const r = await backupNow(driver, url, Number(opts["backup-keep"]), blobs);
+    const r = await backupNow(driver, url, Number(opts["backup-keep"]), blobs, Number(opts["backup-keep-daily"]));
     console.log(`Uploaded ${r.key} (${(r.bytes / 1024).toFixed(1)} KB)${r.filesUploaded ? ` and ${r.filesUploaded} file(s)` : ""}.`);
   } finally {
     await driver.close();
@@ -521,7 +536,7 @@ export async function main(argv = process.argv.slice(2)) {
     case "env":
       return envCommand({ args: opts.args, url: opts.url, key: process.env.ONEBASE_DEPLOY_KEY?.trim(), fromFile: opts["from-file"] });
     case "upgrade":
-      await upgrade({ version: opts.args[0], check: opts.check, compiled: COMPILED });
+      await upgrade({ version: opts.args[0], check: opts.check, compiled: COMPILED, verify: !opts["no-verify"] });
       return;
     case "build":
       return buildCommand(opts);

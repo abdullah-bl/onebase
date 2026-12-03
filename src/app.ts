@@ -5,9 +5,10 @@ import { extname, join, resolve, sep } from "node:path";
 import { RateLimiter, serve, type AssetResolver, type RateLimit } from "./engine/http";
 import { startBackups, type BackupOptions } from "./backup";
 import { createDriver } from "./engine/driver";
+import { startWatchdog } from "./engine/watchdog";
 import { LocalBlobs, parseS3Url, S3Blobs } from "./engine/files";
 import type { AuthConfig } from "./engine/jwt";
-import { consoleLogger, DEFAULT_TIME_LIMITS, formatMs, Runtime, type Authenticate, type Modules, type TimeLimits } from "./engine/runtime";
+import { consoleLogger, DEFAULT_TIME_LIMITS, formatMs, jsonLogger, Runtime, type Authenticate, type Modules, type TimeLimits } from "./engine/runtime";
 import { DEFAULT_CALL_LIMITS, formatBytes, type CallLimits } from "./engine/limits";
 import type { ComponentsDefinition } from "./components";
 import type { SchemaDefinition } from "./schema";
@@ -26,6 +27,13 @@ import { VERSION } from "./version";
 export type AppOptions = {
   /** Serve the dashboard at /_admin (default true). */
   dashboard?: boolean;
+  /** Serve the dashboard and admin API only when the request's Host is this (with or without a port). */
+  adminHost?: string;
+  /**
+   * Stop the process when its main thread has been stuck this long (a function looping without
+   * awaiting), for a supervisor to restart it. Default 0: off. `onebase serve` turns it on at 30s.
+   */
+  watchdogMs?: number;
   /** Accept `onebase deploy` and run what it pushed, instead of the code given here (default true; never in dev). */
   deploys?: boolean;
   schema: SchemaDefinition<any> | null;
@@ -76,6 +84,8 @@ export type AppOptions = {
   actionWorkers?: number;
   /** The action workers' program, for a binary from `onebase build`. */
   actionWorkerEntry?: string | URL;
+  /** Worker threads that re-run live queries on SQLite (default: $ONEBASE_QUERY_WORKERS, else up to 2; 0: the main thread). */
+  queryWorkers?: number;
   /** How much one query or mutation may read and write (default: DEFAULT_CALL_LIMITS). */
   callLimits?: Partial<CallLimits>;
   quiet?: boolean;
@@ -108,6 +118,8 @@ export function embeddedAssets(files: Record<string, string>): AssetResolver {
 }
 
 export async function startApp(opts: AppOptions) {
+  // First: a refused key should stop the server before it has opened the database.
+  const adminKey = opts.dashboard === false ? null : loadAdminKey(opts.dataDir, { dev: opts.dev });
   const driver = createDriver(opts.db ?? join(opts.dataDir, "db.sqlite"));
   const blobs = opts.files ? new S3Blobs(parseS3Url(opts.files)) : new LocalBlobs(join(opts.dataDir, "files"));
   let code: AppCode = opts;
@@ -116,6 +128,8 @@ export async function startApp(opts: AppOptions) {
     processEnvVars().apply(await driver.read(readEnvVars));
     code = await opts.load();
   }
+  // ONEBASE_LOG_FORMAT=json: one JSON object per line instead of coloured text.
+  const json = process.env.ONEBASE_LOG_FORMAT?.trim().toLowerCase() === "json";
   const runtime = new Runtime({
     driver,
     driverReady: Boolean(opts.load),
@@ -128,7 +142,7 @@ export async function startApp(opts: AppOptions) {
     crons: code.crons?.jobs ?? [],
     components: code.components ?? null,
     dev: opts.dev,
-    log: consoleLogger,
+    log: json ? jsonLogger : consoleLogger,
     loadCode: opts.deploys === false ? null : importBundle,
     loadTimeoutMs: opts.loadTimeoutMs,
     maxUploadBytes: opts.maxBodyBytes,
@@ -136,10 +150,12 @@ export async function startApp(opts: AppOptions) {
     source: opts.source,
     actionWorkers: opts.actionWorkers,
     actionWorkerEntry: opts.actionWorkerEntry,
+    queryWorkers: opts.queryWorkers,
     callLimits: opts.callLimits,
   });
   const { created, dropped } = await runtime.init();
-  const adminKey = opts.dashboard === false ? null : loadAdminKey(opts.dataDir);
+  const watchdog = opts.watchdogMs ? startWatchdog(opts.watchdogMs) : null;
+  runtime.watchdog = watchdog;
   const server = serve({
     runtime,
     port: opts.port,
@@ -152,6 +168,7 @@ export async function startApp(opts: AppOptions) {
     trustProxy: opts.trustProxy,
     maxBodyBytes: opts.maxBodyBytes,
     sessionRecheckMs: opts.sessionRecheckMs,
+    adminHost: opts.adminHost,
     admin: adminKey ? createAdmin({ runtime, key: adminKey.key, assets: dashboardAssets, version: VERSION }) : null,
   });
   const host = opts.hostname === "0.0.0.0" ? "localhost" : opts.hostname;
@@ -159,7 +176,9 @@ export async function startApp(opts: AppOptions) {
   await runtime.startScheduler();
   const backups = opts.backup ? startBackups(driver, opts.backup, runtime.log, blobs) : null;
 
-  if (!opts.quiet) {
+  if (!opts.quiet && json) {
+    runtime.log.info(`onebase ${VERSION} is serving on http://${host}:${server.port} (${driver.description}, ${runtime.functions.size} functions)`);
+  } else if (!opts.quiet) {
     const names = [...runtime.functions.keys()].filter((n) => !n.startsWith("components/"));
     console.log(`\x1b[1monebase\x1b[0m v${VERSION}${opts.dev ? " (dev)" : ""}`);
     console.log(`  functions  ${names.length}${names.length ? ` (${names.slice(0, 6).join(", ")}${names.length > 6 ? ", …" : ""})` : ""}`);
@@ -200,15 +219,24 @@ export async function startApp(opts: AppOptions) {
     console.log(`  sync       ws://${host}:${server.port}/api/sync`);
     if (adminKey) {
       // In dev the key goes in the link (the #fragment never leaves the browser); otherwise say where it is.
-      const link = `http://${host}:${server.port}/_admin`;
+      const link = opts.adminHost ? `${/^https?:/.test(opts.adminHost) ? "" : "https://"}${opts.adminHost}/_admin` : `http://${host}:${server.port}/_admin`;
       console.log(`  dashboard  ${opts.dev ? `${link}#key=${adminKey.key}` : `${link} (admin key: ${adminKey.source})`}`);
     }
   }
 
-  const close = async () => {
-    runtime.stop();
+  /**
+   * Stops taking new connections, gives the calls and jobs already running up to `graceMs` to
+   * finish, then closes everything. Whatever is still running after that is cut off.
+   */
+  const close = async (graceMs = 10_000) => {
     backups?.stop();
-    server.stop(true);
+    void server.stop();
+    if (!(await runtime.drain(graceMs))) {
+      runtime.log.warn(`Shutting down with ${runtime.calls.active} call(s) still running after ${formatMs(graceMs)}.`);
+    }
+    runtime.stop();
+    watchdog?.stop();
+    await server.stop(true);
     await driver.close();
   };
   if (!opts.quiet) {

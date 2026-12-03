@@ -55,7 +55,7 @@ export class SerialQueue {
 }
 
 /** Runs at most `limit` tasks at once; the rest wait in order. */
-class Semaphore {
+export class Semaphore {
   private active = 0;
   private readonly waiting: (() => void)[] = [];
 
@@ -136,6 +136,14 @@ function addVectorFunctions(db: Database) {
   }
   db.function("vector32", { deterministic: true }, vector32);
   db.function("vector_distance_cos", { deterministic: true }, vectorDistanceCos);
+}
+
+/** A read-only connection to a SQLite file the server has open in WAL mode (also used by query workers). */
+export function openSqliteReader(path: string): Database {
+  const reader = new Database(path, { readonly: true, strict: true });
+  reader.run("PRAGMA busy_timeout = 5000");
+  addVectorFunctions(reader);
+  return reader;
 }
 
 export type SqliteSpace = { pages: number; free: number; pageSize: number; autoVacuum: "none" | "full" | "incremental" };
@@ -221,10 +229,7 @@ export class SqliteDriver implements Driver {
   }
 
   private openReader(): Database {
-    const reader = new Database(this.path, { readonly: true, strict: true });
-    reader.run("PRAGMA busy_timeout = 5000");
-    addVectorFunctions(reader);
-    return reader;
+    return openSqliteReader(this.path);
   }
 
   get description() {
@@ -503,7 +508,8 @@ export class PostgresDriver implements Driver {
   private readonly sql: InstanceType<typeof Bun.SQL>;
 
   constructor(private readonly url: string) {
-    this.sql = new Bun.SQL(url, { max: 10 });
+    // $ONEBASE_DB_POOL: connections this instance may hold. Reads, writes and live-query re-runs share them.
+    this.sql = new Bun.SQL(url, { max: Math.max(2, envNumber("ONEBASE_DB_POOL") ?? 10) });
   }
 
   get description() {
@@ -667,6 +673,14 @@ export class LibsqlDriver implements Driver {
       return result;
     } catch (err) {
       await tx.rollback().catch(() => {});
+      if ((err as any)?.code === "TRANSACTION_TIMEOUT") {
+        // Not a LibsqlError, so it isn't retried: the same work would run out of time again.
+        throw new Error(
+          "The libSQL server ended this transaction because it stayed open too long (sqld and Turso allow about 5 seconds). " +
+            "Every read and write in a function is a round trip to the server, so do less in one mutation: write in several smaller ones, or schedule the rest.",
+          { cause: err },
+        );
+      }
       throw err;
     } finally {
       tx.close();

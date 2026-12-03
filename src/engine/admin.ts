@@ -8,14 +8,30 @@ import { isPlainObject } from "../values";
 import type { CallRecord } from "./calllog";
 import { tableMount } from "./catalog";
 import { OnebaseError } from "./database";
+import { hookState, readProgress } from "./hooks";
+import { RateLimiter } from "./http";
 import type { Runtime } from "./runtime";
 
-export type DashboardAssets = { js: string; css: string };
+/** The dashboard's script, stylesheet and fonts (file name → base64 woff2; names carry a content hash). */
+export type DashboardAssets = { js: string; css: string; fonts?: Record<string, string> };
+
+const MIN_ADMIN_KEY = 16;
+/** Wrong admin keys allowed per client before it has to wait. The right key always works. */
+const WRONG_KEYS = { max: 10, windowMs: 60_000 };
 
 /** $ONEBASE_ADMIN_KEY, or a random key kept in <data>/admin.key (created on first run). */
-export function loadAdminKey(dataDir: string): { key: string; source: string } {
+export function loadAdminKey(dataDir: string, opts: { dev?: boolean } = {}): { key: string; source: string } {
   const fromEnv = process.env.ONEBASE_ADMIN_KEY?.trim();
-  if (fromEnv) return { key: fromEnv, source: "$ONEBASE_ADMIN_KEY" };
+  if (fromEnv) {
+    // The key can deploy code, so a guessable one hands over the server.
+    if (fromEnv.length < MIN_ADMIN_KEY && !opts.dev) {
+      throw new Error(
+        `$ONEBASE_ADMIN_KEY is ${fromEnv.length} characters, which is short enough to guess: it needs at least ${MIN_ADMIN_KEY}. ` +
+          `Make one with: openssl rand -base64 24  (or unset it, and onebase creates one in ${join(dataDir, "admin.key")}).`,
+      );
+    }
+    return { key: fromEnv, source: "$ONEBASE_ADMIN_KEY" };
+  }
   const path = join(dataDir, "admin.key");
   if (existsSync(path)) return { key: readFileSync(path, "utf8").trim(), source: path };
   mkdirSync(dataDir, { recursive: true });
@@ -51,6 +67,7 @@ export const ADMIN_SECURITY_HEADERS: Record<string, string> = {
     `script-src 'self' 'sha256-${new Bun.CryptoHasher("sha256").update(THEME_SCRIPT).digest("base64")}'`,
     "style-src 'self' 'unsafe-inline'",
     "img-src * data: blob:",
+    "media-src * blob:",
     "connect-src 'self'",
     "font-src 'self' data:",
     "base-uri 'none'",
@@ -63,11 +80,11 @@ export const ADMIN_SECURITY_HEADERS: Record<string, string> = {
   "Referrer-Policy": "no-referrer",
 };
 
-const HTML = (version: string) => `<!doctype html>
+const HTML = (version: string, font?: string) => `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>OneBase dashboard</title><meta name="robots" content="noindex">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='5' fill='%232563eb'/%3E%3Ccircle cx='16' cy='16' r='10.5' fill='none' stroke='%232563eb' stroke-width='2.4' opacity='.6'/%3E%3C/svg%3E">
-<link rel="stylesheet" href="/_admin/app.css?v=${version}">
+<link rel="stylesheet" href="/_admin/app.css?v=${version}">${font ? `<link rel="preload" href="/_admin/fonts/${font}" as="font" type="font/woff2" crossorigin>` : ""}
 <script>${THEME_SCRIPT}</script>
 </head><body><div id="app"></div><script type="module" src="/_admin/app.js?v=${version}"></script></body></html>`;
 
@@ -76,18 +93,41 @@ type Handler = (body: any) => Promise<unknown> | unknown;
 /** A pending job this late means the scheduler isn't keeping up (or nothing is running it). */
 const OVERDUE_MS = 60_000;
 
+/**
+ * A mount's configuration as JSON for the dashboard: functions (an aggregate's sortKey, say) become
+ * "ƒ name", and anything too deep or too long is cut short.
+ */
+export function describeConfig(value: unknown, depth = 0): unknown {
+  if (typeof value === "function") return `ƒ ${value.name || "function"}`;
+  if (typeof value === "bigint") return `${value}n`;
+  if (value === undefined) return null;
+  if (value === null || typeof value !== "object") return value;
+  if (value instanceof Date) return value.toISOString();
+  if (depth >= 6) return "…";
+  if (Array.isArray(value)) {
+    const items = value.slice(0, 50).map((v) => describeConfig(v, depth + 1));
+    return value.length > 50 ? [...items, `… ${value.length - 50} more`] : items;
+  }
+  if ((value as { __onebase?: unknown }).__onebase) return `ƒ ${(value as { name?: string }).name ?? "function"}`;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(value).slice(0, 100)) out[k] = describeConfig(v, depth + 1);
+  return out;
+}
+
 export function createAdmin(opts: { runtime: Runtime; key: string; assets: DashboardAssets; version: string }) {
   const { runtime } = opts;
   // Assets are cached for an hour: their URL has to change whenever they do, even within one release.
   const assetsVersion = Bun.hash(opts.assets.js + opts.assets.css).toString(36);
+  const fonts = new Map(Object.entries(opts.assets.fonts ?? {}).map(([name, b64]) => [name, Buffer.from(b64, "base64")]));
+  const preload = Object.keys(opts.assets.fonts ?? {}).find((name) => name.startsWith("plex-sans"));
   const keyDigest = digest(opts.key);
   const authorized = (req: Request) => {
     const header = req.headers.get("Authorization") ?? "";
     const given = header.startsWith("Bearer ") ? header.slice(7).trim() : "";
     return given.length > 0 && sameDigest(digest(given), keyDigest);
   };
-  const json = (body: unknown, status = 200) =>
-    new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json", "Cache-Control": "no-store" } });
+  const json = (body: unknown, status = 200, headers: Record<string, string> = {}) =>
+    new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...headers } });
 
   const tableCounts = () =>
     runtime.adminRead(async (_db, tx) => {
@@ -115,6 +155,34 @@ export function createAdmin(opts: { runtime: Runtime; key: string; assets: Dashb
       };
     });
   };
+
+  /** Mounted components: what each is, how it's mounted, and the app tables it follows (with each hook's backfill state). */
+  const components = () =>
+    runtime.adminRead(async (_db, tx) => {
+      const out = [];
+      for (const mount of runtime.mounts.values()) {
+        const follows = [];
+        for (const hook of mount.hooks) follows.push({ table: hook.table, state: hookState(await readProgress(tx, hook.key), hook.fingerprint) });
+        out.push({
+          name: mount.name,
+          component: mount.definition.name,
+          auth: Boolean(mount.options.auth),
+          expose: [...(mount.options.expose ?? [])],
+          httpPrefix: mount.httpPrefix,
+          follows,
+          /** HTTP routes as served: the mount's prefix and the route's path ("*" after a path prefix). */
+          routes: mount.httpPrefix
+            ? mount.routes.map((r) => ({ method: r.method, path: `${mount.httpPrefix}${r.path ?? `${r.pathPrefix}*`}` }))
+            : [],
+          config: describeConfig(mount.config),
+          /** Its functions as the component defined them: internal ones only it can call. */
+          functions: [...mount.names]
+            .map(([fn, name]) => ({ name, type: fn.type, internal: fn.visibility === "internal" }))
+            .sort((a, b) => a.name.localeCompare(b.name)),
+        });
+      }
+      return out;
+    });
 
   const crons = () =>
     runtime.adminRead(async (_db, tx) => {
@@ -161,6 +229,8 @@ export function createAdmin(opts: { runtime: Runtime; key: string; assets: Dashb
     },
 
     tables,
+
+    components,
 
     documents: async ({ table, cursor = null, numItems = 50, order = "desc", filter, id }) => {
       if (typeof table !== "string") throw new OnebaseError("table is required.");
@@ -238,7 +308,8 @@ export function createAdmin(opts: { runtime: Runtime; key: string; assets: Dashb
         const rows = state
           ? await tx.all("SELECT id, fn, args, run_at, state, error FROM _scheduled WHERE state = ? ORDER BY run_at DESC LIMIT 200", [state])
           : await tx.all("SELECT id, fn, args, run_at, state, error FROM _scheduled ORDER BY run_at DESC LIMIT 200");
-        return rows.map((r) => ({ id: r.id, fn: r.fn, args: JSON.parse(r.args), runAt: Number(r.run_at), state: r.state, error: r.error }));
+        // While a job runs, the column holds its lease (see Scheduler.renewLeases), not an error.
+        return rows.map((r) => ({ id: r.id, fn: r.fn, args: JSON.parse(r.args), runAt: Number(r.run_at), state: r.state, error: r.state === "running" ? null : r.error }));
       }),
 
     cancelJob: async ({ id }) => {
@@ -379,18 +450,83 @@ export function createAdmin(opts: { runtime: Runtime; key: string; assets: Dashb
     });
   };
 
-  const handle = async (req: Request, url: URL): Promise<Response> => {
+  const wrongKeys = new RateLimiter(WRONG_KEYS);
+
+  // How late a timer fires says how long the one thread was busy with something else. Measured
+  // from the first scrape on, and the worst value since the scrape before is what gets reported.
+  let lagTimer: ReturnType<typeof setInterval> | null = null;
+  let lagMax = 0;
+  const watchLag = () => {
+    if (lagTimer) return;
+    let expected = performance.now() + 250;
+    lagTimer = setInterval(() => {
+      if (runtime.shuttingDown) return clearInterval(lagTimer!);
+      const now = performance.now();
+      lagMax = Math.max(lagMax, now - expected);
+      expected = now + 250;
+    }, 250);
+    lagTimer.unref?.();
+  };
+
+  /** GET /_admin/api/metrics: counters and gauges in the Prometheus text format. */
+  const metrics = async () => {
+    watchLag();
+    const jobs = await runtime.adminRead(async (_db, tx) => tx.all("SELECT state, COUNT(*) AS n FROM _scheduled GROUP BY state"));
+    const sync = runtime.stats.sync();
+    const lines: string[] = [];
+    const add = (name: string, type: "counter" | "gauge", help: string, value: number, labels = "") => {
+      if (!lines.some((l) => l.startsWith(`# TYPE onebase_${name} `))) lines.push(`# HELP onebase_${name} ${help}`, `# TYPE onebase_${name} ${type}`);
+      lines.push(`onebase_${name}${labels} ${Number.isFinite(value) ? value : 0}`);
+    };
+    add("uptime_seconds", "gauge", "Seconds since the server started.", (Date.now() - runtime.startedAt) / 1000);
+    add("memory_rss_bytes", "gauge", "Resident memory of the server process.", process.memoryUsage().rss);
+    add("connections", "gauge", "Open WebSocket connections.", runtime.stats.connections);
+    add("subscriptions", "gauge", "Distinct live queries being kept up to date.", runtime.stats.subscriptions());
+    add("subscriptions_waiting", "gauge", "Live queries out of date and waiting for a background re-run.", sync.waiting);
+    add("calls_active", "gauge", "Function calls running right now.", runtime.calls.active);
+    add("calls_total", "counter", "Function calls finished.", runtime.calls.totals.calls);
+    add("call_errors_total", "counter", "Function calls that failed.", runtime.calls.totals.errors);
+    add("query_runs_total", "counter", "Runs of live and cached queries.", sync.runs);
+    add("query_background_runs_total", "counter", "Live-query re-runs done after the write that caused them had returned.", sync.background);
+    add("query_worker_runs_total", "counter", "Live-query re-runs done on a query worker thread (ONEBASE_QUERY_WORKERS).", runtime.queryWorkerRuns);
+    add("query_workers", "gauge", "Query worker threads running now.", runtime.queryPool?.size ?? 0);
+    add("queries_shared_total", "counter", "Per-user live queries merged into one shared between users.", sync.shared);
+    add("queries_split_total", "counter", "Shared live queries split per user after reading the caller's identity.", sync.split);
+    add("writes_total", "counter", "Write transactions started.", runtime.stats.writes);
+    add("write_wait_seconds_total", "counter", "Time write transactions spent waiting for the writer.", runtime.stats.writeWaitMs / 1000);
+    add("event_loop_lag_seconds", "gauge", "Longest the server's thread was held up since the last scrape.", lagMax / 1000);
+    lagMax = 0;
+    for (const state of ["pending", "running", "failed"]) {
+      const n = Number(jobs.find((j) => j.state === state)?.n ?? 0);
+      add("scheduled_jobs", "gauge", "Scheduled jobs by state.", n, `{state="${state}"}`);
+    }
+    return new Response(lines.join("\n") + "\n", { headers: { "Content-Type": "text/plain; version=0.0.4; charset=utf-8", "Cache-Control": "no-store" } });
+  };
+
+  const handle = async (req: Request, url: URL, client: string): Promise<Response> => {
     const path = url.pathname;
     if (path === "/_admin" || path === "/_admin/") {
-      return new Response(HTML(assetsVersion), { headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" } });
+      return new Response(HTML(assetsVersion, preload), { headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" } });
     }
     if (path === "/_admin/app.js") return new Response(opts.assets.js, { headers: { "Content-Type": "text/javascript; charset=utf-8", "Cache-Control": "public, max-age=3600" } });
     if (path === "/_admin/app.css") return new Response(opts.assets.css, { headers: { "Content-Type": "text/css; charset=utf-8", "Cache-Control": "public, max-age=3600" } });
+    if (path.startsWith("/_admin/fonts/")) {
+      const font = fonts.get(path.slice(14));
+      if (!font) return new Response("Not found", { status: 404 });
+      // The name holds the file's hash, so it never changes under the same URL.
+      return new Response(font, { headers: { "Content-Type": "font/woff2", "Cache-Control": "public, max-age=31536000, immutable" } });
+    }
     if (!path.startsWith("/_admin/api/")) return new Response("Not found", { status: 404 });
-    if (!authorized(req)) return json({ error: "Invalid or missing admin key." }, 401);
+    if (!authorized(req)) {
+      const retryMs = wrongKeys.take(client);
+      if (!retryMs) return json({ error: "Invalid or missing admin key." }, 401);
+      const seconds = Math.ceil(retryMs / 1000);
+      return json({ error: `Too many wrong admin keys. Try again in ${seconds}s.` }, 429, { "Retry-After": String(seconds) });
+    }
 
     const name = path.slice("/_admin/api/".length);
     if (name === "events" && req.method === "GET") return events(req);
+    if (name === "metrics" && req.method === "GET") return metrics();
     const handler = api[name];
     if (!handler || req.method !== "POST") return json({ error: `Unknown admin endpoint ${req.method} ${path}` }, 404);
     let body: unknown = {};
@@ -407,8 +543,8 @@ export function createAdmin(opts: { runtime: Runtime; key: string; assets: Dashb
     }
   };
 
-  return async (req: Request, url: URL): Promise<Response> => {
-    const res = await handle(req, url);
+  return async (req: Request, url: URL, client = "unknown"): Promise<Response> => {
+    const res = await handle(req, url, client);
     for (const [name, value] of Object.entries(ADMIN_SECURITY_HEADERS)) res.headers.set(name, value);
     return res;
   };

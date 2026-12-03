@@ -41,17 +41,20 @@ Each flag can also be set with an environment variable, which can come from a [.
 | `--files <s3url>` | local `<data>/files` / `$ONEBASE_FILES` | `s3://bucket/prefix` |
 | `--backup <s3url>` | / `$ONEBASE_BACKUP` | `s3://bucket/prefix` |
 | `--backup-every <d>` | `1h` / `$ONEBASE_BACKUP_EVERY` | `30m`, `6h`, `1d`, … |
-| `--backup-keep <n>` | `24` / `$ONEBASE_BACKUP_KEEP` | Snapshots to keep |
+| `--backup-keep <n>` | `24` / `$ONEBASE_BACKUP_KEEP` | Newest snapshots to keep |
+| `--backup-keep-daily <n>` | `7` / `$ONEBASE_BACKUP_KEEP_DAILY` | Also keep the newest snapshot of each of the last n days |
 | `--at <time>` | newest | `restore`: pick a snapshot |
 | `--force` | | `restore`: overwrite an existing database |
-| `--cors <origins>` | any / `$ONEBASE_CORS` | Browser origins allowed to call the API, comma-separated |
+| `--cors <origins>` | any, but sign-in only from your site and `localhost` / `$ONEBASE_CORS` | Browser origins allowed to call the API, comma-separated; `*` allows any origin for sign-in too |
 | `--rate-limit <r>` | off / `$ONEBASE_RATE_LIMIT` | Per-IP limit on calls, subscriptions and uploads, e.g. `100/10s`, `600/m` |
 | `--max-upload <size>` | `1gb` / `$ONEBASE_MAX_UPLOAD` | Largest upload (and any request body), e.g. `512mb`, `2gb`. Larger ones get HTTP 413 with a JSON error |
 | `--trust-proxy` | off / `$ONEBASE_TRUST_PROXY=1` | Take the client IP from `X-Forwarded-For`: the entry the proxy appended (the rightmost), not the client-written leftmost one |
 | `--proxy-hops <n>` | `1` / `$ONEBASE_TRUST_PROXY=<n>` | With `--trust-proxy`: how many proxies in front append to `X-Forwarded-For` (e.g. `2` for a CDN plus a load balancer). The client is the n-th entry from the right |
+| `--admin-host <host>` | any host / `$ONEBASE_ADMIN_HOST` | Serve the dashboard and admin API only on this host name |
 | `--no-dashboard` | dashboard on / `$ONEBASE_DASHBOARD=off` | Don't serve the dashboard or admin API at `/_admin` (this also turns off deploys) |
 | `--no-deploy` | deploys on / `$ONEBASE_DEPLOY=off` | Refuse `onebase deploy` and run the local code instead of what was pushed |
 | `--check` | | `upgrade`: only say whether a newer release exists |
+| `--no-verify` | | `upgrade`: don't check the release's signed build attestation |
 | `--dry-run` | | `deploy`: check the code against the server's data without changing anything |
 | `--rollback` | | `deploy`: go back to the previous deployment |
 | `--env-file <path>` | `.env` files for the command | Read only this file; repeat for several |
@@ -68,10 +71,12 @@ Each flag can also be set with an environment variable, which can come from a [.
 | `ONEBASE_ADMIN_KEY` | Dashboard and deploy key (default: generated into `<data>/admin.key`) |
 | `ONEBASE_DEPLOY_URL`, `ONEBASE_DEPLOY_KEY` | `deploy` and `env`: the server, and its admin key. Keep them in `.env.local`. |
 | `ONEBASE_QUERY_TIMEOUT`, `ONEBASE_MUTATION_TIMEOUT`, `ONEBASE_ACTION_TIMEOUT` | How long a call may run (default `10s`, `10s`, `10m`; `off` for no limit). See [Time limits](./functions.md#time-limits). |
+| `ONEBASE_WATCHDOG` | How long the server's main thread may be stuck before the process stops itself for its supervisor to restart (default `30s`; `off` to disable). See [Time limits](./functions.md#time-limits) |
 | `ONEBASE_MAX_READS`, `ONEBASE_MAX_WRITES`, `ONEBASE_MAX_WRITE_MB`, `ONEBASE_MAX_DOCUMENT_MB` | How much one query or mutation may read and write (default `256000`, `128000`, `128`, `16`; `off` for no limit). See [Read and write limits](./functions.md#read-and-write-limits). |
 | `ONEBASE_QUERY_CACHE_MB` | Memory for repeated query results on SQLite (default `64`; `0` to run every read). See [Repeated reads](./functions.md#repeated-reads). |
 | `ONEBASE_VECTOR_MEMORY_MB` | Memory for SQLite's vector indexes (default `2048`; `0` to search them in SQL). See [Vector search](./vector-search.md#memory-and-threads-on-sqlite). |
 | `ONEBASE_ACTION_WORKERS` | Worker threads for actions (default: one per CPU core, up to 8; `0` runs actions on the main thread). See [Worker threads](./functions.md#worker-threads). |
+| `ONEBASE_QUERY_WORKERS` | Worker threads that re-run live queries after a write, on SQLite, once a write affects enough of them to keep the main thread busy (default: up to `2`, by the machine's cores; `0` keeps every query on the main thread). See [Live queries on worker threads](./functions.md#live-queries-on-worker-threads). |
 | `ONEBASE_VECTOR_WORKERS` | Threads for searching SQLite's vector indexes (default: up to 8, one less than the CPU cores; `0` for the main thread only) |
 
 ## env

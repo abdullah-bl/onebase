@@ -5,13 +5,14 @@ description: Browse and edit data, run functions, and watch logs, jobs and files
 
 # Dashboard
 
-Every onebase server includes a dashboard at **`/_admin`**. It's built into the binary (about 100 KB) and updates live. Press **⌘K** (Ctrl+K) anywhere to jump to a page, table or function.
+Every onebase server includes a dashboard at **`/_admin`**. It's built into the binary (about 220 KB, its IBM Plex fonts included) and updates live. Press **⌘K** (Ctrl+K) anywhere to jump to a page, table or function.
 
 | Page | What you can do |
 |---|---|
-| **Overview** | What needs attention (failed jobs and crons, failing or slow functions, overdue jobs, tables outside the schema), calls and p95 latency over the last minute, 15 minutes or hour, per-function health, what runs next, table sizes, and the setup, with a rollback button when a deployment is live |
+| **Overview** | What needs attention (failed jobs and crons, failing or slow functions (slow means above the function's [`expectedMs`](./functions.md#time-limits) if it declares one), overdue jobs, tables outside the schema), calls and p95 latency over the last minute, 15 minutes or hour, per-function health, what runs next, table sizes, and the setup, with a rollback button when a deployment is live |
 | **Data** | Browse any table, filter (`{"author": "ali"}`) or look up an id, add and edit documents (or double-click a value to change just that field), delete or export a selection |
-| **Schema** | Every table as a card with its fields, types and indexes, and a line from each `v.id()` field to the table it points to. Hover a table to follow its links |
+| **Schema** | Every table as a card with its fields, types and indexes, and an arrow from each `v.id()` field to the table it points to. Your tables come first, then one area per [component](./components.md), with a dashed line to each app table it follows. Click a field that holds an object to see its fields. Hover a table to follow its links, search for a table or field, hide components, and zoom or fit the diagram to the window |
+| **Components** | Each mounted [component](./components.md): what it is and how it's mounted, its tables and document counts, its functions and who can call each (only the component, your app, or browsers too), the app tables it follows and whether it has caught up, its cron jobs and HTTP routes, and the configuration it was mounted with |
 | **Functions** | Run any function, internal ones included, with JSON arguments (prefilled from its validator), optionally as a signed-in user. Also shows its numbers for the last hour and its latest calls |
 | **Logs** | The last 1,000 calls, live: duration, source, errors and each call's `console.log` output. Filter by function, type, source or text |
 | **Scheduler** | Pending, failed and finished jobs (run now, cancel, retry) and every cron with its next and last run (run now) |
@@ -23,7 +24,9 @@ Every onebase server includes a dashboard at **`/_admin`**. It's built into the 
 The dashboard is protected by an **admin key**:
 
 - **Generated key:** on first start, onebase generates one and saves it to `<data>/admin.key`, readable only by its owner.
-- **Your own key:** set `ONEBASE_ADMIN_KEY` instead. Do this when you run several instances, so they all accept the same key.
+- **Your own key:** set `ONEBASE_ADMIN_KEY` instead, at least 16 characters (`openssl rand -base64 24` makes a good one). Do this when you run several instances, so they all accept the same key.
+- **In the browser:** the dashboard keeps the key for as long as its tab is open, so a new tab asks for it again.
+- **Wrong keys:** after 10 wrong keys in a minute from one address, that address has to wait. The right key always works.
 - **In dev:** `onebase dev` prints a link that signs you in directly. The key is in the URL's `#` fragment, which browsers never send to the server.
 
 ```
@@ -93,4 +96,5 @@ You can also set `ONEBASE_DASHBOARD=off`. `/_admin` then returns 404.
 
 - **Admin key:** treat it like a database password. Anyone with it can read and change all data and environment variables, and push code with [`onebase deploy`](./deployment.md#onebase-deploy).
 - **Exposure:** the dashboard is served on the same port as your API. If you don't want it reachable from the internet, block `/_admin` at your reverse proxy, or run with `--no-dashboard` and keep a separate internal instance with the dashboard on.
+- **Its own origin:** with `--admin-host admin.example.com` the dashboard and admin API answer only on that host name. Your app's pages are then a different origin, so a script injected into them can't read the key the dashboard holds. `onebase deploy` has to use that host too.
 - **Rotating the key:** delete `admin.key` and restart, or change `ONEBASE_ADMIN_KEY`.

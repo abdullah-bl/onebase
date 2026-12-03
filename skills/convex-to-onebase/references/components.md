@@ -295,7 +295,8 @@ const { text } = await ctx.components.bot.generateText({ threadId, prompt, tools
 const hits = await ctx.components.bot.searchMessages({ threadId, query });
 ```
 
-- **The model call moves into your action** (`setChat`), exactly where Convex's AI-SDK call lived in your code — same provider setup, one registration.
+- **The model call moves into your action** (`setChat`), exactly where Convex's AI-SDK call lived in your code — same provider setup, one registration. For Claude or OpenRouter, a ready-made one replaces it: `export const chat = chatFromEnv()` from `onebase/components/agent/models` (needs `@anthropic-ai/sdk`).
+- Tools that act for a person: pass `caller` to `generateText` and every tool gets it as its `caller` argument (the model can't set it); `userId` makes `generateText`/`listMessages` refuse someone else's thread.
 - `createThread`/`generateText` replace `generateText`/`continueThread` (pass `threadId` yourself); `listMessages` is a live query; usage is stored per message.
 - Streaming: persist deltas through `createStream`/`addDelta`/`finishStream` from your own streaming action; clients follow with `getStreamChunks` — no separate `persistent-text-streaming` mount (onebase components can't nest).
 

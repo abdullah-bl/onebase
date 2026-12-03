@@ -45,6 +45,7 @@
     "bun": ">=1.4.4"
   },
   "devDependencies": {
+    "@anthropic-ai/sdk": "^1.16.0",
     "@types/bun": "1.4.4",
     "@types/react": "19",
     "preact": "10",
@@ -53,10 +54,14 @@
   },
   "peerDependencies": {
     "typescript": "^7",
-    "react": ">=18"
+    "react": ">=18",
+    "@anthropic-ai/sdk": ">=1.16.0"
   },
   "peerDependenciesMeta": {
     "react": {
+      "optional": true
+    },
+    "@anthropic-ai/sdk": {
       "optional": true
     }
   },

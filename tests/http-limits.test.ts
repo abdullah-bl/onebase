@@ -62,6 +62,25 @@ describe("request body limit", () => {
     expect(((await res.json()) as any).storageId).toBeString();
   });
 
+  test(
+    "an upload that stalls for longer than Bun's 10s idle timeout still completes",
+    async () => {
+      const url = await uploadUrl();
+      const body = new ReadableStream<Uint8Array>({
+        async start(c) {
+          c.enqueue(new Uint8Array(256).fill(97));
+          await Bun.sleep(12_000);
+          c.enqueue(new Uint8Array(256).fill(98));
+          c.close();
+        },
+      });
+      const res = await fetch(url, { method: "POST", body, duplex: "half" } as RequestInit);
+      expect(res.status).toBe(200);
+      expect(((await res.json()) as any).storageId).toBeString();
+    },
+    20_000,
+  );
+
   test("a larger upload gets 413 with a JSON error (not Bun's empty body)", async () => {
     const before = storedFiles().length;
     const res = await fetch(await uploadUrl(), { method: "POST", body: new Uint8Array(1025) });

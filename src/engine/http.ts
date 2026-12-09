@@ -79,6 +79,13 @@ export function networkKey(address: string): string {
 /** The largest request body (and so upload) a server accepts unless told otherwise: 1 GB. */
 export const DEFAULT_MAX_BODY_BYTES = 2 ** 30;
 
+/**
+ * How long an upload may go without a byte arriving before the server gives up on it (Bun's
+ * default for every request is 10s). Long enough for a stalled mobile network to recover; still
+ * bounded, so a client that stops sending can't hold the connection forever.
+ */
+export const UPLOAD_IDLE_SECONDS = 120;
+
 /** Parses a size like "1gb", "512mb", "100k" or a number of bytes. */
 export function parseSize(text: string): number {
   const m = /^(\d+(?:\.\d+)?)\s*(b|k|kb|m|mb|g|gb|t|tb)?$/i.exec(text.trim().replace(/_/g, ""));
@@ -561,6 +568,9 @@ export function serve(opts: ServeOptions): Server<SocketData> {
           }
         }
         if (path === "/api/storage/upload" && req.method === "POST") {
+          // Bun drops a request after 10s with no bytes in either direction. A phone uploading over
+          // a weak network, or an iOS background transfer, can pause longer than that mid-file.
+          server.timeout(cappedRequests.get(req)?.original ?? req, UPLOAD_IDLE_SECONDS);
           try {
             const storageId = await runtime.upload(url.searchParams.get("token"), req, url.searchParams.get("id"));
             return json(req, { storageId });

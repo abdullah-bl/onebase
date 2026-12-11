@@ -129,6 +129,22 @@ export function envNumber(name: string): number | null {
   return value && Number(value) >= 0 ? Number(value) : null;
 }
 
+/**
+ * How much of a SQLite file each connection reads through memory-mapping, unless
+ * ONEBASE_SQLITE_MMAP_MB says otherwise (0: off). SQLite's own page cache is about 8 MB per
+ * connection, and a read connection drops all of it whenever the writer commits, so a database
+ * larger than that was re-read from the OS on every scan. Mapped pages stay in the OS cache across
+ * commits and aren't copied. A disk I/O error under a mapping ends the process (SIGBUS) rather than
+ * failing the call, so set 0 for a database on a network filesystem.
+ */
+const SQLITE_MMAP_MB = 256;
+
+/** Turns on memory-mapped reads for one connection (see SQLITE_MMAP_MB). */
+function useMmap(db: Database) {
+  const mb = envNumber("ONEBASE_SQLITE_MMAP_MB") ?? SQLITE_MMAP_MB;
+  db.run(`PRAGMA mmap_size = ${Math.floor(mb * 2 ** 20)}`);
+}
+
 /** The vector functions libSQL has built in, so vector indexes use the same SQL on both. */
 function addVectorFunctions(db: Database) {
   if (typeof db.function !== "function") {
@@ -142,6 +158,7 @@ function addVectorFunctions(db: Database) {
 export function openSqliteReader(path: string): Database {
   const reader = new Database(path, { readonly: true, strict: true });
   reader.run("PRAGMA busy_timeout = 5000");
+  useMmap(reader);
   addVectorFunctions(reader);
   return reader;
 }
@@ -208,6 +225,7 @@ export class SqliteDriver implements Driver {
       : "NORMAL";
     this.writer.run(`PRAGMA synchronous = ${this.synchronous}`);
     this.writer.run("PRAGMA busy_timeout = 5000");
+    if (path !== ":memory:") useMmap(this.writer);
     addVectorFunctions(this.writer);
     for (const sql of this.dialect.ddl) this.writer.run(sql);
     // Without statistics SQLite can't tell a selective index from a useless one, and a range

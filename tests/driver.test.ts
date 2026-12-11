@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { checkDatabase, type Finding } from "../src/doctor";
 import { applySchema } from "../src/engine/database";
-import { LibsqlDriver, MysqlDriver, SqliteDriver } from "../src/engine/driver";
+import { LibsqlDriver, MysqlDriver, openSqliteReader, SqliteDriver } from "../src/engine/driver";
 import { Runtime } from "../src/engine/runtime";
 import { defineSchema, defineTable, mutation, query } from "../src/server";
 import { v } from "../src/values";
@@ -296,6 +296,52 @@ describe("sqlite group commit", () => {
     expect(inTransaction).toBe(false);
     expect(await driver.read((tx) => tx.get("SELECT COUNT(*) AS n FROM t"))).toEqual({ n: 2 });
     await driver.close();
+  });
+});
+
+describe("sqlite memory-mapped reads", () => {
+  const mmapSize = (db: Database) => Number(Object.values(db.query("PRAGMA mmap_size").get() as object)[0]);
+
+  async function withDriver(env: string | undefined, fn: (driver: SqliteDriver, path: string) => Promise<void>) {
+    const saved = process.env.ONEBASE_SQLITE_MMAP_MB;
+    if (env === undefined) delete process.env.ONEBASE_SQLITE_MMAP_MB;
+    else process.env.ONEBASE_SQLITE_MMAP_MB = env;
+    const dir = mkdtempSync(join(tmpdir(), "onebase-mmap-"));
+    const path = join(dir, "db.sqlite");
+    const driver = new SqliteDriver(path);
+    try {
+      await fn(driver, path);
+    } finally {
+      await driver.close();
+      rmSync(dir, { recursive: true, force: true });
+      if (saved === undefined) delete process.env.ONEBASE_SQLITE_MMAP_MB;
+      else process.env.ONEBASE_SQLITE_MMAP_MB = saved;
+    }
+  }
+
+  test("the writer, the reader and query-worker readers map 256 MB by default", async () => {
+    await withDriver(undefined, async (driver, path) => {
+      expect(mmapSize(driver.writer)).toBe(256 * 2 ** 20);
+      expect(mmapSize(driver.reader)).toBe(256 * 2 ** 20);
+      // Query workers, and the reader optimize() reopens, both come from openSqliteReader().
+      const worker = openSqliteReader(path);
+      try {
+        expect(mmapSize(worker)).toBe(256 * 2 ** 20);
+      } finally {
+        worker.close();
+      }
+    });
+  });
+
+  test("ONEBASE_SQLITE_MMAP_MB sets the size, and 0 turns it off", async () => {
+    await withDriver("64", async (driver) => {
+      expect(mmapSize(driver.writer)).toBe(64 * 2 ** 20);
+      expect(mmapSize(driver.reader)).toBe(64 * 2 ** 20);
+    });
+    await withDriver("0", async (driver) => {
+      expect(mmapSize(driver.writer)).toBe(0);
+      expect(mmapSize(driver.reader)).toBe(0);
+    });
   });
 });
 

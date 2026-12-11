@@ -529,18 +529,19 @@ class QueryImpl {
     }
 
     await this.db.checkPlan(sql, params, this.table, this.filters);
-    const rows = (await this.db.tx.all(sql, params)).map((row) => ({
-      doc: { _id: row.id, _creationTime: Number(row.ct), ...d.parseDoc(row.doc) } as Doc,
-      key: keys.map((k, i) => (k.kind === "ct" ? Number(row[`k${i}`]) : d.decode(row[`k${i}`], k.kind))),
-    }));
-    this.db.budget?.read(rows.length);
+    const raw = await this.db.tx.all(sql, params);
+    const docs = raw.map((row) => ({ _id: row.id, _creationTime: Number(row.ct), ...d.parseDoc(row.doc) }) as Doc);
+    // Only the last row's key is ever needed (for a cursor or the read window), so keys are decoded
+    // on demand rather than for every row: a full scan would otherwise build one array per document.
+    const keyAt = (i: number) => keys.map((k, j) => (k.kind === "ct" ? Number(raw[i]![`k${j}`]) : d.decode(raw[i]![`k${j}`], k.kind)));
+    this.db.budget?.read(docs.length);
     // The scan covered keys after the cursor, up to the end cursor or the last row of a full page.
-    const full = opts.limit !== undefined && rows.length > 0 && rows.length === opts.limit;
+    const full = opts.limit !== undefined && docs.length > 0 && docs.length === opts.limit;
     this.recordRead({
       after: opts.cursor ? decodeCursor(opts.cursor) : undefined,
-      until: opts.endCursor ? decodeCursor(opts.endCursor) : full ? rows[rows.length - 1]!.key : undefined,
+      until: opts.endCursor ? decodeCursor(opts.endCursor) : full ? keyAt(docs.length - 1) : undefined,
     });
-    return rows;
+    return { docs, keyAt };
   }
 
   /** Relevance-ordered search; each row's key is its position, for cursors. */
@@ -555,7 +556,7 @@ class QueryImpl {
     const offset = opts.cursor ? searchOffset(opts.cursor) : 0;
     const end = Math.min(opts.endCursor ? searchOffset(opts.endCursor) : Infinity, MAX_SEARCH_RESULTS);
     const limit = Math.min(opts.limit ?? Infinity, end - offset);
-    if (!terms.length || limit <= 0) return [];
+    if (!terms.length || limit <= 0) return { docs: [] as Doc[], keyAt: (i: number): unknown[] => ["search", offset + i + 1] };
 
     const sql = d.searchSql(searchIndexName(this.table, search.index.name), search.index.searchField);
     const query = d.searchQuery(terms);
@@ -571,10 +572,10 @@ class QueryImpl {
       params,
     );
     this.db.budget?.read(rows.length);
-    return rows.map((row, i) => ({
-      doc: { _id: row.id, _creationTime: Number(row.ct), ...d.parseDoc(row.doc) } as Doc,
-      key: ["search", offset + i + 1] as unknown[],
-    }));
+    return {
+      docs: rows.map((row) => ({ _id: row.id, _creationTime: Number(row.ct), ...d.parseDoc(row.doc) }) as Doc),
+      keyAt: (i: number): unknown[] => ["search", offset + i + 1],
+    };
   }
 
   private recordRead(scanned: { after?: unknown[]; until?: unknown[] }) {
@@ -592,27 +593,27 @@ class QueryImpl {
   }
 
   async collect(): Promise<Doc[]> {
-    return (await this.run({})).map((r) => r.doc);
+    return (await this.run({})).docs;
   }
 
   async take(n: number): Promise<Doc[]> {
     if (!Number.isInteger(n) || n < 0) throw new OnebaseError(`.take(n) needs a non-negative integer, got ${describeValue(n)}.`);
-    return (await this.run({ limit: n })).map((r) => r.doc);
+    return (await this.run({ limit: n })).docs;
   }
 
   async first(): Promise<Doc | null> {
-    return (await this.run({ limit: 1 }))[0]?.doc ?? null;
+    return (await this.run({ limit: 1 })).docs[0] ?? null;
   }
 
   async unique(): Promise<Doc | null> {
-    const rows = await this.run({ limit: 2 });
+    const rows = (await this.run({ limit: 2 })).docs;
     if (rows.length > 1) {
       throw new OnebaseError(
-        `.unique() found more than one "${this.table}" document (e.g. ${rows[0]!.doc._id} and ${rows[1]!.doc._id}). ` +
+        `.unique() found more than one "${this.table}" document (e.g. ${rows[0]!._id} and ${rows[1]!._id}). ` +
           `Use .first() if any match is fine.`,
       );
     }
-    return rows[0]?.doc ?? null;
+    return rows[0] ?? null;
   }
 
   async paginate(options: PaginationOptions): Promise<PaginationResult<Doc>> {
@@ -628,18 +629,17 @@ class QueryImpl {
     const numItems = Math.min(options.numItems, MAX_PAGE_SIZE);
     const cursor = options.cursor || null;
     if (options.endCursor) {
-      const rows = await this.run({ cursor, endCursor: options.endCursor, limit: MAX_PAGE_SIZE + 1 });
-      if (rows.length > MAX_PAGE_SIZE) throw new OnebaseError(`.paginate() page between cursors has more than ${MAX_PAGE_SIZE} documents.`);
-      return { page: rows.map((r) => r.doc), isDone: false, continueCursor: options.endCursor };
+      const { docs } = await this.run({ cursor, endCursor: options.endCursor, limit: MAX_PAGE_SIZE + 1 });
+      if (docs.length > MAX_PAGE_SIZE) throw new OnebaseError(`.paginate() page between cursors has more than ${MAX_PAGE_SIZE} documents.`);
+      return { page: docs, isDone: false, continueCursor: options.endCursor };
     }
-    const rows = await this.run({ cursor, limit: numItems + 1 });
-    const isDone = rows.length <= numItems;
-    const page = rows.slice(0, numItems);
-    const last = page[page.length - 1];
+    const { docs, keyAt } = await this.run({ cursor, limit: numItems + 1 });
+    const isDone = docs.length <= numItems;
+    const page = docs.slice(0, numItems);
     return {
-      page: page.map((r) => r.doc),
+      page,
       isDone,
-      continueCursor: last ? encodeCursor(last.key) : (cursor ?? ""),
+      continueCursor: page.length ? encodeCursor(keyAt(page.length - 1)) : (cursor ?? ""),
     };
   }
 

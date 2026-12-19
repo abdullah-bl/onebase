@@ -9,7 +9,7 @@ Every onebase server includes a dashboard at **`/_admin`**. It's built into the 
 
 | Page | What you can do |
 |---|---|
-| **Overview** | What needs attention (failed jobs and crons, failing or slow functions (slow means above the function's [`expectedMs`](./functions.md#time-limits) if it declares one), overdue jobs, tables outside the schema), calls and p95 latency over the last minute, 15 minutes or hour, per-function health, what runs next, table sizes, and the setup, with a rollback button when a deployment is live |
+| **Overview** | What needs attention (failed jobs and crons, failing or slow functions (slow means above the function's [`expectedMs`](./functions.md#time-limits) if it declares one), overdue jobs, tables outside the schema), calls and p95 latency over the last minute, 15 minutes or hour, per-function health, what runs next, table sizes, and the setup, with a rollback button when a deployment is live. Also says when a [newer onebase](#update-notice) is out |
 | **Data** | Browse any table, filter (`{"author": "ali"}`) or look up an id, add and edit documents (or double-click a value to change just that field), delete or export a selection |
 | **Schema** | Every table as a card with its fields, types and indexes, and an arrow from each `v.id()` field to the table it points to. Your tables come first, then one area per [component](./components.md), with a dashed line to each app table it follows. Click a field that holds an object to see its fields. Hover a table to follow its links, search for a table or field, hide components, and zoom or fit the diagram to the window |
 | **Components** | Each mounted [component](./components.md): what it is and how it's mounted, its tables and document counts, its functions and who can call each (only the component, your app, or browsers too), the app tables it follows and whether it has caught up, its cron jobs and HTTP routes, and the configuration it was mounted with |
@@ -83,6 +83,10 @@ The Overview's numbers come from fixed-size counters, not from the 1,000 records
 **Retry** puts a failed job back in the queue, due now. Mutations that failed were rolled back, so running them again is safe. An action may have done part of its work before it failed, and that part happens again.
 
 **Run now** on a cron runs its function once with its arguments. The schedule doesn't change, and neither does the "last run" shown for it.
+
+## Update notice
+
+When a newer onebase release is out, the Overview says so, with a link to its release notes and the commands that upgrade the server: back up, `onebase upgrade`, restart (in Docker: pull the new image and recreate the container). The dashboard never installs anything itself. The server running the binary asks GitHub about once a day; the request carries nothing but a generic `User-Agent: onebase-cli`, and `ONEBASE_UPDATE_CHECK=off` (or `--no-update-check`) turns it off. See [Upgrading onebase](./deployment.md#upgrading-onebase).
 
 ## Turning it off
 

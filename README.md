@@ -12,7 +12,8 @@ own tables, typed config, crons, HTTP routes, and no-codegen client exposure.
 | [`@onebase/streampay`](packages/streampay) | StreamPay (Saudi payments): checkout links, signed webhooks, payment and subscription state, refunds |
 | [`@onebase/entitlements`](packages/entitlements) | Plans, limits, and usage; can be driven by app-store events |
 | [`@onebase/push`](packages/push) | Push notifications: APNs and FCM, device registry, dead-token cleanup |
-| [`@onebase/email`](packages/email) | Email transports (Resend, Postmark, SNDR, SMTP) + onebase auth `sendCode` helper |
+| [`@onebase/email`](packages/email) | Email transports (Resend, Postmark, SendGrid, SNDR, SMTP) + onebase auth `sendCode` helper |
+| [`@onebase/email-tracking`](packages/email-tracking) | Provider-neutral delivery tracking: Resend, SNDR, SendGrid and Postmark webhooks, per-email status, suppression list |
 | [`@onebase/notifications`](packages/notifications) | In-app notification feed with live queries and an optional email channel |
 | [`@onebase/static-hosting`](packages/static-hosting) | Host a built frontend (SPA or static site) from onebase: atomic deploys, upload-only-what-changed, rollback, cache headers + ETags, and an `onebase-static` deploy CLI |
 

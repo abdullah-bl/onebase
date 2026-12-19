@@ -106,4 +106,5 @@ Templates can use `{{ code }}`, `{{ email }}` and `{{ purpose }}` (`verify` or `
 
 - `nodemailer` is loaded only when an SMTP message is sent, and the error says to install it if it's missing.
 - `createResend`, `createPostmark`, `createSendGrid` and `createSndr` take a `fetchImpl` option, which tests use to send without a network.
+- To track delivery (delivered, bounced, spam complaints, unsubscribes) with any of these transports, mount [`@onebase/email-tracking`](../email-tracking).
 - [`@onebase/notifications`](../notifications) uses these transports for its email channel.

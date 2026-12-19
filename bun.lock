@@ -28,6 +28,13 @@
         "nodemailer",
       ],
     },
+    "packages/email-tracking": {
+      "name": "@onebase/email-tracking",
+      "version": "0.1.0",
+      "peerDependencies": {
+        "onebase": ">=0.2.0",
+      },
+    },
     "packages/entitlements": {
       "name": "@onebase/entitlements",
       "version": "0.1.0",
@@ -89,6 +96,8 @@
     "@onebase/app-store": ["@onebase/app-store@workspace:packages/app-store"],
 
     "@onebase/email": ["@onebase/email@workspace:packages/email"],
+
+    "@onebase/email-tracking": ["@onebase/email-tracking@workspace:packages/email-tracking"],
 
     "@onebase/entitlements": ["@onebase/entitlements@workspace:packages/entitlements"],
 

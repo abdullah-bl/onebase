@@ -145,6 +145,13 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); outline
 .attention.calm { display: flex; align-items: center; gap: 12px; padding: 12px 14px; border: 1px solid var(--border); border-radius: 12px; background: var(--panel); }
 .attention.calm p { margin: 0; font-size: 13px; }
 .calm-mark { display: grid; place-items: center; flex: none; width: 28px; height: 28px; border-radius: 50%; background: var(--ok-soft); color: var(--ok); }
+.update-note { display: flex; align-items: flex-start; gap: 12px; margin: -8px 0 22px; padding: 10px 14px; border: 1px solid var(--border); border-radius: 12px; background: var(--panel); font-size: 13px; }
+.update-mark { display: grid; place-items: center; flex: none; width: 24px; height: 24px; border-radius: 50%; background: var(--accent-soft); color: var(--accent); }
+.update-body { flex: 1; min-width: 0; }
+.update-body p { margin: 2px 0 0; }
+.update-body summary { margin-top: 4px; color: var(--muted); font-size: 12.5px; cursor: pointer; }
+.update-body summary:hover { color: var(--text-2); }
+.update-steps { margin: 8px 0 2px; padding: 10px 12px; border-radius: 8px; background: var(--code); font-size: 12.5px; line-height: 1.6; overflow-x: auto; }
 .alert { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 12px; padding: 10px 14px; border-bottom: 1px solid var(--border); animation: rise 0.35s cubic-bezier(0.16, 1, 0.3, 1) both; }
 .alert:last-child { border-bottom: 0; }
 .alert-icon { display: grid; place-items: center; width: 28px; height: 28px; border-radius: 8px; }

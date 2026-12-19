@@ -61,7 +61,7 @@ import {
 
 export type Modules = Record<string, Record<string, unknown>>;
 export type Authenticate = (token: string, ctx: AuthenticateCtx) => Promise<UserIdentity | null> | UserIdentity | null;
-export type Logger = { info(msg: string): void; warn(msg: string): void; error(msg: string): void };
+export type Logger = { info(msg: string): void; warn(msg: string): void; error(msg: string): void; debug?(msg: string): void };
 
 /** A project's code: everything `onebase deploy` replaces in a running server. */
 export type ProjectCode = {
@@ -298,12 +298,13 @@ export const consoleLogger: Logger = {
   info: (m) => console.log(m),
   warn: (m) => console.warn(`\x1b[33mwarn\x1b[0m ${m}`),
   error: (m) => console.error(`\x1b[31merror\x1b[0m ${m}`),
+  debug: (m) => console.debug(`\x1b[2m${m}\x1b[0m`),
 };
 
 /** One JSON object per line, for log collectors: {"time","level","msg"}. */
 export const jsonLogger: Logger = (() => {
   const line = (level: string) => (msg: string) => void process.stdout.write(`${JSON.stringify({ time: new Date().toISOString(), level, msg })}\n`);
-  return { info: line("info"), warn: line("warn"), error: line("error") };
+  return { info: line("info"), warn: line("warn"), error: line("error"), debug: line("debug") };
 })();
 
 /** Errors whose message is safe and useful to show to callers. */

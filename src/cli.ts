@@ -9,6 +9,7 @@ import { backupNow, listBackups, restore } from "./backup";
 import { codegen } from "./codegen";
 import { deploy } from "./deploy";
 import { upgrade } from "./upgrade";
+import { shouldCheckForUpdates } from "./update-check";
 import { doctor, printFindings } from "./doctor";
 import { SqliteDriver } from "./engine/driver";
 import { LocalBlobs } from "./engine/files";
@@ -83,6 +84,8 @@ Options (each $NAME can also come from a .env file):
                     don't share an origin with your app ($ONEBASE_ADMIN_HOST)
   --no-dashboard    Don't serve the dashboard or admin API at /_admin, which also turns off deploys ($ONEBASE_DASHBOARD=off)
   --no-deploy       Refuse onebase deploy and run the local code, not what was pushed ($ONEBASE_DEPLOY=off)
+  --no-update-check Don't ask GitHub once a day whether a newer onebase is out, for the dashboard's notice
+                    (only the binary checks, never onebase dev; $ONEBASE_UPDATE_CHECK=off)
   --from-file <f>   env set: set every variable in this .env file
   --check           upgrade: only say whether a newer release exists
   --no-verify       upgrade: don't check the release's signed build attestation
@@ -145,6 +148,7 @@ function options(argv: string[]) {
       "no-dashboard": { type: "boolean" },
       "admin-host": { type: "string" },
       "no-deploy": { type: "boolean" },
+      "no-update-check": { type: "boolean" },
       "dry-run": { type: "boolean", default: false },
       check: { type: "boolean", default: false },
       "no-verify": { type: "boolean", default: false },
@@ -193,6 +197,7 @@ function options(argv: string[]) {
     "no-dashboard": values["no-dashboard"] ?? off("ONEBASE_DASHBOARD", env.ONEBASE_DASHBOARD),
     "admin-host": values["admin-host"] ?? env.ONEBASE_ADMIN_HOST,
     "no-deploy": values["no-deploy"] ?? off("ONEBASE_DEPLOY", env.ONEBASE_DEPLOY),
+    "no-update-check": values["no-update-check"] ?? off("ONEBASE_UPDATE_CHECK", env.ONEBASE_UPDATE_CHECK),
   };
 }
 
@@ -357,6 +362,8 @@ async function serveCommand(opts: ReturnType<typeof options>) {
     hostname: opts.host,
     siteUrl: opts.url,
     dev: opts.dev,
+    // Only the onebase binary itself: an app from `onebase build` is upgraded by rebuilding it.
+    updateCheck: shouldCheckForUpdates({ compiled: COMPILED, dev: opts.dev, optedOut: opts["no-update-check"] }),
     assets: pub ? directoryAssets(pub) : null,
     // Action workers load the same files.
     source: local ? { dir: resolve(opts.dir) } : null,

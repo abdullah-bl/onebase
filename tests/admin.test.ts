@@ -139,6 +139,8 @@ describe("dashboard admin API", () => {
     const id = await app.runtime.runMutation("notes:add", { text: "first" });
     const overview = await ok("overview");
     expect(overview.tables).toEqual([{ name: "notes", count: 1, inSchema: true }]);
+    // No update check unless asked for (only `onebase serve` from a binary asks).
+    expect(overview.update).toBeNull();
 
     const page = await ok("documents", { table: "notes", numItems: 10 });
     expect(page.page[0]).toMatchObject({ _id: id, text: "first", done: false });

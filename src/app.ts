@@ -23,6 +23,7 @@ import type { CodeSource } from "./engine/action-wire";
 
 export { VERSION } from "./version";
 import { VERSION } from "./version";
+import { startUpdateCheck } from "./update-check";
 
 export type AppOptions = {
   /** Serve the dashboard at /_admin (default true). */
@@ -88,6 +89,8 @@ export type AppOptions = {
   queryWorkers?: number;
   /** How much one query or mutation may read and write (default: DEFAULT_CALL_LIMITS). */
   callLimits?: Partial<CallLimits>;
+  /** Ask GitHub about once a day whether a newer onebase is out, for the dashboard (default false; `onebase serve` from a binary turns it on). */
+  updateCheck?: boolean;
   quiet?: boolean;
 };
 
@@ -156,6 +159,7 @@ export async function startApp(opts: AppOptions) {
   const { created, dropped } = await runtime.init();
   const watchdog = opts.watchdogMs ? startWatchdog(opts.watchdogMs) : null;
   runtime.watchdog = watchdog;
+  const updates = opts.updateCheck ? startUpdateCheck({ log: (line) => runtime.log.debug?.(line) }) : null;
   const server = serve({
     runtime,
     port: opts.port,
@@ -169,7 +173,7 @@ export async function startApp(opts: AppOptions) {
     maxBodyBytes: opts.maxBodyBytes,
     sessionRecheckMs: opts.sessionRecheckMs,
     adminHost: opts.adminHost,
-    admin: adminKey ? createAdmin({ runtime, key: adminKey.key, assets: dashboardAssets, version: VERSION }) : null,
+    admin: adminKey ? createAdmin({ runtime, key: adminKey.key, assets: dashboardAssets, version: VERSION, update: () => updates?.latest() ?? null }) : null,
   });
   const host = opts.hostname === "0.0.0.0" ? "localhost" : opts.hostname;
   runtime.siteUrl = (opts.siteUrl ?? `http://${host}:${server.port}`).replace(/\/$/, "");
@@ -230,6 +234,7 @@ export async function startApp(opts: AppOptions) {
    */
   const close = async (graceMs = 10_000) => {
     backups?.stop();
+    updates?.stop();
     void server.stop();
     if (!(await runtime.drain(graceMs))) {
       runtime.log.warn(`Shutting down with ${runtime.calls.active} call(s) still running after ${formatMs(graceMs)}.`);

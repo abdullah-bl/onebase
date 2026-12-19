@@ -18,6 +18,8 @@ type Overview = {
   schema: boolean;
   signIn: string[];
   deployment: { id: string; created: number } | null;
+  /** A newer onebase release, when the server's daily check found one. */
+  update: { current: string; latest: string; url: string; docker: boolean } | null;
 };
 
 type Go = (route: string) => void;
@@ -186,6 +188,34 @@ function Attention({ items, ready }: { items: Item[]; ready: boolean }) {
       {items.length > MAX_ATTENTION && (
         <button class="link pad-link" onClick={() => setAll(!all)}>{all ? "Show fewer" : `Show ${items.length - MAX_ATTENTION} more`}</button>
       )}
+    </section>
+  );
+}
+
+// ---------- a newer onebase ----------
+
+const UPGRADE_BINARY = `onebase backup            # or stop the server and copy onebase_data
+onebase upgrade           # checks the release, then swaps the binary
+systemctl restart onebase # or however you run it`;
+const UPGRADE_DOCKER = `# back up the onebase_data volume first
+docker compose pull
+docker compose up -d`;
+
+/** Only says so: installing is up to whoever runs the server. */
+function UpdateNote({ update }: { update: NonNullable<Overview["update"]> }) {
+  return (
+    <section class="update-note" aria-label="Update available">
+      <span class="update-mark"><Icon name="download" size={14} /></span>
+      <div class="update-body">
+        <p>
+          <b>onebase {update.latest} is available.</b> <span class="muted">This server runs {update.current}.</span>{" "}
+          <a class="link" href={update.url} target="_blank" rel="noreferrer">Release notes <Icon name="arrow" size={13} /></a>
+        </p>
+        <details>
+          <summary>How to upgrade</summary>
+          <pre class="update-steps">{update.docker ? UPGRADE_DOCKER : UPGRADE_BINARY}</pre>
+        </details>
+      </div>
     </section>
   );
 }
@@ -543,6 +573,7 @@ export function OverviewView({ go }: { go: Go }) {
         </p>
       )}
 
+      {overview?.update && <UpdateNote update={overview.update} />}
       <Attention items={items} ready={Boolean(overview && metrics && scheduler)} />
       <Traffic metrics={metrics} overview={overview} />
 

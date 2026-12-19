@@ -11,6 +11,7 @@ import { OnebaseError } from "./database";
 import { hookState, readProgress } from "./hooks";
 import { RateLimiter } from "./http";
 import type { Runtime } from "./runtime";
+import type { UpdateInfo } from "../update-check";
 
 /** The dashboard's script, stylesheet and fonts (file name → base64 woff2; names carry a content hash). */
 export type DashboardAssets = { js: string; css: string; fonts?: Record<string, string> };
@@ -114,7 +115,14 @@ export function describeConfig(value: unknown, depth = 0): unknown {
   return out;
 }
 
-export function createAdmin(opts: { runtime: Runtime; key: string; assets: DashboardAssets; version: string }) {
+export function createAdmin(opts: {
+  runtime: Runtime;
+  key: string;
+  assets: DashboardAssets;
+  version: string;
+  /** A newer onebase release, if the server's daily check found one. */
+  update?: () => UpdateInfo | null;
+}) {
   const { runtime } = opts;
   // Assets are cached for an hour: their URL has to change whenever they do, even within one release.
   const assetsVersion = Bun.hash(opts.assets.js + opts.assets.css).toString(36);
@@ -225,6 +233,7 @@ export function createAdmin(opts: { runtime: Runtime; key: string; assets: Dashb
         schema: Boolean(runtime.schema),
         signIn: runtime.auth?.ids ?? [],
         deployment: runtime.deployment ? { id: runtime.deployment.id, created: runtime.deployment.created } : null,
+        update: opts.update?.() ?? null,
       };
     },
 

@@ -3,7 +3,7 @@
 // here, so the helpful error is the contract.
 
 import { describe, expect, test } from "bun:test";
-import { createSendCode, createPostmark, createResend, createSmtp, render } from "../src/index";
+import { createSendCode, createPostmark, createResend, createSmtp, createSndr, render } from "../src/index";
 import type { EmailMessage, Transport } from "../src/types";
 
 function fakeTransport(): { transport: Transport; sent: EmailMessage[] } {
@@ -77,6 +77,29 @@ describe("transports", () => {
       fetchImpl: (async () => new Response(JSON.stringify({ ErrorCode: 300, Message: "Invalid API token" }), { status: 200 })) as unknown as typeof fetch,
     });
     await expect(failing.send({ from: "x", to: "y", subject: "s" })).rejects.toThrow("Invalid API token");
+  });
+
+  test("sndr posts to /v1/send with a bearer token and reports API errors", async () => {
+    const calls: { url: string; headers: Record<string, string>; body: string }[] = [];
+    const sndr = createSndr({
+      apiKey: "sndr_live_test",
+      fetchImpl: (async (url: any, init: any) => {
+        calls.push({ url, headers: init.headers, body: init.body as string });
+        return new Response(JSON.stringify({ id: "em_1", status: "queued" }), { status: 202 });
+      }) as unknown as typeof fetch,
+    });
+    const result = await sndr.send({ from: "App <no-reply@app.com>", to: "a@x.com", subject: "Hi", text: "Hi", replyTo: "support@app.com" });
+    expect(result).toEqual({ id: "em_1" });
+    expect(calls[0]?.url).toBe("https://api.sndr.sh/v1/send");
+    expect(calls[0]?.headers.authorization).toBe("Bearer sndr_live_test");
+    expect(JSON.parse(calls[0]?.body ?? "{}")).toEqual({ from: "App <no-reply@app.com>", to: ["a@x.com"], subject: "Hi", text: "Hi", reply_to: "support@app.com" });
+
+    const failing = createSndr({
+      apiKey: "sndr_live_test",
+      fetchImpl: (async () =>
+        new Response(JSON.stringify({ error: { code: "domain_not_verified", message: "Verify the domain first", request_id: "req_1" } }), { status: 403 })) as unknown as typeof fetch,
+    });
+    await expect(failing.send({ from: "x", to: "y", subject: "s" })).rejects.toThrow("sndr: Verify the domain first (domain_not_verified)");
   });
 
   test("smtp explains the optional dependency when nodemailer is missing", async () => {

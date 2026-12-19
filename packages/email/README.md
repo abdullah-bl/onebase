@@ -1,6 +1,6 @@
 # @onebase/email
 
-Email transports for OneBase apps: Resend, Postmark and SMTP behind one `send` call, plus a ready-made `sendCode` for [password auth](https://abdullah-bl.github.io/onebase/docs/auth.html). This is a library rather than a component: sending email needs no tables and no scheduler, so there's nothing to mount.
+Email transports for OneBase apps: Resend, Postmark, [SNDR](https://www.sndr.sh) and SMTP behind one `send` call, plus a ready-made `sendCode` for [password auth](https://abdullah-bl.github.io/onebase/docs/auth.html). This is a library rather than a component: sending email needs no tables and no scheduler, so there's nothing to mount.
 
 ## Install
 
@@ -8,15 +8,16 @@ Email transports for OneBase apps: Resend, Postmark and SMTP behind one `send` c
 bun add @onebase/email
 ```
 
-Until the package is on npm, depend on a checkout of this repository instead: `bun add @onebase/email@file:../onebase-components/packages/email`. For SMTP, also `bun add nodemailer`; Resend and Postmark need nothing else.
+Until the package is on npm, depend on a checkout of this repository instead: `bun add @onebase/email@file:../onebase-components/packages/email`. For SMTP, also `bun add nodemailer`; Resend, Postmark and SNDR need nothing else.
 
 ## Pick a transport
 
 ```ts
-import { createResend, createPostmark, createSmtp } from "@onebase/email";
+import { createResend, createPostmark, createSndr, createSmtp } from "@onebase/email";
 
 const resend = createResend({ apiKey: process.env.RESEND_API_KEY! });
 const postmark = createPostmark({ serverToken: process.env.POSTMARK_TOKEN! });
+const sndr = createSndr({ apiKey: process.env.SNDR_API_KEY! });
 const smtp = createSmtp({ host: "smtp.example.com", port: 465, auth: { user: "app", pass: process.env.SMTP_PASSWORD! } });
 
 await resend.send({
@@ -36,6 +37,7 @@ Sending calls a remote API, so call `send` from an action, a scheduled action or
 |---|---|
 | `createResend` | `apiKey`, `baseUrl?` |
 | `createPostmark` | `serverToken`, `baseUrl?` |
+| `createSndr` | `apiKey` (a `sndr_live_…` key with the `send` scope), `baseUrl?` (default `https://api.sndr.sh/v1`) |
 | `createSmtp` | `host`, `port?`, `secure?` (default: true on port 465), `auth: { user, pass }`, `from?` to override every message's sender |
 
 ## Codes for password auth
@@ -77,5 +79,6 @@ Templates can use `{{ code }}`, `{{ email }}` and `{{ purpose }}` (`verify` or `
 ## Notes
 
 - `nodemailer` is loaded only when an SMTP message is sent, and the error says to install it if it's missing.
-- `createResend` and `createPostmark` take a `fetchImpl` option, which tests use to send without a network.
+- `createResend`, `createPostmark` and `createSndr` take a `fetchImpl` option, which tests use to send without a network.
+- For SNDR delivery tracking (delivered, bounced, failed, unsubscribed webhooks and a suppression list), mount [`@onebase/sndr`](../sndr) instead of using the bare transport.
 - [`@onebase/notifications`](../notifications) uses these transports for its email channel.

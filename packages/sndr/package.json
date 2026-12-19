@@ -1,0 +1,19 @@
+{
+  "name": "@onebase/sndr",
+  "version": "0.1.0",
+  "description": "SNDR (sndr.sh) email for OneBase: sending, signed delivery webhooks, per-email status, and a suppression list",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "src"
+  ],
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "bun test"
+  },
+  "peerDependencies": {
+    "onebase": ">=0.2.0"
+  }
+}

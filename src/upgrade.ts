@@ -49,7 +49,16 @@ export async function verifyProvenance({ name, digest, tag, fetch: get }: Proven
   const attestations = res.ok ? (((await res.json()) as { attestations?: { bundle: any }[] }).attestations ?? []) : [];
   if (!attestations.length) throw new Error(`GitHub has no build attestation for ${name} (sha256 ${digest}), so there's no telling who built it.`);
 
-  const { verify } = await import("sigstore");
+  // sigstore is a devDependency on purpose: only the release binary gets here (from source, upgrade()
+  // stops at "not-a-binary"), and `bun build --compile` bundles it in. Apps that install onebase don't
+  // get it, and they type-check this file, so the import mustn't need its types.
+  let verify: (bundle: any, options: { certificateIssuer: string; certificateIdentityURI: string }) => Promise<unknown>;
+  try {
+    // @ts-ignore: not installed in apps that use onebase (see above). Here it resolves and is checked.
+    ({ verify } = await import("sigstore"));
+  } catch {
+    throw new Error("Can't check the build attestation: the sigstore package isn't installed. Run `bun install` in the onebase checkout, or pass --no-verify.");
+  }
   let reason: unknown;
   for (const { bundle } of attestations) {
     try {

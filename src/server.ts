@@ -261,6 +261,19 @@ export interface ActionAuth extends MutationAuth {
    * After 10 wrong answers for a user in an hour it throws "Too many wrong passwords" instead.
    */
   verifyPassword(userId: GenericId<"users">, password: string): Promise<boolean>;
+  /**
+   * Step 1 of changing a user's email: emails a code to `newEmail` through sendCode, with purpose
+   * "email-change". Nothing changes yet. Throws if the address isn't valid, is already theirs, or
+   * too many codes were sent this hour. Who may call this is up to you: check the caller first
+   * (asking for their password is wise).
+   */
+  sendEmailChangeCode(userId: GenericId<"users">, newEmail: string): Promise<void>;
+  /**
+   * Step 2: with the code from step 1, the user signs in with `newEmail` from now on, and
+   * users.email becomes it, verified. Their sessions stay signed in. Throws on a wrong or expired
+   * code (10 wrong codes an hour lock it), or if another user already signs in with the address.
+   */
+  changeEmail(userId: GenericId<"users">, newEmail: string, code: string): Promise<void>;
 }
 
 /**

@@ -27,10 +27,11 @@ export type SendCodeCtx = {
 };
 
 /**
- * Sends a one-time code to an email address: `purpose` is "verify" (confirm the address) or
- * "reset" (choose a new password). Throw if it can't be sent.
+ * Sends a one-time code to an email address: `purpose` is "verify" (confirm the address),
+ * "reset" (choose a new password) or "email-change" (confirm a new address for a signed-in user,
+ * from ctx.auth.sendEmailChangeCode). Throw if it can't be sent.
  */
-export type SendCode<Purpose extends string = "verify" | "reset"> = (message: { email: string; code: string; purpose: Purpose }, ctx: SendCodeCtx) => Promise<void> | void;
+export type SendCode<Purpose extends string = "verify" | "reset" | "email-change"> = (message: { email: string; code: string; purpose: Purpose }, ctx: SendCodeCtx) => Promise<void> | void;
 
 export type PasswordMethod = {
   kind: "password";
@@ -109,7 +110,7 @@ export type EmailCodeMethod = {
   kind: "emailCode";
   id: "email";
   codeLength: 6 | 8;
-  sendCode: SendCode<"signin">;
+  sendCode: SendCode<"signin" | "email-change">;
   profile?: NewUserProfile;
 };
 
@@ -548,7 +549,7 @@ export function apple(
  * account that has the same verified email. Codes are 8 digits (or 6 with `codeLength: 6`), last
  * 15 minutes and work once; wrong guesses and requests are rate limited.
  */
-export function emailCode(options: { sendCode: SendCode<"signin">; codeLength?: 6 | 8; profile?: NewUserProfile }): EmailCodeMethod {
+export function emailCode(options: { sendCode: SendCode<"signin" | "email-change">; codeLength?: 6 | 8; profile?: NewUserProfile }): EmailCodeMethod {
   if (typeof options.sendCode !== "function") throw new Error("emailCode() needs a sendCode function to email the codes.");
   const codeLength = options.codeLength ?? 8;
   if (codeLength !== 6 && codeLength !== 8) throw new Error("emailCode({ codeLength }) must be 6 or 8.");

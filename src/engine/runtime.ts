@@ -1340,10 +1340,15 @@ export class Runtime {
     const actionsOnly = (call: string) => async () => {
       throw new OnebaseError(`ctx.auth.${call} hashes a password, which is too slow for a mutation. Call it from an action.`);
     };
+    const emailOnly = (call: string) => async () => {
+      throw new OnebaseError(`ctx.auth.${call} sends or checks an emailed code, which a mutation can't do. Call it from an action.`);
+    };
     return {
       endSessions: async (userId: string) => this.builtInAuth("endSessions").endSessions(userId, { tx: state.tx, revoke: (ids) => void state.revoked.push(...ids) }),
       setPassword: actionsOnly("setPassword"),
       verifyPassword: actionsOnly("verifyPassword"),
+      sendEmailChangeCode: emailOnly("sendEmailChangeCode"),
+      changeEmail: emailOnly("changeEmail"),
     };
   }
 
@@ -1355,6 +1360,8 @@ export class Runtime {
       setPassword: async (userId: string, newPassword: string) =>
         this.builtInAuth("setPassword").setPassword(userId, newPassword, identity?.tokenIdentifier === `onebase|${userId}` ? (identity.sessionId as string | undefined) : undefined),
       verifyPassword: async (userId: string, password: string) => this.builtInAuth("verifyPassword").verifyPassword(userId, password),
+      sendEmailChangeCode: async (userId: string, newEmail: string) => this.builtInAuth("sendEmailChangeCode").sendEmailChangeCode(userId, newEmail),
+      changeEmail: async (userId: string, newEmail: string, code: string) => this.builtInAuth("changeEmail").changeEmail(userId, newEmail, code),
     };
   }
 

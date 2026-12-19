@@ -763,6 +763,90 @@ export class AuthService {
   }
 
   /**
+   * ctx.auth.sendEmailChangeCode, step 1 of moving a user to another email: emails a code to the
+   * new address (sendCode with purpose "email-change"). Nothing changes until the code comes back.
+   * Whether the address is taken isn't checked here, so the answer never tells anyone that an
+   * address has an account; changeEmail refuses it, once the code proves the inbox.
+   */
+  async sendEmailChangeCode(userId: unknown, newEmail: unknown): Promise<void> {
+    const id = this.userId("sendEmailChangeCode", userId);
+    const method = this.codeMethod("sendEmailChangeCode");
+    const email = normalizeEmail(newEmail);
+    if (email.length > MAX_EMAIL || !EMAIL.test(email)) throw new AuthError("Enter a valid email address.");
+    const user = await this.runtime.adminRead(async (db: DatabaseImpl) => (db.normalizeId("users", id) ? db.get(id) : null));
+    if (!user) throw new AuthError("ctx.auth.sendEmailChangeCode: there is no user with that id.");
+    if (normalizeEmail(user.email) === email) throw new AuthError("That is already your email address.");
+    // Counted per user and per address, like sign-in codes, but said out loud: the caller is signed in.
+    const sends = await this.bump(`send-change:${id}`);
+    if (sends.count > MAX_CODES_SENT || (await this.bump(`send:${email}`)).count > MAX_CODES_SENT_PER_EMAIL) {
+      throw new AuthError("Too many codes sent. Try again in an hour.", 429);
+    }
+    const code = randomCode(method.codeLength ?? 8);
+    await this.runtime.withWriter(async (tx) => {
+      // One pending change per user: asking for another address cancels the code sent to the first.
+      await tx.run("DELETE FROM _auth_codes WHERE kind = ?", [`email-change:${id}`]);
+      await tx.run("INSERT INTO _auth_codes (code_hash, kind, data, expires) VALUES (?, ?, ?, ?)", [
+        sha256(`email-change|${id}|${email}|${code}`),
+        `email-change:${id}`,
+        JSON.stringify({ email }),
+        Date.now() + EMAIL_CODE_TTL,
+      ]);
+    });
+    try {
+      await method.sendCode!({ email, code, purpose: "email-change" } as any, this.sendCtx);
+    } catch (err) {
+      this.runtime.log.error(`sendCode failed for email-change: ${err instanceof Error ? err.message : String(err)}`);
+      throw new AuthError("The code couldn't be sent. Try again in a moment.", 502);
+    }
+  }
+
+  /**
+   * ctx.auth.changeEmail, step 2: with the code sendEmailChangeCode sent, the user signs in with the
+   * new address from now on (their password and email-code sign-ins move to it), and users.email
+   * becomes it, verified. Sessions stay signed in. Throws if another user signs in with the address
+   * or holds it verified.
+   */
+  async changeEmail(userId: unknown, newEmail: unknown, code: unknown): Promise<void> {
+    const id = this.userId("changeEmail", userId);
+    const method = this.codeMethod("changeEmail");
+    const email = normalizeEmail(newEmail);
+    const key = `code-change:${id}`;
+    await this.countAttempt(key, MAX_FAILURES, "wrong codes");
+    const length = method.codeLength ?? 8;
+    const entered = typeof code === "string" ? code.replace(/\s/g, "") : "";
+    const hash = sha256(`email-change|${id}|${email}|${entered}`);
+    const row = new RegExp(`^\\d{${length}}$`).test(entered)
+      ? await this.runtime.withReader((tx) => tx.get("SELECT expires FROM _auth_codes WHERE code_hash = ? AND kind = ?", [hash, `email-change:${id}`]))
+      : null;
+    if (!row || Number(row.expires) < Date.now()) throw new AuthError("That code is wrong or has expired. Request a new one.", 401);
+    await this.runtime.authWrite(async ({ db, tx }) => {
+      const { changes } = await tx.run("DELETE FROM _auth_codes WHERE code_hash = ?", [hash]);
+      if (changes !== 1) throw new AuthError("That code is wrong or has expired. Request a new one.", 401); // used just now
+      const user = db.normalizeId("users", id) ? await db.get(id) : null;
+      if (!user) throw new AuthError("ctx.auth.changeEmail: there is no user with that id.");
+      for (const provider of ["password", "email"]) {
+        const taken = await tx.get("SELECT user_id FROM _auth_accounts WHERE provider = ? AND account_id = ?", [provider, email]);
+        if (taken && taken.user_id !== id && (await db.get(taken.user_id))) throw new AuthError(`Another account already signs in with ${email}.`, 409);
+        if (taken && taken.user_id !== id) await tx.run("DELETE FROM _auth_accounts WHERE provider = ? AND account_id = ?", [provider, email]); // its user was deleted
+        await tx.run("UPDATE _auth_accounts SET account_id = ? WHERE provider = ? AND user_id = ?", [email, provider, id]);
+      }
+      if (await this.verifiedUser(db, email, id)) throw new AuthError(`Another account already signs in with ${email}.`, 409);
+      const old = normalizeEmail(user.email);
+      await db.patch(id, this.fitUsers({ email, emailVerificationTime: Date.now() }));
+      // Codes sent to the old address (a reset, a sign-in) no longer lead anywhere.
+      if (old) await tx.run("DELETE FROM _auth_codes WHERE kind IN (?, ?, ?)", [`reset:${old}`, `signin:${old}`, `verify:${old}`]);
+      await tx.run("DELETE FROM _auth_attempts WHERE \"key\" = ?", [key]);
+    });
+  }
+
+  /** The sign-in method whose sendCode emails a change of address: password(), else emailCode(). */
+  private codeMethod(call: string): { sendCode?: (message: any, ctx: SendCodeCtx) => Promise<void> | void; codeLength?: 6 | 8 } {
+    const method = this.password?.sendCode ? this.password : this.emailCode;
+    if (!method?.sendCode) throw new AuthError(`ctx.auth.${call} emails a code: add sendCode to password() (or emailCode()) in auth.config.ts.`);
+    return method;
+  }
+
+  /**
    * ctx.auth.endSessions: signs a user out everywhere, at once (open connections too), and ends
    * their MCP connections and API keys. `within`: a mutation's transaction, so it commits with
    * whatever else the mutation did, like marking the account disabled.

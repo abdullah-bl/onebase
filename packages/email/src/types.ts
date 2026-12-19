@@ -15,7 +15,7 @@ export type SendResult = { id?: string };
 
 /** Anything that can deliver an EmailMessage. All transports in this package implement it. */
 export type Transport = {
-  /** "resend", "postmark", "smtp" — useful for logs and routing decisions. */
+  /** "resend", "postmark", "sendgrid", "sndr", "smtp" — useful for logs and routing decisions. */
   name: string;
   send(message: EmailMessage): Promise<SendResult>;
 };

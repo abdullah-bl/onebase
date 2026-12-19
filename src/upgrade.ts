@@ -73,7 +73,23 @@ export async function verifyProvenance({ name, digest, tag, fetch: get }: Proven
 
 export type UpgradeResult = { status: "up-to-date" | "available" | "upgraded" | "not-a-binary"; current: string; release?: string };
 
-type Release = { tag_name: string; assets: { name: string; browser_download_url: string }[] };
+export type Release = { tag_name: string; prerelease?: boolean; assets: { name: string; browser_download_url: string }[] };
+
+/**
+ * A release as GitHub's API describes it: `version` (like 0.3.0), or the latest one (GitHub's
+ * "latest" is never a draft or a prerelease). Sends nothing but a generic User-Agent.
+ */
+export async function fetchRelease(get: NonNullable<UpgradeOptions["fetch"]>, version?: string | null, signal?: AbortSignal): Promise<Release> {
+  const wanted = version ? `v${version.replace(/^v/, "")}` : null;
+  const api = `https://api.github.com/repos/${REPO}/releases/${wanted ? `tags/${wanted}` : "latest"}`;
+  const res = await get(api, { headers: { Accept: "application/vnd.github+json", "User-Agent": "onebase-cli" }, signal });
+  if (res.status === 404) throw new Error(wanted ? `There's no onebase release ${wanted}. See https://github.com/${REPO}/releases.` : "No onebase release found.");
+  if (!res.ok) throw new Error(`GitHub answered ${res.status} for ${api}${res.status === 403 ? " (rate limited? try again in a while)" : ""}.`);
+  return (await res.json()) as Release;
+}
+
+/** Where a release's notes are. */
+export const releaseUrl = (tag: string) => `https://github.com/${REPO}/releases/tag/${tag}`;
 
 /** The release asset for this machine, as the release workflow names them. */
 export function assetName(platform: string, arch: string): string {
@@ -99,12 +115,7 @@ export async function upgrade(opts: UpgradeOptions): Promise<UpgradeResult> {
 
   const wanted = opts.version ? `v${opts.version.replace(/^v/, "")}` : null;
   if (wanted && !parseVersion(wanted)) throw new Error(`"${opts.version}" isn't a version. Pass one like 0.3.0.`);
-  const api = `https://api.github.com/repos/${REPO}/releases/${wanted ? `tags/${wanted}` : "latest"}`;
-  const headers = { Accept: "application/vnd.github+json", "User-Agent": "onebase-cli" };
-  const res = await get(api, { headers });
-  if (res.status === 404) throw new Error(wanted ? `There's no onebase release ${wanted}. See https://github.com/${REPO}/releases.` : "No onebase release found.");
-  if (!res.ok) throw new Error(`GitHub answered ${res.status} for ${api}${res.status === 403 ? " (rate limited? try again in a while)" : ""}.`);
-  const release = (await res.json()) as Release;
+  const release = await fetchRelease(get, wanted);
   const target = release.tag_name.replace(/^v/, "");
 
   const order = compareVersions(target, current);
@@ -117,7 +128,7 @@ export async function upgrade(opts: UpgradeOptions): Promise<UpgradeResult> {
     return { status: "up-to-date", current, release: target };
   }
   if (opts.check) {
-    log(`onebase ${target} is available (this is ${current}). Run onebase upgrade to install it. Release notes: https://github.com/${REPO}/releases/tag/${release.tag_name}`);
+    log(`onebase ${target} is available (this is ${current}). Run onebase upgrade to install it. Release notes: ${releaseUrl(release.tag_name)}`);
     return { status: "available", current, release: target };
   }
 

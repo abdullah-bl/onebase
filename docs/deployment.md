@@ -147,6 +147,7 @@ Every flag also has an environment variable, and environment variables can come 
 | | `ONEBASE_WRITE_CONCURRENCY` | `1`; Postgres only: mutations one instance runs at once (see [Databases](./databases.md#several-instances)) |
 | | `ONEBASE_LOG_FORMAT=json` | coloured text; `json` writes one JSON object per line (`time`, `level`, `msg`) |
 | `--no-deploy` | `ONEBASE_DEPLOY=off` | deploys on (see [onebase deploy](#onebase-deploy)) |
+| `--no-update-check` | `ONEBASE_UPDATE_CHECK=off` | on in the binary; a daily look at GitHub's latest release for the dashboard's notice (see [Upgrading onebase](#upgrading-onebase)) |
 | | `ONEBASE_ADMIN_KEY` | generated into `<data>/admin.key`; your own needs at least 16 characters |
 
 ### .env files
@@ -269,6 +270,8 @@ systemctl restart onebase # or however you run it
 ```
 
 `onebase upgrade` downloads the release for your platform from [GitHub](https://github.com/abdullah-bl/onebase/releases), checks it against the release's `SHA256SUMS`, checks its signed build attestation, makes sure it runs, and only then swaps it in. The attestation is what says who built the binary: it proves that GitHub Actions built this exact file from this repository's release workflow at the release's tag, which a checksum stored next to the binary can't. The check needs to reach GitHub's API and Sigstore; on a machine that can't, check the download elsewhere with `gh attestation verify` and pass `--no-verify`. Releases before 0.3.0 weren't signed, so only their checksum is checked. The old binary stays next to it as `onebase.old`. The running server keeps the old version until it restarts, and clients reconnect by themselves after a restart, replaying any mutations they queued meanwhile.
+
+**Update notice:** a server running the onebase binary (or the Docker image) asks GitHub for the latest release about 30 seconds after it starts and then once a day, and when a newer one is out the dashboard's Overview says so, with a link to the release notes and the commands above. It never downloads or installs anything. The request is a plain `GET https://api.github.com/repos/abdullah-bl/onebase/releases/latest` with the header `User-Agent: onebase-cli`: no version, instance id or anything about your app. If it fails (offline, rate limited, a firewall), there's simply no notice, and the server logs one quiet line. `onebase dev` and onebase run from source never check. To turn it off, set `ONEBASE_UPDATE_CHECK=off` or pass `--no-update-check`.
 
 - **Docker:** pull the newer image and recreate the container: `docker compose pull && docker compose up -d`. The deployment and data live on the volume.
 - **Several instances** (Postgres, MySQL or Turso): restart them one at a time, so some instance always serves. Don't run two processes on one SQLite file: restarting is a few seconds of downtime there.

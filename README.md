@@ -13,7 +13,6 @@ own tables, typed config, crons, HTTP routes, and no-codegen client exposure.
 | [`@onebase/entitlements`](packages/entitlements) | Plans, limits, and usage; can be driven by app-store events |
 | [`@onebase/push`](packages/push) | Push notifications: APNs and FCM, device registry, dead-token cleanup |
 | [`@onebase/email`](packages/email) | Email transports (Resend, Postmark, SNDR, SMTP) + onebase auth `sendCode` helper |
-| [`@onebase/sndr`](packages/sndr) | SNDR (sndr.sh) email: sending, signed delivery webhooks, per-email status, suppression list |
 | [`@onebase/notifications`](packages/notifications) | In-app notification feed with live queries and an optional email channel |
 | [`@onebase/static-hosting`](packages/static-hosting) | Host a built frontend (SPA or static site) from onebase: atomic deploys, upload-only-what-changed, rollback, cache headers + ETags, and an `onebase-static` deploy CLI |
 

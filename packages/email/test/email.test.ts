@@ -3,7 +3,7 @@
 // here, so the helpful error is the contract.
 
 import { describe, expect, test } from "bun:test";
-import { createSendCode, createPostmark, createResend, createSmtp, createSndr, render } from "../src/index";
+import { createSendCode, createPostmark, createResend, createSendGrid, createSmtp, createSndr, render } from "../src/index";
 import type { EmailMessage, Transport } from "../src/types";
 
 function fakeTransport(): { transport: Transport; sent: EmailMessage[] } {
@@ -100,6 +100,57 @@ describe("transports", () => {
         new Response(JSON.stringify({ error: { code: "domain_not_verified", message: "Verify the domain first", request_id: "req_1" } }), { status: 403 })) as unknown as typeof fetch,
     });
     await expect(failing.send({ from: "x", to: "y", subject: "s" })).rejects.toThrow("sndr: Verify the domain first (domain_not_verified)");
+  });
+
+  test("sendgrid posts personalizations and reads the id from X-Message-Id", async () => {
+    const calls: { url: string; headers: Record<string, string>; body: string }[] = [];
+    const sendgrid = createSendGrid({
+      apiKey: "SG.test",
+      fetchImpl: (async (url: any, init: any) => {
+        calls.push({ url, headers: init.headers, body: init.body as string });
+        return new Response(null, { status: 202, headers: { "x-message-id": "sg-1" } });
+      }) as unknown as typeof fetch,
+    });
+    const result = await sendgrid.send({
+      from: "My App <no-reply@app.com>",
+      to: ["a@x.com", "Bob <b@x.com>"],
+      subject: "Hi",
+      text: "Hi",
+      html: "<p>Hi</p>",
+      replyTo: "support@app.com",
+    });
+    expect(result).toEqual({ id: "sg-1" });
+    expect(calls[0]?.url).toBe("https://api.sendgrid.com/v3/mail/send");
+    expect(calls[0]?.headers.authorization).toBe("Bearer SG.test");
+    expect(JSON.parse(calls[0]?.body ?? "{}")).toEqual({
+      personalizations: [{ to: [{ email: "a@x.com" }, { email: "b@x.com", name: "Bob" }] }],
+      from: { email: "no-reply@app.com", name: "My App" },
+      subject: "Hi",
+      content: [
+        { type: "text/plain", value: "Hi" },
+        { type: "text/html", value: "<p>Hi</p>" },
+      ],
+      reply_to: { email: "support@app.com" },
+    });
+
+    const failing = createSendGrid({
+      apiKey: "SG.test",
+      fetchImpl: (async () =>
+        new Response(JSON.stringify({ errors: [{ message: "The from address does not match a verified Sender Identity." }] }), { status: 403 })) as unknown as typeof fetch,
+    });
+    await expect(failing.send({ from: "x@y.com", to: "y@z.com", subject: "s", text: "t" })).rejects.toThrow("sendgrid: The from address does not match");
+  });
+
+  test("every HTTP transport is interchangeable behind Transport", async () => {
+    const ok = (async () => new Response(JSON.stringify({ id: "1" }), { status: 200 })) as unknown as typeof fetch;
+    const transports = [
+      createResend({ apiKey: "k", fetchImpl: ok }),
+      createPostmark({ serverToken: "k", fetchImpl: ok }),
+      createSendGrid({ apiKey: "k", fetchImpl: ok }),
+      createSndr({ apiKey: "k", fetchImpl: ok }),
+    ];
+    expect(transports.map((t) => t.name)).toEqual(["resend", "postmark", "sendgrid", "sndr"]);
+    for (const t of transports) await expect(t.send({ from: "a@app.com", to: "b@x.com", subject: "s", text: "t" })).resolves.toBeDefined();
   });
 
   test("smtp explains the optional dependency when nodemailer is missing", async () => {

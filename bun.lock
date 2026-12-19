@@ -60,13 +60,6 @@
         "onebase": ">=0.2.0",
       },
     },
-    "packages/sndr": {
-      "name": "@onebase/sndr",
-      "version": "0.1.0",
-      "peerDependencies": {
-        "onebase": ">=0.2.0",
-      },
-    },
     "packages/static-hosting": {
       "name": "@onebase/static-hosting",
       "version": "0.1.0",
@@ -102,8 +95,6 @@
     "@onebase/notifications": ["@onebase/notifications@workspace:packages/notifications"],
 
     "@onebase/push": ["@onebase/push@workspace:packages/push"],
-
-    "@onebase/sndr": ["@onebase/sndr@workspace:packages/sndr"],
 
     "@onebase/static-hosting": ["@onebase/static-hosting@workspace:packages/static-hosting"],
 

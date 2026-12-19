@@ -1,0 +1,19 @@
+{
+  "name": "@onebase/email-tracking",
+  "version": "0.1.0",
+  "description": "Provider-neutral email delivery tracking for OneBase: Resend, SNDR, SendGrid and Postmark webhooks, per-email status, and a suppression list",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "src"
+  ],
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "bun test"
+  },
+  "peerDependencies": {
+    "onebase": ">=0.2.0"
+  }
+}

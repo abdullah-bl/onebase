@@ -111,7 +111,7 @@ export default {
     password({
       verifyEmail: true, // optional: new accounts confirm their email before they can sign in
       sendCode: async ({ email, code, purpose }) => {
-        const subject = purpose === "reset" ? "Reset your password" : "Confirm your email";
+        const subject = purpose === "reset" ? "Reset your password" : purpose === "email-change" ? "Confirm your new email" : "Confirm your email";
         const res = await fetch("https://api.resend.com/emails", {
           method: "POST",
           headers: { Authorization: `Bearer ${process.env.RESEND_API_KEY}`, "Content-Type": "application/json" },
@@ -180,17 +180,19 @@ export const myNotes = query({
 
 Users are ordinary documents, so you can read them, add fields and show them in the dashboard. Deleting a user (`ctx.db.delete(userId)` or in the dashboard) also ends their sign-ins: sessions are removed and open connections closed, and the linked Apple, email and OAuth accounts, agent connections, and the sign-in codes and rate-limit counts that hold their email address are deleted too. To add your own fields, define `users` yourself instead of spreading `authTables`. Keep `name`, `email`, `image` and `emailVerificationTime`, and make new fields optional or fill them at sign-up with `password({ profile: (params) => ({ plan: "free" }) })`. Profile hooks get what the client sent, minus secrets (`password`, `newPassword`, `code`, `idToken`, `nonce`); treat the rest as user input, and don't copy fields like `role` from it. The server checks at startup that the users table accepts new users.
 
-Don't let your own mutations change `email` or `emailVerificationTime`. An OAuth sign-in joins the user whose verified email matches, so a user who could set their email to someone else's would get that person's account. If users can change their email, clear `emailVerificationTime` in the same mutation and confirm the new address with a code. (`profile` can't set `emailVerificationTime`.)
+Don't let your own mutations change `email` or `emailVerificationTime`. An OAuth sign-in joins the user whose verified email matches, so a user who could set their email to someone else's would get that person's account. To let users change their email, use `ctx.auth.sendEmailChangeCode` and `ctx.auth.changeEmail` (below): the address changes only once a code sent to it comes back. (`profile` can't set `emailVerificationTime`.)
 
 ### Passwords and sessions from your functions
 
-Three calls on `ctx.auth` let your own code manage passwords and sessions. onebase doesn't know about roles: each call does what it's asked for any user, so check who is calling first.
+These calls on `ctx.auth` let your own code manage passwords, email addresses and sessions. onebase doesn't know about roles: each call does what it's asked for any user, so check who is calling first.
 
 | | |
 |---|---|
 | `await ctx.auth.setPassword(userId, newPassword)` | actions only. Sets the user's password and ends their other sessions |
 | `await ctx.auth.verifyPassword(userId, password)` | actions only. `true` or `false` |
 | `await ctx.auth.endSessions(userId)` | mutations and actions. Signs the user out everywhere, at once |
+| `await ctx.auth.sendEmailChangeCode(userId, newEmail)` | actions only. Emails a code to the new address |
+| `await ctx.auth.changeEmail(userId, newEmail, code)` | actions only. With that code, moves the user's sign-in to the new address |
 
 Hashing a password takes a moment and memory, which is why the first two are for actions; in a mutation they throw.
 
@@ -225,6 +227,34 @@ export const resetPassword = action({
 `setPassword` applies `minLength` and clears the user's failed sign-in counts, so someone locked out by wrong guesses can sign in with the new password. A user who has no password yet (your code inserted them, or they sign in with Google) gets one for the address in `users.email`; it throws if they have no email or another user already signs in with it. It doesn't mark the email verified.
 
 `verifyPassword` counts wrong answers per user: after 10 in an hour it throws "Too many wrong passwords. Try again in N minutes." instead of answering, so a stolen session can't be used to guess the password behind it. A right answer or a new password starts the count again. This count is separate from sign-in's.
+
+**Changing your own email** takes two steps, so the address only changes once its inbox has answered. The code goes out through `sendCode` with `purpose: "email-change"`, from `password()`'s, or `emailCode()`'s when there's no password sign-in, so give that purpose its own wording:
+
+```ts
+export const askEmailChange = action({
+  args: { password: v.string(), email: v.string() },
+  handler: async (ctx, { password, email }) => {
+    const userId = await getAuthUserId(ctx);
+    if (!userId) throw new OneBaseError("Sign in first.");
+    // Whoever holds an open session shouldn't be able to take the account: ask for the password too.
+    if (!(await ctx.auth.verifyPassword(userId, password))) throw new OneBaseError("That isn't your password.");
+    await ctx.auth.sendEmailChangeCode(userId, email);
+  },
+});
+
+export const confirmEmailChange = action({
+  args: { email: v.string(), code: v.string() },
+  handler: async (ctx, { email, code }) => {
+    const userId = await getAuthUserId(ctx);
+    if (!userId) throw new OneBaseError("Sign in first.");
+    await ctx.auth.changeEmail(userId, email, code);
+  },
+});
+```
+
+`changeEmail` moves the user's password and email-code sign-ins to the new address and sets `users.email` to it, verified. Their sessions stay signed in, and codes already sent to the old address (a reset, say) stop working. A user has one pending change: asking again cancels the earlier code. A code works only for the user and address it was sent for, and lasts 15 minutes; after 10 wrong codes in an hour the user has to wait. Sending is limited too.
+
+`sendEmailChangeCode` doesn't say whether another account has the address, so it can't be used to find out who has an account. `changeEmail` does, with "Another account already signs in with ...", once the code shows the person reads that inbox. Tell the old address that the email changed, from your own action, if you want the owner to hear about a change they didn't make.
 
 **Disabling an account** should also sign it out. In a mutation, `endSessions` commits with the mutation's other writes:
 

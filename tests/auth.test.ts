@@ -64,6 +64,25 @@ const modules = {
       },
     }),
     hashInMutation: mutation({ args: { id: v.id("users") }, handler: (ctx, { id }) => (ctx.auth as any).setPassword(id, "whatever else") }),
+    // Changing your own email: a code to the new address, then the code back.
+    askEmailChange: action({
+      args: { email: v.string() },
+      handler: async (ctx, { email }) => {
+        const userId = await getAuthUserId(ctx);
+        if (!userId) throw new OneBaseError("Sign in first.");
+        await ctx.auth.sendEmailChangeCode(userId, email);
+      },
+    }),
+    confirmEmailChange: action({
+      args: { email: v.string(), code: v.string() },
+      handler: async (ctx, { email, code }) => {
+        const userId = await getAuthUserId(ctx);
+        if (!userId) throw new OneBaseError("Sign in first.");
+        await ctx.auth.changeEmail(userId, email, code);
+        return "changed";
+      },
+    }),
+    emailChangeInMutation: mutation({ args: { id: v.id("users") }, handler: (ctx, { id }) => (ctx.auth as any).changeEmail(id, "x@example.com", "12345678") }),
   },
 };
 
@@ -111,7 +130,7 @@ const DATABASES: { name: string; url?: string }[] = [
 
 const SYSTEM_TABLES = ["documents", "_meta", "_auth_accounts", "_auth_sessions", "_auth_codes", "_auth_attempts"];
 
-type SentCode = { email: string; code: string; purpose: "verify" | "reset" };
+type SentCode = { email: string; code: string; purpose: "verify" | "reset" | "email-change" };
 
 /** sendCode for tests: records codes instead of emailing them; addresses starting with "fail" can't be reached. */
 function codeInbox() {
@@ -347,6 +366,60 @@ for (const DB of DATABASES) describe(`${DB.name}: built-in auth`, () => {
     const key = await app.runtime.runMutation("auth:addKey", { key: "not-a-user", owner: "x" });
     expect((await run("action", "auth:adminSetPassword", { id: key, password: "first password" })).error).toContain("no user with that id");
     expect((await run("mutation", "auth:hashInMutation", { id: made })).error).toContain("Call it from an action");
+  });
+
+  test("ctx.auth.changeEmail: a code to the new address moves the sign-in there, and nothing else", async () => {
+    const { userId, token } = (await signUp("Mover@Example.com")).body;
+    const other = (await signIn("mover@example.com", "correct horse")).body.token;
+    const ask1 = (email: string) => run("action", "auth:askEmailChange", { email }, token);
+    const confirm = (email: string, code: string) => run("action", "auth:confirmEmailChange", { email, code }, token);
+
+    expect((await ask1("not an email")).error).toContain("valid email");
+    expect((await ask1("MOVER@example.com")).error).toContain("already your email");
+    expect((await run("mutation", "auth:emailChangeInMutation", { id: userId })).error).toContain("Call it from an action");
+
+    // Asking for a second address cancels the first one's code.
+    expect(await ask1("first@example.com")).toBeNull();
+    const first = await inbox.codeFor("first@example.com", "email-change");
+    expect(await ask1("Moved@Example.com")).toBeNull();
+    const code = await inbox.codeFor("moved@example.com", "email-change");
+    expect((await confirm("first@example.com", first)).error).toContain("wrong or has expired");
+    // The code is for this address only.
+    expect((await confirm("someone-else@example.com", code)).error).toContain("wrong or has expired");
+    expect((await signIn("moved@example.com", "correct horse")).status).toBe(401); // nothing changed yet
+
+    expect(await confirm("moved@example.com", code)).toBe("changed");
+    expect((await confirm("moved@example.com", code)).error).toContain("wrong or has expired"); // used up
+    expect((await signIn("mover@example.com", "correct horse")).status).toBe(401);
+    expect((await signIn("moved@example.com", "correct horse")).body.userId).toBe(userId);
+    const user = await app.runtime.adminRead((db) => db.get(userId));
+    expect(user?.email).toBe("moved@example.com");
+    expect(typeof user?.emailVerificationTime).toBe("number");
+    // Sessions carry on, and see the new address.
+    expect((await ask("auth:me", token)).email).toBe("moved@example.com");
+    expect(await ask("auth:whoami", other)).toBe(userId);
+    // A reset now goes to the new address; the old one has no account.
+    await post("signin", { provider: "password", params: { flow: "reset", email: "moved@example.com" } });
+    expect(await inbox.codeFor("moved@example.com", "reset")).toHaveLength(8);
+  });
+
+  test("ctx.auth.changeEmail refuses an address another user signs in with, once the code proves the inbox", async () => {
+    await signUp("holder@example.com");
+    const { userId, token } = (await signUp("wants@example.com")).body;
+    expect(await run("action", "auth:askEmailChange", { email: "holder@example.com" }, token)).toBeNull(); // no hint that it's taken
+    const code = await inbox.codeFor("holder@example.com", "email-change");
+    expect((await run("action", "auth:confirmEmailChange", { email: "holder@example.com", code }, token)).error).toContain("Another account already signs in with holder@example.com");
+    expect((await signIn("wants@example.com", "correct horse")).body.userId).toBe(userId);
+    expect((await app.runtime.adminRead((db) => db.get(userId)))?.email).toBe("wants@example.com");
+  });
+
+  test("ctx.auth.changeEmail: wrong codes are counted per user", async () => {
+    const { token } = (await signUp("guesser@example.com")).body;
+    await run("action", "auth:askEmailChange", { email: "guessed-new@example.com" }, token);
+    const code = await inbox.codeFor("guessed-new@example.com", "email-change");
+    const wrong = code === "00000000" ? "11111111" : "00000000";
+    for (let i = 0; i < 10; i++) expect((await run("action", "auth:confirmEmailChange", { email: "guessed-new@example.com", code: wrong }, token)).error).toContain("wrong or has expired");
+    expect((await run("action", "auth:confirmEmailChange", { email: "guessed-new@example.com", code }, token)).error).toContain("Too many wrong codes");
   });
 
   test("ctx.auth.verifyPassword: wrong answers are counted per user, and a right one starts the count again", async () => {

@@ -119,7 +119,7 @@ export function serveActions(embedded?: () => ProjectCode | Promise<ProjectCode>
         }
       : {
           // Passwords and sessions live with the database, on the main thread.
-          auth: { getUserIdentity: async () => identity, ...Object.fromEntries(["setPassword", "verifyPassword", "endSessions"].map((k) => [k, call("auth", k)])) },
+          auth: { getUserIdentity: async () => identity, ...Object.fromEntries(["setPassword", "verifyPassword", "endSessions", "sendEmailChangeCode", "changeEmail"].map((k) => [k, call("auth", k)])) },
           storage: Object.fromEntries(["getUrl", "getMetadata", "generateUploadUrl", "confirmUpload", "delete", "store", "get"].map((k) => [k, call("storage", k)])),
           scheduler,
           runQuery,

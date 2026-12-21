@@ -121,7 +121,8 @@ export function lookupFunction<M extends MountCode>(
     const [mod] = name.split(":");
     const sameModule = [...functions.keys()].filter((k) => k.startsWith(`${mod}:`));
     const hint = sameModule.length ? ` Functions in "${mod}": ${sameModule.join(", ")}.` : ` Known functions: ${[...functions.keys()].join(", ") || "(none)"}.`;
-    throw new OnebaseError(`Function "${name}" not found.${hint}`);
+    // The other names, internal ones included, are for the log and the developer, not for clients.
+    throw new OnebaseError(`Function "${name}" not found.${hint}`, `Function "${name}" not found.`);
   }
   if (expected && fn.type !== expected) {
     throw new OnebaseError(`"${name}" is a ${fn.type}, not a ${expected}. Call it with use${cap(fn.type)} / run${cap(fn.type)}.`);

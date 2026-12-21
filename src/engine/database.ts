@@ -49,7 +49,11 @@ export type DbOptions = {
 };
 
 export class OnebaseError extends Error {
-  constructor(message: string) {
+  /** `clientMessage`: what a client sees instead, in production, when `message` says too much about the app. */
+  constructor(
+    message: string,
+    readonly clientMessage?: string,
+  ) {
     super(message);
     this.name = "OnebaseError";
   }
@@ -114,8 +118,12 @@ export function writeAffects(range: ReadRange, write: Write, dialect: Dialect): 
   return inRange(range, write.before, dialect) || inRange(range, write.after, dialect);
 }
 
+/** How many arrays and objects may sit inside each other, the document itself included: SQLite's limit for JSON. */
+export const MAX_NESTING = 1000;
+export const NESTING_ERROR = `nested more than ${MAX_NESTING.toLocaleString("en-US")} levels deep`;
+
 /** Rejects values that cannot round-trip through JSON, with a hint on how to store them. */
-function checkStorable(value: unknown, path: string): void {
+function checkStorable(value: unknown, path: string, depth = 1): void {
   if (value === null || typeof value === "string" || typeof value === "boolean") return;
   if (typeof value === "number") {
     if (!Number.isFinite(value)) throw new OnebaseError(`${path} is ${value}; only finite numbers can be stored.`);
@@ -124,22 +132,42 @@ function checkStorable(value: unknown, path: string): void {
   if (value instanceof Date) {
     throw new OnebaseError(`${path} is a Date. Store a timestamp instead: date.getTime() with v.number().`);
   }
-  if (Array.isArray(value)) return value.forEach((item, i) => checkStorable(item, `${path}[${i}]`));
+  if (depth > MAX_NESTING) throw new OnebaseError(`${path.slice(0, 40)}… is ${NESTING_ERROR}, which can't be stored.`);
+  if (Array.isArray(value)) return value.forEach((item, i) => checkStorable(item, `${path}[${i}]`, depth + 1));
   if (isPlainObject(value)) {
     const proto = Object.getPrototypeOf(value);
     if (proto !== Object.prototype && proto !== null) {
       throw new OnebaseError(`${path} is a ${proto?.constructor?.name ?? "class instance"}; only plain objects can be stored.`);
     }
     for (const [k, item] of Object.entries(value)) {
-      if (item !== undefined) checkStorable(item, `${path}.${k}`);
+      if (item !== undefined) checkStorable(item, `${path}.${k}`, depth + 1);
     }
     return;
   }
   throw new OnebaseError(`${path} is a ${typeof value}, which can't be stored. Use strings, numbers, booleans, null, arrays or objects.`);
 }
 
-function stripUndefined(value: Record<string, unknown>): Record<string, unknown> {
-  return JSON.parse(JSON.stringify(value));
+/**
+ * Half of a surrogate pair (what .slice() can leave of an emoji) isn't valid Unicode. Databases
+ * turn it into U+FFFD in a query's parameters but not inside a JSON document (Postgres refuses
+ * it there), so the two would never match. Both are stored and looked up as U+FFFD instead.
+ * JSON.stringify() writes such a half, and only that, as \ud8xx to \udfxx; an escaped backslash
+ * is matched first, so text that merely looks like one is left alone.
+ */
+const wellFormedJson = (json: string) => (json.includes("\\ud") ? json.replace(/\\\\|\\ud[89a-f][0-9a-f]{2}/g, (m) => (m === "\\\\" ? m : "\ufffd")) : json);
+
+/** A value to compare documents with, made well-formed like the documents are. */
+function wellFormed(value: unknown): unknown {
+  if (typeof value === "string") return value.toWellFormed();
+  if (typeof value !== "object" || value === null) return value;
+  const json = JSON.stringify(value);
+  const fixed = wellFormedJson(json);
+  return fixed === json ? value : JSON.parse(fixed);
+}
+
+/** The document as it is stored: without undefined fields, and with well-formed text. */
+function cleanDocument(value: Record<string, unknown>): Record<string, unknown> {
+  return JSON.parse(wellFormedJson(JSON.stringify(value)));
 }
 
 // ---- Filter expressions ----
@@ -156,7 +184,7 @@ type Expr =
 const built = new WeakSet<object>();
 const mark = <T extends object>(x: T): T => (built.add(x), x);
 const isBuilt = (x: unknown): boolean => typeof x === "object" && x !== null && built.has(x);
-const lit = (value: unknown): Expr => mark({ __expr: true, op: "lit", value });
+const lit = (value: unknown): Expr => mark({ __expr: true, op: "lit", value: wellFormed(value) });
 const toExpr = (x: unknown): Expr => (isBuilt(x) && (x as any).__expr ? (x as Expr) : lit(x));
 const node = (op: string, args: unknown[]): Expr => mark({ __expr: true, op, args: args.map(toExpr) });
 
@@ -370,7 +398,7 @@ class QueryImpl {
       const b: any = {};
       for (const op of ["eq", "gt", "gte", "lt", "lte"] as const) {
         b[op] = (field: string, value: unknown) => {
-          conds.push({ field, op, value });
+          conds.push({ field, op, value: wellFormed(value) });
           return b;
         };
       }
@@ -431,7 +459,7 @@ class QueryImpl {
               `Add it to filterFields in schema.ts, or use .filter() after .withSearchIndex().`,
           );
         }
-        eq.push({ field, op: "eq", value });
+        eq.push({ field, op: "eq", value: wellFormed(value) });
         return finalizer;
       },
     };
@@ -777,7 +805,7 @@ export class DatabaseImpl {
           if (!index.filterFields.includes(field)) {
             throw new OnebaseError(`"${field}" isn't a filter field of ${where} (filterFields: ${index.filterFields.join(", ") || "none"}). Add it to filterFields in schema.ts.`);
           }
-          return mark({ __vectorFilter: true, op: "eq", field, value });
+          return mark({ __vectorFilter: true, op: "eq", field, value: wellFormed(value) });
         },
         or: (...args: VectorFilter[]): VectorFilter => {
           if (!args.every(isVectorFilter)) throw new OnebaseError(`q.or() takes q.eq(...) or q.or(...) filters.`);
@@ -875,7 +903,7 @@ export class DatabaseImpl {
       }
     }
     checkStorable(value, "document");
-    const clean = stripUndefined(value);
+    const clean = cleanDocument(value);
     this.validateDoc(table, clean);
     return clean;
   }

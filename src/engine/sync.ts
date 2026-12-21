@@ -1,7 +1,7 @@
 import type { FunctionLike } from "../api";
 import type { UserIdentity } from "../server";
 import type { CallSource } from "./calllog";
-import { getPath, writeAffects, type ReadSet } from "./database";
+import { getPath, MAX_NESTING, NESTING_ERROR, OnebaseError, writeAffects, type ReadSet } from "./database";
 import { envNumber } from "./driver";
 import type { CommitEvent, Runtime } from "./runtime";
 
@@ -154,13 +154,15 @@ class SubscriptionIndex {
   }
 }
 
-export function stableStringify(value: unknown): string {
-  if (Array.isArray(value)) return `[${value.map(stableStringify).join(",")}]`;
+export function stableStringify(value: unknown, depth = 0): string {
+  // Said here rather than left to overflow the stack.
+  if (depth > MAX_NESTING) throw new OnebaseError(`Arguments can't be ${NESTING_ERROR}.`);
+  if (Array.isArray(value)) return `[${value.map((item) => stableStringify(item, depth + 1)).join(",")}]`;
   if (value && typeof value === "object") {
     const entries = Object.entries(value)
       .filter(([, v]) => v !== undefined)
       .sort(([a], [b]) => (a < b ? -1 : 1));
-    return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${stableStringify(v)}`).join(",")}}`;
+    return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${stableStringify(v, depth + 1)}`).join(",")}}`;
   }
   return JSON.stringify(value ?? null);
 }

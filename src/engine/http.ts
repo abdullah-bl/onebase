@@ -1,5 +1,6 @@
 import type { Server, ServerWebSocket } from "bun";
 import type { UserIdentity } from "../server";
+import { isPlainObject } from "../values";
 import { AuthError } from "./auth";
 import { TokenRejected } from "./jwt";
 import type { Runtime } from "./runtime";
@@ -496,6 +497,10 @@ export function serve(opts: ServeOptions): Server<SocketData> {
       return;
     }
     await ws.data.ready;
+    if ((msg.type === "sub" || msg.type === "call") && typeof msg.path !== "string") {
+      const error = `A "${msg.type}" message needs a "path" like "messages:list".`;
+      return send(ws, msg.type === "sub" ? { type: "update", id: msg.id, ok: false, error } : { type: "result", requestId: msg.requestId, ok: false, error });
+    }
     if (msg.type === "sub") return subscribe(ws, msg.id, msg.path, msg.args);
     if (msg.type === "unsub") {
       ws.data.subs.get(msg.id)?.unsubscribe();
@@ -531,6 +536,8 @@ export function serve(opts: ServeOptions): Server<SocketData> {
       body = await req.json();
     } catch (err) {
       if (tooLarge(req, err)) return json(req, { status: "error", errorMessage: new BodyTooLarge(maxBody).message }, 413);
+    }
+    if (!isPlainObject(body) || typeof body.path !== "string") {
       return json(req, { status: "error", errorMessage: 'Body must be JSON: { "path": "messages:list", "args": {} }' }, 400);
     }
     try {

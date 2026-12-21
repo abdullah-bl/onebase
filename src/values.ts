@@ -148,10 +148,11 @@ export function validate(val: AnyValidator, value: unknown, path = "value", opts
       if (!isPlainObject(value)) return expected();
       const errors: string[] = [];
       for (const [k, fieldVal] of Object.entries(val.fields!)) {
-        errors.push(...validate(fieldVal, (value as any)[k], `${path}.${k}`, opts));
+        // Own fields only: every object inherits "constructor", "toString" and so on.
+        errors.push(...validate(fieldVal, Object.hasOwn(value, k) ? value[k] : undefined, `${path}.${k}`, opts));
       }
       for (const k of Object.keys(value)) {
-        if (!(k in val.fields!) && (value as any)[k] !== undefined) {
+        if (!Object.hasOwn(val.fields!, k) && value[k] !== undefined) {
           const known = Object.keys(val.fields!).join(", ") || "(none)";
           errors.push(`${path}.${k} is not allowed (known fields: ${known})`);
         }

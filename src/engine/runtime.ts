@@ -1312,6 +1312,7 @@ export class Runtime {
   toClientError(err: unknown, name?: string): FunctionError {
     if (err instanceof OneBaseError) return new FunctionError(err.message, err.data);
     const message = err instanceof Error ? err.message : String(err);
+    if (err instanceof OnebaseError && err.clientMessage && !this.dev) return new FunctionError(err.clientMessage);
     if (isUserFacing(err) || this.dev) return new FunctionError(message);
     return new FunctionError(`Server Error${name ? ` in ${name}` : ""}`);
   }

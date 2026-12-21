@@ -195,6 +195,7 @@ type SocketData = {
   identity: UserIdentity | null;
   /** The token behind that identity, re-checked while the connection stays open. */
   token: string | null;
+  /** Settles once every auth message so far has taken effect, in the order they came. Later messages wait for it. */
   ready: Promise<void>;
   /** `failed`: the query couldn't start (unknown function, rate limit), so a deploy retries it. */
   subs: Map<number, { path: string; args: unknown; unsubscribe: () => void; failed?: boolean }>;
@@ -206,6 +207,13 @@ type SocketData = {
 
 /** Live queries one connection may hold. Each one costs memory and a re-run when its data changes. */
 const MAX_SUBS_PER_SOCKET = 1000;
+/**
+ * How far behind a connection may fall in reading what it's sent (Bun's default). The next message
+ * after that can't be queued, so the connection is closed.
+ */
+const MAX_UNREAD_BYTES = 16 * 2 ** 20;
+/** How long checking one auth message's token may take. Messages after it wait, so it can't be forever. */
+const AUTH_CHECK_MS = 30_000;
 /** Sign-in attempts per client address, with or without --rate-limit. */
 const SIGN_IN_LIMIT: RateLimit = { max: 60, windowMs: 60_000 };
 
@@ -309,8 +317,28 @@ export function serve(opts: ServeOptions): Server<SocketData> {
     return runtime.identify(token);
   };
 
-  const send = (ws: ServerWebSocket<SocketData>, msg: unknown) => {
-    if (ws.readyState === 1) ws.send(JSON.stringify(msg));
+  /**
+   * Every message to a client goes through here. One that can't be queued, because the client has
+   * stopped reading, would be missing for good: a live query stuck on an old result, a call never
+   * answered. So the connection is closed instead (see closeOnBackpressureLimit), and the client
+   * reconnects and gets current results.
+   */
+  const sendText = (ws: ServerWebSocket<SocketData>, text: string) => {
+    if (ws.readyState === 1) ws.send(text);
+  };
+  const send = (ws: ServerWebSocket<SocketData>, msg: unknown) => sendText(ws, JSON.stringify(msg));
+
+  /** Who a connection's token belongs to; gives up after AUTH_CHECK_MS. */
+  const identifySocket = async (token: string | null) => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`Checking the token took longer than ${AUTH_CHECK_MS / 1000}s.`)), AUTH_CHECK_MS);
+    });
+    try {
+      return await Promise.race([runtime.identify(token), late]);
+    } finally {
+      clearTimeout(timer);
+    }
   };
 
   /**
@@ -326,7 +354,7 @@ export function serve(opts: ServeOptions): Server<SocketData> {
   /** A live query's new result. A query many clients watch is turned into JSON once, not once per client. */
   const pushQueryUpdate = (ws: ServerWebSocket<SocketData>, id: number, update: object, json?: string) => {
     if (json === undefined || ws.data.committed.size) return pushUpdate(ws, { type: "update", id, ...update });
-    if (ws.readyState === 1) ws.send(`{"type":"update","id":${JSON.stringify(id ?? null)},"ok":true,"value":${json}}`);
+    sendText(ws, `{"type":"update","id":${JSON.stringify(id ?? null)},"ok":true,"value":${json}}`);
   };
 
   const reply = (ws: ServerWebSocket<SocketData>, msg: { requestId: number }) => {
@@ -340,6 +368,7 @@ export function serve(opts: ServeOptions): Server<SocketData> {
   };
 
   const subscribe = (ws: ServerWebSocket<SocketData>, id: number, path: string, args: unknown, counted = true) => {
+    if (ws.readyState !== 1) return; // closed while this waited: nothing would ever unsubscribe it
     ws.data.subs.get(id)?.unsubscribe();
     if (!ws.data.subs.has(id) && ws.data.subs.size >= MAX_SUBS_PER_SOCKET) {
       return pushUpdate(ws, { type: "update", id, ok: false, error: `Too many live queries on one connection (limit: ${MAX_SUBS_PER_SOCKET}). Unsubscribe from some first.` });
@@ -408,6 +437,8 @@ export function serve(opts: ServeOptions): Server<SocketData> {
       if (!token || !identity) continue;
       try {
         const fresh = await runtime.identify(token);
+        // Signed out, or a new token took over, while this one was being checked.
+        if (ws.data.token !== token) continue;
         if (!fresh) {
           signOutSocket(ws, "You were signed out.");
         } else if (stableStringify(fresh) !== stableStringify(identity)) {
@@ -421,7 +452,7 @@ export function serve(opts: ServeOptions): Server<SocketData> {
       } catch (err) {
         // `ended`: the session is gone for good. Anything else (say, the database timing out)
         // may pass, like on the auth message.
-        if (endsSession(err)) signOutSocket(ws, (err as Error).message);
+        if (ws.data.token === token && endsSession(err)) signOutSocket(ws, (err as Error).message);
       }
     }
   };
@@ -441,12 +472,19 @@ export function serve(opts: ServeOptions): Server<SocketData> {
       // Signing out (no token) always goes through: a refused one would leave the connection signed in.
       const limit = msg.token ? limited(ws.data.ip) : null;
       if (limit) return send(ws, { type: "auth", ok: false, ended: false, error: limit.message });
-      ws.data.token = msg.token ?? null;
+      const token = msg.token ?? null;
+      // After the auth messages before it, however long their checks take: otherwise a slow check
+      // could finish last and sign the connection back in as someone who has since signed out.
+      const before = ws.data.ready;
       ws.data.ready = (async () => {
+        await before;
         try {
-          ws.data.identity = await runtime.identify(msg.token);
+          const identity = await identifySocket(token);
+          ws.data.token = token;
+          ws.data.identity = identity;
           send(ws, { type: "auth", ok: true, identity: ws.data.identity ? { subject: ws.data.identity.subject } : null });
         } catch (err) {
+          ws.data.token = null;
           ws.data.identity = null;
           // `ended`: the session is gone for good. Anything else (say, the database timing out) may pass.
           const ended = endsSession(err);
@@ -471,7 +509,7 @@ export function serve(opts: ServeOptions): Server<SocketData> {
         const opts = { identity: ws.data.identity, source: "client" as const };
         if (msg.kind === "query") {
           const value = await subscriptions.query(msg.path, msg.args, opts.identity, opts.source);
-          if (ws.readyState === 1) ws.send(`{"type":"result","requestId":${JSON.stringify(msg.requestId)},"ok":true,"value":${value}}`);
+          sendText(ws, `{"type":"result","requestId":${JSON.stringify(msg.requestId)},"ok":true,"value":${value}}`);
           return;
         }
         const value =
@@ -638,6 +676,8 @@ export function serve(opts: ServeOptions): Server<SocketData> {
     },
     websocket: {
       idleTimeout: 120,
+      backpressureLimit: MAX_UNREAD_BYTES,
+      closeOnBackpressureLimit: true,
       open(ws) {
         sockets.add(ws);
         runtime.stats.connections++;

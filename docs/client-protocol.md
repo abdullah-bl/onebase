@@ -20,6 +20,10 @@ The server closes idle connections after 120 seconds, so a client pings (WebSock
 are fine; the server answers them) at least once a minute, reconnects with backoff, and
 re-sends its auth token, subscriptions and queued calls in that order.
 
+It also closes a connection whose client stops reading: once more than 16 MB is waiting to be
+sent, the next message closes it, because skipping one would leave a live query on an old result
+or a call without its answer. Reconnecting as above brings everything up to date.
+
 ### Client → server
 
 ```json
@@ -91,7 +95,8 @@ the moment the real data arrives, with no flicker.
 - **Errors from `OneBaseError` are user-facing;** anything else the server may replace with
   `Server Error` outside dev mode.
 - **Ordering:** messages are processed in order; a client that sends `auth` → `sub`s → queued
-  calls on reconnect sees them applied in that order.
+  calls on reconnect sees them applied in that order. That holds while a token is still being
+  checked: later messages wait for it, and each auth message gets one answer, in order.
 
 ## HTTP
 

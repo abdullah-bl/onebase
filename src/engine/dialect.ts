@@ -39,6 +39,11 @@ export interface Dialect {
   /** Schema for system tables. */
   ddl: string[];
   createIndex(name: string, table: string, columns: string[]): string;
+  /**
+   * Follows a table's name in FROM to make the planner read the index `name` (SQLite only, whose
+   * planner would rather sort the table). The query fails when that index doesn't exist.
+   */
+  indexedBy?(name: string): string;
   /** Drops an index made by createIndex() or searchIndex(). */
   dropIndex(name: string): string;
   /** Statements that create a search index and fill it from existing documents; `def` changes when they do. */
@@ -201,6 +206,7 @@ export const sqliteDialect: Dialect = {
   ],
   createIndex: (name, table, columns) =>
     `CREATE INDEX "${name}" ON documents(${columns.join(", ")}) WHERE tbl = ${tableLiteral(table)}`,
+  indexedBy: (name) => `INDEXED BY "${name}"`,
   dropIndex: (name) => (/^[sv]x_/.test(name) ? `DROP TABLE IF EXISTS "${name}"` : `DROP INDEX IF EXISTS "${name}"`),
   searchIndex: (name, table, field) => {
     const path = `'$.${checkPath(field)}'`;

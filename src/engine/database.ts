@@ -299,6 +299,12 @@ function equalityConditions(e: Expr): [string, unknown][] {
   return [];
 }
 
+/** Every document field an expression mentions. */
+function fieldsIn(e: Expr): string[] {
+  if (e.op === "field") return [(e as any).path];
+  return e.op === "lit" ? [] : ((e as any).args as Expr[]).flatMap(fieldsIn);
+}
+
 // ---- Cursors ----
 
 function encodeCursor(key: unknown[]): string {
@@ -559,7 +565,7 @@ class QueryImpl {
     }
 
     await this.db.checkPlan(sql, params, this.table, this.filters);
-    const raw = await this.db.tx.all(sql, params);
+    const raw = await this.rows(sql, params, opts.limit !== undefined);
     const docs = raw.map((row) => ({ _id: row.id, _creationTime: Number(row.ct), ...d.parseDoc(row.doc) }) as Doc);
     // Only the last row's key is ever needed (for a cursor or the read window), so keys are decoded
     // on demand rather than for every row: a full scan would otherwise build one array per document.
@@ -572,6 +578,34 @@ class QueryImpl {
       until: opts.endCursor ? decodeCursor(opts.endCursor) : full ? keyAt(docs.length - 1) : undefined,
     });
     return { docs, keyAt };
+  }
+
+  /** Runs run()'s SQL, on SQLite reading the index .withIndex() named when that's the better plan. */
+  private async rows(sql: string, params: unknown[], limited: boolean) {
+    const { dialect: d, tx } = this.db;
+    if (d.indexedBy && this.indexName && this.shouldNameIndex(limited)) {
+      const from = `FROM documents ${d.indexedBy(indexIdent("cl", this.table, this.indexName))}`;
+      try {
+        return await tx.all(sql.replace("FROM documents", () => from), params);
+      } catch (err) {
+        // A call that was running when a deploy dropped the index: the planner finds another way.
+        if (!/no such index|no query solution/.test(err instanceof Error ? err.message : "")) throw err;
+      }
+    }
+    return tx.all(sql, params);
+  }
+
+  /**
+   * Without a q.eq(), SQLite's planner takes reading the whole table by creation time and sorting it
+   * for cheaper than reading the named index in order, even for one row. The planner still decides
+   * where it does well, or knows better: after a q.eq(), in creation order, for a filter that
+   * another index may answer, and for a filter over the whole table, which may match very little.
+   */
+  private shouldNameIndex(limited: boolean): boolean {
+    if (this.indexFields[0] === "_creationTime" || this.rangeConds.some((c) => c.op === "eq")) return false;
+    if (!this.filters.length) return true;
+    const filtered = this.filters.flatMap(fieldsIn);
+    return (limited || this.rangeConds.length > 0) && !filtered.some((f) => this.db.leadsOtherIndex(this.table, this.indexName!, f));
   }
 
   /** Relevance-ordered search; each row's key is its position, for cursors. */
@@ -735,6 +769,13 @@ export class DatabaseImpl {
       );
     }
     return index.fields;
+  }
+
+  /** Could an index other than `indexName` look documents up by `field`? */
+  leadsOtherIndex(table: string, indexName: string, field: string): boolean {
+    if (systemKind(field)) return true;
+    const indexes = (this.tableDef(table)?.indexes ?? []) as { name: string; fields: string[] }[];
+    return indexes.some((i) => i.name !== indexName && i.fields[0] === field);
   }
 
   private readonly warned: Set<string>;

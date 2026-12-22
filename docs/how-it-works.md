@@ -36,7 +36,7 @@ CREATE INDEX cl_messages__by_channel ON documents(json_extract(doc, '$.channel')
   WHERE tbl = 'messages';
 ```
 
-Queries compile to SQL against those same expressions, so the database's own planner chooses an index for `withIndex` and for `.filter()` alike. Ordering is always `(index fields…, ct, id)`, which also makes pagination cursors stable.
+Queries compile to SQL against those same expressions, so the database's own planner chooses an index for `withIndex` and for `.filter()` alike. The exception is SQLite and libSQL, where `withIndex` without a `q.eq()` names its index in the SQL: left alone, their planner sorts the whole table instead of reading the index in order. Ordering is always `(index fields…, ct, id)`, which also makes pagination cursors stable.
 
 ## Search indexes
 

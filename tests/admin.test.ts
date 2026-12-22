@@ -5,10 +5,11 @@ import { join } from "node:path";
 import { startApp } from "../src/app";
 import { describeConfig } from "../src/engine/admin";
 import { CallLog } from "../src/engine/calllog";
+import { OnebaseError } from "../src/engine/database";
 import { SubscriptionManager } from "../src/engine/sync";
 import { tool } from "../src/mcp";
 import { cronJobs, defineSchema, defineTable, httpAction, internalMutation, mutation, query } from "../src/server";
-import { v } from "../src/values";
+import { OneBaseError, v } from "../src/values";
 import { defineComponents } from "../src/components";
 import { aggregate } from "../src/components/aggregate";
 import { rateLimiter } from "../src/components/rate-limiter";
@@ -133,6 +134,43 @@ describe("dashboard admin API", () => {
     const { dashboardAssets } = await import("../src/dashboard/bundle.generated");
     expect(dashboardAssets.js).not.toMatch(/localStorage\.setItem\("ob-admin-key"/);
     expect(dashboardAssets.js).toContain('localStorage.removeItem("ob-admin-key")');
+  });
+
+  test("documents: finds text in any field, and sorts by any field without losing rows", async () => {
+    await ok("insert", { table: "notes", doc: { text: "Sara: hello", done: true } });
+    await ok("insert", { table: "notes", doc: { text: "ali says HELLO", done: false } });
+    const third = await ok("insert", { table: "notes", doc: { text: "bye", done: false } });
+
+    const texts = (r: any) => r.page.map((d: any) => d.text);
+    expect(texts(await ok("documents", { table: "notes", search: "hello" })).sort()).toEqual(["Sara: hello", "ali says HELLO"]);
+    expect(texts(await ok("documents", { table: "notes", search: "sara", searchField: "text" }))).toEqual(["Sara: hello"]);
+    expect(texts(await ok("documents", { table: "notes", search: "true", searchField: "text" }))).toEqual([]);
+    expect(texts(await ok("documents", { table: "notes", search: "hello", filter: { done: false } }))).toEqual(["ali says HELLO"]);
+    // A whole id finds its document.
+    expect(texts(await ok("documents", { table: "notes", search: third }))).toEqual(["bye"]);
+
+    expect(texts(await ok("documents", { table: "notes", sort: "text", order: "asc" }))).toEqual(["Sara: hello", "ali says HELLO", "bye"]);
+    const sorted: string[] = [];
+    for (let cursor: string | null = null, done = false; !done; ) {
+      const page: any = await ok("documents", { table: "notes", sort: "text", order: "desc", numItems: 1, cursor });
+      sorted.push(...texts(page));
+      cursor = page.continueCursor;
+      done = page.isDone;
+    }
+    expect(sorted).toEqual(["bye", "ali says HELLO", "Sara: hello"]);
+    // Nobody has this field: every document still comes back, a page at a time.
+    const first = await ok("documents", { table: "notes", sort: "missing", numItems: 2 });
+    const rest = await ok("documents", { table: "notes", sort: "missing", numItems: 2, cursor: first.continueCursor });
+    expect([...first.page, ...rest.page].length).toBe(3);
+    expect(rest.isDone).toBe(true);
+    await ok("delete", { ids: (await ok("documents", { table: "notes" })).page.map((d: any) => d._id) });
+  });
+
+  test("a client's bad arguments are told apart from a function's own failure", async () => {
+    await expect(app.runtime.call("notes:add", { text: 1 }, { source: "client" })).rejects.toThrow("Invalid arguments");
+    const [last] = (await ok("calls", { limit: 1 })) as any[];
+    expect(last).toMatchObject({ name: "notes:add", ok: false, reason: "arguments" });
+    expect((await ok("metrics")).functions.find((f: any) => f.name === "notes:add")).toMatchObject({ errors: 1, unexpected: 0, badArguments: 1 });
   });
 
   test("browses and edits documents, with schema validation", async () => {
@@ -375,6 +413,25 @@ describe("call metrics", () => {
     expect(m.ranges["15m"]).toMatchObject({ calls: 3, errors: 1 });
     expect(m.functions.find((f) => f.name === "a:one")).toMatchObject({ calls: 2, errors: 1, lastError: "no" });
     expect(m.seconds.reduce((sum, p) => sum + p.ok + p.err, 0)).toBe(3);
+  });
+
+  test("only failures someone should look at count as unexpected", async () => {
+    const log = new CallLog();
+    const fail = (name: string, source: "client" | "function" | "dashboard", err: Error) =>
+      log.track(name, "mutation", source, () => Promise.reject(err)).catch(() => {});
+    const badArgs = (name: string) => Object.assign(new OnebaseError("Invalid arguments"), { argumentsOf: name });
+    await fail("a:f", "client", new OneBaseError("Slow down."));
+    await fail("a:f", "client", badArgs("a:f"));
+    await fail("a:f", "dashboard", new Error("trying things"));
+    const stat = () => log.metrics().functions[0]!;
+    expect(stat()).toMatchObject({ errors: 3, unexpected: 0, badArguments: 1, lastUnexpected: null });
+    expect(log.metrics().ranges["1h"]).toMatchObject({ errors: 3, unexpected: 0 });
+    // A crash, bad arguments the app passed itself, and bad arguments to a function this one called.
+    await fail("a:f", "client", new Error("boom"));
+    await fail("a:f", "function", badArgs("a:f"));
+    await fail("a:f", "client", badArgs("a:other"));
+    expect(stat()).toMatchObject({ errors: 6, unexpected: 3, badArguments: 1, lastUnexpected: "Invalid arguments" });
+    expect(log.recent(6).map((r) => r.reason)).toEqual(["refused", "arguments", undefined, undefined, undefined, undefined]);
   });
 
   test("cached answers count as calls but not as latency", () => {

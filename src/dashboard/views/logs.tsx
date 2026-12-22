@@ -3,7 +3,9 @@ import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { call, on, type CallRecord } from "../api";
 import { Badge, Empty, Icon, clockTime, duration, errorText, rowLink } from "../ui";
 
-const SOURCES = ["client", "http", "subscription", "scheduler", "cron", "function", "dashboard", "auth"];
+const SOURCES = ["client", "http", "subscription", "scheduler", "cron", "function", "mcp", "dashboard", "auth"];
+/** Failures that aren't faults: shown quietly, so the real ones stand out. */
+const REASONS = { refused: "refused", arguments: "bad arguments" } as const;
 
 /** Routes: logs, logs/errors, logs/all/<function>, logs/errors/<function>. */
 export function LogsView({ scope, fn, go }: { scope?: string; fn?: string; go: (route: string) => void }) {
@@ -56,14 +58,14 @@ export function LogsView({ scope, fn, go }: { scope?: string; fn?: string; go: (
   };
 
   return (
-    <div class="page wide">
+    <div class="page wide fit">
       <header class="page-head">
         <div>
           <h1>Logs</h1>
           <p class="muted">The last 1,000 function calls, live. Kept in memory: they reset when the server restarts.</p>
         </div>
         <div class="toolbar">
-          <input class="search" placeholder="Search name, error or output" value={search} onInput={(e) => setSearch((e.target as HTMLInputElement).value)} />
+          <input class="search" aria-label="Search calls" placeholder="Search name, error or output" value={search} onInput={(e) => setSearch((e.target as HTMLInputElement).value)} />
           <select value={type} onChange={(e) => setType((e.target as HTMLSelectElement).value)} aria-label="Function type">
             <option value="">All types</option>
             <option value="query">Queries</option>
@@ -113,13 +115,13 @@ export function LogsView({ scope, fn, go }: { scope?: string; fn?: string; go: (
             <tbody>
               {shown.map((r) => (
                 <>
-                  <tr key={r.id} class={`clickable ${r.ok ? "" : "row-err"}`} aria-expanded={open === r.id} {...rowLink(() => setOpen(open === r.id ? null : r.id))}>
+                  <tr key={r.id} class={`clickable ${r.ok || r.reason ? "" : "row-err"}`} aria-expanded={open === r.id} {...rowLink(() => setOpen(open === r.id ? null : r.id))}>
                     <td class="mono nowrap muted">{clockTime(r.at)}</td>
                     <td><code>{r.name}</code>{r.lines.length > 0 && <span class="lines-count" title="console output">{r.lines.length}</span>}</td>
                     <td><Badge kind={r.type} /></td>
                     <td class="muted">{SOURCES.includes(r.source) ? r.source : "–"}</td>
                     <td class={`num mono ${r.ms > 500 ? "slow" : ""}`}>{duration(r.ms)}</td>
-                    <td class="ellipsis">{r.ok ? <span class="ok">ok</span> : <span class="err">{r.error}</span>}</td>
+                    <td class="ellipsis">{r.ok ? <span class="ok">ok</span> : r.reason ? <><Badge kind="muted">{REASONS[r.reason]}</Badge> {r.error}</> : <span class="err">{r.error}</span>}</td>
                   </tr>
                   {open === r.id && (
                     <tr class="detail">

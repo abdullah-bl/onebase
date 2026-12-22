@@ -1,7 +1,7 @@
 /** @jsxImportSource preact */
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { call, on } from "../api";
-import { Empty, Icon, ago, errorText, fullTime, preview, sample, throttle, toast, typeText } from "../ui";
+import { Empty, Icon, Menu, Modal, SideList, ago, confirmAction, errorText, fullTime, preview, rowLink, sample, shortcut, throttle, toast, typeText } from "../ui";
 import { CellEditor, cellKind } from "./cell-edit";
 
 type Table = {
@@ -15,31 +15,43 @@ type Table = {
   searchIndexes: { name: string; searchField: string }[];
 };
 type Doc = Record<string, unknown> & { _id: string; _creationTime: number };
-type Page = { page: Doc[]; isDone: boolean; continueCursor: string };
+/** `searched`: how many documents a text search read for this page. */
+type Page = { page: Doc[]; isDone: boolean; continueCursor: string; searched?: number };
+type Find = { search?: string; searchField?: string; filter?: Record<string, unknown> };
 
 const PAGE = 50;
+/** Tables with more fields than this start with the rest hidden; the Columns menu says so. */
+const MAX_COLUMNS = 12;
+const SORTABLE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
-function Editor({
-  table,
-  doc,
-  onClose,
-}: {
-  table: Table;
-  doc: Doc | "new";
-  onClose: () => void;
-}) {
+function Editor({ table, doc, onClose }: { table: Table; doc: Doc | "new"; onClose: () => void }) {
   const isNew = doc === "new";
-  const initial = useMemo(() => {
+  // Read once: a refresh of the page behind mustn't replace what's being typed.
+  const [initial] = useState(() => {
     if (isNew) return JSON.stringify(sample(table.validator), null, 2);
     const { _id, _creationTime, ...fields } = doc;
     return JSON.stringify(fields, null, 2);
-  }, [doc]);
+  });
   const [text, setText] = useState(initial);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  useEffect(() => setText(initial), [initial]);
+  const changed = text !== initial;
+
+  useEffect(() => {
+    if (!changed) return;
+    const warn = (e: BeforeUnloadEvent) => e.preventDefault();
+    addEventListener("beforeunload", warn);
+    return () => removeEventListener("beforeunload", warn);
+  }, [changed]);
+
+  const close = async () => {
+    if (busy) return;
+    if (changed && !(await confirmAction({ title: "Discard your changes?", body: "What you typed hasn't been saved.", action: "Discard", cancel: "Keep editing", danger: true }))) return;
+    onClose();
+  };
 
   const save = async () => {
+    if (busy) return;
     let value: unknown;
     try {
       value = JSON.parse(text);
@@ -64,7 +76,7 @@ function Editor({
   };
 
   const remove = async () => {
-    if (isNew || !confirm(`Delete ${doc._id}? This can't be undone.`)) return;
+    if (isNew || !(await confirmAction({ title: "Delete this document?", body: `${doc._id} is deleted for good.`, action: "Delete", danger: true }))) return;
     setBusy(true);
     try {
       await call("delete", { ids: [doc._id] });
@@ -77,17 +89,20 @@ function Editor({
   };
 
   return (
-    <aside class="drawer" role="dialog" aria-label={isNew ? "New document" : "Edit document"}>
+    <Modal class="drawer" label={isNew ? `New ${table.name} document` : `Edit ${table.name} document`} onClose={() => void close()}>
       <div class="drawer-head">
         <div>
-          <h3>{isNew ? `New ${table.name} document` : <code>{doc._id}</code>}</h3>
-          {!isNew && <p class="muted" title={fullTime(doc._creationTime)}>created {ago(doc._creationTime)}</p>}
+          <h2>{isNew ? `New ${table.name} document` : `Edit ${table.name}`}</h2>
+          {!isNew && <p class="muted"><code>{doc._id}</code> · <span title={fullTime(doc._creationTime)}>created {ago(doc._creationTime)}</span></p>}
         </div>
-        <button class="icon" onClick={onClose} aria-label="Close"><Icon name="close" /></button>
+        <button class="icon" onClick={() => void close()} aria-label="Close"><Icon name="close" /></button>
       </div>
-      {table.validator && <p class="hint"><code>{typeText(table.validator)}</code></p>}
+      {table.validator && <p class="hint" id="doc-shape"><code>{typeText(table.validator)}</code></p>}
       <textarea
         class="code-input"
+        aria-label="Document, as JSON"
+        aria-describedby={table.validator ? "doc-shape" : undefined}
+        autofocus
         spellcheck={false}
         value={text}
         onInput={(e) => {
@@ -95,21 +110,21 @@ function Editor({
           setError(null);
         }}
         onKeyDown={(e) => {
-          if ((e.metaKey || e.ctrlKey) && e.key === "s") {
+          if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
             e.preventDefault();
             void save();
           }
         }}
       />
-      {error && <p class="error-box">{error}</p>}
+      {error && <p class="error-box" role="alert">{error}</p>}
       <div class="drawer-actions">
-        {!isNew && <button class="btn danger" disabled={busy} onClick={remove}>Delete</button>}
+        {!isNew && <button class="btn danger" disabled={busy} onClick={() => void remove()}>Delete</button>}
         <span class="spacer" />
-        <button class="btn" onClick={onClose}>Cancel</button>
-        <button class="btn primary" disabled={busy} onClick={save}>{isNew ? "Insert" : "Save"} <kbd>⌘S</kbd></button>
+        <button class="btn" onClick={() => void close()}>Cancel</button>
+        <button class="btn primary" disabled={busy || (!isNew && !changed)} onClick={() => void save()}>{isNew ? "Insert" : "Save"} <kbd>{shortcut("S")}</kbd></button>
       </div>
       <p class="hint">Saving replaces the whole document and is checked against schema.ts. Live queries update right away.</p>
-    </aside>
+    </Modal>
   );
 }
 
@@ -123,112 +138,204 @@ function groupByComponent(tables: Table[]): [string | null, Table[]][] {
 /** Shortens an id for a reference cell; the full id is in the link title. */
 const shortId = (id: string) => (id.length > 14 ? `${id.slice(0, 6)}…${id.slice(-4)}` : id);
 
+const count = (n: number, one: string, many = `${one}s`) => `${n.toLocaleString()} ${n === 1 ? one : many}`;
+
 export function DataView({ table: selected, doc, go }: { table?: string; doc?: string; go: (route: string) => void }) {
   const [tables, setTables] = useState<Table[] | null>(null);
-  const [rows, setRows] = useState<Doc[]>([]);
-  const [cursor, setCursor] = useState<string | null>(null);
-  const [done, setDone] = useState(true);
-  const [order, setOrder] = useState<"desc" | "asc">("desc");
-  const [filterText, setFilterText] = useState("");
-  const [filter, setFilter] = useState<Record<string, unknown> | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [editing, setEditing] = useState<Doc | "new" | null>(null);
-  const [flash, setFlash] = useState(false);
-  const [picked, setPicked] = useState<Set<string>>(new Set());
-  /** The cell being edited in place. */
-  const [cellEdit, setCellEdit] = useState<{ id: string; field: string } | null>(null);
-  // A single click on an editable cell opens the document a moment later, unless it was a double-click.
-  const openTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const loaded = useRef(PAGE);
-  // A document id from the route (#/data/<table>/<id>), used by the next load instead of the filter box.
-  const pendingDoc = useRef<string | null>(doc ?? null);
-
   const table = tables?.find((t) => t.name === selected) ?? null;
 
   const loadTables = () => call<Table[]>("tables").then(setTables).catch((e) => setError(errorText(e)));
 
-  const load = async (more = false) => {
-    if (!selected) return;
-    try {
-      const idLike = (pendingDoc.current ?? filterText).trim();
-      pendingDoc.current = null;
-      const body =
-        idLike && !idLike.startsWith("{")
-          ? { table: selected, id: idLike }
-          : { table: selected, order, filter, cursor: more ? cursor : null, numItems: more ? PAGE : Math.max(PAGE, loaded.current) };
-      const res = await call<Page>("documents", body);
-      const next = more ? [...rows, ...res.page] : res.page;
-      loaded.current = Math.min(Math.max(next.length, PAGE), 500);
-      setRows(next);
-      if (!more && doc && res.page[0]?._id === doc) setEditing(res.page[0]);
-      setCursor(res.continueCursor);
-      setDone(res.isDone);
-      setError(null);
-    } catch (e) {
-      setError(errorText(e));
-    }
-  };
-
   useEffect(() => {
     void loadTables();
-  }, []);
-
-  useEffect(() => {
-    pendingDoc.current = doc ?? "";
-    setFilterText(doc ?? "");
-  }, [doc]);
-
-  useEffect(() => {
-    loaded.current = PAGE;
-    setRows([]);
-    setPicked(new Set());
-    setEditing(null);
-    setCellEdit(null);
-    void load();
-  }, [selected, order, filter, doc]);
-
-  // Refresh when this table changes, whoever changed it.
-  const loadRef = useRef(load);
-  loadRef.current = load;
-  useEffect(() => {
     // On a busy server this keeps one open tab from running a scan per commit.
-    const refreshTables = throttle(() => void loadTables(), 5000);
-    const refreshRows = throttle(() => {
-      void loadRef.current();
-      setFlash(true);
-      setTimeout(() => setFlash(false), 700);
-    }, 500);
-    const off = on("commit", ({ tables: changed }) => {
-      refreshTables();
-      if (selected && changed.includes(selected)) refreshRows();
-    });
+    const refresh = throttle(() => void loadTables(), 5000);
+    const off = on("commit", refresh);
     return () => {
       off();
-      refreshTables.cancel();
-      refreshRows.cancel();
+      refresh.cancel();
     };
-  }, [selected]);
+  }, []);
 
   useEffect(() => {
     // Start on the app's first table; a component's only when the app has none.
     if (!selected && tables?.length) go(`data/${encodeURIComponent((tables.find((t) => t.component === null) ?? tables[0]!).name)}`);
   }, [tables, selected]);
 
-  const columns = useMemo(() => {
-    const keys = new Set<string>(table?.fields ?? []);
-    for (const r of rows.slice(0, 50)) for (const k of Object.keys(r)) if (!k.startsWith("_")) keys.add(k);
-    return [...keys].slice(0, 10);
+  return (
+    <div class="data-layout">
+      <SideList label="Table" current={selected}>
+        <p class="list-title">Tables</p>
+        {tables === null && <div class="skeleton" style="height:120px" />}
+        {tables?.length === 0 && <p class="muted pad">No tables yet.</p>}
+        {groupByComponent(tables ?? []).map(([component, list]) => (
+          <>
+            {component && <p class="list-title">Component: {component}</p>}
+            {list.map((t) => (
+              <a href={`#/data/${encodeURIComponent(t.name)}`} aria-current={t.name === selected ? "page" : undefined}>
+                <span>{component ? t.name.slice(component.length + 1) : t.name}</span>
+                <small>{t.count.toLocaleString()}</small>
+              </a>
+            ))}
+          </>
+        ))}
+      </SideList>
+      {table ? (
+        <Documents key={table.name} table={table} tables={tables!} doc={doc} go={go} reloadTables={() => void loadTables()} />
+      ) : (
+        <section class="data-main">
+          {error && <p class="error-box">{error}</p>}
+          {tables && !error && <Empty title={tables.length ? "Pick a table" : "No data yet"}>Documents appear here as your functions write them.</Empty>}
+        </section>
+      )}
+    </div>
+  );
+}
+
+/** Which columns show, per table, for as long as the browser tab is open; null for the default ones. */
+function useColumns(table: string): [string[] | null, (columns: string[] | null) => void] {
+  const key = `ob-columns-${table}`;
+  const [columns, set] = useState<string[] | null>(() => {
+    try {
+      return JSON.parse(sessionStorage.getItem(key) ?? "null");
+    } catch {
+      return null;
+    }
+  });
+  return [
+    columns,
+    (next) => {
+      set(next);
+      try {
+        if (next) sessionStorage.setItem(key, JSON.stringify(next));
+        else sessionStorage.removeItem(key);
+      } catch {}
+    },
+  ];
+}
+
+function Documents({ table, tables, doc, go, reloadTables }: { table: Table; tables: Table[]; doc?: string; go: (route: string) => void; reloadTables: () => void }) {
+  /** null until the first page is in. */
+  const [rows, setRows] = useState<Doc[] | null>(null);
+  const [cursor, setCursor] = useState<string | null>(null);
+  const [done, setDone] = useState(true);
+  const [searched, setSearched] = useState(0);
+  const [sort, setSort] = useState<{ field: string; order: "asc" | "desc" }>({ field: "_creationTime", order: "desc" });
+  // The search box and its field, and what they amount to once typing pauses.
+  const [text, setText] = useState("");
+  const [field, setField] = useState("");
+  const [find, setFind] = useState<Find>({});
+  const [chosen, setChosen] = useColumns(table.name);
+  const [error, setError] = useState<string | null>(null);
+  const [editing, setEditing] = useState<Doc | "new" | null>(null);
+  const [flash, setFlash] = useState(false);
+  const [picked, setPicked] = useState<Set<string>>(new Set());
+  /** The cell being edited in place. */
+  const [cellEdit, setCellEdit] = useState<{ id: string; field: string } | null>(null);
+  const saving = useRef<Promise<unknown> | null>(null);
+  const loaded = useRef(PAGE);
+  const request = useRef(0);
+  /** The document this page's address names, once its editor has been opened. */
+  const opened = useRef<string | null>(null);
+  const finding = Boolean(find.search || find.filter);
+
+  const load = async (more = false) => {
+    const mine = ++request.current;
+    try {
+      const res = await call<Page>(
+        "documents",
+        doc
+          ? { table: table.name, id: doc }
+          : { table: table.name, sort: sort.field, order: sort.order, ...find, cursor: more ? cursor : null, numItems: more ? PAGE : Math.max(PAGE, loaded.current) },
+      );
+      if (mine !== request.current) return;
+      const next = more ? [...(rows ?? []), ...res.page] : res.page;
+      loaded.current = Math.min(Math.max(next.length, PAGE), 500);
+      setRows(next);
+      setCursor(res.continueCursor);
+      setDone(res.isDone);
+      setSearched((n) => (more ? n : 0) + (res.searched ?? 0));
+      setError(null);
+      if (doc && opened.current !== doc && res.page[0]) {
+        opened.current = doc;
+        setEditing(res.page[0]);
+      }
+    } catch (e) {
+      if (mine === request.current) setError(errorText(e));
+    }
+  };
+
+  useEffect(() => {
+    if (!doc) opened.current = null;
+    loaded.current = PAGE;
+    setPicked(new Set());
+    setCellEdit(null);
+    void load();
+  }, [sort, find, doc]);
+
+  // Refresh when this table changes, whoever changed it.
+  const loadRef = useRef(load);
+  loadRef.current = load;
+  useEffect(() => {
+    const refresh = throttle(() => {
+      void loadRef.current();
+      setFlash(true);
+      setTimeout(() => setFlash(false), 700);
+    }, 500);
+    const off = on("commit", ({ tables: changed }) => {
+      if (changed.includes(table.name)) refresh();
+    });
+    return () => {
+      off();
+      refresh.cancel();
+    };
+  }, []);
+
+  /** Turns the search box into a query. A half-typed JSON filter waits, or explains itself on Enter. */
+  const apply = (entered: boolean) => {
+    const t = text.trim();
+    let next: Find = t ? { search: t, ...(field && { searchField: field }) } : {};
+    if (t.startsWith("{")) {
+      try {
+        next = { filter: JSON.parse(t) };
+      } catch {
+        if (entered) setError('A filter is JSON, like {"author": "ali"}.');
+        return;
+      }
+    }
+    if (doc && t) go(`data/${encodeURIComponent(table.name)}`);
+    if (JSON.stringify(next) !== JSON.stringify(find)) setFind(next);
+  };
+  useEffect(() => {
+    const timer = setTimeout(() => apply(false), 300);
+    return () => clearTimeout(timer);
+  }, [text, field]);
+
+  const clearFind = () => {
+    setText("");
+    setField("");
+    setFind({});
+    setError(null);
+    if (doc) go(`data/${encodeURIComponent(table.name)}`);
+  };
+
+  const fields = useMemo(() => {
+    const keys = new Set<string>(table.fields);
+    for (const r of rows ?? []) for (const k of Object.keys(r)) if (!k.startsWith("_")) keys.add(k);
+    return [...keys];
   }, [rows, table]);
+  const columns = chosen ? fields.filter((f) => chosen.includes(f)) : fields.slice(0, MAX_COLUMNS);
 
   // Fields declared as v.id("table") link to the document they point to.
   const refs = useMemo(() => {
     const out = new Map<string, string>();
-    const fields = table?.validator?.kind === "object" ? table.validator.fields : {};
-    for (const [k, f] of Object.entries<any>(fields ?? {})) {
+    const declared = table.validator?.kind === "object" ? table.validator.fields : {};
+    for (const [k, f] of Object.entries<any>(declared ?? {})) {
       if (f?.kind !== "id") continue;
       const own = f.tableName as string;
-      const scoped = table?.component ? `${table.component}.${own}` : own;
-      out.set(k, tables?.some((t) => t.name === scoped) ? scoped : own);
+      const scoped = table.component ? `${table.component}.${own}` : own;
+      out.set(k, tables.some((t) => t.name === scoped) ? scoped : own);
     }
     return out;
   }, [table, tables]);
@@ -247,13 +354,16 @@ export function DataView({ table: selected, doc, go }: { table?: string; doc?: s
     return preview(value);
   };
 
-  const fieldValidator = (c: string) => (table?.inSchema && table.validator?.kind === "object" ? (table.validator.fields?.[c] ?? null) : null);
+  const fieldValidator = (c: string) => (table.inSchema && table.validator?.kind === "object" ? (table.validator.fields?.[c] ?? null) : null);
 
-  const saveCell = async (row: Doc, field: string, value: unknown): Promise<boolean> => {
+  const saveCell = async (row: Doc, name: string, value: unknown): Promise<boolean> => {
+    const patch = call("patch", { id: row._id, fields: { [name]: value } });
+    saving.current = patch.catch(() => {});
     try {
-      await call("patch", { id: row._id, fields: { [field]: value } });
-      setRows((list) => list.map((r) => (r._id === row._id ? { ...r, [field]: value } : r)));
-      setCellEdit(null);
+      await patch;
+      setRows((list) => list?.map((r) => (r._id === row._id ? { ...r, [name]: value } : r)) ?? null);
+      setCellEdit((open) => (open?.id === row._id && open.field === name ? null : open));
+      toast(`Saved ${name}`);
       return true;
     } catch (e) {
       toast(errorText(e), "error");
@@ -261,14 +371,20 @@ export function DataView({ table: selected, doc, go }: { table?: string; doc?: s
     }
   };
 
-  const openSoon = (r: Doc) => {
-    if (openTimer.current) clearTimeout(openTimer.current);
-    openTimer.current = setTimeout(() => setEditing(r), 220);
+  const open = async (r: Doc) => {
+    if (!saving.current) return setEditing(r);
+    // Clicking away from a cell saves it. The editor replaces the whole document, so it has to open on
+    // what that save leaves: on the row as it was, saving would undo the cell.
+    await saving.current;
+    saving.current = null;
+    const fresh = await call<Page>("documents", { table: table.name, id: r._id }).catch(() => null);
+    setEditing(fresh?.page[0] ?? r);
   };
 
+  const list = rows ?? [];
   // Ids that have left the table (or the loaded rows) don't count as selected.
-  const pickedRows = rows.filter((r) => picked.has(r._id));
-  const allPicked = rows.length > 0 && pickedRows.length === rows.length;
+  const pickedRows = list.filter((r) => picked.has(r._id));
+  const allPicked = list.length > 0 && pickedRows.length === list.length;
 
   const togglePick = (id: string) => {
     const next = new Set(picked);
@@ -279,13 +395,14 @@ export function DataView({ table: selected, doc, go }: { table?: string; doc?: s
 
   const removePicked = async () => {
     const ids = pickedRows.map((r) => r._id);
-    if (!confirm(`Delete ${ids.length.toLocaleString()} ${ids.length === 1 ? "document" : "documents"}? This can't be undone.`)) return;
+    const what = count(ids.length, "document");
+    if (!(await confirmAction({ title: `Delete ${what}?`, body: `${ids.length === 1 ? "It's" : "They're"} deleted from ${table.name} for good.`, action: "Delete", danger: true }))) return;
     try {
       await call("delete", { ids });
-      toast(ids.length === 1 ? "Deleted" : `Deleted ${ids.length.toLocaleString()} documents`);
+      toast(`Deleted ${what}`);
       setPicked(new Set());
       void load();
-      void loadTables();
+      reloadTables();
     } catch (e) {
       setError(errorText(e));
     }
@@ -293,199 +410,189 @@ export function DataView({ table: selected, doc, go }: { table?: string; doc?: s
 
   /** Saves what's selected, or everything loaded, as a JSON file. */
   const exportRows = () => {
-    const docs = pickedRows.length ? pickedRows : rows;
+    const docs = pickedRows.length ? pickedRows : list;
     const url = URL.createObjectURL(new Blob([JSON.stringify(docs, null, 2)], { type: "application/json" }));
     const a = document.createElement("a");
     a.href = url;
-    a.download = `${selected}.json`;
+    a.download = `${table.name}.json`;
     a.click();
     URL.revokeObjectURL(url);
   };
 
-  const clearFilter = () => {
-    if (doc) return go(`data/${selected}`);
-    setFilterText("");
-    setFilter(null);
-    setError(null);
-    if (!filter) void loadRef.current();
-  };
-
-  const clearTable = async (t: Table) => {
-    if (!confirm(`Delete all ${t.count.toLocaleString()} documents in ${t.name}? This can't be undone.`)) return;
+  const clearTable = async () => {
+    if (!(await confirmAction({ title: `Delete everything in ${table.name}?`, body: `All ${count(table.count, "document")} are deleted for good.`, action: "Delete all", danger: true }))) return;
     try {
-      await call("clearTable", { table: t.name });
-      void loadTables();
+      await call("clearTable", { table: table.name });
+      reloadTables();
       void load();
     } catch (e) {
       setError(errorText(e));
     }
   };
 
-  const applyFilter = (e: Event) => {
-    e.preventDefault();
-    const t = filterText.trim();
-    if (!t || !t.startsWith("{")) {
-      setFilter(null);
-      void load();
-      return;
-    }
-    try {
-      setFilter(JSON.parse(t));
-    } catch {
-      setError('Filter must be JSON like {"author": "ali"}, or a document id.');
-    }
+  const sortHead = (name: string) => {
+    const on = sort.field === name;
+    return (
+      <th aria-sort={on ? (sort.order === "asc" ? "ascending" : "descending") : "none"}>
+        {SORTABLE.test(name) ? (
+          <button class="th-sort" title={`Sort by ${name}`} onClick={() => setSort({ field: name, order: on ? (sort.order === "asc" ? "desc" : "asc") : "asc" })}>{name}</button>
+        ) : name}
+      </th>
+    );
   };
 
   return (
-    <div class="data-layout">
-      <nav class="table-list" aria-label="Tables">
-        <p class="list-title">Tables</p>
-        {tables === null && <div class="skeleton" style="height:120px" />}
-        {tables?.length === 0 && <p class="muted pad">No tables yet.</p>}
-        {groupByComponent(tables ?? []).map(([component, list]) => (
-          <>
-            {component && <p class="list-title">Component: {component}</p>}
-            {list.map((t) => (
-              <a href={`#/data/${t.name}`} aria-current={t.name === selected ? "page" : undefined}>
-                <span>{component ? t.name.slice(component.length + 1) : t.name}</span>
-                <small>{t.count.toLocaleString()}</small>
-              </a>
+    <section class="data-main fit">
+      <header class="page-head compact">
+        <div>
+          <h1>
+            {table.name} <span class={`count ${flash ? "flash" : ""}`}>{table.count.toLocaleString()}</span>
+          </h1>
+          <p class="muted">
+            {table.inSchema
+              ? `Indexes: ${table.indexes.map((i) => i.name).join(", ")}` +
+                (table.searchIndexes.length ? ` · Search: ${table.searchIndexes.map((i) => `${i.name} (${i.searchField})`).join(", ")}` : "")
+              : table.component
+                ? `Component "${table.component}" isn't mounted in components.ts anymore; these documents are kept until you delete them.`
+                : "This table has documents but isn't in schema.ts."}
+          </p>
+        </div>
+        <div class="toolbar">
+          {table.inSchema && <button class="btn primary" onClick={() => setEditing("new")}>Add document</button>}
+          {!table.inSchema && table.count > 0 && <button class="btn danger" onClick={() => void clearTable()}>Delete all</button>}
+        </div>
+      </header>
+
+      <div class="data-bar">
+        <form class="finder" role="search" onSubmit={(e) => { e.preventDefault(); apply(true); }}>
+          <select aria-label="Search in" value={field} onChange={(e) => setField((e.target as HTMLSelectElement).value)}>
+            <option value="">Any field</option>
+            {fields.map((f) => <option value={f}>{f}</option>)}
+          </select>
+          <span class="find-box">
+            <input
+              aria-label={`Search ${table.name}`}
+              placeholder='Text, an id, or {"field": value}'
+              value={text}
+              onInput={(e) => {
+                setText((e.target as HTMLInputElement).value);
+                setError(null);
+              }}
+              onKeyDown={(e) => e.key === "Escape" && clearFind()}
+              spellcheck={false}
+            />
+            {text && <button type="button" class="icon" aria-label="Clear search" onClick={clearFind}><Icon name="close" size={14} /></button>}
+          </span>
+        </form>
+        <span class="spacer" />
+        {pickedRows.length > 0 && <button class="btn danger" onClick={() => void removePicked()}>Delete {pickedRows.length.toLocaleString()}</button>}
+        {fields.length > 0 && (
+          <Menu title="Choose which fields show" button={<><Icon name="columns" size={14} /> Columns{columns.length < fields.length ? ` ${columns.length} of ${fields.length}` : ""}</>}>
+            {fields.map((f) => (
+              <label class="check">
+                <input
+                  type="checkbox"
+                  checked={columns.includes(f)}
+                  onChange={() => setChosen(columns.includes(f) ? columns.filter((c) => c !== f) : fields.filter((c) => c === f || columns.includes(c)))}
+                />{" "}
+                {f}
+              </label>
             ))}
-          </>
-        ))}
-      </nav>
-
-      <section class="data-main">
-        {!table ? (
-          <Empty title={tables?.length ? "Pick a table" : "No data yet"}>Documents appear here as your functions write them.</Empty>
-        ) : (
-          <>
-            <header class="page-head compact">
-              <div>
-                <h1>
-                  {table.name} <span class={`count ${flash ? "flash" : ""}`}>{table.count.toLocaleString()}</span>
-                </h1>
-                <p class="muted">
-                  {table.inSchema
-                    ? `Indexes: ${table.indexes.map((i) => i.name).join(", ")}` +
-                      (table.searchIndexes.length ? ` · Search: ${table.searchIndexes.map((i) => `${i.name} (${i.searchField})`).join(", ")}` : "") +
-                      " · Double-click a value to edit it"
-                    : table.component
-                      ? `Component "${table.component}" isn't mounted in components.ts anymore; these documents are kept until you delete them.`
-                      : "This table has documents but isn't in schema.ts."}
-                </p>
-              </div>
-              <div class="toolbar">
-                <form onSubmit={applyFilter} class="filter">
-                  <input
-                    placeholder='Filter {"field": value} or document id'
-                    value={filterText}
-                    onInput={(e) => setFilterText((e.target as HTMLInputElement).value)}
-                    spellcheck={false}
-                  />
-                </form>
-                {filterText && <button class="btn" onClick={clearFilter}>Clear</button>}
-                <button class="btn" onClick={() => setOrder(order === "desc" ? "asc" : "desc")} title="Order by creation time">
-                  {order === "desc" ? "Newest first" : "Oldest first"}
-                </button>
-                <button class="btn" disabled={!rows.length} onClick={exportRows} title="Saves the selected documents, or every loaded one, as JSON">
-                  <Icon name="download" size={14} /> Export{pickedRows.length ? ` ${pickedRows.length.toLocaleString()}` : ""}
-                </button>
-                {pickedRows.length > 0 && (
-                  <button class="btn danger" onClick={() => void removePicked()}>Delete {pickedRows.length.toLocaleString()}</button>
-                )}
-                {table.inSchema && <button class="btn primary" onClick={() => setEditing("new")}>Add document</button>}
-                {!table.inSchema && table.count > 0 && (
-                  <button class="btn danger" onClick={() => void clearTable(table)}>
-                    Delete all
-                  </button>
-                )}
-              </div>
-            </header>
-            {error && <p class="error-box">{error}</p>}
-            {rows.length === 0 && !error ? (
-              <Empty title={filter || filterText ? "No matching documents" : "No documents"}>
-                {filter || filterText ? <button class="btn small" onClick={clearFilter}>Clear filter</button> : table.inSchema ? "Add one above, or write one from a function." : null}
-              </Empty>
-            ) : (
-              <div class="grid-wrap">
-                <table class="tbl grid">
-                  <thead>
-                    <tr>
-                      <th class="pick">
-                        <input type="checkbox" aria-label="Select all loaded documents" checked={allPicked} onChange={() => setPicked(allPicked ? new Set() : new Set(rows.map((r) => r._id)))} />
-                      </th>
-                      <th>_id</th>
-                      {columns.map((c) => <th>{c}</th>)}
-                      <th>_creationTime</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {rows.map((r) => (
-                      <tr key={r._id} class={`clickable ${editing !== "new" && editing?._id === r._id ? "selected" : ""}`} onClick={() => setEditing(r)}>
-                        <td class="pick" onClick={(e) => e.stopPropagation()}>
-                          <input type="checkbox" aria-label={`Select ${r._id}`} checked={picked.has(r._id)} onChange={() => togglePick(r._id)} />
-                        </td>
-                        <td><code class="id">{r._id}</code></td>
-                        {columns.map((c) => {
-                          const kind = cellKind(fieldValidator(c), r[c]);
-                          // A field outside the schema can't be added this way; an unset optional one can.
-                          const editable = kind && (r[c] !== undefined || table.inSchema);
-                          if (cellEdit?.id === r._id && cellEdit.field === c && kind) {
-                            return (
-                              <td class="editing" onClick={(e) => e.stopPropagation()}>
-                                <CellEditor kind={kind} value={r[c]} onSave={(v) => saveCell(r, c, v)} onCancel={() => setCellEdit(null)} />
-                              </td>
-                            );
-                          }
-                          return (
-                            <td
-                              class={`${typeof r[c] === "string" ? "" : "mono"} ${editable ? "editable" : ""}`}
-                              title={editable ? "Double-click to edit" : undefined}
-                              onClick={
-                                editable
-                                  ? (e) => {
-                                      e.stopPropagation();
-                                      if (e.detail === 1) openSoon(r);
-                                    }
-                                  : undefined
-                              }
-                              onDblClick={
-                                editable
-                                  ? (e) => {
-                                      e.stopPropagation();
-                                      if (openTimer.current) clearTimeout(openTimer.current);
-                                      setCellEdit({ id: r._id, field: c });
-                                    }
-                                  : undefined
-                              }
-                            >
-                              {cell(c, r[c])}
-                            </td>
-                          );
-                        })}
-                        <td class="muted nowrap" title={fullTime(r._creationTime)}>{ago(r._creationTime)}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
-            {!done && (
-              <div class="more">
-                <button class="btn" onClick={() => load(true)}>Load more</button>
-              </div>
-            )}
-          </>
+            <div class="menu-foot">
+              <button class="link" onClick={() => setChosen(fields)}>Show all</button>
+              <button class="link" onClick={() => setChosen(null)}>Reset</button>
+            </div>
+          </Menu>
         )}
-      </section>
+        <button class="btn" disabled={!list.length} onClick={exportRows} title="Saves the selected documents, or every loaded one, as JSON">
+          <Icon name="download" size={14} /> Export{pickedRows.length ? ` ${pickedRows.length.toLocaleString()}` : ""}
+        </button>
+      </div>
 
-      {editing && table && (
-        <>
-          <div class="drawer-backdrop" onClick={() => setEditing(null)} />
-          <Editor table={table} doc={editing} onClose={() => setEditing(null)} />
-        </>
+      {doc && (
+        <p class="filter-chip">
+          <span>Only <code>{doc}</code></span>
+          <button class="icon tiny" aria-label="Show every document" title="Show every document" onClick={clearFind}><Icon name="close" size={13} /></button>
+        </p>
       )}
-    </div>
+      {error && <p class="error-box" role="alert">{error}</p>}
+
+      {rows === null ? (
+        !error && <div class="skeleton" style="height:320px" />
+      ) : list.length === 0 ? (
+        <Empty title={finding || doc ? (done ? "No matching documents" : "Nothing found so far") : "No documents"}>
+          {finding || doc ? <button class="btn small" onClick={clearFind}>Clear search</button> : table.inSchema ? "Add one above, or write one from a function." : null}
+        </Empty>
+      ) : (
+        <div class="grid-wrap">
+          <table class="tbl grid">
+            <thead>
+              <tr>
+                <th class="pick">
+                  <input type="checkbox" aria-label="Select all loaded documents" checked={allPicked} onChange={() => setPicked(allPicked ? new Set() : new Set(list.map((r) => r._id)))} />
+                </th>
+                <th>_id</th>
+                {columns.map(sortHead)}
+                {sortHead("_creationTime")}
+              </tr>
+            </thead>
+            <tbody>
+              {list.map((r) => (
+                <tr
+                  key={r._id}
+                  class={`clickable ${editing !== "new" && editing?._id === r._id ? "selected" : ""}`}
+                  aria-label={`Edit ${r._id}`}
+                  // Letting go after selecting some text to copy isn't a click on the row.
+                  {...rowLink(() => !getSelection()?.toString() && void open(r))}
+                >
+                  <td class="pick" onClick={(e) => e.stopPropagation()}>
+                    <input type="checkbox" aria-label={`Select ${r._id}`} checked={picked.has(r._id)} onChange={() => togglePick(r._id)} />
+                  </td>
+                  <td><code class="id">{r._id}</code></td>
+                  {columns.map((c) => {
+                    const kind = cellKind(fieldValidator(c), r[c]);
+                    // A field outside the schema can't be added this way; an unset optional one can.
+                    const editable = kind && (r[c] !== undefined || table.inSchema);
+                    if (cellEdit?.id === r._id && cellEdit.field === c && kind) {
+                      return (
+                        <td class="editing" onClick={(e) => e.stopPropagation()}>
+                          <CellEditor kind={kind} label={c} value={r[c]} onSave={(v) => saveCell(r, c, v)} onCancel={() => setCellEdit(null)} />
+                        </td>
+                      );
+                    }
+                    return (
+                      <td class={`${typeof r[c] === "string" ? "" : "mono"} ${editable ? "editable" : ""}`}>
+                        {cell(c, r[c])}
+                        {editable && (
+                          // Out of the tab order: from the keyboard, Enter on the row edits every field.
+                          <button class="cell-pencil" tabIndex={-1} aria-label={`Edit ${c}`} title={`Edit ${c}`} onClick={(e) => { e.stopPropagation(); setCellEdit({ id: r._id, field: c }); }}>
+                            <Icon name="edit" size={14} />
+                          </button>
+                        )}
+                      </td>
+                    );
+                  })}
+                  <td class="muted nowrap" title={fullTime(r._creationTime)}>{ago(r._creationTime)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+      {rows !== null && !doc && (list.length > 0 || !done) && (
+        <div class="grid-foot">
+          <span>
+            {find.search
+              ? `${list.length.toLocaleString()} found${done ? "" : `, in ${count(searched, "document")} searched so far`}`
+              : find.filter
+                ? `${list.length.toLocaleString()} ${done ? "matching" : "matching loaded"}`
+                : `${list.length.toLocaleString()} of ${count(Math.max(table.count, list.length), "document")}`}
+          </span>
+          {!done && <button class="btn small" onClick={() => void load(true)}>{find.search ? "Search further" : "Load more"}</button>}
+        </div>
+      )}
+
+      {editing && <Editor key={editing === "new" ? "new" : editing._id} table={table} doc={editing} onClose={() => setEditing(null)} />}
+    </section>
   );
 }

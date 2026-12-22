@@ -15,7 +15,7 @@ export type CodeSource =
   /** Built into the worker entry itself (a binary from `onebase build`). */
   | { embedded: true };
 
-export type WireError = { kind: "convex" | "onebase" | "error"; message: string; clientMessage?: string; data?: unknown; stack?: string };
+export type WireError = { kind: "convex" | "onebase" | "error"; message: string; clientMessage?: string; argumentsOf?: string; data?: unknown; stack?: string };
 
 /** A vector search filter, as the tree its callback built. */
 export type WireFilter = { op: "eq"; field: string; value: unknown } | { op: "or"; args: WireFilter[] };
@@ -59,7 +59,7 @@ export type FromThread =
 
 export function toWire(err: unknown): WireError {
   if (err instanceof OneBaseError) return { kind: "convex", message: err.message, data: err.data, stack: err.stack };
-  if (err instanceof OnebaseError) return { kind: "onebase", message: err.message, clientMessage: err.clientMessage, stack: err.stack };
+  if (err instanceof OnebaseError) return { kind: "onebase", message: err.message, clientMessage: err.clientMessage, argumentsOf: err.argumentsOf, stack: err.stack };
   if (err instanceof Error) return { kind: "error", message: err.message, stack: err.stack };
   return { kind: "error", message: String(err) };
 }
@@ -67,6 +67,7 @@ export function toWire(err: unknown): WireError {
 /** The error again, as the class it was thrown as, so `instanceof OneBaseError` and `err.data` still work. */
 export function fromWire(wire: WireError): Error {
   const err = wire.kind === "convex" ? new OneBaseError(wire.data) : wire.kind === "onebase" ? new OnebaseError(wire.message, wire.clientMessage) : new Error(wire.message);
+  if (wire.argumentsOf && err instanceof OnebaseError) err.argumentsOf = wire.argumentsOf;
   if (wire.stack) err.stack = wire.stack;
   return err;
 }

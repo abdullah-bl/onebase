@@ -62,11 +62,13 @@ export type CallRecord = {
   ms: number;
   ok: boolean;
   error?: string;
+  /** Why a failed call isn't a fault: the app refused it, or a client's arguments didn't fit. */
+  reason?: "refused" | "arguments";
   lines: { level: string; text: string }[];
 };
 export type Stats = { connections: number; subscriptions: number; totals: { calls: number; errors: number }; memory: number; uptimeMs: number };
 
-export type CallSummary = { calls: number; errors: number; p50: number | null; p95: number | null };
+export type CallSummary = { calls: number; errors: number; unexpected: number; p50: number | null; p95: number | null };
 export type CallPoint = { at: number; ok: number; err: number; p95: number | null };
 export type FunctionMetrics = CallSummary & {
   name: string;
@@ -76,6 +78,8 @@ export type FunctionMetrics = CallSummary & {
   lastAt: number;
   lastError: string | null;
   lastErrorAt: number | null;
+  lastUnexpected: string | null;
+  badArguments: number;
   /** The function's declared normal duration (`expectedMs`), if any. */
   expectedMs: number | null;
   /** Its p95 is above `expectedMs`, or above its type's default. */

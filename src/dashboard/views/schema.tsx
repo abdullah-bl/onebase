@@ -263,7 +263,7 @@ export function SchemaView({ go }: { go: (route: string) => void }) {
       class={`schema-group ${g.mount || g.id === "app" ? "" : "unmounted"} ${g.id !== "app" && dimmed(g.id) ? "dim" : ""}`}
       data-group={key(g.id)}
     >
-      <header class="schema-group-head" onMouseEnter={() => g.id !== "app" && setHover(g.id)} onMouseLeave={() => setHover(null)}>
+      <header class="schema-group-head" onMouseEnter={() => g.id !== "app" && setHover(g.id)} onMouseLeave={() => setHover(null)} onFocusCapture={() => g.id !== "app" && setHover(g.id)} onBlurCapture={() => setHover(null)}>
         {g.mount ? (
           <a class="schema-group-name" href={`#/components/${encodeURIComponent(g.mount.name)}`} title={`Open the ${g.mount.name} component`}>{g.label}</a>
         ) : (
@@ -306,17 +306,18 @@ export function SchemaView({ go }: { go: (route: string) => void }) {
   const hasComponents = mounts.length > 0 || (tables ?? []).some((t) => t.component !== null);
 
   return (
-    <div class="page wide">
+    <div class="page wide fit">
       <header class="page-head">
         <div>
           <h1>Schema</h1>
           <p class="muted">
-            Tables from <code>schema.ts</code> and each mounted component. Arrows run from a <code>v.id()</code> field to its table; dashed lines show the app tables a component follows. Hover a table to follow its links; click its name to browse it.
+            Tables from <code>schema.ts</code> and each mounted component. Arrows run from a <code>v.id()</code> field to its table; dashed lines show the app tables a component follows. Point at a table to follow its links; open its name to browse it.
           </p>
         </div>
         <div class="toolbar">
           <input
             class="search"
+            aria-label="Find a table or field"
             placeholder="Find a table or field"
             value={search}
             onInput={(e) => setSearch((e.target as HTMLInputElement).value)}
@@ -393,6 +394,8 @@ function TableCard(props: {
       data-table={key(t.name)}
       onMouseEnter={() => onHover(t.name)}
       onMouseLeave={() => onHover(null)}
+      onFocusCapture={() => onHover(t.name)}
+      onBlurCapture={() => onHover(null)}
     >
       <header class="schema-head">
         <button class="schema-name" onClick={onOpen} title={`Browse ${t.name}`}>{shortName}</button>
@@ -444,21 +447,25 @@ function Field(props: { id: string; name: string; v: V; depth: number; anchor?: 
   const storage = referencedTables(v).has("_storage");
   const type = nested ? `{ ${Object.keys(nested.fields).length} field${Object.keys(nested.fields).length === 1 ? "" : "s"} }${nested.array ? "[]" : ""}` : typeText(v);
   const hit = needle !== "" && name.toLowerCase().includes(needle);
+  const content = (
+    <>
+      <span>
+        {nested && <i class={`schema-caret ${expanded ? "open" : ""}`} aria-hidden="true" />}
+        {name}
+        {v?.isOptional && <em title="optional">?</em>}
+      </span>
+      <code>{type}</code>
+    </>
+  );
   return (
     <>
       <li
         class={`schema-field ${linked ? "ref" : ""} ${storage ? "storage" : ""} ${hit ? "hit" : ""} ${nested ? "nested" : ""}`}
         data-field={anchor}
         style={depth ? { paddingLeft: `${12 + depth * 14}px` } : undefined}
-        onClick={nested ? () => onToggle(id) : undefined}
         title={nested ? typeText(v) : storage ? "A file in storage" : undefined}
       >
-        <span>
-          {nested && <i class={`schema-caret ${expanded ? "open" : ""}`} aria-hidden="true" />}
-          {name}
-          {v?.isOptional && <em title="optional">?</em>}
-        </span>
-        <code>{type}</code>
+        {nested ? <button aria-expanded={expanded} onClick={() => onToggle(id)}>{content}</button> : content}
       </li>
       {expanded &&
         Object.entries(nested!.fields).map(([n, fv]) => (

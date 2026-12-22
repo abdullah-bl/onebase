@@ -1,7 +1,7 @@
 /** @jsxImportSource preact */
 import { useEffect, useState } from "preact/hooks";
 import { call } from "../api";
-import { Badge, Empty, Icon, ago, errorText, fullTime, toast } from "../ui";
+import { Badge, Empty, Icon, ago, confirmAction, errorText, fullTime, toast } from "../ui";
 
 type EnvVar = { name: string; value: string; updated: number; overridden: boolean };
 type EnvChange = { changed: string[]; overridden: string[]; reload: "deployment" | "local" | "none"; error?: string };
@@ -40,6 +40,7 @@ export function EnvView() {
   const [shown, setShown] = useState<Set<string>>(new Set());
   const [name, setName] = useState("");
   const [value, setValue] = useState("");
+  const [visible, setVisible] = useState(false);
   const [editing, setEditing] = useState<string | null>(null);
   const [bulk, setBulk] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -75,6 +76,7 @@ export function EnvView() {
       setName("");
       setValue("");
       setEditing(null);
+      setVisible(false);
     }
   };
 
@@ -86,7 +88,7 @@ export function EnvView() {
   };
 
   const remove = async (v: EnvVar) => {
-    if (!confirm(`Remove ${v.name}? Code reading it will get undefined.`)) return;
+    if (!(await confirmAction({ title: `Remove ${v.name}?`, body: "Code that reads it gets undefined, right away.", action: "Remove", danger: true }))) return;
     await save({}, [v.name], `${v.name} removed`);
   };
 
@@ -136,6 +138,7 @@ export function EnvView() {
           <div class="pad">
             <textarea
               class="env-bulk"
+              aria-label="Lines from a .env file"
               rows={8}
               spellcheck={false}
               placeholder={"STRIPE_KEY=sk_live_…\nRESEND_API_KEY=re_…"}
@@ -164,19 +167,24 @@ export function EnvView() {
             spellcheck={false}
             onInput={(e) => setName((e.target as HTMLInputElement).value)}
           />
-          <input
-            aria-label="Value"
-            placeholder="value"
-            class="mono"
-            type="password"
-            autocomplete="new-password"
-            spellcheck={false}
-            value={value}
-            onInput={(e) => setValue((e.target as HTMLInputElement).value)}
-          />
+          <span class="secret">
+            <input
+              aria-label="Value"
+              placeholder="value"
+              class="mono"
+              type={visible ? "text" : "password"}
+              autocomplete="new-password"
+              spellcheck={false}
+              value={value}
+              onInput={(e) => setValue((e.target as HTMLInputElement).value)}
+            />
+            <button type="button" class="icon" aria-pressed={visible} aria-label="Show the value" title={visible ? "Hide the value" : "Show the value"} onClick={() => setVisible(!visible)}>
+              <Icon name={visible ? "hide" : "show"} />
+            </button>
+          </span>
           <button class="btn primary" disabled={busy || !nameOk}>{editing ? "Save" : "Add"}</button>
           {editing && (
-            <button type="button" class="btn" onClick={() => { setEditing(null); setName(""); setValue(""); }}>Cancel</button>
+            <button type="button" class="btn" onClick={() => { setEditing(null); setName(""); setValue(""); setVisible(false); }}>Cancel</button>
           )}
         </div>
         {name.trim() && !nameOk && (

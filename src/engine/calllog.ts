@@ -3,6 +3,7 @@
 
 import { AsyncLocalStorage } from "node:async_hooks";
 import { format } from "node:util";
+import { OneBaseError } from "../values";
 
 export type CallSource = "client" | "http" | "subscription" | "scheduler" | "cron" | "function" | "dashboard" | "auth" | "mcp";
 export type LogLine = { level: "log" | "info" | "warn" | "error" | "debug"; text: string };
@@ -15,6 +16,8 @@ export type CallRecord = {
   ms: number;
   ok: boolean;
   error?: string;
+  /** Set when a failed call isn't a fault: the app refused it (OneBaseError), or a client sent arguments that don't fit. */
+  reason?: "refused" | "arguments";
   lines: LogLine[];
 };
 
@@ -35,6 +38,18 @@ const MAX_FN_NAMES = 500;
 const OTHER = "(other)";
 const MAX_ERROR_CHARS = 500;
 
+/** Where arguments come from outside the app. Anywhere else, arguments that don't fit are the app's own bug. */
+const OUTSIDE = new Set<CallSource>(["client", "http", "subscription", "mcp", "dashboard"]);
+
+function reasonOf(err: unknown, name: string, source: CallSource): CallRecord["reason"] {
+  if (err instanceof OneBaseError) return "refused";
+  // Only this call's own arguments: a function that passes bad ones to another has a bug.
+  return OUTSIDE.has(source) && (err as { argumentsOf?: string } | null)?.argumentsOf === name ? "arguments" : undefined;
+}
+
+/** A failure someone should look at: not one with a reason, nor one from trying things in the dashboard. */
+const isUnexpected = (r: CallRecord) => !r.ok && !r.reason && r.source !== "dashboard";
+
 /** A call is slow above this, unless its function declares its own `expectedMs`. */
 export const SLOW_MS: Record<CallRecord["type"], number> = { query: 1000, mutation: 1000, action: 10_000, http: 5000 };
 /** A function is slow when its p95 is: more than this share of its runs were slow calls. */
@@ -51,7 +66,7 @@ function percentile(hist: Uint32Array, count: number, p: number): number | null 
   return bucketTop(HIST_BUCKETS - 1);
 }
 
-type Bucket = { at: number; ok: number; err: number; runs: number; hist: Uint32Array };
+type Bucket = { at: number; ok: number; err: number; unexpected: number; runs: number; hist: Uint32Array };
 
 /** A fixed row of time buckets, reused as time passes. */
 class TimeRing {
@@ -61,20 +76,21 @@ class TimeRing {
     private readonly size: number,
     private readonly widthMs: number,
   ) {
-    this.buckets = Array.from({ length: size }, () => ({ at: -1, ok: 0, err: 0, runs: 0, hist: new Uint32Array(HIST_BUCKETS) }));
+    this.buckets = Array.from({ length: size }, () => ({ at: -1, ok: 0, err: 0, unexpected: 0, runs: 0, hist: new Uint32Array(HIST_BUCKETS) }));
   }
 
-  add(now: number, ok: boolean, ms: number | null) {
+  add(now: number, record: CallRecord, ms: number | null) {
     const at = Math.floor(now / this.widthMs);
     const b = this.buckets[at % this.size]!;
     if (b.at > at) return;
     if (b.at < at) {
       b.at = at;
-      b.ok = b.err = b.runs = 0;
+      b.ok = b.err = b.unexpected = b.runs = 0;
       b.hist.fill(0);
     }
-    if (ok) b.ok++;
+    if (record.ok) b.ok++;
     else b.err++;
+    if (isUnexpected(record)) b.unexpected++;
     if (ms !== null) {
       b.runs++;
       b.hist[bucketOf(ms)]!++;
@@ -95,19 +111,28 @@ class TimeRing {
     const hist = new Uint32Array(HIST_BUCKETS);
     let calls = 0;
     let errors = 0;
+    let unexpected = 0;
     let runs = 0;
     for (const { bucket } of this.series(now, count)) {
       if (!bucket) continue;
       calls += bucket.ok + bucket.err;
       errors += bucket.err;
+      unexpected += bucket.unexpected;
       runs += bucket.runs;
       for (let i = 0; i < HIST_BUCKETS; i++) hist[i]! += bucket.hist[i]!;
     }
-    return { calls, errors, p50: percentile(hist, runs, 0.5), p95: percentile(hist, runs, 0.95) };
+    return { calls, errors, unexpected, p50: percentile(hist, runs, 0.5), p95: percentile(hist, runs, 0.95) };
   }
 }
 
-export type CallSummary = { calls: number; errors: number; p50: number | null; p95: number | null };
+export type CallSummary = {
+  calls: number;
+  errors: number;
+  /** The errors someone should look at (see CallRecord.reason; runs from the dashboard don't count). */
+  unexpected: number;
+  p50: number | null;
+  p95: number | null;
+};
 export type CallPoint = { at: number; ok: number; err: number; p95: number | null };
 export type FunctionMetrics = CallSummary & {
   name: string;
@@ -117,6 +142,9 @@ export type FunctionMetrics = CallSummary & {
   lastAt: number;
   lastError: string | null;
   lastErrorAt: number | null;
+  lastUnexpected: string | null;
+  /** Calls whose arguments, sent from outside, didn't fit the validator: often a client that's out of date. */
+  badArguments: number;
   /** The function's declared normal duration (`expectedMs`); null if it has none or turned the warning off. */
   expectedMs: number | null;
   /** Its p95 is above `expectedMs`, or above its type's default. Counted from each run, not read off the histogram. */
@@ -142,6 +170,9 @@ type FnSlot = {
   lastAt: number;
   lastError: string | null;
   lastErrorAt: number | null;
+  unexpected: number;
+  lastUnexpected: string | null;
+  badArguments: number;
   hist: Uint32Array;
 };
 const capture = new AsyncLocalStorage<LogLine[]>();
@@ -201,7 +232,7 @@ export class CallLog {
       return value;
     } catch (err) {
       const error = err instanceof Error ? err.message : String(err);
-      this.add({ id: this.nextId++, at, name, type, source, ms: performance.now() - start, ok: false, error, lines }, false, expectedMs);
+      this.add({ id: this.nextId++, at, name, type, source, ms: performance.now() - start, ok: false, error, reason: reasonOf(err, name, source), lines }, false, expectedMs);
       throw err;
     } finally {
       this.active--;
@@ -229,8 +260,8 @@ export class CallLog {
   private measure(record: CallRecord, cached: boolean, expectedMs?: number) {
     const now = record.at + record.ms;
     const ms = cached ? null : record.ms;
-    this.seconds.add(now, record.ok, ms);
-    this.minutes.add(now, record.ok, ms);
+    this.seconds.add(now, record, ms);
+    this.minutes.add(now, record, ms);
 
     const at = Math.floor(now / FN_SLOT_MS);
     let current = this.fnSlots.at(-1);
@@ -242,7 +273,7 @@ export class CallLog {
     const name = current.fns.has(record.name) || current.fns.size < MAX_FN_NAMES ? record.name : OTHER;
     let stat = current.fns.get(name);
     if (!stat) {
-      stat = { type: record.type, calls: 0, errors: 0, cached: 0, runs: 0, over: 0, expectedMs: undefined, maxMs: 0, lastAt: 0, lastError: null, lastErrorAt: null, hist: new Uint32Array(HIST_BUCKETS) };
+      stat = { type: record.type, calls: 0, errors: 0, cached: 0, runs: 0, over: 0, expectedMs: undefined, maxMs: 0, lastAt: 0, lastError: null, lastErrorAt: null, unexpected: 0, lastUnexpected: null, badArguments: 0, hist: new Uint32Array(HIST_BUCKETS) };
       current.fns.set(name, stat);
     }
     stat.calls++;
@@ -259,6 +290,11 @@ export class CallLog {
       stat.errors++;
       stat.lastError = (record.error ?? "").slice(0, MAX_ERROR_CHARS);
       stat.lastErrorAt = now;
+      if (record.reason === "arguments" && record.source !== "dashboard") stat.badArguments++;
+      if (isUnexpected(record)) {
+        stat.unexpected++;
+        stat.lastUnexpected = stat.lastError;
+      }
     }
   }
 
@@ -292,6 +328,9 @@ export class CallLog {
         }
         m.calls += s.calls;
         m.errors += s.errors;
+        m.unexpected += s.unexpected;
+        m.lastUnexpected = s.lastUnexpected ?? m.lastUnexpected;
+        m.badArguments += s.badArguments;
         m.cached += s.cached;
         m.runs += s.runs;
         m.over += s.over;
@@ -320,6 +359,9 @@ export class CallLog {
       lastAt: m.lastAt,
       lastError: m.lastError,
       lastErrorAt: m.lastErrorAt,
+      unexpected: m.unexpected,
+      lastUnexpected: m.lastUnexpected,
+      badArguments: m.badArguments,
       // Infinity means "never flag this function", which is not a duration to show.
       expectedMs: m.expectedMs !== undefined && Number.isFinite(m.expectedMs) ? m.expectedMs : null,
       // The nearest-rank p95 is above the threshold exactly when more than 5% of the runs are.

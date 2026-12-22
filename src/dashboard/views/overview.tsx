@@ -1,7 +1,7 @@
 /** @jsxImportSource preact */
 import { useEffect, useMemo, useState } from "preact/hooks";
-import { call, on, refreshScheduler, type CallPoint, type Cron, type FunctionMetrics, type Metrics, type SchedulerSummary } from "../api";
-import { Badge, Icon, ago, bytes, clockTime, compact, duration, errorText, fullTime, percent, rowLink, throttle, toast, useLatest, useLive, useTick } from "../ui";
+import { call, on, refreshScheduler, type CallPoint, type FunctionMetrics, type Metrics, type SchedulerSummary } from "../api";
+import { Badge, Icon, ago, bytes, clockTime, compact, confirmAction, duration, errorText, fullTime, percent, rowLink, runCronNow, throttle, toast, useLatest, useLive, useTick } from "../ui";
 import { CallsChart, ChartTable, LatencyChart } from "./charts";
 
 type Overview = {
@@ -31,6 +31,8 @@ const RANGE_LABEL: Record<Range, string> = { "1m": "minute", "15m": "15 minutes"
 // What counts as worth interrupting someone: a real share of calls failing, or calls slow enough to feel.
 const MIN_ERROR_SHARE = 0.01;
 const MIN_SLOW_CALLS = 5;
+// Enough calls with arguments that don't fit to be a client that's out of date, not one odd request.
+const MIN_BAD_ARGUMENTS = 5;
 const MAX_ATTENTION = 5;
 const TOP_FUNCTIONS = 8;
 const TOP_TABLES = 8;
@@ -50,15 +52,6 @@ async function attempt(work: () => Promise<unknown>, done: string) {
   void refreshScheduler();
 }
 
-async function runCron(cron: Cron) {
-  try {
-    const r = await call<{ ok: boolean; error?: string }>("run", { name: cron.fn, args: cron.args });
-    toast(r.ok ? `Ran ${cron.name}` : r.error ?? "Failed", r.ok ? "ok" : "error");
-  } catch (e) {
-    toast(errorText(e), "error");
-  }
-}
-
 // ---------- what needs attention ----------
 
 type Item = {
@@ -66,7 +59,7 @@ type Item = {
   level: "critical" | "warning" | "info";
   title: string;
   detail?: string | null;
-  actions: { label: string; run: () => void; primary?: boolean }[];
+  actions: { label: string; run: () => void }[];
 };
 
 function attention(overview: Overview | null, metrics: Metrics | null, scheduler: SchedulerSummary | null, go: Go): Item[] {
@@ -82,9 +75,9 @@ function attention(overview: Overview | null, metrics: Metrics | null, scheduler
       actions: [
         {
           label: failedJobs === 1 ? "Retry" : "Retry all",
-          primary: true,
-          run: () => {
-            if (confirm(`Run ${failedJobs.toLocaleString()} failed ${failedJobs === 1 ? "job" : "jobs"} again? Side effects happen again too.`)) void attempt(() => call("retryFailedJobs"), "Queued to run again");
+          run: async () => {
+            const what = `${failedJobs.toLocaleString()} failed ${failedJobs === 1 ? "job" : "jobs"}`;
+            if (await confirmAction({ title: `Run ${what} again?`, body: "Side effects happen again too.", action: failedJobs === 1 ? "Retry" : "Retry all" })) void attempt(() => call("retryFailedJobs"), "Queued to run again");
           },
         },
         { label: "View", run: () => go("scheduler/failed") },
@@ -99,7 +92,7 @@ function attention(overview: Overview | null, metrics: Metrics | null, scheduler
       title: `Cron "${cron.name}" failed on its last run`,
       detail: cron.lastError,
       actions: [
-        { label: "Run now", primary: true, run: () => void runCron(cron).then(refreshScheduler) },
+        { label: "Run now", run: () => void runCronNow(cron).then(refreshScheduler) },
         { label: "View", run: () => go("scheduler") },
       ],
     });
@@ -109,13 +102,14 @@ function attention(overview: Overview | null, metrics: Metrics | null, scheduler
   if (failedJobs > 0 && scheduler?.lastFailed) listed.add(scheduler.lastFailed.fn);
   for (const f of metrics?.functions ?? []) {
     if (f.errors && listed.has(f.name)) continue;
-    if (f.errors && f.errors / f.calls >= MIN_ERROR_SHARE) {
+    // What the app refuses on purpose, or someone tries from here, isn't a function failing.
+    if (f.unexpected && f.unexpected / f.calls >= MIN_ERROR_SHARE) {
       items.push({
         key: `err-${f.name}`,
-        level: f.errors / f.calls >= 0.05 ? "critical" : "warning",
-        title: `${f.name} is failing ${percent(f.errors, f.calls)} of calls`,
-        detail: `${f.errors.toLocaleString()} of ${f.calls.toLocaleString()} in the last hour. ${f.lastError ?? ""}`,
-        actions: [{ label: "See errors", primary: true, run: () => go(logsFor(f.name, true)) }],
+        level: f.unexpected / f.calls >= 0.05 ? "critical" : "warning",
+        title: `${f.name} is failing ${percent(f.unexpected, f.calls)} of calls`,
+        detail: `${f.unexpected.toLocaleString()} of ${f.calls.toLocaleString()} in the last hour. ${f.lastUnexpected ?? ""}`,
+        actions: [{ label: "See errors", run: () => go(logsFor(f.name, true)) }],
       });
     } else if (f.p95 !== null && f.slow && f.calls - f.cached >= MIN_SLOW_CALLS) {
       items.push({
@@ -124,6 +118,15 @@ function attention(overview: Overview | null, metrics: Metrics | null, scheduler
         title: f.expectedMs ? `${f.name} is slower than expected: ${duration(f.p95)} at p95 (expected ${duration(f.expectedMs)})` : `${f.name} is slow: ${duration(f.p95)} at p95`,
         detail: `Slowest call ${duration(f.maxMs)}, over ${(f.calls - f.cached).toLocaleString()} runs in the last hour.`,
         actions: [{ label: "See calls", run: () => go(logsFor(f.name)) }],
+      });
+    }
+    if (f.badArguments >= MIN_BAD_ARGUMENTS) {
+      items.push({
+        key: `args-${f.name}`,
+        level: "info",
+        title: `${f.name} got arguments that don't fit, ${f.badArguments.toLocaleString()} times`,
+        detail: "In the last hour. A client may be older than the functions it calls.",
+        actions: [{ label: "See calls", run: () => go(logsFor(f.name, true)) }],
       });
     }
   }
@@ -179,7 +182,7 @@ function Attention({ items, ready }: { items: Item[]; ready: boolean }) {
             </div>
             <div class="alert-actions">
               {item.actions.map((a) => (
-                <button key={a.label} class={`btn small ${a.primary ? "primary" : ""}`} onClick={a.run}>{a.label}</button>
+                <button key={a.label} class="btn small" onClick={a.run}>{a.label}</button>
               ))}
             </div>
           </li>
@@ -260,7 +263,7 @@ function Traffic({ metrics, overview }: { metrics: Metrics | null; overview: Ove
         {summary ? (
           <>
             <Figure label="Calls" value={compact(summary.calls)} note={`${compact(Math.round(summary.calls / minutes))} per minute`} />
-            <Figure label="Error rate" value={percent(summary.errors, summary.calls)} note={`${summary.errors.toLocaleString()} failed`} tone={summary.errors ? "err" : ""} />
+            <Figure label="Error rate" value={percent(summary.errors, summary.calls)} note={`${summary.errors.toLocaleString()} failed${summary.errors ? `, ${summary.unexpected.toLocaleString()} unexpected` : ""}`} tone={summary.unexpected ? "err" : ""} />
             <Figure label="p95 latency" value={summary.p95 === null ? "–" : duration(summary.p95)} note={summary.p50 === null ? "no function runs" : `p50 ${duration(summary.p50)}`} />
             <Figure label="Connections" value={connections.toLocaleString()} note={`${subscriptions.toLocaleString()} subscriptions`} />
             <Figure label="Memory" value={bytes(memory)} note="server process" />
@@ -349,7 +352,7 @@ function FunctionHealth({ metrics, go }: { metrics: Metrics | null; go: Go }) {
                     <td class="num">{compact(f.calls)}</td>
                     <td class="num">
                       {f.errors ? (
-                        <button class="link err-link" title={`${f.errors.toLocaleString()} failed. See them in Logs.`} onClick={(e) => { e.stopPropagation(); go(logsFor(f.name, true)); }}>
+                        <button class={`link ${f.unexpected ? "err-link" : "refused-link"}`} title={`${f.errors.toLocaleString()} failed. See them in Logs.`} onClick={(e) => { e.stopPropagation(); go(logsFor(f.name, true)); }}>
                           {percent(f.errors, f.calls)}
                         </button>
                       ) : <span class="muted">0</span>}
@@ -398,7 +401,7 @@ function RecentErrors({ metrics, go }: { metrics: Metrics | null; go: Go }) {
                   <code>{f.name}</code>
                   <span class="muted nowrap">{f.errors > 1 ? `${f.errors.toLocaleString()} · ` : ""}{ago(f.lastErrorAt!)}</span>
                 </span>
-                <span class="err-text">{f.lastError}</span>
+                <span class={`err-text ${f.unexpected ? "" : "quiet"}`}>{f.lastError}</span>
               </button>
             </li>
           ))}
@@ -476,7 +479,7 @@ function Tables({ overview, go }: { overview: Overview | null; go: Go }) {
 
 function Setup({ overview, reload }: { overview: Overview | null; reload: () => void }) {
   const rollback = async () => {
-    if (!confirm("Go back to the previous deployment? Its functions and schema replace the current ones right away.")) return;
+    if (!(await confirmAction({ title: "Go back to the previous deployment?", body: "Its functions and schema replace the current ones right away.", action: "Roll back", danger: true }))) return;
     try {
       await call("rollback");
       toast("Rolled back");

@@ -57,6 +57,9 @@ export class OnebaseError extends Error {
     super(message);
     this.name = "OnebaseError";
   }
+
+  /** The function whose arguments didn't fit its validator, when that's what this error is about. */
+  argumentsOf?: string;
 }
 
 // ---- Value helpers ----
@@ -391,7 +394,11 @@ class QueryImpl {
   constructor(
     private readonly db: DatabaseImpl,
     private readonly table: string,
-  ) {}
+    /** Order by this field, indexed or not (queryBy). Pages are then counted from the start, like a search's. */
+    private readonly sortField?: string,
+  ) {
+    if (sortField) this.indexFields = [sortField];
+  }
 
   withIndex(indexName: string, range?: (q: any) => unknown) {
     if (this.indexName) throw new OnebaseError(`.withIndex() can only be called once per query.`);
@@ -548,7 +555,9 @@ class QueryImpl {
       where.push(`(${keys.map((k) => k.sql).join(", ")}) ${op} (${keys.map((k) => d.placeholder(k.kind)).join(", ")})`);
       params.push(...key.map((v, i) => d.encode(v, keys[i]!.kind)));
     };
-    if (opts.cursor) bound(opts.cursor, this.direction === "asc" ? ">" : "<");
+    // Documents without the field sort as NULL, which no bound compares with, so a field sort skips rows instead.
+    const skip = this.sortField && opts.cursor ? searchOffset(opts.cursor) : 0;
+    if (opts.cursor && !this.sortField) bound(opts.cursor, this.direction === "asc" ? ">" : "<");
     if (opts.endCursor) bound(opts.endCursor, this.direction === "asc" ? "<=" : ">=");
 
     const select = keys.map((k, i) => `${k.sql} AS k${i}`).join(", ");
@@ -562,6 +571,7 @@ class QueryImpl {
     const limit = opts.limit !== undefined && opts.limit <= left ? opts.limit : left === Infinity ? opts.limit : left + 1;
     if (limit !== undefined) {
       sql += ` LIMIT ${Math.floor(limit)}`;
+      if (skip) sql += ` OFFSET ${skip}`;
     }
 
     await this.db.checkPlan(sql, params, this.table, this.filters);
@@ -569,7 +579,7 @@ class QueryImpl {
     const docs = raw.map((row) => ({ _id: row.id, _creationTime: Number(row.ct), ...d.parseDoc(row.doc) }) as Doc);
     // Only the last row's key is ever needed (for a cursor or the read window), so keys are decoded
     // on demand rather than for every row: a full scan would otherwise build one array per document.
-    const keyAt = (i: number) => keys.map((k, j) => (k.kind === "ct" ? Number(raw[i]![`k${j}`]) : d.decode(raw[i]![`k${j}`], k.kind)));
+    const keyAt = (i: number): unknown[] => this.sortField ? ["search", skip + i + 1] : keys.map((k, j) => (k.kind === "ct" ? Number(raw[i]![`k${j}`]) : d.decode(raw[i]![`k${j}`], k.kind)));
     this.db.budget?.read(docs.length);
     // The scan covered keys after the cursor, up to the end cursor or the last row of a full page.
     const full = opts.limit !== undefined && docs.length > 0 && docs.length === opts.limit;
@@ -992,6 +1002,11 @@ export class DatabaseImpl {
 
   query(table: unknown) {
     return new QueryImpl(this, this.checkTable(table));
+  }
+
+  /** A query in the order of any field, indexed or not: without an index it sorts the whole table. For the dashboard. */
+  queryBy(table: unknown, field: string) {
+    return new QueryImpl(this, this.checkTable(table), field);
   }
 
   /** Synchronous, like Convex: ids carry a tag for their table. */

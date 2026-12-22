@@ -310,14 +310,19 @@ function fieldsIn(e: Expr): string[] {
 
 // ---- Cursors ----
 
+/** A cursor is the key of a page's last row. Fields that row lacks (undefined) are listed by position in an extra last entry. */
 function encodeCursor(key: unknown[]): string {
-  return Buffer.from(JSON.stringify(key)).toString("base64url");
+  const missing = key.flatMap((v, i) => (v === undefined ? [i] : []));
+  return Buffer.from(JSON.stringify(missing.length ? [...key, missing] : key)).toString("base64url");
 }
 
 function decodeCursor(cursor: string): unknown[] {
   try {
     const key = JSON.parse(Buffer.from(cursor, "base64url").toString());
-    if (Array.isArray(key)) return key;
+    if (Array.isArray(key)) {
+      const missing = key.at(-1); // the last entry of a key itself is an id or a position, never an array
+      return Array.isArray(missing) ? key.slice(0, -1).map((v, i) => (missing.includes(i) ? undefined : v)) : key;
+    }
   } catch {}
   throw new OnebaseError(`Invalid pagination cursor. Pass null for the first page, then the continueCursor you got back.`);
 }
@@ -381,6 +386,46 @@ function condSql(d: Dialect, cond: Cond, params: unknown[]): string {
   if (cond.op === "eq" && (cond.value === null || cond.value === undefined)) return d.isNull(col, kind);
   params.push(d.encode(cond.value, kind));
   return `${col} ${COND_SQL[cond.op]} ${d.placeholder(kind)}`;
+}
+
+type Key = { sql: string; kind: ValueKind; field?: string };
+type Part = { sql: string; params: unknown[] };
+
+const allOf = (...parts: Part[]): Part => ({
+  sql: parts.map((p) => p.sql).filter(Boolean).join(" AND "),
+  params: parts.flatMap((p) => p.params),
+});
+
+/**
+ * Conditions for the rows on one side of `key` in index order; each row meets at most one of them.
+ * Usually that's a single row comparison, which reads the index from that key. But comparing with
+ * NULL is never true, so rows and keys with a missing field need conditions of their own.
+ */
+function rowsBeyond(d: Dialect, keys: Key[], key: unknown[], op: "<" | "<=" | ">" | ">="): Part[] {
+  const isNull = (i: number) => key[i] === undefined || (key[i] === null && d.jsonNullIsNull);
+  const value = (i: number) => d.encode(key[i], keys[i]!.kind);
+  const nullsBeyond = d.nullsFirst === op.startsWith("<");
+  const parts: Part[] = [];
+  let same: Part = { sql: "", params: [] }; // rows equal to the key in every field so far
+  for (let i = 0; i < keys.length; i++) {
+    let end = i;
+    while (end < keys.length && !isNull(end)) end++;
+    if (end > i) {
+      const run = keys.slice(i, end);
+      const sql = `(${run.map((k) => k.sql).join(", ")}) ${end === keys.length ? op : op[0]} (${run.map((k) => d.placeholder(k.kind)).join(", ")})`;
+      parts.push(allOf(same, { sql, params: run.map((_, j) => value(i + j)) }));
+    }
+    for (; i < end; i++) {
+      const k = keys[i]!;
+      if (nullsBeyond && k.kind === "json") parts.push(allOf(same, { sql: `${k.sql} IS NULL`, params: [] }));
+      same = allOf(same, { sql: `${k.sql} = ${d.placeholder(k.kind)}`, params: [value(i)] });
+    }
+    if (i < keys.length) {
+      if (!nullsBeyond) parts.push(allOf(same, { sql: `${keys[i]!.sql} IS NOT NULL`, params: [] }));
+      same = allOf(same, { sql: `${keys[i]!.sql} IS NULL`, params: [] });
+    }
+  }
+  return parts;
 }
 
 class QueryImpl {
@@ -528,7 +573,7 @@ class QueryImpl {
   }
 
   /** Ordering key: the index fields, then creation time, then id as a tiebreaker. */
-  private keys(): { sql: string; kind: ValueKind; field?: string }[] {
+  private keys(): Key[] {
     const d = this.db.dialect;
     const fields = this.indexFields.filter((f) => f !== "_creationTime");
     return [...fields.map((f) => ({ sql: d.field(f), kind: (systemKind(f) ?? "json") as ValueKind, field: f })), { sql: "ct", kind: "ct" as ValueKind }, { sql: "id", kind: "id" as ValueKind }];
@@ -547,31 +592,52 @@ class QueryImpl {
     const compiler = new ExprCompiler(d, params);
     for (const f of this.filters) where.push(compiler.bool(f));
 
-    const keys = this.keys();
-    const dir = this.direction === "asc" ? "ASC" : "DESC";
-    const bound = (cursor: string, op: string) => {
-      const key = decodeCursor(cursor);
-      if (key.length !== keys.length || key[0] === "search") throw new OnebaseError("This cursor belongs to a different query.");
-      where.push(`(${keys.map((k) => k.sql).join(", ")}) ${op} (${keys.map((k) => d.placeholder(k.kind)).join(", ")})`);
-      params.push(...key.map((v, i) => d.encode(v, keys[i]!.kind)));
-    };
-    // Documents without the field sort as NULL, which no bound compares with, so a field sort skips rows instead.
-    const skip = this.sortField && opts.cursor ? searchOffset(opts.cursor) : 0;
-    if (opts.cursor && !this.sortField) bound(opts.cursor, this.direction === "asc" ? ">" : "<");
-    if (opts.endCursor) bound(opts.endCursor, this.direction === "asc" ? "<=" : ">=");
-
-    const select = keys.map((k, i) => `${k.sql} AS k${i}`).join(", ");
+    const keys = this.keys().map((k, i) => ({ ...k, alias: `k${i}` }));
+    const select = keys.map((k) => `${k.sql} AS ${k.alias}`).join(", ");
     // A field pinned by q.eq() is the same in every row, so it can't change the order; leaving it
     // out lets the planner read the index in order (with it SQLite sorts the rows instead).
     const pinned = new Set(this.rangeConds.filter((c) => c.op === "eq").map((c) => c.field));
     const ordering = keys.filter((k) => !(k.field && pinned.has(k.field)));
-    let sql = `SELECT id, ct, doc, ${select} FROM documents WHERE ${where.join(" AND ")} ORDER BY ${ordering.map((k) => `${k.sql} ${dir}`).join(", ")}`;
+    /** A cursor's values for the fields in `ordering`. */
+    const position = (cursor: string) => {
+      const key = decodeCursor(cursor);
+      if (key.length !== keys.length || key[0] === "search" || keys.some((k, i) => k.kind !== "json" && (key[i] ?? null) === null)) {
+        throw new OnebaseError("This cursor belongs to a different query.");
+      }
+      return orderingKey(key);
+    };
+    const orderingKey = (key: unknown[]) => key.filter((_, i) => ordering.includes(keys[i]!));
+    const asc = this.direction === "asc";
+    // A field sort may have no index to seek in, so its pages skip rows instead.
+    const skip = this.sortField && opts.cursor ? searchOffset(opts.cursor) : 0;
+    const after = opts.cursor && !this.sortField ? position(opts.cursor) : undefined;
+    const until = opts.endCursor ? position(opts.endCursor) : undefined;
+    let ranges: Part[] = after ? rowsBeyond(d, ordering, after, asc ? ">" : "<") : [];
+    if (until) {
+      const ends = rowsBeyond(d, ordering, until, asc ? "<=" : ">=");
+      ranges = ranges.length ? ranges.flatMap((r) => ends.map((e) => allOf(r, e))) : ends;
+    }
+
     // Never load more than the call may still read: one row past that is enough to know it's over.
     const left = this.db.budget?.readsLeft() ?? Infinity;
     const limit = opts.limit !== undefined && opts.limit <= left ? opts.limit : left === Infinity ? opts.limit : left + 1;
-    if (limit !== undefined) {
-      sql += ` LIMIT ${Math.floor(limit)}`;
-      if (skip) sql += ` OFFSET ${skip}`;
+    const dir = asc ? "ASC" : "DESC";
+    const sorted = (by: "sql" | "alias") =>
+      ` ORDER BY ${ordering.map((k) => `${k[by]} ${dir}`).join(", ")}${limit === undefined ? "" : ` LIMIT ${Math.floor(limit)}${skip ? ` OFFSET ${skip}` : ""}`}`;
+    const rows = (...conds: string[]) => `SELECT id, ct, doc, ${select} FROM documents WHERE ${[...where, ...conds].join(" AND ")}${sorted("sql")}`;
+    let sql: string;
+    if (ranges.length > 1 && d.name === "postgres") {
+      // Given an OR, Postgres reads the index from its start on every page. Read apart, each range starts at its key.
+      sql = `SELECT * FROM (${ranges.map((r) => `(${rows(r.sql)})`).join(" UNION ALL ")}) AS ranges${sorted("alias")}`;
+      params.splice(0, params.length, ...ranges.flatMap((r) => [...params, ...r.params]));
+    } else {
+      let cond = ranges.map((r) => (ranges.length > 1 ? `(${r.sql})` : r.sql)).join(" OR ");
+      // SQLite would look up "IS NULL" by itself, perhaps in another index, and sort what it finds. The + makes it a plain
+      // condition, checked while reading the index in order.
+      const nulls = ranges.length > 1 || [after, until].some((key) => key?.some((v) => v === null || v === undefined));
+      if (nulls && d.name !== "postgres") cond = `+(${cond})`;
+      sql = cond ? rows(cond) : rows();
+      params.push(...ranges.flatMap((r) => r.params));
     }
 
     await this.db.checkPlan(sql, params, this.table, this.filters);
@@ -579,13 +645,23 @@ class QueryImpl {
     const docs = raw.map((row) => ({ _id: row.id, _creationTime: Number(row.ct), ...d.parseDoc(row.doc) }) as Doc);
     // Only the last row's key is ever needed (for a cursor or the read window), so keys are decoded
     // on demand rather than for every row: a full scan would otherwise build one array per document.
-    const keyAt = (i: number): unknown[] => this.sortField ? ["search", skip + i + 1] : keys.map((k, j) => (k.kind === "ct" ? Number(raw[i]![`k${j}`]) : d.decode(raw[i]![`k${j}`], k.kind)));
+    const keyAt = (i: number): unknown[] => {
+      if (this.sortField) return ["search", skip + i + 1];
+      return keys.map((k) => {
+        const value = raw[i]![k.alias];
+        if (k.kind === "ct") return Number(value);
+        // Databases sort a missing field apart from a JSON null, but drivers return null for both.
+        if (value === null && k.field && getPath(docs[i]!, k.field) !== null) return undefined;
+        return d.decode(value, k.kind);
+      });
+    };
     this.db.budget?.read(docs.length);
     // The scan covered keys after the cursor, up to the end cursor or the last row of a full page.
     const full = opts.limit !== undefined && docs.length > 0 && docs.length === opts.limit;
     this.recordRead({
-      after: opts.cursor ? decodeCursor(opts.cursor) : undefined,
-      until: opts.endCursor ? decodeCursor(opts.endCursor) : full ? keyAt(docs.length - 1) : undefined,
+      keys: ordering.map((k) => k.field ?? (k.kind === "ct" ? "_creationTime" : "_id")),
+      after,
+      until: until ?? (full && !this.sortField ? orderingKey(keyAt(docs.length - 1)) : undefined),
     });
     return { docs, keyAt };
   }
@@ -652,17 +728,16 @@ class QueryImpl {
     };
   }
 
-  private recordRead(scanned: { after?: unknown[]; until?: unknown[] }) {
+  private recordRead(scanned: { keys: string[]; after?: unknown[]; until?: unknown[] }) {
     if (!this.db.readSet) return;
     const eq: [string, unknown][] = this.rangeConds.filter((c) => c.op === "eq").map((c) => [c.field, c.value]);
     for (const f of this.filters) eq.push(...equalityConditions(f));
     const bounds = this.rangeConds.filter((c) => c.op !== "eq") as NonNullable<ReadRange["bounds"]>;
-    const fields = this.indexFields.filter((f) => f !== "_creationTime");
     this.db.readSet.ranges.push({
       table: this.table,
       eq,
       bounds,
-      window: { keys: [...fields, "_creationTime", "_id"], order: this.direction, ...scanned },
+      window: { order: this.direction, ...scanned },
     });
   }
 

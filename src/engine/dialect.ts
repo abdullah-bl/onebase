@@ -33,6 +33,10 @@ export interface Dialect {
    * that can't be decided in JS (callers then assume the worst).
    */
   compare(a: unknown, b: unknown, kind: ValueKind): number | null;
+  /** Whether an ascending index puts SQL NULL (a missing field) before every value, or after. */
+  nullsFirst: boolean;
+  /** A stored JSON null reads as SQL NULL too, rather than as a value of its own. */
+  jsonNullIsNull: boolean;
   boolLiteral(b: boolean): string;
   parseDoc(raw: unknown): Record<string, unknown>;
   docPlaceholder: string;
@@ -183,6 +187,8 @@ export const sqliteDialect: Dialect = {
   isTrue: (expr) => `(${expr})`,
   distinct: (a, b) => `(${a} IS NOT ${b})`,
   compare: sqliteCompare,
+  nullsFirst: true,
+  jsonNullIsNull: true,
   boolLiteral: (b) => (b ? "1" : "0"),
   parseDoc: (raw) => JSON.parse(raw as string),
   docPlaceholder: "?",
@@ -330,6 +336,8 @@ export const postgresDialect: Dialect = {
   isTrue: (expr) => `(${expr} = 'true'::jsonb)`,
   distinct: (a, b) => `(${a} IS DISTINCT FROM ${b})`,
   compare: postgresCompare,
+  nullsFirst: false,
+  jsonNullIsNull: false,
   boolLiteral: (b) => (b ? "TRUE" : "FALSE"),
   parseDoc: (raw) => (typeof raw === "string" ? JSON.parse(raw) : (raw as Record<string, unknown>)),
   docPlaceholder: "?::text::jsonb",
@@ -424,6 +432,8 @@ export const mysqlDialect: Dialect = {
   isTrue: (expr) => `(${expr} = CAST('true' AS JSON))`,
   distinct: (a, b) => `(NOT (${a} <=> ${b}))`,
   compare: mysqlCompare,
+  nullsFirst: true,
+  jsonNullIsNull: false,
   boolLiteral: (b) => (b ? "TRUE" : "FALSE"),
   parseDoc: (raw) => (typeof raw === "string" ? JSON.parse(raw) : (raw as Record<string, unknown>)),
   docPlaceholder: "?",

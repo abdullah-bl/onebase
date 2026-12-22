@@ -4,7 +4,7 @@
 
 import { useEffect, useState } from "preact/hooks";
 import { call, on, type Cron } from "../api";
-import { Badge, Empty, Icon, JsonView, ago, errorText, fullTime, rowLink, throttle } from "../ui";
+import { Badge, Empty, Icon, JsonView, SideList, ago, errorText, fullTime, rowLink, throttle } from "../ui";
 
 type Mount = {
   name: string;
@@ -60,7 +60,7 @@ export function ComponentsView({ name, go }: { name?: string; go: (route: string
 
   return (
     <div class="data-layout">
-      <nav class="table-list" aria-label="Components">
+      <SideList label="Component" current={mount?.name}>
         <p class="list-title">Components</p>
         {mounts === null && <div class="skeleton" style="height:120px" />}
         {mounts?.length === 0 && <p class="muted pad">None mounted.</p>}
@@ -70,7 +70,7 @@ export function ComponentsView({ name, go }: { name?: string; go: (route: string
             <small class="kind">{m.component}</small>
           </a>
         ))}
-      </nav>
+      </SideList>
       <section class="data-main">
         {mounts === null ? (
           <div class="skeleton" style="height:320px" />

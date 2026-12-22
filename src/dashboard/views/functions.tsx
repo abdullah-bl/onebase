@@ -1,7 +1,7 @@
 /** @jsxImportSource preact */
 import { useEffect, useMemo, useState } from "preact/hooks";
 import { call, on, type CallRecord } from "../api";
-import { Badge, Empty, Icon, JsonView, ago, compact, duration, errorText, percent, sample, typeText, useLive } from "../ui";
+import { Badge, Empty, Icon, JsonView, SideList, ago, compact, duration, errorText, percent, sample, shortcut, typeText, useLive } from "../ui";
 
 type Fn = { name: string; type: "query" | "mutation" | "action"; visibility: "public" | "internal"; args: any; returns: any };
 type Result = { ok: boolean; value?: unknown; error?: string; ms: number; at: number };
@@ -38,7 +38,7 @@ function FunctionHealth({ name, go }: { name: string; go: (route: string) => voi
       ) : (
         <div class="figures small">
           <div class="figure"><span>Calls</span><b>{compact(m.calls)}</b></div>
-          <div class="figure"><span>Errors</span><b class={m.errors ? "err" : ""}>{percent(m.errors, m.calls)}</b></div>
+          <div class="figure"><span>Errors</span><b class={m.unexpected ? "err" : ""}>{percent(m.errors, m.calls)}</b></div>
           <div class="figure"><span>Cached</span><b>{percent(m.cached, m.calls)}</b></div>
           <div class="figure"><span>p50</span><b>{m.p50 === null ? "–" : duration(m.p50)}</b></div>
           <div class="figure"><span>p95</span><b>{m.p95 === null ? "–" : duration(m.p95)}</b></div>
@@ -49,7 +49,7 @@ function FunctionHealth({ name, go }: { name: string; go: (route: string) => voi
           {[...calls].reverse().map((r) => (
             <li key={r.id} class="row-line">
               <span class="row-when">{ago(r.at)}</span>
-              <span class={r.ok ? "muted" : "err"}>{r.ok ? "ok" : r.error}</span>
+              <span class={r.ok || r.reason ? "muted" : "err"}>{r.ok ? "ok" : r.error}</span>
               <span class="muted nowrap">{r.source} · {duration(r.ms)}</span>
             </li>
           ))}
@@ -131,8 +131,8 @@ export function FunctionsView({ name: selected, go }: { name?: string; go: (rout
 
   return (
     <div class="data-layout">
-      <nav class="table-list" aria-label="Functions">
-        <input class="list-search" placeholder="Search functions" value={search} onInput={(e) => setSearch((e.target as HTMLInputElement).value)} />
+      <SideList label="Function" current={selected}>
+        <input class="list-search" aria-label="Search functions" placeholder="Search functions" value={search} onInput={(e) => setSearch((e.target as HTMLInputElement).value)} />
         {fns === null && <p class="muted pad">Loading…</p>}
         {app.map(([mod, list]) => (
           <div class="fn-group">
@@ -148,7 +148,7 @@ export function FunctionsView({ name: selected, go }: { name?: string; go: (rout
           </details>
         ))}
         {fns !== null && app.length === 0 && comps.length === 0 && <p class="muted pad">No function matches “{search.trim()}”.</p>}
-      </nav>
+      </SideList>
       <section class="data-main">
         {!fn ? (
           <Empty title={fns?.length ? "Pick a function" : "No functions yet"}>Export a query, mutation or action from a file in your functions folder.</Empty>
@@ -182,12 +182,12 @@ export function FunctionsView({ name: selected, go }: { name?: string; go: (rout
               <span>Run as a signed-in user (<code>ctx.auth.getUserIdentity()</code>)</span>
             </label>
             {asUser && (
-              <textarea class="code-input tiny" spellcheck={false} value={identity} onInput={(e) => setIdentity((e.target as HTMLTextAreaElement).value)} />
+              <textarea class="code-input tiny" aria-label="The user's identity, as JSON" spellcheck={false} value={identity} onInput={(e) => setIdentity((e.target as HTMLTextAreaElement).value)} />
             )}
 
             <div class="run-row">
               <button class="btn primary" onClick={run} disabled={running}>
-                {running ? "Running…" : `Run ${fn.type}`} <kbd>⌘↵</kbd>
+                {running ? "Running…" : `Run ${fn.type}`} <kbd>{shortcut("↵")}</kbd>
               </button>
               {fn.type !== "query" && <span class="hint">Runs for real: writes and side effects happen.</span>}
             </div>

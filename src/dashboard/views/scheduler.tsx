@@ -1,7 +1,7 @@
 /** @jsxImportSource preact */
 import { useEffect, useState } from "preact/hooks";
 import { call, on, refreshScheduler, type Cron } from "../api";
-import { Badge, Empty, Icon, ago, errorText, fullTime, preview, throttle, toast, useLive, useTick } from "../ui";
+import { Badge, Empty, Icon, ago, confirmAction, errorText, fullTime, preview, runCronNow, throttle, toast, useLive, useTick } from "../ui";
 
 type Job = { id: string; fn: string; args: unknown; runAt: number; state: string; error: string | null };
 
@@ -50,19 +50,18 @@ export function SchedulerView({ state: routeState, go }: { state?: string; go: (
     }
   };
 
-  const retryAll = () => {
+  const retryAll = async () => {
     const n = counts.failed ?? 0;
-    if (confirm(`Run ${n.toLocaleString()} failed ${n === 1 ? "job" : "jobs"} again? Side effects happen again too.`)) void act("retryFailedJobs", "", "Queued to run again");
+    if (await confirmAction({ title: `Run ${n.toLocaleString()} failed ${n === 1 ? "job" : "jobs"} again?`, body: "Side effects happen again too.", action: "Retry all" })) void act("retryFailedJobs", "", "Queued to run again");
   };
-
-  const runCron = async (c: Cron) => {
-    try {
-      const r = await call<{ ok: boolean; error?: string }>("run", { name: c.fn, args: c.args });
-      toast(r.ok ? `Ran ${c.name}` : r.error ?? "Failed", r.ok ? "ok" : "error");
-    } catch (e) {
-      toast(errorText(e), "error");
-    }
-    void load();
+  const retry = async (j: Job) => {
+    if (await confirmAction({ title: `Run ${j.fn} again?`, body: "It's queued again, due now. Side effects happen again too.", action: "Retry" })) void act("retryJob", j.id, "Queued to run again");
+  };
+  const runNow = async (j: Job) => {
+    if (await confirmAction({ title: `Run ${j.fn} now?`, body: `It's due ${ago(j.runAt)}. It runs now instead, for real.`, action: "Run now" })) void act("runJobNow", j.id, "Running now");
+  };
+  const cancel = async (j: Job) => {
+    if (await confirmAction({ title: `Cancel ${j.fn}?`, body: `It's due ${ago(j.runAt)}. A canceled job can't be brought back.`, action: "Cancel job", cancel: "Keep it", danger: true })) void act("cancelJob", j.id, "Canceled");
   };
 
   const counts = scheduler?.jobs ?? {};
@@ -100,7 +99,7 @@ export function SchedulerView({ state: routeState, go }: { state?: string; go: (
                       {c.lastError && <p class="cell-error" title={c.lastError}>{c.lastError}</p>}
                     </td>
                     <td class="actions">
-                      <button class="btn small" title="Runs it once now. The schedule doesn't change." onClick={() => void runCron(c)}><Icon name="play" size={12} /> Run now</button>
+                      <button class="btn small" title="Runs it once now. The schedule doesn't change." onClick={() => void runCronNow(c).then(load)}><Icon name="play" size={12} /> Run now</button>
                     </td>
                   </tr>
                 ))}
@@ -115,7 +114,7 @@ export function SchedulerView({ state: routeState, go }: { state?: string; go: (
           <h3>Scheduled functions</h3>
           <div class="toolbar">
             {state === "failed" && (counts.failed ?? 0) > 0 && (
-              <button class="btn small" onClick={retryAll}><Icon name="retry" size={12} /> Retry all</button>
+              <button class="btn small" onClick={() => void retryAll()}><Icon name="retry" size={12} /> Retry all</button>
             )}
             <div class="tabs" role="tablist">
               {STATES.map((s) => (
@@ -143,12 +142,12 @@ export function SchedulerView({ state: routeState, go }: { state?: string; go: (
                     <td class="wrap"><Badge kind={j.state === "failed" ? "error" : j.state === "done" ? "ok" : "muted"}>{j.state}</Badge>{j.error && <p class="cell-error" title={j.error}>{j.error}</p>}</td>
                     <td class="actions">
                       {j.state === "failed" && (
-                        <button class="btn small" title="Queues it again, due now. Side effects happen again too." onClick={() => act("retryJob", j.id, "Queued to run again")}>Retry</button>
+                        <button class="btn small" title="Queues it again, due now. Side effects happen again too." onClick={() => void retry(j)}>Retry</button>
                       )}
                       {j.state === "pending" && (
                         <>
-                          <button class="btn small" onClick={() => act("runJobNow", j.id, "Running now")}>Run now</button>
-                          <button class="btn small danger" onClick={() => act("cancelJob", j.id, "Canceled")}>Cancel</button>
+                          <button class="btn small" onClick={() => void runNow(j)}>Run now</button>
+                          <button class="btn small danger" onClick={() => void cancel(j)}>Cancel</button>
                         </>
                       )}
                     </td>

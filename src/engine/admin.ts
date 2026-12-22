@@ -84,12 +84,23 @@ export const ADMIN_SECURITY_HEADERS: Record<string, string> = {
 const HTML = (version: string, font?: string) => `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>OneBase dashboard</title><meta name="robots" content="noindex">
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='5' fill='%232563eb'/%3E%3Ccircle cx='16' cy='16' r='10.5' fill='none' stroke='%232563eb' stroke-width='2.4' opacity='.6'/%3E%3C/svg%3E">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cstyle%3E.a{fill:%23000}.b{fill:%23fff}.c{fill:none;stroke:%23fff;stroke-width:2.6}@media(prefers-color-scheme:dark){.a{fill:%23fff}.b{fill:%23000}.c{stroke:%23000}}%3C/style%3E%3Crect class='a' width='32' height='32' rx='4.5'/%3E%3Ccircle class='b' cx='16' cy='16' r='3.6'/%3E%3Ccircle class='c' cx='16' cy='16' r='8.6'/%3E%3C/svg%3E">
 <link rel="stylesheet" href="/_admin/app.css?v=${version}">${font ? `<link rel="preload" href="/_admin/fonts/${font}" as="font" type="font/woff2" crossorigin>` : ""}
 <script>${THEME_SCRIPT}</script>
 </head><body><div id="app"></div><script type="module" src="/_admin/app.js?v=${version}"></script></body></html>`;
 
 type Handler = (body: any) => Promise<unknown> | unknown;
+
+// Searching a table reads its documents one by one: this many per request, then the caller may ask to go on.
+const SEARCH_BATCH = 250;
+const MAX_SEARCHED = 5_000;
+
+/** Whether a value, or anything inside it, contains `text` (lowercase). */
+function contains(value: unknown, text: string): boolean {
+  if (value === null || value === undefined) return false;
+  if (typeof value === "object") return Object.values(value).some((v) => contains(v, text));
+  return String(value).toLowerCase().includes(text);
+}
 
 /** A pending job this late means the scheduler isn't keeping up (or nothing is running it). */
 const OVERDUE_MS = 60_000;
@@ -223,7 +234,11 @@ export function createAdmin(opts: {
         memory: { rss: mem.rss, heapUsed: mem.heapUsed },
         driver: { kind: runtime.driver.kind, description: runtime.driver.description },
         files: { backend: runtime.files.backend.description, count: Number(files?.n ?? 0), bytes: Number(files?.bytes ?? 0) },
-        functions: [...runtime.functions.values()].reduce<Record<string, number>>((acc, f) => ((acc[f.type] = (acc[f.type] ?? 0) + 1), acc), {}),
+        /** The app's own; a component's are listed with the component. */
+        functions: [...runtime.functions].reduce<Record<string, number>>((acc, [name, f]) => {
+          if (!name.startsWith("components/")) acc[f.type] = (acc[f.type] ?? 0) + 1;
+          return acc;
+        }, {}),
         crons: runtime.cronJobs.length,
         jobs: Object.fromEntries(jobs.map((j) => [j.state, Number(j.n)])),
         connections: runtime.stats.connections,
@@ -241,19 +256,45 @@ export function createAdmin(opts: {
 
     components,
 
-    documents: async ({ table, cursor = null, numItems = 50, order = "desc", filter, id }) => {
+    /**
+     * One page of a table. `sort`: any field (creation time without it). `search`: only documents
+     * with that text in some value, or in `searchField`; a document's whole id finds just that one.
+     * A search reads up to MAX_SEARCHED documents, so a page can come back short, or empty, before
+     * the end: `isDone` says whether there's more to search.
+     */
+    documents: async ({ table, cursor = null, numItems = 50, order = "desc", sort, filter, search, searchField, id }) => {
       if (typeof table !== "string") throw new OnebaseError("table is required.");
       return runtime.adminRead(async (db) => {
         if (id) {
           const doc = await db.get(String(id));
           return { page: doc ? [doc] : [], isDone: true, continueCursor: "" };
         }
-        let q = db.query(table).order(order === "asc" ? "asc" : "desc");
-        if (filter !== undefined && filter !== null) {
-          if (!isPlainObject(filter)) throw new OnebaseError('Filter must be a JSON object, e.g. {"author": "ali"}.');
-          q = q.filter(filter);
+        const text = typeof search === "string" ? search.trim() : "";
+        if (text && !searchField && db.normalizeId(table, text)) {
+          const doc = await db.get(text);
+          if (doc) return { page: [doc], isDone: true, continueCursor: "" };
         }
-        return q.paginate({ numItems: Math.min(Math.max(1, Number(numItems) || 50), 500), cursor });
+        if (filter !== undefined && filter !== null && !isPlainObject(filter)) throw new OnebaseError('Filter must be a JSON object, e.g. {"author": "ali"}.');
+        const from = (at: string | null, n: number) => {
+          const q = (sort && sort !== "_creationTime" ? db.queryBy(table, String(sort)) : db.query(table)).order(order === "asc" ? "asc" : "desc");
+          return (filter ? q.filter(filter) : q).paginate({ numItems: n, cursor: at });
+        };
+        const wanted = Math.min(Math.max(1, Number(numItems) || 50), 500);
+        if (!text) return from(cursor, wanted);
+
+        const needle = text.toLowerCase();
+        const page: Record<string, unknown>[] = [];
+        let searched = 0;
+        let at = cursor;
+        for (;;) {
+          const batch = await from(at, SEARCH_BATCH);
+          searched += batch.page.length;
+          at = batch.continueCursor;
+          for (const { _creationTime, ...doc } of batch.page) {
+            if (contains(searchField ? doc[String(searchField)] : doc, needle)) page.push({ ...doc, _creationTime });
+          }
+          if (batch.isDone || page.length >= wanted || searched >= MAX_SEARCHED) return { page, isDone: batch.isDone, continueCursor: at, searched };
+        }
       });
     },
 

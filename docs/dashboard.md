@@ -5,17 +5,17 @@ description: Browse and edit data, run functions, and watch logs, jobs and files
 
 # Dashboard
 
-Every onebase server includes a dashboard at **`/_admin`**. It's built into the binary (about 220 KB, its IBM Plex fonts included) and updates live. Press **⌘K** (Ctrl+K) anywhere to jump to a page, table or function.
+Every onebase server includes a dashboard at **`/_admin`**. It's built into the binary (about 240 KB, its IBM Plex fonts included), updates live, and comes in black and in white. Press **⌘K** (Ctrl+K) anywhere to jump to a page, table or function.
 
 | Page | What you can do |
 |---|---|
 | **Overview** | What needs attention (failed jobs and crons, failing or slow functions (slow means above the function's [`expectedMs`](./functions.md#time-limits) if it declares one), overdue jobs, tables outside the schema), calls and p95 latency over the last minute, 15 minutes or hour, per-function health, what runs next, table sizes, and the setup, with a rollback button when a deployment is live. Also says when a [newer onebase](#update-notice) is out |
-| **Data** | Browse any table, filter (`{"author": "ali"}`) or look up an id, add and edit documents (or double-click a value to change just that field), delete or export a selection |
-| **Schema** | Every table as a card with its fields, types and indexes, and an arrow from each `v.id()` field to the table it points to. Your tables come first, then one area per [component](./components.md), with a dashed line to each app table it follows. Click a field that holds an object to see its fields. Hover a table to follow its links, search for a table or field, hide components, and zoom or fit the diagram to the window |
+| **Data** | Browse any table, [search it](#finding-data), sort by any field, choose which columns show, add and edit documents or [just one value](#editing-data), delete or export a selection |
+| **Schema** | Every table as a card with its fields, types and indexes, and an arrow from each `v.id()` field to the table it points to. Your tables come first, then one area per [component](./components.md), with a dashed line to each app table it follows. Click a field that holds an object to see its fields. Point at a table to follow its links, search for a table or field, hide components, and zoom or fit the diagram to the window |
 | **Components** | Each mounted [component](./components.md): what it is and how it's mounted, its tables and document counts, its functions and who can call each (only the component, your app, or browsers too), the app tables it follows and whether it has caught up, its cron jobs and HTTP routes, and the configuration it was mounted with |
 | **Functions** | Run any function, internal ones included, with JSON arguments (prefilled from its validator), optionally as a signed-in user. Also shows its numbers for the last hour and its latest calls |
 | **Logs** | The last 1,000 calls, live: duration, source, errors and each call's `console.log` output. Filter by function, type, source or text |
-| **Scheduler** | Pending, failed and finished jobs (run now, cancel, retry) and every cron with its next and last run (run now) |
+| **Scheduler** | Pending, failed and finished jobs (run now, cancel, retry) and every cron with its next and last run (run now). Each asks first |
 | **Files** | Uploaded files with previews; upload, copy an id, delete |
 | **Environment** | Your app's environment variables: add, edit, remove or paste a `.env` file, applied without a redeploy (see [Environment variables on a running server](./deployment.md#environment-variables-on-a-running-server)). Values are hidden until you show them |
 
@@ -43,7 +43,20 @@ The browser keeps the key in the tab's session storage until you sign out (the b
 
 Everything under `/_admin` is sent with a strict `Content-Security-Policy` (only the dashboard's own script, `frame-ancestors 'none'`), `X-Frame-Options: DENY` and `Cross-Origin-Opener-Policy: same-origin`, so an app page can't frame the dashboard or open it and script it. For a stronger boundary, keep the dashboard off the app's origin: block `/_admin` at your proxy for the public hostname and reach it on a separate one (or an SSH tunnel), or run with `--no-dashboard` and deploy from CI.
 
+## Finding data
+
+The box above a table takes:
+- **Text:** finds documents with that text in any value, whatever the case. Pick a field beside the box to look only there.
+- **An id:** a document's whole `_id` finds that document.
+- **A filter:** JSON like `{"author": "ali", "done": false}` finds exact matches.
+
+Click a column's name to sort by it, and again to turn the order around. **Columns** chooses which fields show; a table with more than 12 starts with the rest hidden, and the button says how many. The choice lasts as long as the browser tab.
+
+Text search reads the documents one by one, up to 5,000 at a time: past that, **Search further** goes on from there. Sorting by a field sorts the whole table for each page. For either on a large table in your app, use an index or a [search index](./search.md).
+
 ## Editing data
+
+Click a row to open the document, or move to it with the arrow keys and press Enter. Closing it with unsaved changes asks first.
 
 Edits go through the same path as a mutation:
 - **Validation:** they're checked against `schema.ts`, with the same error messages.
@@ -52,7 +65,7 @@ Edits go through the same path as a mutation:
 
 **Saving replaces the whole document.** The editor shows the document without `_id` and `_creationTime`.
 
-**Editing one value:** double-click a string, number, boolean, id or choice (a union of literals) in the grid to change it in place. Enter saves, Escape cancels; a single click still opens the whole document. It saves as a patch of that one field, checked against the schema like any other edit. Objects and arrays are edited in the document editor.
+**Editing one value:** point at a string, number, boolean, id or choice (a union of literals) in the grid and click its pencil to change it in place. Enter or clicking elsewhere saves, Escape cancels. It saves as a patch of that one field, checked against the schema like any other edit. Objects and arrays are edited in the document editor.
 
 Tables that have documents but are no longer in `schema.ts` still show up, marked "not in schema", so you can inspect old data. **Delete all** empties such a table.
 
@@ -69,6 +82,8 @@ Tables that have documents but are no longer in `schema.ts` still show up, marke
 
 The runtime records every call: from clients, HTTP, subscription re-runs, the scheduler, crons and the dashboard. For each one it keeps the duration, the result or error, and any `console.*` output from inside the function, even when calls overlap. Records are kept in memory (the last 1,000), so they cost nothing on disk and reset on restart.
 
+A failed call that isn't a fault is marked and shown without red: **refused** when your function threw an [`OneBaseError`](./functions.md#errors), **bad arguments** when a client sent arguments that don't fit the function's validator.
+
 Calls still go to the server's stdout as usual, so your log collector keeps working.
 
 ## Metrics
@@ -76,6 +91,7 @@ Calls still go to the server's stdout as usual, so your log collector keeps work
 The Overview's numbers come from fixed-size counters, not from the 1,000 records, so they stay accurate on a busy server. They cover the last hour, live in memory, reset on restart, and are per instance.
 
 - **Latency:** percentiles are read from a histogram, so they're accurate to within about 20%. Cached query answers count as calls but not toward latency; the **Cached** column shows their share.
+- **Errors:** the error rate counts every failed call. **Needs attention** and the sidebar's count leave out the ones that aren't faults: refused calls, bad arguments from a client, and anything run from the dashboard. A function that gets bad arguments five times or more in the hour is listed as a note, since an out-of-date client is the usual reason. Bad arguments your own functions pass to each other do count.
 - **Function rows:** they roll over in 10-minute steps, so "last hour" means the last 50 to 60 minutes.
 
 ## Retrying jobs

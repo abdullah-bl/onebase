@@ -148,11 +148,12 @@ export function lookupFunction<M extends MountCode>(
 /** A function's arguments, checked against its validator. `mount`: the component it belongs to, whose v.id("t") names its own table. */
 export function checkArgs(name: string, fn: RegisteredFunction, args: unknown, mount: string | null): Record<string, unknown> {
   const value = args ?? {};
-  if (!isPlainObject(value)) throw new OnebaseError(`Arguments to "${name}" must be an object, got ${describeValue(args)}.`);
+  const refuse = (message: string) => Object.assign(new OnebaseError(message), { argumentsOf: name });
+  if (!isPlainObject(value)) throw refuse(`Arguments to "${name}" must be an object, got ${describeValue(args)}.`);
   if (fn.args) {
     // A component's v.id("t") names its own table, stored as "<mount>.t".
     const errors = validate(fn.args, value, "args", { idTable: (table) => storedTable(mount, table) });
-    if (errors.length) throw new OnebaseError(`Invalid arguments for "${name}":\n  - ${errors.join("\n  - ")}`);
+    if (errors.length) throw refuse(`Invalid arguments for "${name}":\n  - ${errors.join("\n  - ")}`);
   }
   return value;
 }

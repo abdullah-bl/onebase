@@ -57,6 +57,9 @@ export class OnebaseError extends Error {
     super(message);
     this.name = "OnebaseError";
   }
+
+  /** The function whose arguments didn't fit its validator, when that's what this error is about. */
+  argumentsOf?: string;
 }
 
 // ---- Value helpers ----
@@ -436,7 +439,11 @@ class QueryImpl {
   constructor(
     private readonly db: DatabaseImpl,
     private readonly table: string,
-  ) {}
+    /** Order by this field, indexed or not (queryBy). Pages are then counted from the start, like a search's. */
+    private readonly sortField?: string,
+  ) {
+    if (sortField) this.indexFields = [sortField];
+  }
 
   withIndex(indexName: string, range?: (q: any) => unknown) {
     if (this.indexName) throw new OnebaseError(`.withIndex() can only be called once per query.`);
@@ -601,7 +608,9 @@ class QueryImpl {
     };
     const orderingKey = (key: unknown[]) => key.filter((_, i) => ordering.includes(keys[i]!));
     const asc = this.direction === "asc";
-    const after = opts.cursor ? position(opts.cursor) : undefined;
+    // A field sort may have no index to seek in, so its pages skip rows instead.
+    const skip = this.sortField && opts.cursor ? searchOffset(opts.cursor) : 0;
+    const after = opts.cursor && !this.sortField ? position(opts.cursor) : undefined;
     const until = opts.endCursor ? position(opts.endCursor) : undefined;
     let ranges: Part[] = after ? rowsBeyond(d, ordering, after, asc ? ">" : "<") : [];
     if (until) {
@@ -614,7 +623,7 @@ class QueryImpl {
     const limit = opts.limit !== undefined && opts.limit <= left ? opts.limit : left === Infinity ? opts.limit : left + 1;
     const dir = asc ? "ASC" : "DESC";
     const sorted = (by: "sql" | "alias") =>
-      ` ORDER BY ${ordering.map((k) => `${k[by]} ${dir}`).join(", ")}${limit === undefined ? "" : ` LIMIT ${Math.floor(limit)}`}`;
+      ` ORDER BY ${ordering.map((k) => `${k[by]} ${dir}`).join(", ")}${limit === undefined ? "" : ` LIMIT ${Math.floor(limit)}${skip ? ` OFFSET ${skip}` : ""}`}`;
     const rows = (...conds: string[]) => `SELECT id, ct, doc, ${select} FROM documents WHERE ${[...where, ...conds].join(" AND ")}${sorted("sql")}`;
     let sql: string;
     if (ranges.length > 1 && d.name === "postgres") {
@@ -636,21 +645,23 @@ class QueryImpl {
     const docs = raw.map((row) => ({ _id: row.id, _creationTime: Number(row.ct), ...d.parseDoc(row.doc) }) as Doc);
     // Only the last row's key is ever needed (for a cursor or the read window), so keys are decoded
     // on demand rather than for every row: a full scan would otherwise build one array per document.
-    const keyAt = (i: number) =>
-      keys.map((k) => {
+    const keyAt = (i: number): unknown[] => {
+      if (this.sortField) return ["search", skip + i + 1];
+      return keys.map((k) => {
         const value = raw[i]![k.alias];
         if (k.kind === "ct") return Number(value);
         // Databases sort a missing field apart from a JSON null, but drivers return null for both.
         if (value === null && k.field && getPath(docs[i]!, k.field) !== null) return undefined;
         return d.decode(value, k.kind);
       });
+    };
     this.db.budget?.read(docs.length);
     // The scan covered keys after the cursor, up to the end cursor or the last row of a full page.
     const full = opts.limit !== undefined && docs.length > 0 && docs.length === opts.limit;
     this.recordRead({
       keys: ordering.map((k) => k.field ?? (k.kind === "ct" ? "_creationTime" : "_id")),
       after,
-      until: until ?? (full ? orderingKey(keyAt(docs.length - 1)) : undefined),
+      until: until ?? (full && !this.sortField ? orderingKey(keyAt(docs.length - 1)) : undefined),
     });
     return { docs, keyAt };
   }
@@ -1066,6 +1077,11 @@ export class DatabaseImpl {
 
   query(table: unknown) {
     return new QueryImpl(this, this.checkTable(table));
+  }
+
+  /** A query in the order of any field, indexed or not: without an index it sorts the whole table. For the dashboard. */
+  queryBy(table: unknown, field: string) {
+    return new QueryImpl(this, this.checkTable(table), field);
   }
 
   /** Synchronous, like Convex: ids carry a tag for their table. */

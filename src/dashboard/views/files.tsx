@@ -1,7 +1,7 @@
 /** @jsxImportSource preact */
 import { useEffect, useRef, useState } from "preact/hooks";
 import { call, on } from "../api";
-import { Empty, Icon, ago, bytes, errorText, fullTime, throttle, toast } from "../ui";
+import { Empty, Icon, ago, bytes, confirmAction, errorText, fullTime, throttle, toast } from "../ui";
 
 type File = { id: string; createdAt: number; size: number; contentType: string | null; sha256: string | null };
 
@@ -69,7 +69,7 @@ export function FilesView() {
   };
 
   const remove = async (f: File) => {
-    if (!confirm(`Delete file ${f.id}? Documents that reference it will point to a missing file.`)) return;
+    if (!(await confirmAction({ title: "Delete this file?", body: `${f.id} is deleted for good. Documents that reference it will point to a missing file.`, action: "Delete", danger: true }))) return;
     try {
       await call("deleteFile", { id: f.id });
       toast("File deleted");
@@ -105,7 +105,7 @@ export function FilesView() {
             const image = f.contentType?.startsWith("image/");
             return (
               <div class="file-card">
-                <a class="file-preview" href={url} target="_blank" rel="noopener">
+                <a class="file-preview" aria-label={`Open ${f.id}`} href={url} target="_blank" rel="noopener">
                   {image ? <img src={url} alt="" loading="lazy" /> : <span>{(f.contentType ?? "file").split("/")[1]?.slice(0, 8) ?? "file"}</span>}
                 </a>
                 <div class="file-meta">
@@ -116,7 +116,7 @@ export function FilesView() {
                 </div>
                 <div class="file-actions">
                   <button class="btn small" onClick={() => void copyId(f.id)}><Icon name="copy" size={12} /> Copy id</button>
-                  <button class="btn small danger" onClick={() => remove(f)}>Delete</button>
+                  <button class="btn small danger" onClick={() => void remove(f)}>Delete</button>
                 </div>
               </div>
             );

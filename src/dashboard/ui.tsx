@@ -1,9 +1,9 @@
 /** @jsxImportSource preact */
-// Small shared pieces: formatting, JSON viewer, badges, toasts.
+// Small shared pieces: formatting, JSON viewer, badges, dialogs, toasts.
 
 import type { ComponentChildren } from "preact";
-import { useEffect, useRef, useState } from "preact/hooks";
-import { live, on } from "./api";
+import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
+import { call, live, on } from "./api";
 
 // ---------- formatting ----------
 
@@ -103,16 +103,27 @@ export function useLatest<T>(value: T) {
   return ref;
 }
 
-/** Makes a clickable table row reachable and usable from the keyboard. */
+/** Makes a clickable table row reachable and usable from the keyboard: Enter opens it, up and down move between rows. */
 export function rowLink(action: () => void) {
   return {
     tabIndex: 0,
     onClick: action,
     onKeyDown: (e: KeyboardEvent) => {
-      if (e.key === "Enter" && e.target === e.currentTarget) action();
+      if (e.target !== e.currentTarget) return;
+      if (e.key === "Enter") return action();
+      if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+      e.preventDefault();
+      const next = e.key === "ArrowDown" ? "nextElementSibling" : "previousElementSibling";
+      let row = (e.currentTarget as HTMLElement)[next] as HTMLElement | null;
+      while (row && row.tabIndex < 0) row = row[next] as HTMLElement | null;
+      row?.focus();
     },
   };
 }
+
+const isMac = typeof navigator !== "undefined" && /Mac|iP(hone|ad|od)/.test(navigator.platform);
+/** A shortcut as this computer writes it: ⌘K, or Ctrl K. */
+export const shortcut = (key: string) => (isMac ? `⌘${key}` : `Ctrl ${key}`);
 
 // ---------- JSON ----------
 
@@ -220,6 +231,11 @@ const ICONS: Record<string, string> = {
   play: "M7 4.5v15l12-7.5z",
   arrow: "M5 12h14M13 6l6 6-6 6",
   copy: "M9 9h11v11H9zM5 15H4V4h11v1",
+  menu: "M4 7h16M4 12h16M4 17h16",
+  edit: "M4 20h4L19 9l-4-4L4 16zM13 7l4 4",
+  columns: "M4 4h16v16H4zM9.5 4v16M14.5 4v16",
+  show: "M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12zM12 9.2a2.8 2.8 0 1 0 0 5.6 2.8 2.8 0 0 0 0-5.6z",
+  hide: "M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12zM12 9.2a2.8 2.8 0 1 0 0 5.6 2.8 2.8 0 0 0 0-5.6zM4 20L20 4",
 };
 
 export function Icon({ name, size = 16 }: { name: keyof typeof ICONS & string; size?: number }) {
@@ -242,6 +258,144 @@ export function Empty({ title, children }: { title: string; children?: Component
     </div>
   );
 }
+
+// ---------- dialogs and menus ----------
+
+/**
+ * A modal dialog. The browser's own <dialog> keeps focus inside, makes the page behind it inert, and
+ * gives focus back on closing. Escape and a click outside ask to close; `onClose` decides.
+ */
+export function Modal({ class: cls, label, onClose, children }: { class: string; label: string; onClose: () => void; children: ComponentChildren }) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const pressedOutside = useRef(false);
+  useLayoutEffect(() => {
+    const el = dialog.current!;
+    el.showModal();
+    return () => el.close();
+  }, []);
+  return (
+    <dialog
+      ref={dialog}
+      class={`modal ${cls}`}
+      aria-label={label}
+      onKeyDown={(e) => {
+        if (e.key !== "Escape") return;
+        e.preventDefault();
+        onClose();
+      }}
+      onCancel={(e) => {
+        e.preventDefault();
+        onClose();
+      }}
+      // Selecting text and letting go outside isn't a click outside: the press has to start there.
+      onPointerDown={(e) => (pressedOutside.current = e.target === dialog.current)}
+      onClick={(e) => pressedOutside.current && e.target === dialog.current && onClose()}
+    >
+      <div class="modal-body">{children}</div>
+    </dialog>
+  );
+}
+
+type Question = { title: string; body?: string; action: string; danger?: boolean; cancel?: string };
+let question: (Question & { answer: (yes: boolean) => void }) | null = null;
+let showQuestion: (q: typeof question) => void = () => {};
+
+/** Asks before something that can't be undone or has side effects; resolves to true for yes. */
+export function confirmAction(q: Question): Promise<boolean> {
+  question?.answer(false);
+  return new Promise((resolve) => {
+    question = {
+      ...q,
+      answer: (yes) => {
+        question = null;
+        showQuestion(null);
+        resolve(yes);
+      },
+    };
+    showQuestion(question);
+  });
+}
+
+/** Where confirmAction's question appears: once, in the app shell. */
+export function Confirm() {
+  const [q, set] = useState(question);
+  useEffect(() => {
+    showQuestion = set;
+    return () => void (showQuestion = () => {});
+  }, []);
+  if (!q) return null;
+  return (
+    <Modal key={q.title} class="ask" label={q.title} onClose={() => q.answer(false)}>
+      <h2>{q.title}</h2>
+      {q.body && <p>{q.body}</p>}
+      <div class="ask-actions">
+        <button class="btn" autofocus={q.danger} onClick={() => q.answer(false)}>{q.cancel ?? "Cancel"}</button>
+        <button class={`btn ${q.danger ? "destroy" : "primary"}`} autofocus={!q.danger} onClick={() => q.answer(true)}>{q.action}</button>
+      </div>
+    </Modal>
+  );
+}
+
+/** Runs a cron's function once, after asking. */
+export async function runCronNow(cron: { name: string; fn: string; args: unknown }) {
+  if (!(await confirmAction({ title: `Run ${cron.name} now?`, body: `${cron.fn} runs once, for real. The schedule doesn't change.`, action: "Run now" }))) return;
+  try {
+    const r = await call<{ ok: boolean; error?: string }>("run", { name: cron.fn, args: cron.args });
+    toast(r.ok ? `Ran ${cron.name}` : r.error ?? "Failed", r.ok ? "ok" : "error");
+  } catch (e) {
+    toast(errorText(e), "error");
+  }
+}
+
+/** A page's list of tables, functions or components. On a small screen it folds into a button naming the open one. */
+export function SideList({ label, current, children }: { label: string; current?: string; children: ComponentChildren }) {
+  const [open, setOpen] = useState(false);
+  useEffect(() => setOpen(false), [current]);
+  return (
+    <nav class={`table-list ${open ? "open" : ""}`} aria-label={`${label}s`}>
+      <button class="list-toggle" aria-expanded={open} onClick={() => setOpen(!open)}>
+        <small>{label}</small>
+        <b>{current ?? "Choose one"}</b>
+      </button>
+      <div class="list-body">{children}</div>
+    </nav>
+  );
+}
+
+/** A button that opens a small panel under it; a click elsewhere or Escape closes it. */
+export function Menu({ button, title, children }: { button: ComponentChildren; title?: string; children: ComponentChildren }) {
+  const [open, setOpen] = useState(false);
+  const root = useRef<HTMLDivElement>(null);
+  const trigger = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const outside = (e: Event) => {
+      if (!root.current?.contains(e.target as Node)) setOpen(false);
+    };
+    addEventListener("pointerdown", outside);
+    addEventListener("focusin", outside);
+    return () => {
+      removeEventListener("pointerdown", outside);
+      removeEventListener("focusin", outside);
+    };
+  }, [open]);
+  return (
+    <div
+      class="menu"
+      ref={root}
+      onKeyDown={(e) => {
+        if (e.key !== "Escape" || !open) return;
+        setOpen(false);
+        trigger.current?.focus();
+      }}
+    >
+      <button ref={trigger} class="btn" title={title} aria-expanded={open} onClick={() => setOpen(!open)}>{button}</button>
+      {open && <div class="menu-panel">{children}</div>}
+    </div>
+  );
+}
+
+// ---------- toasts ----------
 
 type Toast = { id: number; text: string; kind: "ok" | "error" };
 const toastListeners = new Set<(t: Toast[]) => void>();
@@ -267,7 +421,7 @@ export function Toasts() {
   return (
     <div class="toasts" aria-live="polite">
       {list.map((t) => (
-        <div key={t.id} class={`toast t-${t.kind}`}>
+        <div key={t.id} class={`toast t-${t.kind}`} role={t.kind === "error" ? "alert" : undefined}>
           {t.text}
         </div>
       ))}

@@ -1,5 +1,5 @@
 /** @jsxImportSource preact */
-// ⌘K: jump to any page, table or function, or run a dashboard action.
+// ⌘K or Ctrl K: jump to any page, table or function, or run a dashboard action.
 
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { call } from "./api";

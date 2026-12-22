@@ -5,7 +5,7 @@ import { render } from "preact";
 import { useEffect, useState } from "preact/hooks";
 import { AuthError, call, connected, getKey, on, setKey, startEvents } from "./api";
 import { Palette } from "./palette";
-import { Icon, Toasts, errorText, useLive } from "./ui";
+import { Confirm, Icon, Toasts, errorText, shortcut, useLive } from "./ui";
 import { ComponentsView } from "./views/components";
 import { DataView } from "./views/data";
 import { SchemaView } from "./views/schema";
@@ -28,18 +28,16 @@ const NAV = [
   { id: "env", label: "Environment" },
 ];
 
-/** The sidebar's problem counts. Its own component, so a refresh doesn't re-render the open page. */
+/** The sidebar's problem counts (`page: "all"`: their sum, for the small screen's menu button). Its own component, so a refresh doesn't re-render the open page. */
 function NavCount({ page }: { page: string }) {
   const { metrics, scheduler } = useLive();
+  const errors = metrics?.ranges["1h"].unexpected ?? 0;
+  const failed = (scheduler?.jobs.failed ?? 0) + (scheduler?.crons.filter((c) => c.lastError).length ?? 0);
   let count = 0;
   let label = "";
-  if (page === "logs") {
-    count = metrics?.ranges["1h"].errors ?? 0;
-    label = "errors in the last hour";
-  } else if (page === "scheduler") {
-    count = (scheduler?.jobs.failed ?? 0) + (scheduler?.crons.filter((c) => c.lastError).length ?? 0);
-    label = "failed jobs and crons";
-  }
+  if (page === "logs") [count, label] = [errors, "unexpected errors in the last hour"];
+  else if (page === "scheduler") [count, label] = [failed, "failed jobs and crons"];
+  else if (page === "all") [count, label] = [errors + failed, "problems"];
   if (!count) return null;
   return <em class="nav-count" title={`${count.toLocaleString()} ${label}`}>{count > 99 ? "99+" : count}</em>;
 }
@@ -90,20 +88,24 @@ function Login({ onDone }: { onDone: () => void }) {
         <p class="muted">
           Enter the admin key. It's in <code>onebase_data/admin.key</code> (or <code>$ONEBASE_ADMIN_KEY</code>); in <code>onebase dev</code> the startup link signs you in.
         </p>
-        <input type="password" autocomplete="current-password" placeholder="Admin key" value={value} onInput={(e) => setValue((e.target as HTMLInputElement).value)} autofocus />
-        {error && <p class="error-box">{error}</p>}
+        <label class="field">
+          <span>Admin key</span>
+          <input type="password" autocomplete="current-password" value={value} onInput={(e) => setValue((e.target as HTMLInputElement).value)} autofocus />
+        </label>
+        {error && <p class="error-box" role="alert">{error}</p>}
         <button class="btn primary" disabled={!value.trim()}>Sign in</button>
       </form>
     </div>
   );
 }
 
+/** A solid square with the mark knocked out of it: black on white, white on black. */
 function Logo() {
   return (
     <svg class="logo" viewBox="0 0 32 32" aria-hidden="true">
-      <circle cx="16" cy="16" r="5" fill="currentColor" />
-      <circle cx="16" cy="16" r="10.5" fill="none" stroke="currentColor" stroke-width="2" opacity=".55" />
-      <circle cx="16" cy="16" r="15" fill="none" stroke="currentColor" stroke-width="1.5" opacity=".22" />
+      <rect width="32" height="32" rx="4.5" fill="currentColor" />
+      <circle cx="16" cy="16" r="3.6" fill="var(--bg)" />
+      <circle cx="16" cy="16" r="8.6" fill="none" stroke="var(--bg)" stroke-width="2.6" />
     </svg>
   );
 }
@@ -113,6 +115,9 @@ function App() {
   const [live, setLive] = useState(connected);
   const [route, go] = useRoute();
   const [palette, setPalette] = useState(false);
+  /** The navigation on a small screen, where it's behind a button. */
+  const [menu, setMenu] = useState(false);
+  useEffect(() => setMenu(false), [route.join("/")]);
 
   useEffect(() => {
     if (authed !== null) return;
@@ -135,6 +140,8 @@ function App() {
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
+        // The page behind an open dialog is inert, the palette included.
+        if (document.querySelector("dialog[open]")) return;
         setPalette((open) => !open);
       }
     };
@@ -149,26 +156,36 @@ function App() {
 
   return (
     <div class="shell">
-      <aside class="side">
+      <aside
+        class={`side ${menu ? "open" : ""}`}
+        onKeyDown={(e) => e.key === "Escape" && setMenu(false)}
+        onClick={(e) => (e.target as Element).closest("a") && setMenu(false)}
+      >
         <a class="brand" href="#/overview"><Logo /><span>OneBase</span></a>
         <button class="side-search" onClick={() => setPalette(true)} aria-label="Go to a page, table or function">
           <Icon name="search" size={15} />
           <span>Go to…</span>
-          <kbd>⌘K</kbd>
+          <kbd>{shortcut("K")}</kbd>
         </button>
-        <nav>
-          {NAV.map((n) => (
-            <a href={`#/${n.id}`} aria-current={page === n.id ? "page" : undefined} aria-label={n.label}>
-              <Icon name={n.id} size={17} />
-              <span>{n.label}</span>
-              <NavCount page={n.id} />
-            </a>
-          ))}
-        </nav>
-        <div class="side-foot">
-          <span class={`live ${live ? "on" : ""}`}>{live ? "Live" : "Reconnecting…"}</span>
-          <button class="icon" onClick={toggleTheme} aria-label="Toggle dark mode" title="Toggle dark mode"><Icon name="theme" /></button>
-          <button class="icon" onClick={signOut} aria-label="Sign out" title="Sign out"><Icon name="signout" /></button>
+        <button class="menu-toggle" aria-expanded={menu} aria-controls="side-menu" onClick={() => setMenu(!menu)}>
+          <Icon name={menu ? "close" : "menu"} size={17} /> {menu ? "Close" : "Menu"}
+          {!menu && <NavCount page="all" />}
+        </button>
+        <div class="side-menu" id="side-menu">
+          <nav aria-label="Pages">
+            {NAV.map((n) => (
+              <a href={`#/${n.id}`} aria-current={page === n.id ? "page" : undefined}>
+                <Icon name={n.id} size={17} />
+                <span>{n.label}</span>
+                <NavCount page={n.id} />
+              </a>
+            ))}
+          </nav>
+          <div class="side-foot">
+            <span class={`live ${live ? "on" : ""}`}>{live ? "Live" : "Reconnecting…"}</span>
+            <button class="icon" onClick={toggleTheme} aria-label="Toggle dark mode" title="Toggle dark mode"><Icon name="theme" /></button>
+            <button class="icon" onClick={signOut} aria-label="Sign out" title="Sign out"><Icon name="signout" /></button>
+          </div>
         </div>
       </aside>
       <main class="main">
@@ -194,6 +211,7 @@ function App() {
           ]}
         />
       )}
+      <Confirm />
       <Toasts />
     </div>
   );

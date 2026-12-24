@@ -159,7 +159,7 @@ Confirmed emails are stored in `users.emailVerificationTime`, which also lets an
 
 Wrong passwords and wrong codes are counted per email *and* per network (the client IP; for IPv6, the /64), so guessing at someone's address from elsewhere can't lock them out. They're also capped at 100 an hour per email across every network, so many addresses don't buy unlimited guesses; a password reset clears that count. Everyone signing in through one proxy or office NAT shares that network's count; pass `--trust-proxy` behind a reverse proxy so real client IPs are used (and `--proxy-hops <n>` if more than one proxy appends to `X-Forwarded-For`).
 
-Emailed codes (sign-in, reset, verification) are limited to 5 an hour per address and network, and 20 an hour per address overall. Over the limit the request still answers `{ codeSent: true }` but nothing is sent, and the code already sent stays valid: refusing would let anyone keep a chosen address from signing in or resetting by asking for codes for it.
+Reset and verification codes are limited to 5 an hour per address and network, and 20 an hour per address overall (sign-in codes: [below](#email-code)). Over the limit the request still answers `{ codeSent: true }` but nothing is sent, and the code already sent stays valid: refusing would let anyone keep a chosen address from signing in or resetting by asking for codes for it.
 
 ### Use the user in functions
 
@@ -397,7 +397,9 @@ await client.signIn("email", { flow: "start", email });                    // em
 await client.signIn("email", { flow: "verify", email, code, name: "Sam" }); // signs in
 ```
 
-Codes last 15 minutes and work once; asking for a new one replaces the old one. At most 5 codes an hour are sent per address and network (20 per address overall; past that, requests answer as usual but send nothing), and wrong guesses are limited per address and network (with 6 digits, also per address overall). The address counts as verified, so it signs into an existing account with the same verified email. Like `apple()`, it takes `profile` for the new user's fields.
+Codes last 15 minutes and work once. Each request gets its own code and a `challenge`, and the code only works together with it, so a stranger asking for codes for an address or guessing at it can't use up the owner's. The browser client keeps the challenge and sends it back by itself; keep the client (don't reload the page) between the two calls. Other clients [send it themselves](#http-api).
+
+A code stops working after 5 wrong guesses, and a network after 10 an hour for one address. At most 5 codes an hour are sent per address and network, and 20 per address overall, not counting networks that signed in to it with a code in the last 90 days; past that the request is refused with a 429. A client that sends no `challenge` gets the newest code for the address, and shares its limit on wrong guesses (30 an hour with 6 digits, 100 with 8). The address counts as verified, so it signs into an existing account with the same verified email. Like `apple()`, it takes `profile` for the new user's fields.
 
 ### Device sign-in
 
@@ -459,6 +461,7 @@ For clients other than the JS one:
 |---|---|
 | `POST /api/auth/signin` `{ provider: "password", params: { flow, email, password } }` | `{ token, userId }`, or `{ codeSent: true }` when a code was emailed |
 | `POST /api/auth/signin` `{ provider: "password", params: { flow: "reset", email } }` | `{ codeSent: true }`; then `flow: "reset-verification"` with `email, code, newPassword` |
+| `POST /api/auth/signin` `{ provider: "email", params: { flow: "start", email } }` | `{ codeSent: true, challenge }`; then `flow: "verify"` with `email, code, challenge` |
 | `POST /api/auth/signin` `{ provider: "github", redirectTo, challenge }` | `{ redirect }`: send the browser there. `challenge` is the SHA-256 (base64url) of a random verifier you keep |
 | `POST /api/auth/signin` `{ code, verifier }` | `{ token, userId }`, for the `onebase_code` the browser comes back with |
 | `POST /api/auth/signout` with `Authorization: Bearer <token>` | `{ ok: true }` |

@@ -1188,7 +1188,7 @@ export class DatabaseImpl {
     await this.tx.run('DELETE FROM _auth_attempts WHERE "key" = ?', [`verify:${userId}`]);
     const email = typeof doc.email === "string" ? doc.email.toLowerCase() : "";
     if (email) {
-      for (const purpose of ["verify", "reset", "signin"]) await this.tx.run("DELETE FROM _auth_codes WHERE kind = ?", [`${purpose}:${email}`]);
+      for (const purpose of ["verify", "reset", "signin", "known"]) await this.tx.run("DELETE FROM _auth_codes WHERE kind = ?", [`${purpose}:${email}`]);
       const like = `%${email.replace(/[!%_]/g, "!$&")}%`;
       const keys = (await this.tx.all("SELECT \"key\" FROM _auth_attempts WHERE \"key\" LIKE ? ESCAPE '!'", [like])).map((r) => r.key as string);
       for (const key of keys) {

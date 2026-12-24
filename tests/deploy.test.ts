@@ -1,7 +1,7 @@
 // `onebase deploy` against a real server: bundle, push, hot swap, persistence and rollback.
 
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { startApp } from "../src/app";
@@ -278,3 +278,31 @@ test("a bundle whose top level never finishes is refused, and later deploys stil
     await app2.close();
   }
 });
+
+test("a built binary reads NODE_ENV on the server, not on the machine that built it", async () => {
+  const dir = project("built-mode", { "mode.ts": `import { query } from "onebase/server";\nexport const get = query({ args: {}, handler: () => process.env.NODE_ENV ?? null });` });
+  mkdirSync(join(dir, "node_modules"));
+  symlinkSync(join(import.meta.dir, ".."), join(dir, "node_modules/onebase"));
+  const out = join(dir, "app");
+  const cli = join(import.meta.dir, "../src/cli.ts");
+  const env = { ...process.env, NODE_ENV: undefined };
+  const build = Bun.spawn([process.execPath, cli, "build", "--dir", join(dir, "onebase"), "--out", out], { cwd: dir, env, stdout: "ignore", stderr: "pipe" });
+  if ((await build.exited) !== 0) throw new Error(await new Response(build.stderr).text());
+  const server = Bun.spawn([out, "--port", "0", "--host", "127.0.0.1", "--data", join(dir, "data")], {
+    cwd: dir, env: { ...env, NODE_ENV: "production" }, stdout: "pipe", stderr: "inherit",
+  });
+  try {
+    let log = "";
+    const decoder = new TextDecoder();
+    for await (const chunk of server.stdout) {
+      log += decoder.decode(chunk);
+      if (/http:\/\/[\w.]+:\d+/.test(log)) break;
+    }
+    const url = /http:\/\/[\w.]+:\d+/.exec(log)![0];
+    const res = await fetch(`${url}/api/query`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ path: "mode:get", args: {} }) });
+    expect(((await res.json()) as any).value).toBe("production");
+  } finally {
+    server.kill();
+    await server.exited;
+  }
+}, 60_000);

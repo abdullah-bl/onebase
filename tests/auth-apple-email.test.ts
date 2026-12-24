@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startApp } from "../src/app";
 import { apple, emailCode, password } from "../src/auth";
+import { OnebaseClient } from "../src/client";
 import { authTables, defineSchema, defineTable, getAuthUserId, httpAction, httpRouter, query } from "../src/server";
 import { v } from "../src/values";
 
@@ -326,7 +327,7 @@ describe("Sign in with Apple and email codes", () => {
     const lastCode = (email: string) => sent.findLast((m) => m.email === email)!.code;
 
     test("emails a 6-digit code, then signs in and creates the user the first time", async () => {
-      expect((await start("Pat@Example.com")).body).toEqual({ codeSent: true });
+      expect((await start("Pat@Example.com")).body).toEqual({ codeSent: true, challenge: expect.stringMatching(/^[\w-]{43}$/) });
       const msg = sent.findLast((m) => m.email === "pat@example.com")!;
       expect(msg.purpose).toBe("signin");
       expect(msg.code).toMatch(/^\d{6}$/);
@@ -381,10 +382,92 @@ describe("Sign in with Apple and email codes", () => {
     test("rejects bad addresses and unknown flows, and limits how many codes an address can ask for", async () => {
       expect((await start("not-an-email")).status).toBe(400);
       expect((await post("signin", { provider: "email", params: { flow: "nope", email: "x@example.com" } })).status).toBe(400);
-      // Over the limit the request still reads as sent (so nobody can lock the address out), but nothing goes out.
-      const before = sent.filter((m) => m.email === "flood@example.com").length;
-      for (let i = 0; i < 7; i++) expect((await start("flood@example.com")).status).toBe(200);
-      expect(sent.filter((m) => m.email === "flood@example.com").length - before).toBe(5);
+      // Over the limit nothing goes out, and the person is told rather than left waiting for an email.
+      const statuses = [];
+      for (let i = 0; i < 7; i++) statuses.push((await start("flood@example.com")).status);
+      expect(statuses).toEqual([200, 200, 200, 200, 200, 429, 429]);
+      expect(sent.filter((m) => m.email === "flood@example.com").length).toBe(5);
+    });
+
+    // Each from its own network (trustProxy is on).
+    const from = async (ip: string, params: Record<string, unknown>) => {
+      const res = await fetch(`${base}/api/auth/signin`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-forwarded-for": ip },
+        body: JSON.stringify({ provider: "email", params }),
+      });
+      return { status: res.status, body: (await res.json()) as any };
+    };
+
+    test("wrong codes from other networks don't lock the owner out", async () => {
+      const email = "locked@example.com";
+      const owner = "192.0.2.1";
+      const { challenge } = (await from(owner, { flow: "start", email })).body;
+      const code = lastCode(email);
+      // With no challenge, and with a made-up one, past the address's old limit of 30.
+      for (let n = 1; n <= 5; n++)
+        for (let i = 0; i < 10; i++)
+          await from(`198.51.100.${n}`, { flow: "verify", email, code: "000000", ...(n > 3 ? { challenge: "made-up" } : {}) });
+      expect((await from("198.51.100.9", { flow: "verify", email, code: "000000" })).status).toBe(429);
+      expect((await from(owner, { flow: "verify", email, code, challenge })).status).toBe(200);
+    });
+
+    test("someone else asking for a code leaves the owner's working, and theirs needs its own challenge", async () => {
+      const email = "apart@example.com";
+      const mine = (await from("192.0.2.2", { flow: "start", email })).body.challenge;
+      const code = lastCode(email);
+      const theirs = (await from("198.51.100.20", { flow: "start", email })).body.challenge;
+      expect(theirs).not.toBe(mine);
+      if (lastCode(email) !== code) expect((await from("198.51.100.20", { flow: "verify", email, code, challenge: theirs })).status).toBe(401);
+      expect((await from("192.0.2.2", { flow: "verify", email, code, challenge: mine })).status).toBe(200);
+    });
+
+    test("one code takes five wrong guesses, from any network, then stops working", async () => {
+      const email = "tries@example.com";
+      const { challenge } = (await from("192.0.2.3", { flow: "start", email })).body;
+      const code = lastCode(email);
+      const wrong = code === "000000" ? "111111" : "000000";
+      for (let i = 1; i <= 5; i++) expect((await from(`198.51.100.${30 + i}`, { flow: "verify", email, code: wrong, challenge })).status).toBe(401);
+      expect((await from("192.0.2.3", { flow: "verify", email, code, challenge })).status).toBe(401);
+      // The address isn't blocked: a new code works.
+      const again = (await from("192.0.2.3", { flow: "start", email })).body.challenge;
+      expect((await from("192.0.2.3", { flow: "verify", email, code: lastCode(email), challenge: again })).status).toBe(200);
+    });
+
+    test("four correct tries at once use a code once", async () => {
+      const email = "race@example.com";
+      const { challenge } = (await from("192.0.2.4", { flow: "start", email })).body;
+      const code = lastCode(email);
+      const all = await Promise.all([1, 2, 3, 4].map(() => from("192.0.2.4", { flow: "verify", email, code, challenge })));
+      expect(all.map((r) => r.status).sort()).toEqual([200, 401, 401, 401]);
+    });
+
+    test("strangers using up an address's codes don't stop a network that signed in before", async () => {
+      const email = "spent@example.com";
+      const owner = "192.0.2.5";
+      const first = (await from(owner, { flow: "start", email })).body.challenge;
+      expect((await from(owner, { flow: "verify", email, code: lastCode(email), challenge: first })).status).toBe(200);
+      for (let n = 1; n <= 4; n++) for (let i = 0; i < 5; i++) await from(`198.51.100.${40 + n}`, { flow: "start", email });
+      expect(sent.filter((m) => m.email === email).length).toBe(20);
+      const stranger = await from("198.51.100.50", { flow: "start", email });
+      expect(stranger.status).toBe(429);
+      expect(stranger.body.error).toContain("Too many codes requested");
+      const { status, body } = await from(owner, { flow: "start", email });
+      expect(status).toBe(200);
+      expect((await from(owner, { flow: "verify", email, code: lastCode(email), challenge: body.challenge })).status).toBe(200);
+    });
+
+    test("the browser client sends the challenge back by itself", async () => {
+      const email = "client@example.com";
+      const client = new OnebaseClient(base);
+      try {
+        await client.signIn("email", { flow: "start", email: "Client@Example.com " });
+        const code = lastCode(email);
+        await from("198.51.100.60", { flow: "start", email }); // now the newest code is someone else's
+        expect(await client.signIn("email", { flow: "verify", email, code })).toEqual({ signingIn: true });
+      } finally {
+        client.close();
+      }
     });
 
     test("behind a proxy that sets Fly-Client-IP, rotating X-Forwarded-For does not dodge the guess limit", async () => {

@@ -432,6 +432,9 @@ export class OnebaseClient {
     for (const l of this.authListeners) l(next);
   }
 
+  /** The challenge for each address a sign-in code was sent to, until it's used. */
+  private readonly codeChallenges = new Map<string, string>();
+
   /**
    * Signs in with a built-in method. Resolves `{ signingIn: true }` once signed in, or
    * `{ signingIn: false }` when the next step happens elsewhere (an emailed code, an OAuth page).
@@ -443,6 +446,9 @@ export class OnebaseClient {
    */
   async signIn(provider: string, params: Record<string, unknown> = {}): Promise<{ signingIn: boolean; redirect?: string }> {
     const { redirectTo, ...rest } = params;
+    // A sign-in code works only with the challenge its request was answered with, so remember it.
+    const codeFor = `${provider}|${typeof rest.email === "string" ? rest.email.trim().toLowerCase() : ""}`;
+    if (rest.flow === "verify" && rest.challenge === undefined && this.codeChallenges.has(codeFor)) rest.challenge = this.codeChallenges.get(codeFor);
     const verifier = randomString();
     // OAuth binds the sign-in to this browser with a verifier; WebCrypto needs a secure context.
     const challenge = globalThis.crypto?.subtle ? await sha256(verifier) : undefined;
@@ -452,7 +458,11 @@ export class OnebaseClient {
       (globalThis as { location?: { assign(url: string): void } }).location?.assign(res.redirect);
       return { signingIn: false, redirect: res.redirect };
     }
-    if (!res.token) return { signingIn: false }; // a code was emailed
+    if (!res.token) {
+      if (res.challenge) this.codeChallenges.set(codeFor, res.challenge);
+      return { signingIn: false }; // a code was emailed
+    }
+    this.codeChallenges.delete(codeFor);
     this.useSession(res.token);
     return { signingIn: true };
   }

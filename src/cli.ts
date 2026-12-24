@@ -480,8 +480,12 @@ async function buildCommand(opts: ReturnType<typeof options>) {
   );
 
   const out = resolve(opts.out);
-  // onebase reads .env files itself (see env.ts), in its own order.
-  const args = [process.execPath, "build", "--compile", "--minify", "--no-compile-autoload-dotenv", entry, worker, "--outfile", out];
+  // onebase reads .env files itself (see env.ts), in its own order. Bun would also bake in this
+  // machine's NODE_ENV: the define keeps the server's own, as `onebase deploy` does.
+  const args = [
+    process.execPath, "build", "--compile", "--minify", "--no-compile-autoload-dotenv",
+    "--define", "process.env.NODE_ENV=process.env.NODE_ENV", entry, worker, "--outfile", out,
+  ];
   if (opts.target) args.push("--target", opts.target);
   const proc = Bun.spawn(args, { stdio: ["inherit", "inherit", "inherit"] });
   if ((await proc.exited) !== 0) throw new Error("bun build failed");

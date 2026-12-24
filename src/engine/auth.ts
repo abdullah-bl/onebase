@@ -60,6 +60,10 @@ const EMAIL_CODE_TTL = 15 * 60_000;
 /** Codes sent for one email to one network an hour, and to all networks together. */
 const MAX_CODES_SENT = 5;
 const MAX_CODES_SENT_PER_EMAIL = 20;
+/** Wrong guesses at one emailed sign-in code before it stops working. */
+const MAX_CODE_TRIES = 5;
+/** How long a network that signed in to an address with a code is remembered. */
+const KNOWN_NETWORK_TTL = 90 * DAY;
 const MAX_EMAIL = 254;
 // Domain labels can't contain dots, so no input can make the matcher backtrack.
 const EMAIL = /^[^\s@]+@[^\s@.]+(?:\.[^\s@.]+)+$/;
@@ -127,7 +131,7 @@ function withParams(url: string, params: Record<string, string>): string {
 }
 
 /** A session, a redirect to an OAuth provider, or "check your email for a code". */
-type SignInResult = { token: string; userId: string } | { redirect: string } | { codeSent: true };
+type SignInResult = { token: string; userId: string } | { redirect: string } | { codeSent: true; challenge?: string };
 
 export class AuthService {
   readonly methods: AuthMethod[];
@@ -473,17 +477,110 @@ export class AuthService {
     const email = normalizeEmail(params.email);
     if (email.length > MAX_EMAIL || !EMAIL.test(email)) throw new AuthError("Enter a valid email address.");
     const flow = params.flow ?? "start";
-    if (flow === "start") {
-      await this.sendEmailCode(method, email, "signin", client);
-      return { codeSent: true };
-    }
+    if (flow === "start") return { codeSent: true, challenge: await this.sendSignInCode(method, email, client) };
     if (flow !== "verify") throw new AuthError(`flow must be start or verify; got ${JSON.stringify(flow)}.`);
-    await this.takeEmailCode("signin", email, params.code, client, undefined, method.codeLength);
+    await this.takeSignInCode(email, params.code, params.challenge, client, method.codeLength);
     await this.clearCodesSent(email, client);
+    await this.rememberNetwork(email, client);
     const name = this.cleanName(params.name);
     // The code proves the inbox, so the address is verified.
     const userId = await this.userForProvider(method.id, { id: email, email, emailVerified: true, name }, method.profile, params);
     return this.runtime.withWriter(async (tx) => ({ userId, token: await this.createSession(tx, userId) }));
+  }
+
+  /**
+   * Emails a sign-in code and returns the challenge that goes back with it. The code only works with
+   * its challenge, so each request has its own code and its own tries: someone else asking for codes
+   * for this address, or guessing at it, uses up nothing of the owner's.
+   */
+  private async sendSignInCode(method: EmailCodeMethod, email: string, client: string): Promise<string> {
+    const over = await this.signInCodesLeft(email, client);
+    if (over) throw new AuthError(`Too many codes requested. Use the last one sent, or try again in ${over} minute${over === 1 ? "" : "s"}.`, 429);
+    const code = randomCode(method.codeLength ?? 8);
+    const challenge = randomToken();
+    await this.runtime.withWriter(async (tx) => {
+      // Strictly after the ones before it, so "the newest" is never a tie (see takeSignInCode).
+      const last = await tx.get("SELECT MAX(expires) AS expires FROM _auth_codes WHERE kind = ?", [`signin:${email}`]);
+      await tx.run("INSERT INTO _auth_codes (code_hash, kind, data, expires) VALUES (?, ?, ?, ?)", [
+        sha256(`signin|${challenge}`),
+        `signin:${email}`,
+        JSON.stringify({ code: sha256(`signin|${email}|${code}`), tries: 0 }),
+        Math.max(Date.now() + EMAIL_CODE_TTL, Number(last?.expires ?? 0) + 1),
+      ]);
+    });
+    await this.deliverCode(method, email, code, "signin");
+    return challenge;
+  }
+
+  /**
+   * Counts a sign-in code requested from `client`: 0 when it may be sent, else the minutes to wait.
+   * A network that has signed in to this address before has its own allowance only, so requests from
+   * strangers' networks can't use up the owner's.
+   */
+  private async signInCodesLeft(email: string, client: string): Promise<number> {
+    const wait = (start: number) => Math.max(1, Math.ceil((start + FAILURE_WINDOW - Date.now()) / 60_000));
+    const mine = await this.bump(`send:${email}|${client}`);
+    if (mine.count > MAX_CODES_SENT) return wait(mine.start);
+    if (await this.knownNetwork(email, client)) return 0;
+    const all = await this.bump(`send:${email}`);
+    return all.count > MAX_CODES_SENT_PER_EMAIL ? wait(all.start) : 0;
+  }
+
+  private networkKey(email: string, client: string) {
+    return sha256(`known|${email}|${client}`);
+  }
+
+  private async knownNetwork(email: string, client: string): Promise<boolean> {
+    const row = await this.runtime.withReader((tx) =>
+      tx.get("SELECT expires FROM _auth_codes WHERE code_hash = ? AND kind = ?", [this.networkKey(email, client), `known:${email}`]),
+    );
+    return !!row && Number(row.expires) >= Date.now();
+  }
+
+  private async rememberNetwork(email: string, client: string) {
+    const key = this.networkKey(email, client);
+    await this.runtime.withWriter(async (tx) => {
+      await tx.run("DELETE FROM _auth_codes WHERE code_hash = ?", [key]);
+      await tx.run("INSERT INTO _auth_codes (code_hash, kind, data, expires) VALUES (?, ?, '{}', ?)", [key, `known:${email}`, Date.now() + KNOWN_NETWORK_TTL]);
+    });
+  }
+
+  /**
+   * Uses up a sign-in code. With its challenge, only that code's own tries and the caller's network
+   * are counted, never the address: a count anyone can add to is a way to lock the owner out.
+   * Clients from before challenges send none: they get the newest code, and share the address's limit.
+   */
+  private async takeSignInCode(email: string, code: unknown, challenge: unknown, client: string, length: 6 | 8 = 8) {
+    const kind = `signin:${email}`;
+    const mine = `code:${email}|${client}`;
+    await this.countAttempt(mine, MAX_FAILURES, "wrong codes");
+    const withChallenge = typeof challenge === "string" && challenge !== "";
+    if (!withChallenge) await this.countAttempt(`code:${email}`, length < 8 ? MAX_FAILURES * 3 : MAX_EMAIL_FAILURES, "wrong codes");
+    const entered = typeof code === "string" ? code.replace(/\s/g, "") : "";
+    const hash = sha256(`signin|${email}|${entered}`);
+    const ok = await this.runtime.withWriter(async (tx) => {
+      const row = withChallenge
+        ? await tx.get("SELECT code_hash, data, expires FROM _auth_codes WHERE code_hash = ? AND kind = ?", [sha256(`signin|${challenge}`), kind])
+        : await tx.get("SELECT code_hash, data, expires FROM _auth_codes WHERE kind = ? ORDER BY expires DESC LIMIT 1", [kind]);
+      if (!row || Number(row.expires) < Date.now()) return false;
+      const data = JSON.parse(row.data as string) as { code: string; tries: number };
+      if (data.tries >= MAX_CODE_TRIES) return false;
+      // `data` in the WHERE: of two at once, only one gets this try.
+      if (data.code === hash) {
+        const { changes } = await tx.run("DELETE FROM _auth_codes WHERE code_hash = ? AND data = ?", [row.code_hash, row.data]);
+        return changes === 1;
+      }
+      // Without the challenge the guess is on the address's limit instead, so a stranger can't spend these tries.
+      if (withChallenge)
+        await tx.run("UPDATE _auth_codes SET data = ? WHERE code_hash = ? AND data = ?", [
+          JSON.stringify({ ...data, tries: data.tries + 1 }),
+          row.code_hash,
+          row.data,
+        ]);
+      return false;
+    });
+    if (!ok) throw new AuthError("That code is wrong or has expired. Request a new one.", 401);
+    await this.runtime.withWriter((tx) => tx.run("DELETE FROM _auth_attempts WHERE \"key\" = ? OR \"key\" = ?", [mine, `code:${email}`]));
   }
 
   // ---- ID tokens (Sign in with Apple) ----
@@ -557,7 +654,7 @@ export class AuthService {
   private async sendEmailCode(
     method: { sendCode?: (message: any, ctx: SendCodeCtx) => Promise<void> | void; codeLength?: 6 | 8 },
     email: string,
-    purpose: "verify" | "reset" | "signin",
+    purpose: "verify" | "reset",
     client: string,
     counted = false,
     secret?: string,
@@ -574,35 +671,42 @@ export class AuthService {
         Date.now() + EMAIL_CODE_TTL,
       ]);
     });
+    await this.deliverCode(method, email, code, purpose);
+  }
+
+  private async deliverCode(
+    method: { sendCode?: (message: any, ctx: SendCodeCtx) => Promise<void> | void },
+    email: string,
+    code: string,
+    purpose: "verify" | "reset" | "signin",
+  ) {
     try {
-      await method.sendCode({ email, code, purpose }, this.sendCtx);
+      await method.sendCode!({ email, code, purpose }, this.sendCtx);
     } catch (err) {
       this.runtime.log.error(`sendCode failed for ${purpose}: ${err instanceof Error ? err.message : String(err)}`);
       throw new AuthError("The code couldn't be sent. Try again in a moment.", 502);
     }
   }
 
-  /** Consumes a code and returns what was stored with it; wrong guesses count toward a lockout, like failed passwords. */
   /**
    * Uses up an emailed code. `password`, when given, must be the one the code carries: whoever
    * asked for a verify code chose the password confirming it applies, and that may not be the
    * inbox owner, so the person confirming has to know it too.
    */
   private async takeEmailCode(
-    purpose: "verify" | "reset" | "signin",
+    purpose: "verify" | "reset",
     email: string,
     code: unknown,
     client: string,
     password?: string,
-    length: 6 | 8 = 8,
   ): Promise<{ secret?: string }> {
     const key = `code:${email}|${client}`;
     await this.countAttempt(key, MAX_FAILURES, "wrong codes");
-    // Wrong guesses for the address are also counted across every network; more tightly for a 6-digit code.
-    await this.countAttempt(`code:${email}`, length < 8 ? MAX_FAILURES * 3 : MAX_EMAIL_FAILURES, "wrong codes");
+    // Wrong guesses for the address are also counted across every network.
+    await this.countAttempt(`code:${email}`, MAX_EMAIL_FAILURES, "wrong codes");
     const entered = typeof code === "string" ? code.replace(/\s/g, "") : "";
     const hash = sha256(`${purpose}|${email}|${entered}`);
-    const row = new RegExp(`^\\d{${length}}$`).test(entered)
+    const row = /^\d{8}$/.test(entered)
       ? await this.runtime.withReader((tx) => tx.get("SELECT data, expires FROM _auth_codes WHERE code_hash = ? AND kind = ?", [hash, `${purpose}:${email}`]))
       : null;
     const data = row && Number(row.expires) >= Date.now() ? (JSON.parse(row.data as string) as { secret?: string }) : null;

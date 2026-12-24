@@ -114,16 +114,17 @@ describe("sign-in limits behind a proxy", () => {
   test("asking for codes for someone else's address doesn't stop them getting one", async () => {
     const start = (email: string, xff: string) => post({ provider: "email", params: { email } }, xff);
     const sentTo = (email: string) => sent.filter((m) => m.email === email).length;
-    // The attacker asks six times from their network: five codes go out, then the answer stays the same but nothing is sent.
-    for (let i = 0; i < 6; i++) expect(await start("target@example.com", "203.0.113.66")).toEqual({ status: 200, body: { codeSent: true } });
+    // The attacker asks six times from their network: five codes go out, then they're refused.
+    for (let i = 0; i < 5; i++) expect((await start("target@example.com", "203.0.113.66")).body).toMatchObject({ codeSent: true });
+    expect((await start("target@example.com", "203.0.113.66")).status).toBe(429);
     expect(sentTo("target@example.com")).toBe(5);
-    // A password reset for the same address from that network is also silently not sent…
+    // A password reset for the same address from that network is silently not sent…
     expect(await post({ provider: "password", params: { flow: "reset", email: "target@example.com" } }, "203.0.113.66")).toEqual({
       status: 200,
       body: { codeSent: true },
     });
     // …while the owner, from their own network, still gets a code and signs in with it.
-    expect(await start("target@example.com", "198.51.100.20")).toEqual({ status: 200, body: { codeSent: true } });
+    expect((await start("target@example.com", "198.51.100.20")).body).toMatchObject({ codeSent: true });
     expect(sentTo("target@example.com")).toBe(6);
     const code = sent.findLast((m) => m.email === "target@example.com")!.code;
     const signedIn = await post({ provider: "email", params: { email: "target@example.com", flow: "verify", code } }, "198.51.100.20");
@@ -131,9 +132,9 @@ describe("sign-in limits behind a proxy", () => {
     expect(signedIn.body.token).toStartWith("ob_s_");
   });
 
-  test("codes for one address are capped across every network, silently", async () => {
+  test("codes for one address are capped across every network, and says so", async () => {
     const start = (xff: string) => post({ provider: "email", params: { email: "flood@example.com" } }, xff);
-    for (let i = 0; i < 25; i++) expect((await start(`192.0.2.${i + 1}`)).body).toEqual({ codeSent: true });
+    for (let i = 0; i < 25; i++) expect((await start(`192.0.2.${i + 1}`)).status).toBe(i < 20 ? 200 : 429);
     expect(sent.filter((m) => m.email === "flood@example.com").length).toBe(20);
   });
 });

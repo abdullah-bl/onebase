@@ -6,7 +6,7 @@ import { describe, expect, test } from "bun:test";
 import { defineComponents } from "onebase/components";
 import { defineSchema } from "onebase/server";
 import { push } from "../src/index";
-import { call, callMutation, openRuntime, type TestApp } from "../../../test/app";
+import { call, callMutation, openRuntime, type TestApp } from "../../../tests/components-harness";
 
 const appSchema = defineSchema({});
 

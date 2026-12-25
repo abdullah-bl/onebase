@@ -15,7 +15,6 @@
     "bin"
   ],
   "scripts": {
-    "typecheck": "tsc -p tsconfig.json",
     "test": "bun test"
   },
   "peerDependencies": {

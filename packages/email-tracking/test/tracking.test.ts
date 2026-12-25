@@ -9,7 +9,7 @@ import { join } from "node:path";
 import { defineComponents } from "onebase/components";
 import { defineSchema } from "onebase/server";
 import { emailTracking, signResendWebhook, signSndrWebhook, toBase64, type EmailMessage, type TrackedEvent, type Transport } from "../src/index";
-import { call, callMutation, openRuntime, startApp, type TestApp } from "../../../test/app";
+import { call, callMutation, openRuntime, startApp, type TestApp } from "../../../tests/components-harness";
 
 const appSchema = defineSchema({});
 const EXPOSE = ["send", "recordSent", "getEmail", "listEmails", "isSuppressed", "addSuppression", "removeSuppression"] as const;

@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { defineComponents } from "onebase/components";
 import { defineSchema } from "onebase/server";
 import { signStreamPayWebhook, streampay, toStreamPayEvent, type StreamPayWebhookPayload } from "../src/index";
-import { call, openRuntime, startApp, type TestApp } from "../../../test/app";
+import { call, openRuntime, startApp, type TestApp } from "../../../tests/components-harness";
 
 const appSchema = defineSchema({});
 const SECRET = "whsec_test";

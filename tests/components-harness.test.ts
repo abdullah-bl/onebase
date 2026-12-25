@@ -4,7 +4,7 @@ import { describe, expect, test } from "bun:test";
 import { componentServer, defineComponent, defineComponents } from "onebase/components";
 import { defineSchema, defineTable } from "onebase/server";
 import { v } from "onebase/values";
-import { call, openRuntime } from "./app";
+import { call, openRuntime } from "./components-harness";
 
 const schema = defineSchema({ notes: defineTable({ text: v.string() }) });
 const c = componentServer<any, {}>();

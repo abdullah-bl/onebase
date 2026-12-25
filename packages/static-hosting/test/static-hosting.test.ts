@@ -9,7 +9,7 @@ import { defineComponents } from "onebase/components";
 import { defineSchema } from "onebase/server";
 import { cacheControlFor, etagMatches, isHashedAsset, normalizeSitePath, requestSitePath, staticHosting, CHUNK_BYTES } from "../src/index";
 import { deploySite, rollbackSite, siteStatus } from "../src/deploy";
-import { openRuntime, type TestApp } from "../../../test/app";
+import { openRuntime, type TestApp } from "../../../tests/components-harness";
 
 const TOKEN = "test-token-0123456789abcdef";
 const BASE = "http://site.test/site";

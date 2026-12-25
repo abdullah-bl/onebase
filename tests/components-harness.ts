@@ -1,13 +1,13 @@
-// Shared test setup for the component packages. `Runtime` and `startApp` are not in
-// onebase's package exports, so we reach into the linked checkout once here; packages
-// import from this helper (`../../test/app`) rather than deep paths themselves.
+// Shared test setup for the component packages in packages/. `Runtime` and `startApp` are not
+// in onebase's package exports, so this helper reaches into src/ once; the packages' tests
+// import it (`../../../tests/components-harness`) rather than deep paths themselves.
 
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { SqliteDriver, type Driver } from "../node_modules/onebase/src/engine/driver";
-import { Runtime, type RuntimeOptions } from "../node_modules/onebase/src/engine/runtime";
-import { startApp } from "../node_modules/onebase/src/app";
+import { SqliteDriver, type Driver } from "../src/engine/driver";
+import { Runtime, type RuntimeOptions } from "../src/engine/runtime";
+import { startApp } from "../src/app";
 import { defineSchema } from "onebase/server";
 
 export const quiet = { info() {}, warn() {}, error() {} };
@@ -55,10 +55,3 @@ export function callMutation(app: TestApp, fn: string, args: object, identity?: 
 }
 
 export { startApp };
-
-// onebase's engine uses bare `Transferable` in worker postMessage calls. bun-types
-// only declares it under its `Bun` namespace and @types/node module-scoped, so give
-// the typecheck a global alias here, where every package's program picks it up.
-declare global {
-  type Transferable = ArrayBuffer | MessagePort;
-}

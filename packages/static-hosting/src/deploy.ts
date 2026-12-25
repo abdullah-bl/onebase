@@ -42,7 +42,7 @@ async function walk(dir: string): Promise<string[]> {
   return out;
 }
 
-async function call(opts: DeployOptions, method: string, path: string, body?: string | Uint8Array, contentType = "application/json"): Promise<any> {
+async function call(opts: DeployOptions, method: string, path: string, body?: string | Uint8Array<ArrayBuffer>, contentType = "application/json"): Promise<any> {
   const doFetch = opts.fetch ?? fetch;
   const res = await doFetch(`${opts.url.replace(/\/+$/, "")}/_deploy/${path}`, {
     method,

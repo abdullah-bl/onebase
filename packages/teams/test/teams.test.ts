@@ -7,7 +7,7 @@ import { defineComponents } from "onebase/components";
 import { defineSchema, mutation, query } from "onebase/server";
 import { v } from "onebase/values";
 import { teams } from "../src/index";
-import { openRuntime, type TestApp } from "../../../test/app";
+import { openRuntime, type TestApp } from "../../../tests/components-harness";
 
 const appSchema = defineSchema({});
 

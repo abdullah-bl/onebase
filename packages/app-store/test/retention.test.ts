@@ -4,7 +4,7 @@ import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
 import { defineComponents } from "onebase/components";
 import { defineSchema } from "onebase/server";
 import { appStore, type StoreEvent } from "../src/index";
-import { callMutation, openRuntime, type TestApp } from "../../../test/app";
+import { callMutation, openRuntime, type TestApp } from "../../../tests/components-harness";
 
 // Restore the real clock so a frozen time doesn't leak into other test files.
 afterEach(() => setSystemTime());

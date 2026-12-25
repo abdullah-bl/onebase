@@ -10,19 +10,10 @@
     "src"
   ],
   "scripts": {
-    "typecheck": "tsc -p tsconfig.json",
     "test": "bun test"
-  },
-  "dependencies": {
-    "@onebase/email": "workspace:*"
   },
   "peerDependencies": {
     "onebase": ">=0.2.0",
     "@onebase/email": "*"
-  },
-  "peerDependenciesMeta": {
-    "@onebase/email": {
-      "optional": true
-    }
   }
 }

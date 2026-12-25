@@ -9,7 +9,7 @@ import { defineComponents } from "onebase/components";
 import { defineSchema } from "onebase/server";
 import { appStore, notificationEventType, type StoreEvent } from "../src/index";
 import { buildChain, signJws, type Chain } from "./chains";
-import { call, openRuntime, startApp, type TestApp } from "../../../test/app";
+import { call, openRuntime, startApp, type TestApp } from "../../../tests/components-harness";
 
 const BUNDLE = "com.test.app";
 const USER = "11111111-1111-4111-8111-111111111111";

@@ -1629,7 +1629,10 @@ export class Runtime {
         return meta._id;
       },
       /** Returns the file as a Blob, or null. */
-      get: async (id: string) => ((await read((tx) => this.files.metadata(tx, id))) ? this.files.backend.get(id) : null),
+      get: async (id: string) => {
+        const meta = await read((tx) => this.files.metadata(tx, id));
+        return meta ? this.files.backend.get(id, meta.contentType) : null;
+      },
     };
   }
 

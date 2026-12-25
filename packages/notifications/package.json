@@ -1,0 +1,19 @@
+{
+  "name": "@onebase/notifications",
+  "version": "0.1.0",
+  "description": "In-app notification feed with live queries and an optional email channel",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "src"
+  ],
+  "scripts": {
+    "test": "bun test"
+  },
+  "peerDependencies": {
+    "onebase": ">=0.2.0",
+    "@onebase/email": "*"
+  }
+}

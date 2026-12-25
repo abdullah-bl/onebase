@@ -35,6 +35,7 @@ jobs:
         with:
           bun-version: 1.5.0
       - run: bun install --frozen-lockfile
+      # Both cover packages/* too: one TypeScript program, one test run.
       - run: bun run typecheck
       - run: bun test
         env:

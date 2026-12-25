@@ -1,0 +1,60 @@
+namespace onebase.functions
+
+priv fn query(mut ctx: onebase.store.Ctx, path: str, args: str) -> str needs { sql.Db } fails { AppError, sql.Error } {
+    let out = std.bytes.Bytes.new()
+    run_query(mut ctx, path, std.json.Cursor.new(args), mut out)?
+    out.to_str() ?? "not UTF-8"
+}
+
+priv fn mutate(mut ctx: onebase.store.Ctx, mut ids: onebase.store.Ids, path: str, args: str) -> str
+    needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AppError, sql.Error, std.os.Errno }
+{
+    let out = std.bytes.Bytes.new()
+    run_mutation(mut ctx, mut ids, path, std.json.Cursor.new(args), mut out)?
+    out.to_str() ?? "not UTF-8"
+}
+
+test "messages come back oldest first, with likes, and only for their channel" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        sql.exec_script(onebase.store.SCHEMA)?
+        let ids = onebase.store.Ids.open()?
+        let ctx = onebase.store.Ctx.new()
+        let a = mutate(mut ctx, mut ids, "messages:send", "{\"channel\":\"c1\",\"author\":\"Ada\",\"body\":\" one \\\"quoted\\\" \"}")?
+        let _ = mutate(mut ctx, mut ids, "messages:send", "{\"channel\":\"c1\",\"author\":\"Bo\",\"body\":\"two\"}")?
+        let _ = mutate(mut ctx, mut ids, "messages:send", "{\"channel\":\"c2\",\"author\":\"Cy\",\"body\":\"other\"}")?
+        let _ = mutate(mut ctx, mut ids, "messages:like", "{\"id\":$a}")?
+        let _ = mutate(mut ctx, mut ids, "messages:like", "{\"id\":$a}")?
+        let reading = onebase.store.Ctx.new()
+        let got = std.json.Value.parse(query(mut reading, "messages:list", "{\"channel\":\"c1\"}")?)?
+        assert got.len() == 2
+        let first = got.at(0)?
+        assert first.get("body")?.as_str() == .Some("one \"quoted\"")
+        assert first.get("likes")?.as_u64() == .Some(2)
+        assert got.at(1)?.get("body")?.as_str() == .Some("two")
+        assert reading.reads == ["k|messages|c1"]
+        assert ctx.writes.contains("k|messages|c1") && ctx.writes.contains("k|messages|c2")
+    }
+}
+
+test "getOrCreate returns the same channel twice" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        sql.exec_script(onebase.store.SCHEMA)?
+        let ids = onebase.store.Ids.open()?
+        let ctx = onebase.store.Ctx.new()
+        let a = mutate(mut ctx, mut ids, "channels:getOrCreate", "{\"name\":\"general\"}")?
+        let b = mutate(mut ctx, mut ids, "channels:getOrCreate", "{\"name\":\"general\"}")?
+        assert a == b && a.len() == 22
+        assert std.json.Value.parse(query(mut ctx, "channels:list", "{}")?)?.len() == 1
+    }
+}
+
+test "bad arguments are refused with a message" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        sql.exec_script(onebase.store.SCHEMA)?
+        let ctx = onebase.store.Ctx.new()
+        for args in ["{}", "{\"channel\":1}", "{\"channel\":\"c\",\"extra\":1}", "[]"] {
+            let refused = try { let _ = query(mut ctx, "messages:list", args)?; false } catch { AppError { .. } => true, _ => ? }
+            assert refused
+        }
+    }
+}

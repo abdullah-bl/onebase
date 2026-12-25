@@ -1,0 +1,138 @@
+/// Documents in SQLite. Blood's SQLite can't write to a database with an index on an expression, so
+/// unlike onebase (`json_extract(doc, '$.channel')`), the one field a table is indexed by is copied
+/// into the column `k`.
+namespace onebase.store
+
+pub const SCHEMA: str = "CREATE TABLE IF NOT EXISTS documents(id TEXT PRIMARY KEY, tbl TEXT NOT NULL, k TEXT, ct INTEGER NOT NULL, doc TEXT NOT NULL);\nCREATE INDEX IF NOT EXISTS documents_by_key ON documents(tbl, k, ct);"
+
+/// A stored document. `ct` is its creation time in microseconds, never the same for two documents.
+@derive(sql.Row)
+pub struct Row {
+    pub id: str
+    pub ct: i64
+    pub doc: str
+}
+
+/// What one function call did: the ranges it read and wrote, as `read_key()` and `id_key()` name them.
+pub struct Ctx {
+    pub reads: Vec<str>
+    pub writes: Vec<str>
+}
+
+pub fn Ctx.new() -> Ctx { Ctx { reads: [], writes: [] } }
+
+priv fn note(mut keys: Vec<str>, move key: str) {
+    for k in keys {
+        if k == key { return }
+    }
+    keys.push(move key)
+}
+
+pub fn table_key(tbl: str) -> str { "t|$tbl" }
+pub fn read_key(tbl: str, k: str) -> str { "k|$tbl|$k" }
+pub fn id_key(id: str) -> str { "i|$id" }
+
+/// Hands out ids and creation times.
+pub struct Ids {
+    priv last_ct: i64
+    priv pool: Vec<u8>
+    priv at: u64
+}
+
+const ALPHABET: str = "abcdefghjkmnpqrstvwxyz0123456789"
+const ID_LEN: u64 = 20
+
+/// Starts after the newest stored document, so the clock going back can't repeat a creation time.
+pub fn Ids.open() -> Ids needs { sql.Db } fails { sql.Error } {
+    let newest = sql.query_as<Newest>("SELECT ct FROM documents ORDER BY ct DESC LIMIT 1", [])?
+    let last_ct: i64 = if newest.len() > 0 { newest[0].ct } else { 0 }
+    Ids { last_ct, pool: [], at: 0 }
+}
+
+@derive(Copy, sql.Row)
+priv struct Newest { ct: i64 }
+
+pub fn Ids.next_id(mut ids: Ids) -> str needs { std.sys.Random } fails { std.os.Errno } {
+    if ids.at + ID_LEN > ids.pool.len() {
+        ids.pool = std.sys.Random.bytes(ID_LEN * 64)?
+        ids.at = 0
+    }
+    let out = std.bytes.Bytes.with_capacity(ID_LEN)
+    for i in 0..ID_LEN {
+        out.push_byte(ALPHABET.byte((ids.pool[ids.at + i] & 31).to_u64()))
+    }
+    ids.at += ID_LEN
+    out.to_str() ?? ""
+}
+
+pub fn Ids.next_ct(mut ids: Ids) -> i64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall().ns / 1000
+    ids.last_ct = if now > ids.last_ct { now } else { ids.last_ct + 1 }
+    ids.last_ct
+}
+
+pub fn insert(mut ctx: Ctx, mut ids: Ids, tbl: str, k: str, doc: str) -> str
+    needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno }
+{
+    let id = ids.next_id()?
+    let ct = ids.next_ct()
+    let _ = sql.exec(
+        "INSERT INTO documents(id, tbl, k, ct, doc) VALUES(?, ?, ?, ?, ?)",
+        [sql.text(id), sql.text(tbl), sql.text(k), sql.int(ct), sql.text(doc)],
+    )?
+    wrote(mut ctx, tbl, k, id)
+    id
+}
+
+priv fn wrote(mut ctx: Ctx, tbl: str, k: str, id: str) {
+    note(mut ctx.writes, table_key(tbl))
+    note(mut ctx.writes, read_key(tbl, k))
+    note(mut ctx.writes, id_key(id))
+}
+
+pub fn get(mut ctx: Ctx, tbl: str, id: str) -> Option<Row> needs { sql.Db } fails { sql.Error } {
+    note(mut ctx.reads, id_key(id))
+    sql.query_opt<Row>("SELECT id, ct, doc FROM documents WHERE id = ? AND tbl = ?", [sql.text(id), sql.text(tbl)])?
+}
+
+/// Replaces a document whose indexed field, `k`, stays the same.
+pub fn replace(mut ctx: Ctx, tbl: str, k: str, id: str, doc: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("UPDATE documents SET doc = ? WHERE id = ?", [sql.text(doc), sql.text(id)])?
+    wrote(mut ctx, tbl, k, id)
+}
+
+/// Every document of a table, oldest first.
+pub fn all(mut ctx: Ctx, tbl: str) -> Vec<Row> needs { sql.Db } fails { sql.Error } {
+    note(mut ctx.reads, table_key(tbl))
+    sql.query_as<Row>("SELECT id, ct, doc FROM documents WHERE tbl = ? ORDER BY k, ct", [sql.text(tbl)])?
+}
+
+/// The newest `limit` documents whose indexed field is `k`, newest first.
+pub fn newest(mut ctx: Ctx, tbl: str, k: str, limit: i64) -> Vec<Row> needs { sql.Db } fails { sql.Error } {
+    note(mut ctx.reads, read_key(tbl, k))
+    sql.query_as<Row>(
+        "SELECT id, ct, doc FROM documents WHERE tbl = ? AND k = ? ORDER BY ct DESC LIMIT ?",
+        [sql.text(tbl), sql.text(k), sql.int(limit)],
+    )?
+}
+
+/// Appends the document as clients see it: `_id` and `_creationTime` (milliseconds) come first.
+pub fn Row.write(r: Row, mut out: std.bytes.Bytes) {
+    out.push_str("{\"_id\":\"")
+    out.push_str(r.id)
+    out.push_str("\",\"_creationTime\":")
+    out.push_i64(r.ct / 1000)
+    let us = r.ct % 1000
+    if us > 0 {
+        out.push_byte('.')
+        if us < 100 { out.push_byte('0') }
+        if us < 10 { out.push_byte('0') }
+        out.push_i64(us)
+    }
+    if r.doc.len() > 2 {
+        out.push_byte(',')
+        out.push_str(r.doc[1..])
+    } else {
+        out.push_byte('}')
+    }
+}

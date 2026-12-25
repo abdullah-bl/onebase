@@ -1,0 +1,598 @@
+/// One thread, one event loop. Each round reads every ready socket, runs what arrived in one
+/// transaction (a savepoint per mutation), re-runs the live queries it changed, then sends.
+namespace onebase.server
+
+const LISTENER: u64 = 0xffff_fffe
+const MAX_HEAD: u64 = 16_384
+const MAX_BODY: u64 = 1_048_576
+/// A client this far behind is disconnected.
+const MAX_UNSENT: u64 = 16_777_216
+/// Past this, a client gets only the newest result of each query, once it has caught up.
+const BEHIND: u64 = 262_144
+const IDLE_NS: u64 = 120_000_000_000
+const SWEEP_NS: u64 = 5_000_000_000
+
+@derive(Copy, Eq)
+priv enum Phase { Free, Http, Open }
+
+priv struct Sub {
+    id: str
+    query: u64
+    /// The client was behind when this changed, and hasn't been sent the new result yet.
+    stale: bool = false
+}
+
+priv struct Conn {
+    rx: std.bytes.Bytes
+    tx: std.bytes.Bytes
+    sent: u64 = 0
+    phase: Phase = .Free
+    want_write: bool = false
+    /// Close once everything is sent.
+    closing: bool = false
+    /// Close at the end of this round.
+    dead: bool = false
+    seen_ns: u64 = 0
+    subs: Vec<Sub>
+    /// A message still arriving in parts.
+    partial: std.bytes.Bytes
+    /// This round's messages.
+    updates: Vec<str>
+    results: Vec<str>
+}
+
+@derive(Copy, Eq)
+priv enum What { HttpQuery, HttpMutation, HttpRun, Sub, Unsub, Query, Mutation }
+
+/// Something a client asked for, run in the order it arrived.
+priv struct Job {
+    slot: u64
+    what: What
+    /// The client's number for it, as JSON.
+    id: str = ""
+    path: str = ""
+    args: str = ""
+}
+
+priv struct Server {
+    conns: Vec<Conn>
+    free: Vec<u64>
+    hub: onebase.live.Hub
+    ids: onebase.store.Ids
+    jobs: Vec<Job>
+    /// Connections with something to send or to close this round.
+    active: Vec<u64>
+}
+
+priv fn would_block(e: std.sys.IoError) -> bool { e.kind is std.sys.IoKind.WouldBlock }
+
+pub fn serve(port: u16, ready: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, sql.Db }
+    fails { std.sys.IoError, sql.Error }
+{
+    sql.exec_script(onebase.store.SCHEMA)?
+    let s = Server {
+        conns: [], free: [], hub: onebase.live.Hub.new()?, ids: onebase.store.Ids.open()?, jobs: [], active: [],
+    }
+    let loopback = std.sys.Ipv4Addr.from_bits(0x7f00_0001)
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(loopback, port), std.sys.ListenOptions { backlog: 1024 })?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
+    std.sys.Stdio.write_out("$ready\n")?
+
+    let fds = Vec.new_linear<Option<std.os.Fd>>()
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
+    let swept = std.sys.Clock.now()
+    let running = true
+    while running {
+        events.clear()
+        if (try std.sys.Poll.wait(mut poller, mut events, .Some(1_000_000_000))) is .Err(e) {
+            std.sys.Stdio.eprintln("Polling failed: ${e.kind}")
+            running = false
+        }
+        let now = std.sys.Clock.now()
+        for i in 0..events.len() {
+            let slot = events[i].token.raw
+            if slot == LISTENER {
+                accept(mut s, mut fds, mut poller, listener, now)
+                continue
+            }
+            if slot >= s.conns.len() || s.conns[slot].phase is .Free { continue }
+            if s.conns[slot].want_write { s.active.push(slot) }
+            if events[i].readable || events[i].hangup || events[i].error { receive(mut s, fds, slot, now) }
+        }
+        run_jobs(mut s)
+        let active = std.mem.take(mut s.active)
+        for slot in active {
+            if s.conns[slot].phase is .Free { continue }
+            pack(mut s, slot)
+            if !s.conns[slot].dead { flush(mut s, fds, mut poller, slot) }
+            if s.conns[slot].dead { close(mut s, mut fds, mut poller, slot) }
+        }
+        if now - swept > SWEEP_NS {
+            swept = now
+            for slot in 0..s.conns.len() {
+                if !(s.conns[slot].phase is .Free) && now - s.conns[slot].seen_ns > IDLE_NS { close(mut s, mut fds, mut poller, slot) }
+            }
+        }
+    }
+    Vec.drain_with<Option<std.os.Fd>>(move fds) { move fd =>
+        if move fd is .Some(open) { std.sys.Net.close_quiet(move open) }
+    }
+}
+
+priv fn accept(mut s: Server, mut fds: Vec<Option<std.os.Fd>>, mut poller: std.sys.Poller, listener: std.os.Fd, now: u64)
+    needs { std.sys.Net, std.sys.Poll }
+{
+    for _ in 0..1024 {
+        let fd = match (try std.sys.Net.accept_nonblocking(listener)) {
+            .Ok(fd) => move fd
+            .Err(_) => return
+        }
+        let fresh = Conn {
+            rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), phase: .Http, seen_ns: now, subs: [],
+            partial: std.bytes.Bytes.new(), updates: [], results: [],
+        }
+        let slot = match (try s.free.pop()) {
+            .Ok(at) => {
+                let old = std.mem.replace<Option<std.os.Fd>>(mut fds[at], .Some(move fd))
+                if move old is .Some(left) { std.sys.Net.close_quiet(move left) }
+                s.conns[at] = move fresh
+                at
+            }
+            .Err(_) => {
+                fds.push_linear(.Some(move fd))
+                s.conns.push(move fresh)
+                s.conns.len() - 1
+            }
+        }
+        let watched = if fds[slot] is .Some(open) {
+            (try std.sys.Poll.register_fd(mut poller, open.borrow(), std.sys.Token { raw: slot }, std.sys.Interest.of(.Readable))) is .Ok(_)
+        } else { false }
+        if !watched { close(mut s, mut fds, mut poller, slot) }
+    }
+}
+
+priv fn close(mut s: Server, mut fds: Vec<Option<std.os.Fd>>, mut poller: std.sys.Poller, slot: u64) needs { std.sys.Net, std.sys.Poll } {
+    let subs = std.mem.take(mut s.conns[slot].subs)
+    for sub in subs { s.hub.unwatch(sub.query, slot, sub.id) }
+    let old = std.mem.replace<Option<std.os.Fd>>(mut fds[slot], .None)
+    if move old is .Some(fd) {
+        let _ = try std.sys.Poll.deregister_fd(mut poller, fd.borrow())
+        std.sys.Net.close_quiet(move fd)
+    }
+    s.conns[slot] = Conn {
+        rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), subs: [], partial: std.bytes.Bytes.new(), updates: [], results: [],
+    }
+    s.free.push(slot)
+}
+
+priv fn drop_conn(mut s: Server, slot: u64) {
+    s.conns[slot].dead = true
+    s.active.push(slot)
+}
+
+priv fn receive(mut s: Server, fds: Vec<Option<std.os.Fd>>, slot: u64, now: u64) needs { std.sys.Net } {
+    if s.conns[slot].dead || s.conns[slot].closing { return }
+    // A few reads per round, so one busy client can't hold up the others.
+    for _ in 0..4 {
+        let got = if fds[slot] is .Some(fd) { try std.sys.Net.recv_upto(fd, mut s.conns[slot].rx, 65_536) } else { return }
+        match got {
+            .Ok(n) => {
+                if n == 0 {
+                    drop_conn(mut s, slot)
+                    return
+                }
+                s.conns[slot].seen_ns = now
+                if n < 65_536 { break }
+            }
+            .Err(e) => {
+                if !would_block(e) { drop_conn(mut s, slot) }
+                break
+            }
+        }
+    }
+    let more = true
+    while more && !s.conns[slot].dead && !s.conns[slot].closing {
+        more = if s.conns[slot].phase is .Http { next_request(mut s, slot) } else { next_frame(mut s, slot) }
+    }
+}
+
+// ---------- HTTP ----------
+
+priv fn head_end(data: [u8]) -> Option<u64> {
+    let i: u64 = 3
+    while i < data.len() {
+        if data[i] == '\n' && data[i - 1] == '\r' && data[i - 2] == '\n' && data[i - 3] == '\r' { return .Some(i + 1) }
+        i += 1
+    }
+    .None
+}
+
+priv fn lower(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+
+/// A header's value. `name` is lowercase.
+priv fn header(head: [u8], name: str) -> Option<str> {
+    let at: u64 = 0
+    while at < head.len() {
+        let end = at
+        while end < head.len() && head[end] != '\n' { end += 1 }
+        if end - at > name.len() && head[at + name.len()] == ':' {
+            let same = true
+            for i in 0..name.len() {
+                if lower(head[at + i]) != name.byte(i) {
+                    same = false
+                    break
+                }
+            }
+            if same {
+                let value = std.bytes.to_str(head[at + name.len() + 1..end]) ?? ""
+                return .Some(value.trim().clone())
+            }
+        }
+        at = end + 1
+    }
+    .None
+}
+
+priv fn respond(mut s: Server, slot: u64, status: str, body: str) {
+    s.conns[slot].tx.push_str("HTTP/1.1 $status\r\nContent-Type: application/json\r\nContent-Length: ")
+    s.conns[slot].tx.push_u64(body.len())
+    s.conns[slot].tx.push_str("\r\n\r\n")
+    s.conns[slot].tx.push_str(body)
+    s.active.push(slot)
+}
+
+priv fn refuse(mut s: Server, slot: u64, status: str, message: str) {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"status\":\"error\",\"errorMessage\":")
+    std.json.push_str(mut out, message)
+    out.push_byte('}')
+    respond(mut s, slot, status, out.to_str() ?? "{}")
+}
+
+/// Handles one request, if all of it has arrived. Returns whether to look for another.
+priv fn next_request(mut s: Server, slot: u64) -> bool {
+    let .Some(end) = head_end(s.conns[slot].rx.view_of()) else {
+        if s.conns[slot].rx.len() > MAX_HEAD { drop_conn(mut s, slot) }
+        return false
+    }
+    let line_end: u64 = 0
+    while s.conns[slot].rx.view_of()[line_end] != '\r' { line_end += 1 }
+    let line = std.bytes.to_str(s.conns[slot].rx.view_of()[0..line_end]) ?? ""
+    let parts = line.split(" ")
+    if end > MAX_HEAD || parts.len() != 3 {
+        drop_conn(mut s, slot)
+        return false
+    }
+    let get = parts[0] == "GET"
+    let target = parts[1].clone()
+    let head = s.conns[slot].rx.view_of()[line_end + 2..end]
+
+    if get && target == "/api/sync" {
+        let key = header(head, "sec-websocket-key") ?? ""
+        let accept = http.websocket_accept_key(key)
+        s.conns[slot].rx.consume(end)
+        if accept.is_empty() {
+            refuse(mut s, slot, "400 Bad Request", "Expected a WebSocket upgrade.")
+            return true
+        }
+        s.conns[slot].tx.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\n\r\n")
+        s.conns[slot].phase = .Open
+        s.active.push(slot)
+        return true
+    }
+
+    let length = std.num.parse_u64(header(head, "content-length") ?? "0") ?? std.u64.MAX
+    if length > MAX_BODY || header(head, "transfer-encoding") is .Some(_) {
+        // What follows can't be told apart from the next request.
+        s.conns[slot].rx.clear()
+        refuse(mut s, slot, "413 Payload Too Large", "The body must be at most 1 MB, sent with Content-Length.")
+        s.conns[slot].closing = true
+        return false
+    }
+    if s.conns[slot].rx.len() < end + length { return false }
+    if get && target == "/api/health" {
+        let functions: u64 = 6
+        respond(mut s, slot, "200 OK", "{\"ok\":true,\"functions\":$functions,\"subscriptions\":${s.hub.len()},\"deployment\":null}")
+    } else if !get && (target == "/api/query" || target == "/api/mutation" || target == "/api/run") {
+        let what: What = if target == "/api/query" { .HttpQuery } else if target == "/api/mutation" { .HttpMutation } else { .HttpRun }
+        let job = try read_call(s.conns[slot].rx.view_of()[end..end + length], slot, what)
+        match move job {
+            .Ok(j) => s.jobs.push(move j)
+            .Err(_) => refuse(mut s, slot, "400 Bad Request", "Body must be JSON: { \"path\": \"messages:list\", \"args\": {} }")
+        }
+    } else {
+        refuse(mut s, slot, "404 Not Found", "Unknown endpoint.")
+    }
+    s.conns[slot].rx.consume(end + length)
+    true
+}
+
+priv fn read_call(body: [u8], slot: u64, what: What) -> Job fails { std.json.Bad } {
+    let c = std.json.Cursor.new(body)
+    Job { slot, what, path: c.field("path")?.as_str()?, args: raw_or(c, "args", "{}")? }
+}
+
+/// A field's JSON as it was sent.
+priv fn raw_or(c: std.json.Cursor, key: str, fallback: str) -> str fails { std.json.Bad } {
+    if c.opt_field(key)? is .Some(value) { std.bytes.to_str(value.raw()?) ?? fallback.clone() } else { fallback.clone() }
+}
+
+// ---------- WebSocket ----------
+
+/// Handles one frame, if all of it has arrived. Returns whether to look for another.
+priv fn next_frame(mut s: Server, slot: u64) -> bool {
+    match http.ws_decode_frame(s.conns[slot].rx.view_of(), MAX_BODY) {
+        http.WsDecoded.Incomplete => false
+        http.WsDecoded.TooLarge { .. } | http.WsDecoded.Malformed => {
+            drop_conn(mut s, slot)
+            false
+        }
+        http.WsDecoded.Frame { frame, consumed } => {
+            s.conns[slot].rx.consume(consumed)
+            if !frame.masked {
+                drop_conn(mut s, slot)
+                return false
+            }
+            if frame.opcode == http.WS_OPCODE_PING {
+                http.ws_encode_frame_into(mut s.conns[slot].tx, true, http.WS_OPCODE_PONG, frame.payload, .None)
+                s.active.push(slot)
+            } else if frame.opcode == http.WS_OPCODE_CLOSE {
+                http.ws_encode_frame_into(mut s.conns[slot].tx, true, http.WS_OPCODE_CLOSE, b"\x03\xe8", .None)
+                s.conns[slot].closing = true
+                s.active.push(slot)
+            } else if frame.opcode != http.WS_OPCODE_PONG {
+                if s.conns[slot].partial.len() + frame.payload.len() > MAX_BODY {
+                    drop_conn(mut s, slot)
+                    return false
+                }
+                if frame.fin && s.conns[slot].partial.len() == 0 {
+                    message(mut s, slot, frame.payload)
+                } else {
+                    s.conns[slot].partial.push_bytes(frame.payload)
+                    if frame.fin {
+                        let whole = std.mem.replace(mut s.conns[slot].partial, std.bytes.Bytes.new())
+                        message(mut s, slot, whole.view_of())
+                    }
+                }
+            }
+            true
+        }
+    }
+}
+
+priv fn message(mut s: Server, slot: u64, bytes: [u8]) {
+    // Like onebase, ignore what isn't a message this server knows.
+    let read = try read_message(bytes, slot)
+    match move read {
+        .Ok(.Some(job)) => s.jobs.push(move job)
+        .Ok(.None) => {
+            // There are no accounts here: everyone is anonymous.
+            s.conns[slot].results.push("{\"type\":\"auth\",\"ok\":true,\"identity\":null}")
+            s.active.push(slot)
+        }
+        .Err(_) => {}
+    }
+}
+
+/// The job in a message, or none for an auth message.
+priv fn read_message(bytes: [u8], slot: u64) -> Option<Job> fails { std.json.Bad } {
+    let c = std.json.Cursor.new(bytes)
+    let kind = c.field("type")?.as_str()?
+    if kind == "auth" { return .None }
+    if kind == "sub" {
+        return .Some(Job { slot, what: .Sub, id: raw_or(c, "id", "null")?, path: c.field("path")?.as_str()?, args: raw_or(c, "args", "{}")? })
+    }
+    if kind == "unsub" { return .Some(Job { slot, what: .Unsub, id: raw_or(c, "id", "null")? }) }
+    if kind == "call" {
+        let what: What = if c.field("kind")?.as_str()? == "query" { .Query } else { .Mutation }
+        return .Some(Job { slot, what, id: raw_or(c, "requestId", "null")?, path: c.field("path")?.as_str()?, args: raw_or(c, "args", "{}")? })
+    }
+    fail std.json.Bad { at: 0, expected: "a message type", found: .End }
+}
+
+// ---------- Running ----------
+
+priv fn writes_data(j: Job) -> bool {
+    j.what is .Mutation || j.what is .HttpMutation || (j.what is .HttpRun && onebase.functions.kind_of(j.path) is .Some(.Mutation))
+}
+
+/// Runs this round's jobs, then the live queries they changed.
+priv fn run_jobs(mut s: Server) needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    if s.jobs.is_empty() { return }
+    let jobs = std.mem.take(mut s.jobs)
+    let writing = false
+    for j in jobs {
+        if writes_data(j) { writing = true }
+    }
+    let answers: Vec<str> = []
+    if writing {
+        let writes: Vec<str> = []
+        let done = try sql.tx_write { mut tx =>
+            provide { sql.InTx(tx.id()) } {
+                for j in jobs { answers.push(run(mut s, j, mut writes)) }
+            }
+        }
+        if done is .Err(e) {
+            // Nothing was saved, so nobody may be told that it was.
+            std.sys.Stdio.eprintln("A commit failed: $e")
+            for i in 0..answers.len() { answers[i] = onebase.live.failure("Server Error") }
+        }
+        s.hub.touch(writes)
+    } else {
+        let none: Vec<str> = []
+        for j in jobs { answers.push(run(mut s, j, mut none)) }
+    }
+    for i in 0..jobs.len() {
+        if i < answers.len() { deliver(mut s, jobs[i], answers[i]) }
+    }
+    let changed = s.hub.settle()
+    for q in changed {
+        for w in 0..s.hub.queries[q].watchers.len() {
+            let slot = s.hub.queries[q].watchers[w].slot
+            send_update(mut s, slot, q, w)
+        }
+    }
+}
+
+/// Runs one job and returns the end of its answer, from `"ok"` on.
+priv fn run(mut s: Server, j: Job, mut writes: Vec<str>) -> str needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    if j.what is .Unsub {
+        for i in 0..s.conns[j.slot].subs.len() {
+            if s.conns[j.slot].subs[i].id == j.id {
+                let q = s.conns[j.slot].subs[i].query
+                s.hub.unwatch(q, j.slot, j.id)
+                let _ = try s.conns[j.slot].subs.remove(i)
+                break
+            }
+        }
+        return ""
+    }
+    if j.what is .Sub {
+        // The same number again replaces the subscription.
+        for i in 0..s.conns[j.slot].subs.len() {
+            if s.conns[j.slot].subs[i].id == j.id {
+                let old = s.conns[j.slot].subs[i].query
+                s.hub.unwatch(old, j.slot, j.id)
+                let _ = try s.conns[j.slot].subs.remove(i)
+                break
+            }
+        }
+        let q = s.hub.watch(j.slot, j.id, j.path, j.args)
+        s.conns[j.slot].subs.push(Sub { id: j.id.clone(), query: q })
+        return s.hub.queries[q].tail.clone()
+    }
+    if !writes_data(j) {
+        let reads: Vec<str> = []
+        return onebase.live.answer(j.path, j.args, mut reads)
+    }
+    let ctx = onebase.store.Ctx.new()
+    let out = std.bytes.Bytes.with_capacity(64)
+    out.push_str("\"ok\":true,\"value\":")
+    let failed: Option<str> = try {
+        sql.tx { mut tx =>
+            provide { sql.InTx(tx.id()) } {
+                onebase.functions.run_mutation(mut ctx, mut s.ids, j.path, std.json.Cursor.new(j.args), mut out)?
+            }
+        }?
+        .None
+    } catch {
+        onebase.functions.AppError { message } => .Some(message)
+        std.os.Errno { .. } => {
+            std.sys.Stdio.eprintln("${j.path}: no random bytes")
+            .Some("Server Error")
+        }
+        e => {
+            std.sys.Stdio.eprintln("${j.path}: $e")
+            .Some("Server Error")
+        }
+    }
+    if failed is .Some(message) { return onebase.live.failure(message) }
+    for w in ctx.writes {
+        if !writes.contains(w) { writes.push(w.clone()) }
+    }
+    out.push_byte('}')
+    out.to_str() ?? onebase.live.failure("Server Error")
+}
+
+priv const OK_START: str = "\"ok\":true,\"value\":"
+priv const ERROR_START: str = "\"ok\":false,\"error\":"
+
+priv fn deliver(mut s: Server, j: Job, tail: str) {
+    match j.what {
+        .Unsub => {}
+        .Sub => s.conns[j.slot].updates.push("{\"type\":\"update\",\"id\":${j.id},$tail")
+        .Query | .Mutation => s.conns[j.slot].results.push("{\"type\":\"result\",\"requestId\":${j.id},$tail")
+        .HttpQuery | .HttpMutation | .HttpRun => {
+            if tail.starts_with(OK_START) {
+                respond(mut s, j.slot, "200 OK", "{\"status\":\"success\",\"value\":${tail[OK_START.len()..]}")
+            } else {
+                respond(mut s, j.slot, "400 Bad Request", "{\"status\":\"error\",\"errorMessage\":${tail[ERROR_START.len()..]}")
+            }
+        }
+    }
+    s.active.push(j.slot)
+}
+
+/// Queues a changed result for one watcher, or marks it for later when that client is behind.
+priv fn send_update(mut s: Server, slot: u64, q: u64, w: u64) {
+    let id = s.hub.queries[q].watchers[w].id
+    if s.conns[slot].tx.len() - s.conns[slot].sent > BEHIND {
+        for i in 0..s.conns[slot].subs.len() {
+            if s.conns[slot].subs[i].id == id { s.conns[slot].subs[i].stale = true }
+        }
+        return
+    }
+    s.conns[slot].updates.push("{\"type\":\"update\",\"id\":$id,${s.hub.queries[q].tail}")
+    s.active.push(slot)
+}
+
+// ---------- Sending ----------
+
+priv fn frame(mut s: Server, slot: u64, text: str) {
+    http.ws_encode_frame_into(mut s.conns[slot].tx, true, http.WS_OPCODE_TEXT, text, .None)
+}
+
+/// Turns this round's messages into frames. A result and the updates it caused go out as one.
+priv fn pack(mut s: Server, slot: u64) {
+    let updates = std.mem.take(mut s.conns[slot].updates)
+    let results = std.mem.take(mut s.conns[slot].results)
+    if updates.is_empty() || results.is_empty() || results[0].starts_with("{\"type\":\"auth\"") {
+        for r in results { frame(mut s, slot, r) }
+        for u in updates { frame(mut s, slot, u) }
+        return
+    }
+    frame(mut s, slot, "{\"type\":\"transition\",\"updates\":[${std.text.join(updates, ",")}],\"results\":[${std.text.join(results, ",")}]}")
+}
+
+priv fn flush(mut s: Server, fds: Vec<Option<std.os.Fd>>, mut poller: std.sys.Poller, slot: u64) needs { std.sys.Net, std.sys.Poll } {
+    while s.conns[slot].sent < s.conns[slot].tx.len() {
+        let sent = if fds[slot] is .Some(fd) { try std.sys.Net.send_from(fd, s.conns[slot].tx, s.conns[slot].sent) } else { return }
+        match sent {
+            .Ok(n) => s.conns[slot].sent += n
+            .Err(e) => {
+                if !would_block(e) {
+                    s.conns[slot].dead = true
+                    return
+                }
+                break
+            }
+        }
+    }
+    let unsent = s.conns[slot].tx.len() - s.conns[slot].sent
+    if unsent == 0 {
+        s.conns[slot].tx.clear()
+        s.conns[slot].sent = 0
+        // It has caught up: send what it missed.
+        let missed = false
+        for i in 0..s.conns[slot].subs.len() {
+            if s.conns[slot].subs[i].stale {
+                s.conns[slot].subs[i].stale = false
+                missed = true
+                let text = "{\"type\":\"update\",\"id\":${s.conns[slot].subs[i].id},${s.hub.queries[s.conns[slot].subs[i].query].tail}"
+                frame(mut s, slot, text)
+            }
+        }
+        if missed {
+            flush(mut s, fds, mut poller, slot)
+            return
+        }
+        if s.conns[slot].closing {
+            s.conns[slot].dead = true
+            return
+        }
+    } else if unsent > MAX_UNSENT {
+        s.conns[slot].dead = true
+        return
+    }
+    let want = unsent > 0
+    if want == s.conns[slot].want_write { return }
+    s.conns[slot].want_write = want
+    let interest: std.sys.Interest = if want { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }
+    if fds[slot] is .Some(fd) {
+        if (try std.sys.Poll.modify_fd(mut poller, fd.borrow(), std.sys.Token { raw: slot }, interest)) is .Err(_) { s.conns[slot].dead = true }
+    }
+}

@@ -1,0 +1,29 @@
+namespace onebase
+
+/// onebase_blood [port] [database file]
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let port = std.num.parse_u64(args.get(0) ?? "8090") ?? 0
+        let path = args.get(1) ?? "onebase.sqlite"
+        if port == 0 || port > 65_535 {
+            std.sys.Stdio.eprintln("Usage: onebase_blood [port] [database file]")
+            return 2
+        }
+        try {
+            provide { sql.sqlite.Open(path, sql.sqlite.OpenOptions { trusted: true }) } {
+                onebase.server.serve(port.to_u16(), "Listening on http://127.0.0.1:$port")?
+            }
+            1
+        } catch {
+            std.sys.IoError { path, kind } => {
+                std.sys.Stdio.eprintln("Network error: $kind $path")
+                1
+            }
+            e => {
+                std.sys.Stdio.eprintln("Database error: $e")
+                1
+            }
+        }
+    }
+}

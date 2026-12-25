@@ -1,0 +1,166 @@
+// Runs the same checks against both servers: bun compare/check.ts
+import { OnebaseClient } from "../../../src/client/index";
+import { Database } from "bun:sqlite";
+import { connect } from "node:net";
+import { join } from "node:path";
+import { call, start, type Server } from "./servers";
+
+let failed = 0;
+const ok = (name: string, pass: boolean, detail: unknown = "") => {
+  if (!pass) failed++;
+  console.log(`  ${pass ? "ok  " : "FAIL"} ${name}${pass ? "" : ` ${JSON.stringify(detail)}`}`);
+};
+const until = async (test: () => boolean) => {
+  for (let i = 0; i < 400 && !test(); i++) await Bun.sleep(5);
+  return test();
+};
+const error = (p: Promise<unknown>) => p.then(() => null, (e: Error) => e.message);
+const open = (url: string) => new Promise<WebSocket>((resolve, reject) => {
+  const ws = new WebSocket(`${url.replace("http", "ws")}/api/sync`);
+  ws.onopen = () => resolve(ws);
+  ws.onerror = reject;
+});
+
+async function check(s: Server) {
+  console.log(s.name);
+  const channel = await call(s.url, "channels:getOrCreate", { name: "general" });
+  const other = await call(s.url, "channels:getOrCreate", { name: "other" });
+  ok("getOrCreate is stable", channel === (await call(s.url, "channels:getOrCreate", { name: "general" })) && channel !== other);
+
+  const tricky = 'quotes " \\ newline \n tab \t emoji 🩸 accent é nul-ish \u0001';
+  const id = await call(s.url, "messages:send", { channel, author: "Ada", body: tricky });
+  await call(s.url, "messages:like", { id });
+  const [first] = await call(s.url, "messages:list", { channel });
+  ok("text survives a round trip", first.body === tricky && first.likes === 1 && first._id === id, first);
+  ok("a document has the same fields", Object.keys(first).join() === "_id,_creationTime,channel,author,body,likes", Object.keys(first));
+  ok("creation time is now, in ms", Math.abs(first._creationTime - Date.now()) < 5000, first._creationTime);
+
+  ok("an app error reaches the client", (await error(call(s.url, "messages:send", { channel, author: "Ada", body: "  " }))) === "Message can't be empty");
+  ok("missing, wrong and extra arguments are refused",
+    (await Promise.all([{}, { channel: 1 }, { channel, extra: 1 }].map((a) => error(call(s.url, "messages:list", a))))).every(Boolean));
+  ok("an unknown function is refused", !!(await error(call(s.url, "nope:nope"))));
+  const status = async (body: string) => (await fetch(`${s.url}/api/query`, { method: "POST", body })).status;
+  ok("a body that isn't JSON gets a 400", (await status("nope")) === 400 && (await status('{"path":')) === 400);
+
+  await Promise.all(Array.from({ length: 200 }, (_, i) => call(s.url, "messages:send", { channel, author: "Bo", body: `m${i}` })));
+  const list = await call(s.url, "messages:list", { channel });
+  const times = list.map((m: any) => m._creationTime);
+  ok("concurrent writes all land, newest 50 in order", list.length === 50 && times.every((t: number, i: number) => !i || t >= times[i - 1]));
+  await Promise.all(Array.from({ length: 100 }, () => call(s.url, "messages:like", { id: list[0]._id })));
+  await call(s.url, "messages:send", { channel: other, author: "Cy", body: "x" });
+  const again = (await call(s.url, "messages:list", { channel })).find((m: any) => m._id === list[0]._id);
+  ok("100 concurrent likes count to 100", again.likes === 100, again.likes);
+
+  // onebase's own client.
+  const a = new OnebaseClient(s.url);
+  const b = new OnebaseClient(s.url);
+  const seenA: any[][] = [];
+  const seenB: any[][] = [];
+  const quiet: any[] = [];
+  a.onUpdate("messages:list", { channel }, (v: any) => void seenA.push(v));
+  const stopB = b.onUpdate("messages:list", { channel }, (v: any) => void seenB.push(v));
+  b.onUpdate("messages:list", { channel: other }, (v: any) => void quiet.push(v));
+  ok("subscriptions start with the current result", await until(() => seenA.length === 1 && seenB.length === 1 && quiet.length === 1), [seenA.length, seenB.length, quiet.length]);
+  await a.mutation("messages:send", { channel, author: "Ada", body: "live" });
+  ok("the caller has its own update when the call returns", seenA.at(-1)!.at(-1).body === "live");
+  ok("another client sees the write", await until(() => seenB.at(-1)!.at(-1).body === "live"));
+  ok("an error reaches the client library", (await error(a.mutation("messages:send", { channel, author: "Ada", body: "" }))) === "Message can't be empty");
+  await call(s.url, "messages:send", { channel, author: "Cy", body: "over HTTP" });
+  ok("a write over HTTP is live too", await until(() => seenA.at(-1)!.at(-1).body === "over HTTP" && seenB.at(-1)!.at(-1).body === "over HTTP"));
+  ok("other channels aren't told", quiet.length === 1, quiet.length);
+  ok("a query over the socket works", (await a.query("messages:list", { channel: other })).length === 1);
+  stopB();
+  await Bun.sleep(50);
+  const before = seenB.length;
+  await a.mutation("messages:send", { channel, author: "Ada", body: "after" });
+  await Bun.sleep(100);
+  ok("no updates after unsubscribing", seenB.length === before);
+  a.close();
+  b.close();
+  await Bun.sleep(100);
+  const health: any = await (await fetch(`${s.url}/api/health`)).json();
+  ok("closing drops the subscriptions", health.ok && health.subscriptions === 0, health);
+
+  // Raw sockets: a message in two parts, a slow reader, junk.
+  const ws = await open(s.url);
+  const got: any[] = [];
+  ws.onmessage = (e) => void got.push(JSON.parse(String(e.data)));
+  ws.send(JSON.stringify({ type: "auth", token: null }));
+  ws.send("junk");
+  ws.send(JSON.stringify({ type: "sub", id: 1, path: "messages:list", args: { channel: "missing" } }));
+  ws.send(JSON.stringify({ type: "sub", id: 1, path: "messages:list", args: { channel } }));
+  ok("junk is ignored, and a repeated id replaces", (await until(() => got.some((m) => m.type === "update" && m.value?.length === 50))) && got[0].type === "auth", got.map((m) => m.type));
+  ws.close();
+  const big = "x".repeat(300_000);
+  const wsBig = await open(s.url);
+  let bigAnswer: any;
+  // The answer may come alone or in a transition.
+  wsBig.onmessage = (e) => {
+    const m = JSON.parse(String(e.data));
+    bigAnswer = m.type === "transition" ? m.results[0] : m;
+  };
+  wsBig.send(JSON.stringify({ type: "call", requestId: 9, kind: "mutation", path: "messages:send", args: { channel: other, author: "B", body: big } }));
+  ok("a 300 KB message is stored", (await until(() => !!bigAnswer)) && bigAnswer.ok && (await call(s.url, "messages:list", { channel: other })).at(-1).body.length === big.length, bigAnswer);
+  wsBig.close();
+  await slowReader(s, channel);
+}
+
+/** A client that stops reading for a while gets the newest result once it reads again, not every one in between. */
+async function slowReader(s: Server, channel: string) {
+  const socket = connect(Number(new URL(s.url).port), "127.0.0.1");
+  let received = Buffer.alloc(0);
+  socket.on("data", (d: Buffer) => void (received = Buffer.concat([received, d])));
+  socket.on("error", () => {});
+  socket.write("GET /api/sync HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n");
+  const text = Buffer.from(JSON.stringify({ type: "sub", id: 1, path: "messages:list", args: { channel } }));
+  // A client masks its frames; a mask of zeros leaves the text as it is.
+  await until(() => received.includes("101 Switching"));
+  socket.write(Buffer.concat([Buffer.from([0x81, 0xfe, text.length >> 8, text.length & 255, 0, 0, 0, 0].filter((_, i) => text.length > 125 || (i !== 2 && i !== 3)).map((b, i) => (i === 1 && text.length <= 125 ? 0x80 | text.length : b))), text]));
+  await until(() => received.includes('"type":"update"'));
+  socket.pause();
+  const start = received.length;
+  const body = "y".repeat(2000);
+  for (let i = 0; i < 40; i++) await Promise.all(Array.from({ length: 5 }, () => call(s.url, "messages:send", { channel, author: "D", body })));
+  for (let i = 0; i < 200; i++) await call(s.url, "messages:like", { id: (await call(s.url, "messages:list", { channel })).at(-1)._id });
+  await call(s.url, "messages:send", { channel, author: "D", body: "the newest one" });
+  socket.resume();
+  ok("a client that stopped reading ends on the newest result", await until(() => received.includes("the newest one")), received.length - start);
+  socket.destroy();
+}
+
+/** Every write that was answered is still there after the process is killed. */
+async function crash(which: "onebase" | "blood", port: number) {
+  const s = await start(which, port);
+  const channel = await call(s.url, "channels:getOrCreate", { name: "general" });
+  const answered = new Set<string>();
+  let running = true;
+  const writers = Array.from({ length: 50 }, async () => {
+    while (running) await call(s.url, "messages:send", { channel, author: "E", body: "z" }).then((id) => void answered.add(id), () => {});
+  });
+  await Bun.sleep(1000);
+  await s.crash();
+  running = false;
+  await Promise.all(writers);
+  const back = await start(which, port, s.data);
+  await call(back.url, "messages:send", { channel, author: "E", body: "after the crash" });
+  ok("it starts again and writes", (await call(back.url, "messages:list", { channel })).at(-1).body === "after the crash");
+  const db = new Database(join(s.data, "db.sqlite"));
+  const stored = new Set(db.query("SELECT id FROM documents").all().map((r: any) => r.id));
+  ok(`all ${answered.size} answered writes survived kill -9`, [...answered].every((id) => stored.has(id)), [answered.size, stored.size]);
+  const integrity = JSON.stringify(db.query("PRAGMA integrity_check").all());
+  ok("SQLite finds nothing wrong with the file", integrity.includes('"ok"'), integrity);
+  db.close();
+  await back.stop();
+}
+
+for (const [i, which] of (["onebase", "blood"] as const).entries()) {
+  const s = await start(which, 3951 + i);
+  try {
+    await check(s);
+  } finally {
+    await s.stop();
+  }
+  await crash(which, 3961 + i);
+}
+console.log(failed ? `${failed} failed` : "all passed on both");
+process.exit(failed ? 1 : 0);

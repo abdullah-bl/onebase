@@ -1,0 +1,153 @@
+/// Live queries. Connections subscribed to the same query and arguments share one result, and a
+/// commit re-runs only the queries that read something it wrote.
+namespace onebase.live
+
+pub struct Watcher {
+    pub slot: u64
+    /// The client's own number for the subscription, as it sent it.
+    pub id: str
+}
+
+pub struct Query {
+    pub path: str
+    pub args: str
+    priv key: str
+    priv reads: Vec<str>
+    /// The end of the update message, after `"id":…,`: the value or the error.
+    pub tail: str
+    pub watchers: Vec<Watcher>
+    priv dirty: bool = false
+}
+
+pub struct Hub {
+    pub queries: Vec<Query>
+    priv free: Vec<u64>
+    priv by_key: std.SecureMap<str, u64>
+    priv by_read: std.SecureMap<str, Vec<u64>>
+    priv dirty: Vec<u64>
+}
+
+pub fn Hub.new() -> Hub needs { std.sys.Random } fails { std.sys.IoError } {
+    Hub { queries: [], free: [], by_key: std.SecureMap.new()?, by_read: std.SecureMap.new()?, dirty: [] }
+}
+
+/// How many different queries are being watched.
+pub fn Hub.len(h: Hub) -> u64 { h.by_key.len() }
+
+/// Runs a query and returns the end of its message, noting what it read.
+pub fn answer(path: str, args: str, mut reads: Vec<str>) -> str needs { sql.Db, std.sys.Stdio } {
+    let ctx = onebase.store.Ctx.new()
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("\"ok\":true,\"value\":")
+    let failed: Option<str> = try {
+        onebase.functions.run_query(mut ctx, path, std.json.Cursor.new(args), mut out)?
+        .None
+    } catch {
+        onebase.functions.AppError { message } => .Some(message)
+        e => {
+            std.sys.Stdio.eprintln("$path: $e")
+            .Some("Server Error")
+        }
+    }
+    reads = std.mem.take(mut ctx.reads)
+    if failed is .Some(message) { return failure(message) }
+    out.push_byte('}')
+    out.to_str() ?? failure("Server Error")
+}
+
+pub fn failure(message: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("\"ok\":false,\"error\":")
+    std.json.push_str(mut out, message)
+    out.push_byte('}')
+    out.to_str() ?? "\"ok\":false,\"error\":\"Server Error\"}"
+}
+
+/// Subscribes and returns the query's place in `queries`, whose `tail` is up to date.
+pub fn Hub.watch(mut h: Hub, slot: u64, id: str, path: str, args: str) -> u64 needs { sql.Db, std.sys.Stdio } {
+    let key = "$path|$args"
+    let known = h.by_key.get_view(key)
+    if known is .Some(at) {
+        let q: u64 = at.to_owned()
+        // If a write in this round changed it, settle() sends every watcher the new result.
+        h.queries[q].watchers.push(Watcher { slot, id: id.clone() })
+        return q
+    }
+    let fresh = Query { path: path.clone(), args: args.clone(), key: key.clone(), reads: [], tail: "", watchers: [Watcher { slot, id: id.clone() }] }
+    let q = match (try h.free.pop()) {
+        .Ok(at) => {
+            h.queries[at] = move fresh
+            at
+        }
+        .Err(_) => {
+            h.queries.push(move fresh)
+            h.queries.len() - 1
+        }
+    }
+    h.by_key.insert(move key, q)
+    h.refresh(q)
+    q
+}
+
+pub fn Hub.unwatch(mut h: Hub, q: u64, slot: u64, id: str) {
+    h.queries[q].watchers.retain { w => !(w.slot == slot && w.id == id) }
+    if h.queries[q].watchers.len() > 0 { return }
+    h.unfile(q)
+    let _ = h.by_key.remove(h.queries[q].key)
+    h.queries[q].dirty = false
+    h.queries[q].tail = ""
+    h.free.push(q)
+}
+
+priv fn Hub.unfile(mut h: Hub, q: u64) {
+    let reads = std.mem.take(mut h.queries[q].reads)
+    for r in reads {
+        if h.by_read.remove(r) is .Some(list) {
+            list.retain { at => at != q }
+            if !list.is_empty() { h.by_read.insert(r.clone(), move list) }
+        }
+    }
+}
+
+/// Runs a query again. Returns whether its result changed.
+priv fn Hub.refresh(mut h: Hub, q: u64) -> bool needs { sql.Db, std.sys.Stdio } {
+    let reads: Vec<str> = []
+    let tail = answer(h.queries[q].path, h.queries[q].args, mut reads)
+    h.queries[q].dirty = false
+    if reads != h.queries[q].reads {
+        h.unfile(q)
+        for r in reads {
+            let at = h.by_read.ensure_str(r, [])
+            h.by_read.push_at(at, q)
+        }
+        h.queries[q].reads = move reads
+    }
+    if tail == h.queries[q].tail { return false }
+    h.queries[q].tail = move tail
+    true
+}
+
+/// Marks the queries that read any of `writes`.
+pub fn Hub.touch(mut h: Hub, writes: Vec<str>) {
+    for w in writes {
+        if h.by_read.get_view(w) is .Some(list) {
+            for q in list.view_of() {
+                if !h.queries[q].dirty {
+                    h.queries[q].dirty = true
+                    h.dirty.push(q)
+                }
+            }
+        }
+    }
+}
+
+/// Runs every marked query once, and returns those whose result changed.
+pub fn Hub.settle(mut h: Hub) -> Vec<u64> needs { sql.Db, std.sys.Stdio } {
+    let changed: Vec<u64> = []
+    let marked = std.mem.take(mut h.dirty)
+    for q in marked {
+        // Not marked any more: it ran since, for a new subscriber, or nobody watches it.
+        if h.queries[q].dirty && h.refresh(q) { changed.push(q) }
+    }
+    changed
+}

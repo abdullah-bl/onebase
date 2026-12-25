@@ -5,29 +5,26 @@
 import { cpSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createHighlighter } from "shiki";
-import { COMPONENTS_REPO, componentsCheckout, loadComponents, packageNames, publishedOnNpm, type ComponentDoc } from "./components";
+import { REPO, loadComponents, packageNames, publishedOnNpm, type ComponentDoc } from "./components";
 
 const ROOT = join(import.meta.dir, "..");
 const OUT = join(import.meta.dir, "dist");
 /** Asset URL with a content hash, so a browser never keeps an old stylesheet or script after a change. */
 const asset = (file: string) => `assets/${file}?v=${Bun.hash(readFileSync(join(import.meta.dir, "assets", file))).toString(36)}`;
-const REPO = "https://github.com/abdullah-bl/onebase";
 /** The deployed site's address, for canonical URLs, Open Graph tags and the sitemap. */
 const SITE_URL = (process.env.SITE_URL ?? "https://abdullah-bl.github.io/onebase/").replace(/\/?$/, "/");
 const TAGLINE = "TypeScript functions, a typed document database and live queries. A Convex-style API that runs as a single binary on SQLite, Postgres or Turso.";
 const VERSION = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")).version as string;
 
-// The optional component packages from onebase-components, read from a checkout of it.
-const checkout = componentsCheckout(join(import.meta.dir, ".components"));
-if (!checkout && process.env.CI) throw new Error("site: no onebase-components checkout; the Pages workflow should check it out into site/.components");
-const COMPONENTS: ComponentDoc[] = checkout ? loadComponents(checkout.dir, await publishedOnNpm(packageNames(checkout.dir))) : [];
+// The optional component packages in packages/.
+const COMPONENTS: ComponentDoc[] = loadComponents(await publishedOnNpm(packageNames()));
 const componentBySlug = new Map(COMPONENTS.map((c) => [c.slug, c]));
 
 const NAV: { title: string; pages: string[] }[] = [
   { title: "Getting started", pages: ["index", "getting-started"] },
   { title: "Guides", pages: ["schema", "functions", "database", "search", "vector-search", "client", "client-protocol", "swift", "scheduling", "file-storage", "auth", "http-actions", "mcp"] },
   { title: "Components", pages: ["components", "rate-limiter", "aggregate", "sharded-counter", "work-queue", "migrations", "workflow", "rag", "agent", "presence", "action-cache", "components-authoring"] },
-  ...(COMPONENTS.length ? [{ title: "Component packages", pages: COMPONENTS.map((c) => c.slug) }] : []),
+  { title: "Component packages", pages: COMPONENTS.map((c) => c.slug) },
   { title: "Operations", pages: ["deployment", "dashboard", "databases", "backups", "cli"] },
   { title: "Reference", pages: ["convex", "benchmarks", "how-it-works", "llm-guide"] },
 ];
@@ -81,9 +78,9 @@ function parseFrontmatter(src: string) {
 const firstParagraph = (html: string) => stripTags(/<p>([\s\S]*?)<\/p>/.exec(html)?.[1] ?? "").replace(/\s+/g, " ").trim();
 const clip = (s: string, n = 160) => (s.length <= n ? s : s.slice(0, s.lastIndexOf(" ", n - 1)) + "…");
 
-/** Links to a package in onebase-components become links to its page here. */
+/** Links to a package on GitHub become links to its page here. */
 const reEscape = (s: string) => s.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&");
-const componentLink = new RegExp(`href="${reEscape(COMPONENTS_REPO)}/(?:tree|blob)/main/packages/([\\w-]+)(?:/|/README\\.md)?"`, "g");
+const componentLink = new RegExp(`href="${reEscape(REPO)}/(?:tree|blob)/main/packages/([\\w-]+)(?:/|/README\\.md)?"`, "g");
 /** Links from a component README to this site's own docs pages. */
 const siteDocLink = new RegExp(`href="${reEscape(SITE_URL)}docs/([\\w-]+)\\.html(#[\\w-]+)?"`, "g");
 
@@ -411,4 +408,4 @@ writeFileSync(
 );
 writeFileSync(join(OUT, "robots.txt"), `User-agent: *\nAllow: /\n\nSitemap: ${SITE_URL}sitemap.xml\n`);
 
-console.log(`site: ${pages.size} docs pages (${COMPONENTS.length} component packages${checkout ? ` from onebase-components@${checkout.commit.slice(0, 7)}` : ""}) + landing → ${OUT}`);
+console.log(`site: ${pages.size} docs pages (${COMPONENTS.length} component packages) + landing → ${OUT}`);

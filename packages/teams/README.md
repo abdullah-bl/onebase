@@ -8,7 +8,7 @@ Teams give your app's data shared owners. A user creates a team and becomes its 
 bun add @onebase/teams
 ```
 
-Until the package is on npm, depend on a checkout of this repository instead: `bun add @onebase/teams@file:../onebase-components/packages/teams`.
+Until the package is on npm, clone [onebase](https://github.com/abdullah-bl/onebase) next to your app and add it from that checkout instead: `bun add @onebase/teams@file:../onebase/packages/teams`.
 
 ## Set it up
 

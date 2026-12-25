@@ -8,7 +8,7 @@ Plans, limits and usage. Each subject (a user id or a team id, whatever your app
 bun add @onebase/entitlements
 ```
 
-Until the package is on npm, depend on a checkout of this repository instead: `bun add @onebase/entitlements@file:../onebase-components/packages/entitlements`.
+Until the package is on npm, clone [onebase](https://github.com/abdullah-bl/onebase) next to your app and add it from that checkout instead: `bun add @onebase/entitlements@file:../onebase/packages/entitlements`.
 
 ## Set it up
 

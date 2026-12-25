@@ -18,7 +18,7 @@ Both go through one internal mutation that applies each event once and in Apple'
 bun add @onebase/app-store
 ```
 
-Until the package is on npm, depend on a checkout of this repository instead: `bun add @onebase/app-store@file:../onebase-components/packages/app-store`.
+Until the package is on npm, clone [onebase](https://github.com/abdullah-bl/onebase) next to your app and add it from that checkout instead: `bun add @onebase/app-store@file:../onebase/packages/app-store`.
 
 ## Set it up
 

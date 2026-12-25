@@ -8,7 +8,7 @@ Push notifications to iOS and Android. Apps register their device tokens, your b
 bun add @onebase/push
 ```
 
-Until the package is on npm, depend on a checkout of this repository instead: `bun add @onebase/push@file:../onebase-components/packages/push`.
+Until the package is on npm, clone [onebase](https://github.com/abdullah-bl/onebase) next to your app and add it from that checkout instead: `bun add @onebase/push@file:../onebase/packages/push`.
 
 ## Set it up
 

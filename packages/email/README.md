@@ -8,7 +8,7 @@ Email transports for OneBase apps: Resend, Postmark, SendGrid, [SNDR](https://ww
 bun add @onebase/email
 ```
 
-Until the package is on npm, depend on a checkout of this repository instead: `bun add @onebase/email@file:../onebase-components/packages/email`. For SMTP, also `bun add nodemailer`; The HTTP transports (Resend, Postmark, SendGrid, SNDR) need nothing else.
+Until the package is on npm, clone [onebase](https://github.com/abdullah-bl/onebase) next to your app and add it from that checkout instead: `bun add @onebase/email@file:../onebase/packages/email`. For SMTP, also `bun add nodemailer`; The HTTP transports (Resend, Postmark, SendGrid, SNDR) need nothing else.
 
 ## Pick a transport
 

@@ -12,7 +12,7 @@ You don't need this to send email. Each provider's dashboard shows every email's
 bun add @onebase/email-tracking @onebase/email
 ```
 
-Until the packages are on npm, depend on a checkout of this repository instead: `bun add @onebase/email-tracking@file:../onebase-components/packages/email-tracking`.
+Until the packages are on npm, clone [onebase](https://github.com/abdullah-bl/onebase) next to your app and add them from that checkout instead: `bun add @onebase/email@file:../onebase/packages/email @onebase/email-tracking@file:../onebase/packages/email-tracking`.
 
 ## Set it up
 

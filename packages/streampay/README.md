@@ -8,7 +8,7 @@ Take payments through [StreamPay](https://streampay.sa) (Saudi Arabia: mada, Vis
 bun add @onebase/streampay
 ```
 
-Until the package is on npm, depend on a checkout of this repository instead: `bun add @onebase/streampay@file:../onebase-components/packages/streampay`.
+Until the package is on npm, clone [onebase](https://github.com/abdullah-bl/onebase) next to your app and add it from that checkout instead: `bun add @onebase/streampay@file:../onebase/packages/streampay`.
 
 ## Set it up
 

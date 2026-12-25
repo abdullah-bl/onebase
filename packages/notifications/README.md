@@ -8,7 +8,7 @@ An in-app notification feed. Your backend publishes events for a subject (a user
 bun add @onebase/notifications
 ```
 
-Until the package is on npm, depend on a checkout of this repository instead: `bun add @onebase/notifications@file:../onebase-components/packages/notifications`. It uses [`@onebase/email`](../email) for the email channel.
+Until the package is on npm, clone [onebase](https://github.com/abdullah-bl/onebase) next to your app and add it from that checkout instead: `bun add @onebase/email@file:../onebase/packages/email @onebase/notifications@file:../onebase/packages/notifications`. It uses [`@onebase/email`](../email) for the email channel.
 
 ## Set it up
 

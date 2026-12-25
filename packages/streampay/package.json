@@ -1,0 +1,19 @@
+{
+  "name": "@onebase/streampay",
+  "version": "0.1.0",
+  "description": "StreamPay (streampay.sa) payments for OneBase: checkout links, signed webhooks, payment and subscription state, refunds",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "src"
+  ],
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "bun test"
+  },
+  "peerDependencies": {
+    "onebase": ">=0.2.0"
+  }
+}

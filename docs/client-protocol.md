@@ -20,9 +20,15 @@ The server closes idle connections after 120 seconds, so a client pings (WebSock
 are fine; the server answers them) at least once a minute, reconnects with backoff, and
 re-sends its auth token, subscriptions and queued calls in that order.
 
-It also closes a connection whose client stops reading: once more than 16 MB is waiting to be
-sent, the next message closes it, because skipping one would leave a live query on an old result
-or a call without its answer. Reconnecting as above brings everything up to date.
+A client that reads more slowly than its live queries change doesn't get every result in between:
+while messages to it are waiting to be sent, the server keeps only the newest result of each query
+and sends it once the client has caught up. Results never go backwards, and an answer to a call
+never arrives before the updates that came ahead of it.
+
+It closes the connection of a client that stops reading in three cases: more than 16 MB is waiting
+to be sent, the client is silent for 120 seconds, or the server is
+[short of memory](./deployment.md#small-servers). Then it may also answer a new connection with
+`503` and `Retry-After`. Reconnecting as above brings everything up to date.
 
 ### Client → server
 
@@ -103,7 +109,7 @@ the moment the real data arrives, with no flicker.
 | Endpoint | |
 |---|---|
 | `POST /api/query`, `/api/mutation`, `/api/action`, `/api/run` | `{ path, args }` → `{ status: "success", value }` or `{ status: "error", errorMessage, errorData }` |
-| `GET /api/health` | `{ ok, functions, subscriptions, deployment }` |
+| `GET /api/health` | `{ ok, functions, subscriptions, deployment }`, and `warning` while the disk is too full to store anything new |
 | `POST /api/auth/signin`, `/api/auth/signout` | built-in auth: see [Auth](./auth.md#http-api) |
 | `GET /api/storage/<id>` | file downloads |
 

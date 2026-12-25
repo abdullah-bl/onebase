@@ -201,7 +201,7 @@ curl -X POST http://localhost:8090/api/mutation \
 |---|---|
 | `POST /api/query`, `/api/mutation`, `/api/action` | `{ path, args }` → `{ status, value }` or `{ status: "error", errorMessage, errorData }` |
 | `POST /api/run` | same, for any function type |
-| `GET /api/health` | `{ ok, functions, subscriptions }` |
+| `GET /api/health` | `{ ok, functions, subscriptions }`, and `warning` while the disk is too full to store anything new |
 | `WS /api/sync` | the live protocol used by the clients ([spec](./client-protocol.md)) |
 
 Send `Authorization: Bearer <token>` to call as a user. Writing a client for another platform?

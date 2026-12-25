@@ -82,7 +82,7 @@ export class Scheduler {
   }
 
   private logError(err: unknown) {
-    this.runtime.log.error(`Scheduler: ${err instanceof Error ? err.message : String(err)}`);
+    this.runtime.logFailure("Scheduler", err);
   }
 
   /**
@@ -196,7 +196,7 @@ export class Scheduler {
       }
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      runtime.log.error(`Scheduled ${job.fn} failed: ${message}`);
+      runtime.logFailure(`Scheduled ${job.fn} failed`, err);
       await runtime.withWriter((tx) => setState(tx, "failed", message)).catch(() => {});
     }
   }

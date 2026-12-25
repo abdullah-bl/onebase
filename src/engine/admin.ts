@@ -544,6 +544,9 @@ export function createAdmin(opts: {
     add("queries_split_total", "counter", "Shared live queries split per user after reading the caller's identity.", sync.split);
     add("writes_total", "counter", "Write transactions started.", runtime.stats.writes);
     add("write_wait_seconds_total", "counter", "Time write transactions spent waiting for the writer.", runtime.stats.writeWaitMs / 1000);
+    add("connections_refused_total", "counter", "WebSocket connections turned away because memory was short.", runtime.stats.refused);
+    add("connections_dropped_slow_total", "counter", "WebSocket connections closed to free memory because the client wasn't reading.", runtime.stats.droppedSlow);
+    add("storage_full", "gauge", "1 while the disk is too full to store anything new (SQLite).", runtime.driver.storageFull?.() ? 1 : 0);
     add("event_loop_lag_seconds", "gauge", "Longest the server's thread was held up since the last scrape.", lagMax / 1000);
     lagMax = 0;
     for (const state of ["pending", "running", "failed"]) {

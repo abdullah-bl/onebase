@@ -3,6 +3,7 @@ import type { UserIdentity } from "../server";
 import { isPlainObject } from "../values";
 import { AuthError } from "./auth";
 import { TokenRejected } from "./jwt";
+import { memoryGauge, type MemoryUse } from "./memory";
 import type { Runtime } from "./runtime";
 import { stableStringify, SubscriptionManager } from "./sync";
 
@@ -34,6 +35,8 @@ export type ServeOptions = {
   adminHost?: string;
   /** How often open connections re-check their auth token, in ms (default 60s; 0 disables). */
   sessionRecheckMs?: number;
+  /** Memory in use against its limit (default: the container's or service's own limit; null: don't look). */
+  memoryUse?: (() => MemoryUse | null) | null;
   /** Largest request body, in bytes: uploads and everything else (default DEFAULT_MAX_BODY_BYTES, 1 GB). */
   maxBodyBytes?: number;
 };
@@ -213,6 +216,17 @@ const MAX_SUBS_PER_SOCKET = 1000;
  * after that can't be queued, so the connection is closed.
  */
 const MAX_UNREAD_BYTES = 16 * 2 ** 20;
+/** How often memory is looked at while clients are connected. */
+const MEMORY_CHECK_MS = 100;
+/**
+ * What closing one connection can briefly cost. Everyone leaving at once is when a full server
+ * dies: 40,000 to 60,000 clients took 90 to 185 MB (about 3 KB each) in load tests.
+ */
+const CLOSING_BYTES = 4096;
+/** New connections are turned away once memory in use, plus what closing them all could take, passes this share of the limit. */
+const REFUSE_ABOVE = 0.85;
+/** Above this share, clients that aren't keeping up are let go, the ones behind the longest first. */
+const DROP_SLOW_ABOVE = 0.75;
 /** How long checking one auth message's token may take. Messages after it wait, so it can't be forever. */
 const AUTH_CHECK_MS = 30_000;
 /** Sign-in attempts per client address, with or without --rate-limit. */
@@ -318,14 +332,61 @@ export function serve(opts: ServeOptions): Server<SocketData> {
     return runtime.identify(token);
   };
 
+  // ---- Clients that can't keep up, and running short of memory ----
+
+  type QueryUpdate = { update: object; json?: string };
+  /** Connections with messages still waiting to be sent, the one behind the longest first. */
+  const behind = new Set<ServerWebSocket<SocketData>>();
+  /** For those, the newest result of each query that changed since, sent once they've caught up. */
+  const newest = new Map<ServerWebSocket<SocketData>, Map<number, QueryUpdate>>();
+
+  const memoryUse = opts.memoryUse === undefined ? (/^(0|off|false|no)$/i.test(process.env.ONEBASE_MEMORY_GUARD ?? "") ? null : memoryGauge()) : opts.memoryUse;
+  let memoryTimer: ReturnType<typeof setInterval> | null = null;
+  let refusing = false;
+  let memoryLogged = -Infinity;
+  const warnMemory = ({ used, limit }: MemoryUse, doing: string) => {
+    if (performance.now() - memoryLogged < 60_000) return;
+    memoryLogged = performance.now();
+    runtime.log.warn(`Memory is running out (${Math.round(used / 2 ** 20)} of ${Math.round(limit / 2 ** 20)} MB used, ${sockets.size} connections): ${doing}. Give the server more memory, or set ONEBASE_MEMORY_GUARD=off to turn this off.`);
+  };
+  const checkMemory = () => {
+    const use = memoryUse?.();
+    refusing = Boolean(use && use.used + sockets.size * CLOSING_BYTES > use.limit * REFUSE_ABOVE);
+    if (!use || !behind.size || use.used <= use.limit * DROP_SLOW_ABOVE) return;
+    warnMemory(use, "disconnecting clients that aren't reading what they're sent");
+    // A few at a time, in case that is enough. They reconnect and get current results.
+    let drop = Math.ceil(behind.size / 4);
+    for (const ws of behind) {
+      if (drop-- === 0) break;
+      behind.delete(ws);
+      runtime.stats.droppedSlow++;
+      ws.terminate(); // not close(): that waits for the client to read everything first
+    }
+  };
+  /** Watches memory while anyone is connected. */
+  const watchMemory = () => {
+    if (memoryUse && sockets.size) memoryTimer ??= setInterval(checkMemory, MEMORY_CHECK_MS);
+    if (sockets.size || !memoryTimer) return;
+    clearInterval(memoryTimer);
+    memoryTimer = null;
+    refusing = false;
+  };
+
   /**
    * Every message to a client goes through here. One that can't be queued, because the client has
    * stopped reading, would be missing for good: a live query stuck on an old result, a call never
    * answered. So the connection is closed instead (see closeOnBackpressureLimit), and the client
    * reconnects and gets current results.
    */
+  const sendNow = (ws: ServerWebSocket<SocketData>, text: string) => {
+    if (ws.readyState === 1 && ws.send(text) === -1) behind.add(ws); // -1: queued, not sent yet
+  };
+  /** Anything but a query update. Results that were waiting go first, so the client sees things in order. */
   const sendText = (ws: ServerWebSocket<SocketData>, text: string) => {
-    if (ws.readyState === 1) ws.send(text);
+    const waiting = newest.get(ws);
+    newest.delete(ws);
+    if (waiting) for (const [id, { update, json }] of waiting) sendNow(ws, updateText(id, update, json));
+    sendNow(ws, text);
   };
   const send = (ws: ServerWebSocket<SocketData>, msg: unknown) => sendText(ws, JSON.stringify(msg));
 
@@ -342,20 +403,39 @@ export function serve(opts: ServeOptions): Server<SocketData> {
     }
   };
 
+  /** A live query's new result. A query many clients watch is turned into JSON once, not once per client. */
+  const updateText = (id: number, update: object, json?: string) =>
+    json === undefined ? JSON.stringify({ type: "update", id, ...update }) : `{"type":"update","id":${JSON.stringify(id ?? null)},"ok":true,"value":${json}}`;
+
+  /** The client has caught up: send what changed meanwhile, for as long as it keeps up. */
+  const caughtUp = (ws: ServerWebSocket<SocketData>) => {
+    if (ws.getBufferedAmount() > 0) return;
+    behind.delete(ws);
+    const waiting = newest.get(ws);
+    if (!waiting) return;
+    for (const [id, { update, json }] of waiting) {
+      if (behind.has(ws)) return;
+      waiting.delete(id);
+      sendNow(ws, updateText(id, update, json));
+    }
+    newest.delete(ws);
+  };
+
   /**
    * Query updates wait while one of this client's mutations is between commit and reply. The
    * client then gets the updates and the result in one message and can drop the mutation's
    * optimistic update at exactly the moment the real data arrives.
+   *
+   * A client that is behind gets only the newest result of each query, once it has caught up:
+   * queueing every one in between would cost memory for data that is already out of date.
    */
-  const pushUpdate = (ws: ServerWebSocket<SocketData>, msg: unknown) => {
-    if (ws.data.committed.size) ws.data.held.updates.push(msg);
-    else send(ws, msg);
-  };
-
-  /** A live query's new result. A query many clients watch is turned into JSON once, not once per client. */
-  const pushQueryUpdate = (ws: ServerWebSocket<SocketData>, id: number, update: object, json?: string) => {
-    if (json === undefined || ws.data.committed.size) return pushUpdate(ws, { type: "update", id, ...update });
-    sendText(ws, `{"type":"update","id":${JSON.stringify(id ?? null)},"ok":true,"value":${json}}`);
+  const pushUpdate = (ws: ServerWebSocket<SocketData>, id: number, update: object, json?: string) => {
+    if (ws.data.committed.size) return void ws.data.held.updates.push({ type: "update", id, ...update });
+    if (!behind.has(ws)) return sendNow(ws, updateText(id, update, json));
+    let waiting = newest.get(ws);
+    if (!waiting) newest.set(ws, (waiting = new Map()));
+    waiting.delete(id); // so that it goes to the end
+    waiting.set(id, { update, json });
   };
 
   const reply = (ws: ServerWebSocket<SocketData>, msg: { requestId: number }) => {
@@ -371,8 +451,9 @@ export function serve(opts: ServeOptions): Server<SocketData> {
   const subscribe = (ws: ServerWebSocket<SocketData>, id: number, path: string, args: unknown, counted = true) => {
     if (ws.readyState !== 1) return; // closed while this waited: nothing would ever unsubscribe it
     ws.data.subs.get(id)?.unsubscribe();
+    newest.get(ws)?.delete(id);
     if (!ws.data.subs.has(id) && ws.data.subs.size >= MAX_SUBS_PER_SOCKET) {
-      return pushUpdate(ws, { type: "update", id, ok: false, error: `Too many live queries on one connection (limit: ${MAX_SUBS_PER_SOCKET}). Unsubscribe from some first.` });
+      return pushUpdate(ws, id, { ok: false, error: `Too many live queries on one connection (limit: ${MAX_SUBS_PER_SOCKET}). Unsubscribe from some first.` });
     }
     const limit = counted ? limited(ws.data.ip) : null;
     if (limit) {
@@ -383,16 +464,16 @@ export function serve(opts: ServeOptions): Server<SocketData> {
         if (ws.readyState === 1 && ws.data.subs.get(id) === entry) subscribe(ws, id, path, args);
       }, limit.retryMs);
       ws.data.subs.set(id, entry);
-      return pushUpdate(ws, { type: "update", id, ok: false, error: limit.message });
+      return pushUpdate(ws, id, { ok: false, error: limit.message });
     }
     try {
       const { name } = runtime.resolve(path, "query", false);
-      const unsubscribe = subscriptions.subscribe(name, args, ws.data.identity, (update, json) => pushQueryUpdate(ws, id, update, json), ws);
+      const unsubscribe = subscriptions.subscribe(name, args, ws.data.identity, (update, json) => pushUpdate(ws, id, update, json), ws);
       ws.data.subs.set(id, { path, args, unsubscribe });
     } catch (err) {
       const e = runtime.toClientError(err);
       ws.data.subs.set(id, { path, args, unsubscribe: () => {}, failed: true });
-      pushUpdate(ws, { type: "update", id, ok: false, error: e.message, data: e.data });
+      pushUpdate(ws, id, { ok: false, error: e.message, data: e.data });
     }
   };
 
@@ -505,6 +586,7 @@ export function serve(opts: ServeOptions): Server<SocketData> {
     if (msg.type === "unsub") {
       ws.data.subs.get(msg.id)?.unsubscribe();
       ws.data.subs.delete(msg.id);
+      newest.get(ws)?.delete(msg.id);
       return;
     }
     if (msg.type === "call") {
@@ -523,7 +605,7 @@ export function serve(opts: ServeOptions): Server<SocketData> {
             : await runtime.runAction(msg.path, msg.args, opts);
         reply(ws, { type: "result", requestId: msg.requestId, ok: true, value } as any);
       } catch (err) {
-        runtime.log.error(`${msg.path}: ${err instanceof Error ? err.message : String(err)}`);
+        runtime.logFailure(msg.path, err);
         const e = runtime.toClientError(err, msg.path);
         reply(ws, { type: "result", requestId: msg.requestId, ok: false, error: e.message, data: e.data } as any);
       }
@@ -552,7 +634,7 @@ export function serve(opts: ServeOptions): Server<SocketData> {
             : await runtime.call(body.path, body.args, { ...opts, settle: "none" });
       return json(req, { status: "success", value });
     } catch (err) {
-      runtime.log.error(`${body?.path}: ${err instanceof Error ? err.message : String(err)}`);
+      runtime.logFailure(body?.path, err);
       const e = runtime.toClientError(err, body?.path);
       return json(req, { status: "error", errorMessage: e.message, errorData: e.data }, 400);
     }
@@ -579,6 +661,12 @@ export function serve(opts: ServeOptions): Server<SocketData> {
 
       if (path === "/api/sync") {
         if (!originAllowed(req)) return new Response("Origin not allowed", { status: 403 });
+        if (refusing) {
+          runtime.stats.refused++;
+          const use = memoryUse?.();
+          if (use) warnMemory(use, "refusing new connections");
+          return new Response("The server has no room for more connections right now.", { status: 503, headers: { "Retry-After": "5" } });
+        }
         const data: SocketData = {
           ip: clientIp(req, server),
           identity: null,
@@ -650,7 +738,10 @@ export function serve(opts: ServeOptions): Server<SocketData> {
           } catch (err) {
             return json(req, { ok: false, error: `The database isn't answering: ${err instanceof Error ? err.message : String(err)}`, ...info }, 503);
           }
-          return json(req, { ok: true, ...info });
+          // Still 200: reads work, and taking the server out of service or restarting it frees no space.
+          // Anyone can ask, so where the data is and how much is free goes to the log only.
+          const warning = runtime.driver.storageFull?.() ? "The server's disk is nearly full, so nothing new can be stored." : undefined;
+          return json(req, { ok: true, warning, ...info });
         }
         if (req.method === "POST" && ["query", "mutation", "action", "run"].includes(kind)) return handleHttpApi(req, kind);
         return json(req, { status: "error", errorMessage: `Unknown endpoint ${req.method} ${path}` }, 404);
@@ -672,7 +763,7 @@ export function serve(opts: ServeOptions): Server<SocketData> {
           // A bad or expired session token is the caller's problem, not a server error.
           if (err instanceof AuthError) return new Response(err.message, { status: err.status });
           if (tooLarge(req, err)) return new Response(new BodyTooLarge(maxBody).message, { status: 413 });
-          runtime.log.error(`HTTP ${req.method} ${path}: ${err instanceof Error ? err.message : String(err)}`);
+          runtime.logFailure(`HTTP ${req.method} ${path}`, err);
           return new Response(runtime.toClientError(err).message, { status: 500 });
         }
       }
@@ -689,6 +780,7 @@ export function serve(opts: ServeOptions): Server<SocketData> {
         sockets.add(ws);
         runtime.stats.connections++;
         if (recheckMs > 0) startRechecks();
+        watchMemory();
       },
       message(ws, raw) {
         let msg: ClientMessage;
@@ -702,12 +794,16 @@ export function serve(opts: ServeOptions): Server<SocketData> {
         // Nothing a client sends may become an unhandled rejection in the shared process.
         handleMessage(ws, msg).catch((err) => runtime.log.error(`sync: ${err instanceof Error ? err.message : String(err)}`));
       },
+      drain: caughtUp,
       close(ws) {
         sockets.delete(ws);
+        behind.delete(ws);
+        newest.delete(ws);
         runtime.stats.connections--;
         for (const sub of ws.data.subs.values()) sub.unsubscribe();
         ws.data.subs.clear();
         stopRechecksIfIdle();
+        watchMemory();
       },
     },
   });

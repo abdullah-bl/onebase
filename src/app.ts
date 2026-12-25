@@ -5,6 +5,7 @@ import { extname, join, resolve, sep } from "node:path";
 import { RateLimiter, serve, type AssetResolver, type RateLimit } from "./engine/http";
 import { startBackups, type BackupOptions } from "./backup";
 import { createDriver } from "./engine/driver";
+import type { MemoryUse } from "./engine/memory";
 import { startWatchdog } from "./engine/watchdog";
 import { LocalBlobs, parseS3Url, S3Blobs } from "./engine/files";
 import type { AuthConfig } from "./engine/jwt";
@@ -75,6 +76,8 @@ export type AppOptions = {
   maxBodyBytes?: number;
   /** How often open connections re-check their auth token, in ms (default 60s; 0 disables). */
   sessionRecheckMs?: number;
+  /** Memory in use against its limit, to refuse connections before it runs out (default: read from the system; null: off). */
+  memoryUse?: (() => MemoryUse | null) | null;
   /** Refuse a pushed bundle that takes longer than this to load (default 30s). */
   loadTimeoutMs?: number;
   /** How long a query, mutation or action may run (default 10s, 10s and 10m). */
@@ -172,6 +175,7 @@ export async function startApp(opts: AppOptions) {
     trustProxy: opts.trustProxy,
     maxBodyBytes: opts.maxBodyBytes,
     sessionRecheckMs: opts.sessionRecheckMs,
+    memoryUse: opts.memoryUse,
     adminHost: opts.adminHost,
     admin: adminKey ? createAdmin({ runtime, key: adminKey.key, assets: dashboardAssets, version: VERSION, update: () => updates?.latest() ?? null }) : null,
   });

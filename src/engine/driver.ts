@@ -2,8 +2,9 @@
 // a local SQLite file, Postgres, MySQL, or Turso/libSQL.
 
 import { Database } from "bun:sqlite";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, statSync } from "node:fs";
 import { dirname } from "node:path";
+import { describeFullDisk, diskRoom, StorageFullError } from "./disk";
 import { mysqlDialect, newId, postgresDialect, sqliteDialect, vector32, vectorDistanceCos, type Dialect } from "./dialect";
 import { unguardedFetch } from "./guard";
 import { VectorCache, withVectorCache } from "./vectors";
@@ -42,6 +43,8 @@ export interface Driver {
   explain?(tx: Exec, sql: string, params: unknown[]): Promise<string[]>;
   /** Refreshes the planner's statistics (SQLite only); called after indexes are created. */
   optimize?(): Promise<void>;
+  /** Why new data can't be stored right now, or null when it can (SQLite only). */
+  storageFull?(): string | null;
   close(): Promise<void>;
 }
 
@@ -117,6 +120,14 @@ const VACUUM_STEP_BYTES = 1 << 20;
 const VACUUM_MAX_BYTES = 256 << 20;
 /** The WAL file is cut back to this size after a checkpoint, instead of keeping its peak size. */
 const WAL_SIZE_LIMIT = 64 << 20;
+/** With less room than this left on the disk, the database's growth is measured out (see limitGrowth). */
+const GROWTH_CHECK_BYTES = 2 ** 30;
+/** Growth left below which a write may well not fit. */
+const NEARLY_FULL_BYTES = 16 * 2 ** 20;
+/** SQLite's own limit on the number of pages, for a database that may grow freely. */
+const MAX_PAGES = 4294967294;
+/** After a write didn't fit, the storage counts as full for this long, even if a smaller one still would. */
+const FULL_FOR_MS = 60_000;
 /** A group commit closes after this many writes or this long, even while more are waiting. */
 const GROUP_MAX_WRITES = 512;
 const GROUP_MAX_MS = 20;
@@ -207,6 +218,12 @@ export class SqliteDriver implements Driver {
   private optimizeTimer: ReturnType<typeof setInterval> | null = null;
   private maintainTimer: ReturnType<typeof setInterval> | null = null;
   private writeCount = 0;
+  /** Set while the disk is so short of room that the file's growth is limited. */
+  private growthLimited = false;
+  /** Set when the file may only grow a little more. */
+  private nearlyFull = false;
+  /** When a write last failed for lack of room. */
+  private lastFull = -Infinity;
 
   constructor(readonly path: string) {
     const vectorMb = envNumber("ONEBASE_VECTOR_MEMORY_MB") ?? VECTOR_MEMORY_MB;
@@ -357,11 +374,68 @@ export class SqliteDriver implements Driver {
     }
   }
 
-  private exec(db: Database): Exec {
+  /**
+   * Lets the file grow only as far as the disk's reserve (see disk.ts). Beyond that SQLite answers
+   * that the database is full, while deletes still have room for the log they need. Halved, since a
+   * new page is written to the log first and to the file later.
+   */
+  private limitGrowth() {
+    if (this.path === ":memory:") return;
+    const disk = diskRoom(this.path);
+    const limited = disk !== null && disk.room < GROWTH_CHECK_BYTES;
+    if (!limited && !this.growthLimited) return;
+    this.growthLimited = limited;
+    let pages = MAX_PAGES;
+    this.nearlyFull = false;
+    if (limited) {
+      const pragma = (name: string) => Number(Object.values(this.writer.query(`PRAGMA ${name}`).get() as Row)[0]);
+      const used = pragma("page_count");
+      const pageSize = pragma("page_size");
+      const onlyInLog = Math.max(0, used * pageSize - (statSync(this.path, { throwIfNoEntry: false })?.size ?? 0));
+      pages = used + Math.floor(Math.max(0, disk.room - onlyInLog) / 2 / pageSize);
+      this.nearlyFull = (pages - used) * pageSize < NEARLY_FULL_BYTES;
+    }
+    this.writer.run(`PRAGMA max_page_count = ${pages}`);
+  }
+
+  private get recentlyFull() {
+    return performance.now() - this.lastFull < FULL_FOR_MS;
+  }
+
+  storageFull(): string | null {
+    if (this.path === ":memory:") return null;
+    const disk = diskRoom(this.path);
+    return this.recentlyFull || (disk !== null && disk.room <= 0) ? describeFullDisk(this.path) : null;
+  }
+
+  /** SQLite's "database or disk is full" as an error that says what to do about it; others as they are. */
+  private explained(err: unknown): unknown {
+    if ((err as { code?: string } | null)?.code !== "SQLITE_FULL") return err;
+    this.lastFull = performance.now();
+    return new StorageFullError(describeFullDisk(this.path));
+  }
+
+  /**
+   * `write`: one write's own state. An error such as a full disk makes SQLite undo the whole
+   * transaction, and a handler that caught it would go on writing outside of any. So from then on
+   * everything it tries fails with that same error.
+   */
+  private exec(db: Database, write?: { lost?: unknown }): Exec {
+    const attempt = <T>(fn: () => T): T => {
+      if (write?.lost) throw write.lost;
+      try {
+        return fn();
+      } catch (err) {
+        if (!write) throw err;
+        const explained = this.explained(err);
+        if (!db.inTransaction) write.lost = explained;
+        throw explained;
+      }
+    };
     return {
-      all: async (sql, params = []) => db.query(sql).all(...(params as any[])) as Row[],
-      get: async (sql, params = []) => (db.query(sql).get(...(params as any[])) as Row | null) ?? null,
-      run: async (sql, params = []) => ({ changes: db.query(sql).run(...(params as any[])).changes }),
+      all: async (sql, params = []) => attempt(() => db.query(sql).all(...(params as any[])) as Row[]),
+      get: async (sql, params = []) => attempt(() => (db.query(sql).get(...(params as any[])) as Row | null) ?? null),
+      run: async (sql, params = []) => attempt(() => ({ changes: db.query(sql).run(...(params as any[])).changes })),
     };
   }
 
@@ -395,16 +469,22 @@ export class SqliteDriver implements Driver {
     this.waitingWrites++;
     const done = this.writes.run(async () => {
       this.waitingWrites--;
+      // A write that doesn't fit undoes its whole group, so when one might not, each is on its own.
+      if (this.nearlyFull || this.recentlyFull) this.commitGroup();
       if (!this.writer.inTransaction) {
+        this.limitGrowth();
         this.writer.run("BEGIN IMMEDIATE");
         this.groupStarted = performance.now();
       }
       this.writer.run("SAVEPOINT onebase_write");
       let result: T;
+      const own: { lost?: unknown } = {};
       try {
-        result = await fn(this.exec(this.writer));
+        result = await fn(this.exec(this.writer, own));
+        if (own.lost) throw own.lost;
         this.writer.run("RELEASE onebase_write");
-      } catch (err) {
+      } catch (caught) {
+        const err = own.lost ?? this.explained(caught);
         if (this.writer.inTransaction) {
           this.writer.run("ROLLBACK TO onebase_write");
           this.writer.run("RELEASE onebase_write");
@@ -456,7 +536,7 @@ export class SqliteDriver implements Driver {
     try {
       this.writer.run("COMMIT");
     } catch (err) {
-      this.failGroup(err);
+      this.failGroup(this.explained(err));
       return;
     }
     const group = this.group;

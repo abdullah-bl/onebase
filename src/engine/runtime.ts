@@ -17,6 +17,7 @@ import { CronRunner } from "./crons";
 import { Scheduler } from "./scheduler";
 import type { Watchdog } from "./watchdog";
 import { BACKFILL_BATCH, backfilled, coalesce, hookState, readProgress, writeProgress, type HookProgress, type ResolvedHook } from "./hooks";
+import { StorageFullError } from "./disk";
 import { applySchema, DatabaseImpl, OnebaseError, readerView, writerView, type ReadSet, type VectorSearchQuery, type Write } from "./database";
 import { isIdForTable, newId } from "./dialect";
 import { envNumber, savepoint, Semaphore, SerialQueue, SqliteDriver, type Driver, type Exec, type Row } from "./driver";
@@ -373,7 +374,11 @@ export class Runtime {
     /** Write transactions started, and the time they spent waiting for the writer before that. */
     writes: 0,
     writeWaitMs: 0,
+    /** Connections turned away because memory was short, and clients let go because they had stopped reading. */
+    refused: 0,
+    droppedSlow: 0,
   };
+  private storageFullLogged = -Infinity;
   siteUrl: string;
   private readonly customAuthenticate: Authenticate | null;
   private readonly loadCode: RuntimeOptions["loadCode"];
@@ -1309,6 +1314,15 @@ export class Runtime {
   }
 
   /** Converts any thrown error into what a client may see. */
+  /** Logs a failed call. A full disk fails every write alike, so that is logged once a minute, not once per write. */
+  logFailure(where: string, err: unknown) {
+    if (err instanceof StorageFullError) {
+      if (performance.now() - this.storageFullLogged < 60_000) return;
+      this.storageFullLogged = performance.now();
+    }
+    this.log.error(`${where}: ${err instanceof Error ? err.message : String(err)}`);
+  }
+
   toClientError(err: unknown, name?: string): FunctionError {
     if (err instanceof OneBaseError) return new FunctionError(err.message, err.data);
     const message = err instanceof Error ? err.message : String(err);

@@ -195,7 +195,7 @@ function App() {
         {page === "logs" && <LogsView scope={rest[0]} fn={rest[1]} go={go} />}
         {page === "scheduler" && <SchedulerView state={rest[0]} go={go} />}
         {page === "files" && <FilesView />}
-        {page === "schema" && <SchemaView go={go} />}
+        {page === "schema" && <SchemaView key={rest[0] ?? ""} focus={rest[0]} go={go} />}
         {page === "components" && <ComponentsView name={rest[0]} go={go} />}
         {page === "env" && <EnvView />}
         {!NAV.some((n) => n.id === page) && <OverviewView go={go} />}

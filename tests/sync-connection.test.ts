@@ -1,6 +1,6 @@
 // What one /api/sync connection may rely on: messages take effect in the order they were sent,
-// even when checking a token is slow, and a client that stops reading is disconnected rather than
-// left connected with messages missing.
+// even when checking a token is slow, and a client that falls behind skips to the newest results but
+// never misses anything else: one that can't be sent all of that is disconnected.
 
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -17,6 +17,8 @@ const modules = {
     whoami: query({ args: {}, handler: async (ctx) => (await ctx.auth.getUserIdentity())?.subject ?? null }),
     whoamiNow: mutation({ args: {}, handler: async (ctx) => (await ctx.auth.getUserIdentity())?.subject ?? null }),
     blob: query({ args: {}, handler: (ctx) => ctx.db.query("blobs").first() }),
+    version: query({ args: {}, handler: async (ctx) => (await ctx.db.query("blobs").first())?.version ?? null }),
+    big: query({ args: { size: v.number() }, handler: async (_ctx, { size }) => "x".repeat(size) }),
     write: mutation({
       args: { version: v.number(), size: v.number() },
       handler: async (ctx, { version, size }) => {
@@ -128,40 +130,112 @@ describe("auth messages on one connection", () => {
   });
 });
 
-test("a client that stops reading is disconnected, not left with missing updates", async () => {
-  const frame = (o: unknown) => {
-    const p = Buffer.from(JSON.stringify(o)); // under 126 bytes; masked with zeros
-    return Buffer.concat([Buffer.from([0x81, 0x80 | p.length, 0, 0, 0, 0]), p]);
-  };
-  const write = (version: number) => app.runtime.runMutation("t:write", { version, size: 2 * 2 ** 20 });
+/** A client on a plain socket, which can stop reading. Messages come out as the server framed them. */
+async function rawClient() {
+  const socket = net.connect(port, "127.0.0.1");
+  const state = { got: [] as any[], closed: false };
+  let buffer = Buffer.alloc(0);
+  let open = false;
+  socket.on("error", () => {});
+  socket.on("close", () => (state.closed = true));
+  socket.on("data", (d) => {
+    buffer = Buffer.concat([buffer, d as Buffer]);
+    if (!open) {
+      const end = buffer.indexOf("\r\n\r\n");
+      if (end < 0) return;
+      open = true;
+      buffer = buffer.subarray(end + 4);
+    }
+    while (buffer.length >= 2) {
+      const short = buffer[1]! & 127;
+      const header = short === 126 ? 4 : short === 127 ? 10 : 2;
+      if (buffer.length < header) return;
+      const size = short === 126 ? buffer.readUInt16BE(2) : short === 127 ? Number(buffer.readBigUInt64BE(2)) : short;
+      if (buffer.length < header + size) return;
+      if ((buffer[0]! & 15) === 1) state.got.push(JSON.parse(buffer.subarray(header, header + size).toString()));
+      buffer = buffer.subarray(header + size);
+    }
+  });
+  socket.write("GET /api/sync HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n");
+  await until(() => open);
+  return Object.assign(state, {
+    socket,
+    send: (o: unknown) => {
+      const p = Buffer.from(JSON.stringify(o)); // under 126 bytes; masked with zeros
+      socket.write(Buffer.concat([Buffer.from([0x81, 0x80 | p.length, 0, 0, 0, 0]), p]));
+    },
+  });
+}
+
+const write = (version: number) => app.runtime.runMutation("t:write", { version, size: 2 * 2 ** 20 });
+
+test("a client that falls behind skips to the newest results, in order with its calls", async () => {
   await write(0);
   const healthy = await connect();
   healthy.send({ type: "sub", id: 1, path: "t:blob", args: {} });
   await until(() => healthy.lastUpdate()?.version === 0);
   const before = app.runtime.stats.connections;
 
-  const socket = net.connect(port, "127.0.0.1");
-  let bytes = 0;
-  let closed = false;
-  socket.on("data", (d) => (bytes += d.length));
-  socket.on("error", () => {});
-  socket.on("close", () => (closed = true));
-  socket.write("GET /api/sync HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n");
-  await until(() => bytes > 0);
-  socket.write(frame({ type: "sub", id: 1, path: "t:blob", args: {} }));
-  await until(() => bytes > 2 * 2 ** 20);
-  expect(app.runtime.stats.connections).toBe(before + 1);
-
-  socket.pause();
+  const slow = await rawClient();
+  slow.send({ type: "sub", id: 1, path: "t:blob", args: {} });
+  slow.send({ type: "sub", id: 2, path: "t:version", args: {} });
+  await until(() => slow.got.length === 2);
+  slow.socket.pause();
   for (let i = 1; i <= 30; i++) {
     await write(i);
     await Bun.sleep(5);
   }
-  // The server lets go while the client is still stalled, so it holds no memory for it.
-  expect(await until(() => app.runtime.stats.connections === before)).toBe(true);
-  socket.resume();
-  expect(await until(() => closed)).toBe(true);
-  // One that keeps reading got everything.
-  expect(await until(() => healthy.lastUpdate()?.version === 30)).toBe(true);
+  // 60 MB of results later it is still connected: only the newest is kept for it.
+  expect(app.runtime.stats.connections).toBe(before + 1);
+  // Its own call commits version 31 while the results before that are still waiting.
+  slow.send({ type: "call", requestId: 9, kind: "mutation", path: "t:write", args: { version: 31, size: 10 } });
+  await until(() => healthy.lastUpdate()?.version === 31);
+  slow.socket.resume();
+  expect(await until(() => slow.got.some((m) => m.type === "transition"))).toBe(true);
+  await write(32);
+  expect(await until(() => slow.got.at(-1)?.value === 32 || slow.got.at(-1)?.value?.version === 32)).toBe(true);
+  await Bun.sleep(50);
+
+  const seen = (id: number) => slow.got.flatMap((m) => (m.type === "transition" ? m.updates : [m])).filter((m) => m.type === "update" && m.id === id).map((m) => m.value.version ?? m.value);
+  for (const id of [1, 2]) {
+    expect(seen(id)).toEqual([...seen(id)].sort((a, b) => a - b)); // never back to an older result
+    expect(seen(id).at(-1)).toBe(32);
+    expect(seen(id)).toContain(31); // with the answer to its own call
+  }
+  expect(seen(1).length).toBeLessThan(20);
+  // Everyone else got everything.
+  expect(healthy.lastUpdate()?.version).toBe(32);
+  slow.socket.destroy();
   healthy.close();
+}, 20_000);
+
+test("results of a query that was unsubscribed while the client was behind aren't sent", async () => {
+  await write(0);
+  const slow = await rawClient();
+  slow.send({ type: "sub", id: 1, path: "t:blob", args: {} });
+  slow.send({ type: "sub", id: 2, path: "t:version", args: {} });
+  await until(() => slow.got.length === 2);
+  slow.socket.pause();
+  for (let i = 1; i <= 10; i++) {
+    await write(i);
+    await Bun.sleep(5);
+  }
+  slow.send({ type: "unsub", id: 2 });
+  await Bun.sleep(100);
+  slow.socket.resume();
+  expect(await until(() => slow.got.at(-1)?.value?.version === 10)).toBe(true);
+  await Bun.sleep(50);
+  expect(slow.got.some((m) => m.id === 2 && m.value === 10)).toBe(false);
+  slow.socket.destroy();
+}, 20_000);
+
+test("a client that doesn't read its answers is disconnected, not left with some missing", async () => {
+  expect(await until(() => app.runtime.stats.connections === 0)).toBe(true); // the clients above are gone
+  const slow = await rawClient();
+  slow.socket.pause();
+  for (let i = 1; i <= 20; i++) slow.send({ type: "call", requestId: i, kind: "query", path: "t:big", args: { size: 2 * 2 ** 20 } });
+  // The server lets go while the client is still stalled, so it holds no memory for it.
+  expect(await until(() => app.runtime.stats.connections === 0)).toBe(true);
+  slow.socket.resume();
+  expect(await until(() => slow.closed)).toBe(true);
 }, 20_000);

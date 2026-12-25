@@ -238,7 +238,7 @@ sudo systemctl enable --now onebase
 Each release publishes an image for amd64 and arm64: `ghcr.io/abdullah-bl/onebase:<tag>` (and `:latest`). It runs a bare server as a non-root user, with a health check, and keeps everything in the `/app/onebase_data` volume. Push your code to it with `onebase deploy`:
 
 ```bash
-docker run -d -p 8090:8090 -v onebase_data:/app/onebase_data -e ONEBASE_ADMIN_KEY=… ghcr.io/abdullah-bl/onebase:latest
+docker run -d --restart unless-stopped -p 8090:8090 -v onebase_data:/app/onebase_data -e ONEBASE_ADMIN_KEY=… ghcr.io/abdullah-bl/onebase:latest
 ```
 
 To check that an image or a release binary was built by this repository's release workflow:
@@ -257,6 +257,18 @@ COPY public/ ./public/
 ```
 
 Pass settings with `docker run --env-file .env`, or mount a `.env` into `/app`. A pushed deployment lives in the database on the volume, so it survives a new container.
+
+The restart policy brings the server back when it runs out of memory, or when its [watchdog](./functions.md#time-limits) stops it because a function never came back.
+
+## Small servers
+
+In a load test, one container with 2 CPU cores and 512 MB of memory took 43,000 clients watching the same query, or 32,000 each watching their own, and refused the rest (small results, no TLS). Memory runs out long before the CPU does, at about 5 to 9 KB per client. This is what the server does as it gets near its limits:
+
+- **Memory:** with a memory limit on the container or service (`docker run --memory`, Compose's `mem_limit`, systemd's `MemoryMax`), it stops accepting new connections before the limit is reached, so that the ones it has aren't lost. The refused clients keep retrying. Above three quarters of the limit it also disconnects clients that aren't reading what they are sent, the ones furthest behind in time first. Without a limit it can't tell how much it may use, so set one. This needs cgroup v2, which current Linux distributions use.
+- **Slow clients:** Linux keeps up to 4 MB of unsent data for each client that isn't reading, before the server can tell that it isn't. In the same container, 50 such clients did no harm and 200 used up the memory. If anyone can open connections to a small server, lower that with `docker run --sysctl net.ipv4.tcp_wmem="4096 16384 262144"` (`sysctls` in Compose), with which it survived 1,000. The price is slower downloads for clients far away, since each connection has less data under way.
+- **Disk:** it keeps 64 MB of the disk free (a tenth of a disk smaller than 640 MB). When only that is left, new data and uploads are refused, while reads and deletes keep working, so you can make room. `GET /api/health` then has a `warning`, still with status 200: the server can answer reads, and restarting it wouldn't free any space. Watch for the warning, or for `onebase_storage_full` in the [metrics](#production-checklist).
+
+`ONEBASE_MEMORY_GUARD` and `ONEBASE_DISK_RESERVE_MB` [change these](./cli.md#environment-variables).
 
 ## Upgrading onebase
 
@@ -288,9 +300,9 @@ systemctl restart onebase # or however you run it
 - **Dashboard:** keep the admin key secret, or block `/_admin` at the proxy (see [Dashboard](./dashboard.md)).
 - **A frontend on another origin:** list it in `--cors`. Without it, browsers on other sites can call your functions but can't read a sign-in answer, which carries the session token. The server logs the origin it turned away.
 - **Dashboard on its own host:** point a second name at the server (`admin.example.com`) and start it with `--admin-host admin.example.com`. The dashboard keeps the admin key in the browser, and on its own origin a script injected into your app can't reach it. Deploy to that host too: `ONEBASE_DEPLOY_URL=https://admin.example.com`.
-- **Metrics:** `GET /_admin/api/metrics` with `Authorization: Bearer <admin key>` answers in the Prometheus text format: calls and errors, open connections, live queries (and how many are waiting for a background re-run), time writes spent queued, the longest the server's thread was held up since the last scrape, memory and scheduled jobs by state.
+- **Metrics:** `GET /_admin/api/metrics` with `Authorization: Bearer <admin key>` answers in the Prometheus text format: calls and errors, open connections, live queries (and how many are waiting for a background re-run), time writes spent queued, the longest the server's thread was held up since the last scrape, memory, connections refused or dropped for lack of it, whether the disk is full, and scheduled jobs by state.
 - **Logs:** `ONEBASE_LOG_FORMAT=json` for a log collector.
-- **Health checks:** `GET /api/health` answers 200 when the database answers, and 503 when it doesn't or the server is shutting down. The Docker image checks it by itself.
+- **Health checks:** `GET /api/health` answers 200 when the database answers, and 503 when it doesn't or the server is shutting down. A `warning` in the answer means the disk is nearly full (see [Small servers](#small-servers)). The Docker image checks it by itself.
 - **Stopping:** on `SIGTERM` or `SIGINT` the server stops taking connections and gives running calls and jobs up to 10 seconds to finish. Give it that long before a kill: `TimeoutStopSec=15` in systemd, `stop_grace_period: 15s` in Compose.
 - **Errors:** in production (no `--dev`), unexpected errors reach clients as `Server Error`. Use `OneBaseError` for messages users should see.
 - **Memory:** expect about 40 MB at startup with SQLite; Postgres adds a few MB for its connection pool.

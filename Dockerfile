@@ -21,6 +21,8 @@ EXPOSE 8090
 # only when the database answers, and 503 while the server is shutting down.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
   CMD ["bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/${PORT:-8090} && printf 'GET /api/health HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3 && head -n 1 <&3 | grep -q ' 200 '"]
+# onebase runs as the container's process 1, which can't be killed from inside, so its watchdog exits
+# instead (see src/engine/watchdog.ts). Run it with a restart policy to have it come back.
 CMD ["onebase", "serve"]
 
 # This image runs a bare server. Push your functions to it with `onebase deploy`

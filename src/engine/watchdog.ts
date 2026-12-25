@@ -5,7 +5,8 @@
 // The watchdog is a second thread that only watches whether the first is still turning. When it
 // hasn't for `limitMs`, it says which function started last and kills the process, so whatever
 // supervises it (systemd, Docker, Fly) starts a fresh one. A stuck server can't shut down
-// politely, so this is SIGKILL; SQLite and the other databases are safe against that.
+// politely, so this is SIGKILL; SQLite and the other databases are safe against that. As a container's
+// main process it exits instead: Linux ignores a SIGKILL that process 1 sends itself.
 
 /** How often the main thread reports in. */
 const BEAT_MS = 250;
@@ -60,6 +61,13 @@ function watchdogMain() {
       scope.process.getBuiltinModule("node:fs").writeSync(2, message);
     } catch {}
     scope.process.kill(scope.process.pid, "SIGKILL");
+    // Still here: this is process 1. process.exit() would only end this thread, so ask the C library.
+    // The code is the one a SIGKILL gives.
+    for (const libc of ["libc.so.6", "libc.so", `libc.musl-${scope.process.arch === "arm64" ? "aarch64" : "x86_64"}.so.1`]) {
+      try {
+        scope.process.getBuiltinModule("bun:ffi").dlopen(libc, { _exit: { args: ["i32"], returns: "void" } }).symbols._exit(137);
+      } catch {}
+    }
   };
 
   scope.onmessage = ({ data }: { data: any }) => {

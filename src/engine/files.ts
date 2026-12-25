@@ -4,6 +4,7 @@ import { mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { OnebaseError } from "./database";
 import { newId } from "./dialect";
+import { describeFullDisk, diskRoom, StorageFullError } from "./disk";
 import type { Exec } from "./driver";
 
 /** `sha256` is null for a file uploaded straight to the bucket (`generateUploadUrl({ direct: true })`): the server never saw its bytes. */
@@ -100,7 +101,17 @@ export class LocalBlobs implements BlobBackend {
     return join(this.dir, checkId(id));
   }
   async put(id: string, body: ReadableStream<Uint8Array>) {
-    await Bun.write(this.path(id), new Response(body));
+    const { dir } = this;
+    // Checked as it goes: other uploads and the database use the same disk.
+    const checked = body.pipeThrough(
+      new TransformStream<Uint8Array, Uint8Array>({
+        transform(chunk, controller) {
+          if ((diskRoom(dir)?.room ?? Infinity) < chunk.byteLength) controller.error(new StorageFullError(describeFullDisk(dir)));
+          else controller.enqueue(chunk);
+        },
+      }),
+    );
+    await Bun.write(this.path(id), new Response(checked));
   }
   get(id: string) {
     return Bun.file(this.path(id));

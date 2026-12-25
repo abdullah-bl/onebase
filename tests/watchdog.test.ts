@@ -21,10 +21,10 @@ const app = await startApp({ schema: null, modules, dataDir: process.argv[2], po
 console.log("READY " + app.server.port);
 `;
 
-async function startServer(watchdogMs: number) {
+async function startServer(watchdogMs: number, wrapper: string[] = []) {
   const script = join(root, "server.ts");
   writeFileSync(script, SERVER);
-  const proc = Bun.spawn(["bun", script, mkdtempSync(join(root, "data-")), String(watchdogMs)], { stdout: "pipe", stderr: "pipe" });
+  const proc = Bun.spawn([...wrapper, process.execPath, script, mkdtempSync(join(root, "data-")), String(watchdogMs)], { stdout: "pipe", stderr: "pipe" });
   const reader = proc.stdout.getReader();
   let out = "";
   while (!out.includes("READY")) {
@@ -61,6 +61,24 @@ test("a function that never comes back gets the process stopped, and named", asy
   expect(said).toContain("main thread has been stuck for 1s");
   expect(said).toContain("The last function to start was notes:spin.");
   expect(said).toContain("$ONEBASE_WATCHDOG");
+}, 30_000);
+
+// Process 1 of its own PID namespace, like a container's main process. Needs root, or sudo without a password (as in CI).
+const asProcessOne = [...(process.getuid?.() === 0 ? [] : ["sudo", "-n"]), "unshare", "--pid", "--fork", "--mount-proc"];
+const canUnshare = process.platform === "linux" && (() => {
+  try {
+    return Bun.spawnSync([...asProcessOne, "true"]).success;
+  } catch {
+    return false;
+  }
+})();
+
+test.skipIf(!canUnshare)("as a container's main process, which can't be killed from inside, it stops too", async () => {
+  const { proc, call } = await startServer(1000, asProcessOne);
+  const stuck = call("mutation", "notes:spin");
+  expect(await proc.exited).toBe(137);
+  expect(await stuck).toBe("no answer");
+  expect(await new Response(proc.stderr).text()).toContain("The last function to start was notes:spin.");
 }, 30_000);
 
 test("with the watchdog off, a stuck server just stays stuck", async () => {

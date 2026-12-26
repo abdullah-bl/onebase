@@ -134,6 +134,19 @@ const FILES: Record<string, string> = {
       return new Response(new ReadableStream({ async pull(c) { if (i < 3) c.enqueue(new TextEncoder().encode("chunk" + i++ + ";")); else c.close(); } }), { headers: { "content-type": "text/plain" } });
     }) });
     http.route({ path: "/empty", method: "GET", handler: httpAction(async () => new Response(null, { status: 204, headers: { "x-done": "1" } })) });
+    const answers: Record<string, () => Response> = {
+      text: () => new Response("<b>hi</b>"),
+      copied: () => { const made = new Response("hi"); return new Response(made.body, { headers: { ...Object.fromEntries(made.headers), "x-more": "1" } }); },
+      cloned: () => new Response("hi").clone(),
+      own: () => new Response("a,b", { status: 201, headers: { "content-type": "text/csv" } }),
+      json: () => Response.json({ a: 1 }),
+      blob: () => new Response(new Blob(["a{}"], { type: "text/css" })),
+      stream: () => new Response(new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode("hi")); c.close(); } })),
+      nothing: () => new Response(null),
+      mine: () => { class Mine extends Response { more() { return 1; } } const made = new Mine("hi"); made.more(); return made; },
+      checks: () => Response.json([new Response("a"), Response.json(1), Response.redirect("http://a.example")].map((r) => r instanceof Response)),
+    };
+    http.route({ pathPrefix: "/type/", method: "GET", handler: httpAction(async (_ctx, req) => answers[req.url.split("/").at(-1)!]!()) });
     http.route({ path: "/spin", method: "GET", handler: httpAction(async () => { while (true) {} }) });
     export default http;
   `,
@@ -329,6 +342,24 @@ describe("HTTP actions", () => {
     expect(res.status).toBe(204);
     expect(res.headers.get("x-done")).toBe("1");
     expect(await res.text()).toBe("");
+  });
+
+  test("say what type their answer has", async () => {
+    const type = async (name: string) => (await http("GET", `/type/${name}`)).headers.get("content-type");
+    expect(await type("text")).toBe("text/plain;charset=utf-8");
+    expect(await type("copied")).toBe("text/plain;charset=utf-8");
+    expect(await type("cloned")).toBe("text/plain;charset=utf-8");
+    expect(await type("own")).toBe("text/csv");
+    expect(await type("json")).toBe("application/json;charset=utf-8");
+    expect(await type("blob")).toBe("text/css;charset=utf-8");
+    // Nobody but the function knows what these are.
+    expect(await type("stream")).toBeNull();
+    expect(await type("nothing")).toBeNull();
+  });
+
+  test("may use Response as anywhere else", async () => {
+    expect(await (await http("GET", "/type/mine")).text()).toBe("hi");
+    expect(await (await http("GET", "/type/checks")).json()).toEqual([true, true, true]);
   });
 
   test("of components are served from workers", async () => {

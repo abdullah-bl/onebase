@@ -25,6 +25,22 @@ type Job = { name: string; pending: Map<number, Pending>; seq: number; body?: Re
 const post = (message: FromThread, transfer?: Transferable[]) => (self as unknown as Worker).postMessage(message, transfer ?? []);
 
 /**
+ * Gives a Response made from text its type at once, as the standard has it. Bun does that only when
+ * it sends one, and here the main thread sends another, made from the body's pieces.
+ */
+function typeTexts() {
+  const Plain = globalThis.Response;
+  const Typed: typeof Response = new Proxy(Plain, {
+    construct(target, args, newTarget) {
+      const made = Reflect.construct(target, args, newTarget === Typed ? target : newTarget) as Response;
+      if (typeof args[0] === "string" && !made.headers.has("content-type")) made.headers.set("content-type", "text/plain;charset=utf-8");
+      return made;
+    },
+  });
+  globalThis.Response = Typed;
+}
+
+/**
  * Starts answering the main thread. `embedded` is the project built into this worker's entry,
  * for binaries from `onebase build`.
  */
@@ -36,6 +52,8 @@ export function serveActions(embedded?: () => ProjectCode | Promise<ProjectCode>
   // A stray error (a promise nobody awaited, a throw in a timer) is logged rather than ending the
   // thread, and with it every other action running on it.
   surviveStrayErrors((message) => console.error(message));
+
+  typeTexts();
 
   // A function's console output also goes to its call's record on the main thread.
   for (const level of ["log", "info", "warn", "error", "debug"] as const) {

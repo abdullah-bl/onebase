@@ -92,12 +92,13 @@ export function toDeployment(stored: StoredDeployment): Deployment {
 /** Deployments whose bundle module importBundle loaded here, as id → resolved module path. */
 const loadedModules = new Map<string, string>();
 
-/** Records a bundle module loaded through require(), so releaseModules can drop it once replaced. */
+/** Records a bundle module about to load, in place of the deployment's last one, so releaseModules can drop it once replaced. */
 export function rememberModule(id: string, resolvedPath: string): void {
+  forgetModule(id);
   loadedModules.set(id, resolvedPath);
 }
 
-/** Drops one deployment's bundle module from the module cache, so loading it again runs it again. */
+/** Drops one deployment's bundle module from the module cache. */
 export function forgetModule(id: string): void {
   const path = loadedModules.get(id);
   if (!path) return;
@@ -109,8 +110,8 @@ export function forgetModule(id: string): void {
 
 /**
  * Drops replaced deployments' bundle modules from the module cache, so their memory can be freed
- * once no call is using them. (Bun's import() cache never releases a module; require()'s can be
- * emptied entry by entry, which is why importBundle prefers require().)
+ * once no call is using them. (In Bun, deleting a module from require.cache drops it for import()
+ * too.)
  */
 export function releaseModules(exceptId: string | null): void {
   for (const [id, path] of loadedModules) {

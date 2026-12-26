@@ -1,4 +1,4 @@
-// How many mutations of each kind a server does per second, and what they cost it. SERVERS and BLOOD_APP as in bench.ts, with the
+// How many calls of each kind a server does per second, and what they cost it. Results aren't kept: every read is one that nobody asked for before. SERVERS and BLOOD_APP as in bench.ts, with the
 // app `kinds`. SERVER_CPUS, LOAD_CPUS: which processors to use. ROUNDS=3 SECONDS=2 CLIENTS=120 KINDS=add,rename
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -20,6 +20,7 @@ function threads(pid: number) {
   return all;
 }
 
+process.env.ONEBASE_QUERY_CACHE_MB = "0";
 const found: Record<string, number[]> = {};
 for (let round = 0; round < ROUNDS; round++) {
   for (const which of round % 2 ? [...SERVERS].reverse() : SERVERS) {
@@ -38,6 +39,9 @@ for (let round = 0; round < ROUNDS; round++) {
       toggle: ids.map((id) => ({ path: "tasks:toggle", args: { id } })),
       next: projects.map((project) => ({ path: "tasks:next", args: { project } })),
       addFour: projects.map((project) => ({ path: "tasks:addFour", args: { project, titles: ["One thing", "Another thing", "A third thing", "The last thing"] } })),
+      get: ids.map((id) => ({ path: "tasks:get", args: { id } })),
+      list: projects.map((project) => ({ path: "tasks:list", args: { project } })),
+      ping: [{ path: "tasks:ping", args: {} }],
     };
     for (const [kind, bodies] of Object.entries(kinds)) {
       if (KINDS && !KINDS.includes(kind)) continue;

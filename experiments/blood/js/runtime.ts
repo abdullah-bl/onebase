@@ -441,7 +441,8 @@ const endsSession = (err: unknown) => (err instanceof AuthError || err instanceo
 
 function step(m: Message, body?: Uint8Array<ArrayBuffer>) {
   if ("query" in m) {
-    if (m.as === "query" && driver instanceof HostDriver && query(m.query, m)) return;
+    // null, from /api/run: whatever it is. It gets here only if it isn't a mutation or an action.
+    if ((m.as === "query" || m.as === null) && driver instanceof HostDriver && query(m.query, m)) return;
     const scope = begin(m.id, m.query, "query");
     const readSet: ReadSet = { ids: new Set(), ranges: [] };
     try {

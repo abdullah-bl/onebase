@@ -21,7 +21,7 @@ import { native } from "./native";
 import { beginTurn, clearTimeout, type setTimeout } from "./tasks";
 
 // build.ts exports these.
-const { capture, reasonOf } = calllog as any;
+const { capture, reasonOf, bucketOf, FN_SLOT_MS, SLOW_MS } = calllog as any;
 const { wellFormed } = database_ as any;
 /** The clocks without onebase's guard, which only looks at what queries do. */
 const now = Date.now;
@@ -47,7 +47,7 @@ let runtime: any;
 // ---------- The code as it is now ----------
 
 /** One of the app's functions, and what's the same for all its calls. */
-type Known = { name: string; type: string; fn: RegisteredFunction; frame: FunctionFrame; budget: CallBudget };
+type Known = { name: string; type: string; fn: RegisteredFunction; frame: FunctionFrame; budget: CallBudget; counts: any; countsUntil: number };
 /** Tables whose queries the engine takes (engines/hot.c and hot.blood), by their numbers there. */
 let queried: { name: string; indexes: string[] }[] = [];
 let numbers = new Map<string, number>();
@@ -150,7 +150,7 @@ function learn(name: string): Known | null {
   const fn = runtime.functions.get(name) as RegisteredFunction | undefined;
   if (!fn || fn.type === "action" || fn.visibility === "internal" || runtime.componentFunctions.has(name) || /\.(ts|js):/.test(name)) return null;
   const frame = { type: fn.type, name, handle: (ref: unknown) => runtime.createHandle(ref, null) };
-  const k = { name, type: fn.type, fn, frame, budget: new CallBudget(name, fn.type as "query" | "mutation", runtime.callLimits) };
+  const k = { name, type: fn.type, fn, frame, budget: new CallBudget(name, fn.type as "query" | "mutation", runtime.callLimits), counts: null, countsUntil: 0 };
   known.set(name, k);
   return k;
 }
@@ -476,6 +476,51 @@ function handle({ name, fn }: Known, ctx: unknown, args: unknown, ok: (value: un
 }
 const checkReturn = ({ name, fn }: Known, value: unknown) => (fn.returns ? runtime.checkReturn(name, fn, value) : value === undefined ? null : value);
 
+/** Where onebase's call log counts at the moment, and until when. `function`s have theirs in `Known`. */
+let second: any = null, minute: any = null, from = 0, until = 0;
+/**
+ * As CallLog.add() for a mutation that went well, once add() has counted one in the same second. It has then made, or cleared, all that's
+ * counted in, so only the numbers change.
+ */
+function count(log: any, k: Known, record: { at: number; ms: number; [more: string]: unknown }) {
+  const { at, ms } = record;
+  const time = at + ms;
+  if (!(time >= from && time < until && k.counts && k.countsUntil > time) || log.max <= 0 || log.listeners.size) {
+    // Not before add() has been here for this one: find out where it counts.
+    log.add(record, false, k.fn.expectedMs);
+    const s = Math.floor(time / 1000), m = Math.floor(time / 60_000), slot = log.fnSlots.at(-1);
+    second = log.seconds.buckets[s % 60];
+    minute = log.minutes.buckets[m % 60];
+    if (second?.at === s && minute?.at === m && slot?.at === Math.floor(time / FN_SLOT_MS)) {
+      from = s * 1000;
+      until = from + 1000;
+      k.counts = slot.fns.get(k.name) ?? null; // null: it shares a row with others
+      k.countsUntil = (slot.at + 1) * FN_SLOT_MS;
+    } else until = 0;
+    return;
+  }
+  log.totals.calls++;
+  const b = bucketOf(ms);
+  second.ok++;
+  second.runs++;
+  second.hist[b]++;
+  minute.ok++;
+  minute.runs++;
+  minute.hist[b]++;
+  const c = k.counts;
+  c.calls++;
+  c.runs++;
+  c.lastAt = time;
+  const { expectedMs } = k.fn;
+  c.expectedMs = expectedMs;
+  if (ms > (expectedMs ?? SLOW_MS.mutation)) c.over++;
+  c.hist[b]++;
+  if (ms > c.maxMs) c.maxMs = ms;
+  log.records[log.head] = record;
+  log.head = (log.head + 1) % log.max;
+  if (log.count < log.max) log.count++;
+}
+
 /** A mutation: what onebase calls TxState, what the driver runs, and what the time limit stops. */
 class Mutation implements Write {
   declare readonly name: string;
@@ -649,7 +694,8 @@ class Mutation implements Write {
     const lines = this.context[capture.place];
     const id = log.nextId++;
     const type = "mutation";
-    log.add(ok ? { id, at, name, type, source, ms, ok, lines } : { id, at, name, type, source, ms, ok, error, reason, lines }, false, this.known.fn.expectedMs);
+    if (ok) count(log, this.known, { id, at, name, type, source, ms, ok, lines });
+    else log.add({ id, at, name, type, source, ms, ok, error, reason, lines }, false, this.known.fn.expectedMs);
     log.active--;
   }
 }

@@ -60,6 +60,8 @@ const FASTER: Record<string, [from: string, to: string][]> = {
   "engine/calllog.ts": [
     [`const capture = new AsyncLocalStorage`, `export const capture = new AsyncLocalStorage`],
     [`function reasonOf(`, `export function reasonOf(`],
+    [`const bucketOf =`, `export const bucketOf =`],
+    [`const FN_SLOT_MS =`, `export const FN_SLOT_MS =`],
   ],
   // The Blood half has the live queries. This one only has those asked for over HTTP with a token.
   "engine/sync.ts": [
@@ -123,7 +125,7 @@ const REPEATED: Record<string, Record<string, string>> = {
     tableTag: "2e122473", newId: "9918b758", isIdForTable: "e5d7d01d", ID_ALPHABET: "f5277c3b", ID_PATTERN: "85cd053",
   },
   "engine/calllog.ts": {
-    track: "e95f0e4", "CallLog.add": "81d036ed",
+    track: "e95f0e4", "CallLog.add": "81d036ed", "CallLog.measure": "8982e8c4", "TimeRing.add": "38683a97", FN_SLOT_MS: "dbb3355e", SLOW_MS: "4d759c4d",
   },
   "engine/catalog.ts": {
     tableMount: "3b176c04", validatesTable: "3bcf870d", "TableScope.table": "ef89e4fb", "TableScope.owns": "cc13be7", indexIdent: "d543f943",

@@ -180,6 +180,14 @@ async function run(s: Server): Promise<Step[]> {
   const ofClients = records.filter((r) => r.source === "client").map(({ id, at, ms, lines, ...r }) => ({ ...r, at: typeof at, ms: typeof ms, lines: lines.filter((l: any) => !/Scheduled .* failed/.test(l.text)) }));
   steps.push({ name: "the call log", answer: normal(ofClients.toSorted((a, b) => (JSON.stringify(a) < JSON.stringify(b) ? -1 : 1))) });
 
+  // What's counted for each function, also when many are over in the same second. onebase itself counts a query when it answers it from its cache too.
+  const counted = await admin("metrics");
+  const metrics = counted.value ?? counted;
+  const changing = (metrics?.functions ?? []).filter((f: any) => f.type === "mutation");
+  steps.push({ name: "the counts of each mutation", answer: normal(changing.map((f: any) => [f.name, f.calls, f.errors, f.cached, f.badArguments, f.expectedMs, f.slow, f.lastError, f.maxMs >= f.p95 && f.p95 > 0, Date.now() - f.lastAt < 60_000]).toSorted()) });
+  const sums = ["1m", "1h"].map((r) => metrics.ranges[r]).map(({ calls, errors, p50, p95 }: any) => [calls >= changing.reduce((n: number, f: any) => n + f.calls, 0) || calls, errors > 0, p50 > 0, p95 >= p50]);
+  steps.push({ name: "the counts of all calls", answer: sums });
+
   // How long everything takes, in rounds of the queue of jobs.
   await raw("chains:clear");
   for (const path of ["ask", "change", "viaAction"]) await call(`rounds:${path}`, { id: await raw("rounds:make").then((x) => x[1].value) });

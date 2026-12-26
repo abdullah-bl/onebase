@@ -1120,7 +1120,7 @@ static JSValue native_sql(JSContext *ctx, JSValueConst this_val, int argc, JSVal
     } else {
         int n = e->used - mark;
         e->used = mark;
-        result = JS_NewArrayFrom(ctx, n, e->stack + mark);
+        result = JS_NewArrayFrom(ctx, n, n ? e->stack + mark : NULL);
     }
 end:
     pop_to(e, mark);

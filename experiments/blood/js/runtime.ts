@@ -269,7 +269,9 @@ function readKeys(reads: ReadSet): string[] {
 
 let written: Write[] = [];
 /** Without the gaps that onebase leaves in the list when nested mutations side by side fail in the order they began. */
-const wrote = (writes: Write[]) => void written.push(...writes.filter(Boolean));
+function wrote(writes: Write[]) {
+  for (let i = 0; i < writes.length; i++) if (writes[i]) written.push(writes[i]!);
+}
 let ready = false;
 /** Any result may be another now: every live query runs again. */
 const changedAnywhere = () => void (ready && emit({ functions: functionTypes() }));

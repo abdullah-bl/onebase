@@ -4,7 +4,7 @@
 //   ONEBASE_SERVER=... BLOOD_SERVER=... BLOOD_APP=/tmp/storage.js bun compare/files.ts [first port, 4100]
 // It starts the store in a container of its own, with keys made up for this run, and removes it afterwards.
 import { $ } from "bun";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SERVERS, start, type Server } from "./servers";
@@ -138,7 +138,33 @@ async function run(s: Server, which: string): Promise<Step[]> {
   const uploaded: any = await (await post((await raw("files:uploadUrl"))[1].value, big, "application/octet-stream")).json();
   await call("files:info", { id: uploaded.storageId }, "info of 20 MB");
   note("20 MB there and back", Buffer.from(await (await fetch((await raw("files:url", { id: uploaded.storageId }))[1].value)).arrayBuffer()).equals(Buffer.from(big)));
+  await call("files:hash", { id: uploaded.storageId }, "20 MB in an action");
   await call("files:store", { text: "from an action" });
+  // Parts are of 5 MB: as much as one, and a little more or less than that.
+  for (const size of [5 * 2 ** 20 - 1, 5 * 2 ** 20, 5 * 2 ** 20 + 1, 10 * 2 ** 20]) {
+    const { storageId: id } = (await (await post((await raw("files:uploadUrl"))[1].value, big.subarray(0, size))).json()) as any;
+    await call("files:hash", { id }, `${size} bytes in an action`);
+    const straight = (await raw("files:directUrl", {}))[1].value;
+    await fetch(straight.url, { method: straight.method, headers: straight.headers, body: big.subarray(0, size) });
+    await call("files:confirm", { id: straight.storageId }, `${size} bytes sent straight there`);
+    await call("files:hash", { id: straight.storageId }, `${size} bytes sent straight there, in an action`);
+  }
+  // Many at once, and some whose clients leave.
+  writeFileSync(`/proc/${s.pid}/clear_refs`, "5");
+  const from = performance.now();
+  const many = await Promise.all(Array.from({ length: 24 }, async (_, n) => {
+    const url = (await raw("files:uploadUrl"))[1].value;
+    if (n % 6) return ((await (await post(url, big)).json()) as any).storageId;
+    const leaving = new AbortController();
+    setTimeout(() => leaving.abort(), 50 * (n + 1));
+    return fetch(url, { method: "POST", body: new ReadableStream({ async pull(c) { c.enqueue(big.subarray(0, 500_000)); await Bun.sleep(20); } }), signal: leaving.signal }).then(() => "not left", () => null);
+  }));
+  const most = Number(/VmHWM:\s+(\d+)/.exec(readFileSync(`/proc/${s.pid}/status`, "utf8"))![1]) >> 10;
+  console.log(`  ${which}: 24 uploads of 20 MB at once in ${Math.round(performance.now() - from)} ms, ${most} MB of memory at most`);
+  note("24 at once", many.map((id) => (id === null ? "left" : typeof id)));
+  note("one of them", (await raw("files:hash", { id: many[23] }))[1].value);
+  const unfinished = async () => (await $`curl -s --aws-sigv4 aws:amz:auto:s3 -u ${`${accessKeyId}:${secretAccessKey}`} ${`${endpoint}/files?uploads`}`.text()).split("<UploadId>").length - 1;
+  note("uploads that nobody finishes", await until(unfinished, (n) => n === 0));
 
   // Straight into the store.
   const direct = await call("files:directUrl", { contentType: "image/gif" });

@@ -17,9 +17,15 @@
 #include <stdlib.h>
 #include <string.h>
 #include <endian.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sys/eventfd.h>
+#include <sys/uio.h>
 #include <sys/random.h>
+#include <sys/sendfile.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -784,6 +790,133 @@ static void password_start(int64_t id, const void *password, size_t len, const c
 void ob_password_hash(int64_t id, const void *password, size_t len) { password_start(id, password, len, NULL); }
 void ob_password_verify(int64_t id, const void *password, size_t len, const char *hash) { password_start(id, password, len, hash); }
 
+/* ---------- Waiting for the disk ----------
+
+   The system lets whoever writes more than the disk can take wait for it, for seconds at times, and whoever reads what isn't
+   in memory too. That may be neither the thread that all writes to the database go through nor the event loop. */
+
+#define FILE_THREADS 4
+
+typedef struct Piece {
+    struct Piece *next;
+    int64_t id;
+    int first;
+    size_t len;
+    char *path;  /* after the bytes; or NULL, and then it's to read some of `fd` */
+    int fd;
+    int64_t at;
+    char bytes[];
+} Piece;
+
+/* Which clients' files can go on: `id` as the event loop gave it. */
+static Piece *fetched;
+
+static void fetch_piece(Piece *p) {
+    char scratch[64 << 10];
+    ssize_t n = 1;
+    for (int64_t at = p->at, end = at + p->len; at < end && (n > 0 || errno == EINTR); at += n > 0 ? n : 0) n = pread(p->fd, scratch, sizeof scratch, at);
+    close(p->fd);
+    pthread_mutex_lock(&lock);
+    p->next = fetched, fetched = p;
+    pthread_mutex_unlock(&lock);
+    ob_loop_wake();
+}
+int64_t ob_file_fetched(void) {
+    pthread_mutex_lock(&lock);
+    Piece *p = fetched;
+    if (p) fetched = p->next;
+    pthread_mutex_unlock(&lock);
+    int64_t id = p ? p->id : -1;
+    free(p);
+    return id;
+}
+
+static struct {
+    pthread_mutex_t lock;
+    pthread_cond_t more;
+    Piece *first, **last;
+    int threads, idle, waiting;
+} pieces = {.lock = PTHREAD_MUTEX_INITIALIZER, .more = PTHREAD_COND_INITIALIZER, .last = &pieces.first};
+
+static void write_piece(Piece *p) {
+    if (!p->path) return fetch_piece(p);
+    size_t done = 0;
+    int fd = open(p->path, O_WRONLY | O_CLOEXEC | (p->first ? O_CREAT | O_TRUNC : O_APPEND), 0644), bad = fd < 0 ? errno : 0;
+    while (!bad && done < p->len) {
+        ssize_t n = write(fd, p->bytes + done, p->len - done);
+        if (n >= 0) done += n;
+        else if (errno != EINTR) bad = errno;
+    }
+    /* Everybody who writes has to wait once too much is on its way to the disk, the database too. So this waits for its own. */
+    if (!bad && p->len) sync_file_range(fd, lseek(fd, 0, SEEK_CUR) - (off_t)p->len, p->len, SYNC_FILE_RANGE_WRITE | SYNC_FILE_RANGE_WAIT_AFTER);
+    /* Some disks say only now that they're full. */
+    if (fd >= 0 && close(fd) && errno != EINTR && !bad) bad = errno;
+    int64_t id = p->id;
+    free(p);
+    if (!bad) return finish(id, 1, NULL, 0, NULL, 0);
+    char *code = strdup(bad == ENOENT ? "ENOENT" : bad == ENOSPC || bad == EDQUOT ? "ENOSPC" : "EIO"), *why = strdup(strerror(bad));
+    if (!code || !why) abort();
+    finish(id, -1, code, strlen(code), why, strlen(why));
+}
+
+static void *file_thread(void *with) {
+    pthread_mutex_lock(&pieces.lock);
+    for (;;) {
+        Piece *p = pieces.first;
+        if (!p) {
+            pieces.idle++;
+            pthread_cond_wait(&pieces.more, &pieces.lock);
+            pieces.idle--;
+            continue;
+        }
+        if (!(pieces.first = p->next)) pieces.last = &pieces.first;
+        pieces.waiting--;
+        pthread_mutex_unlock(&pieces.lock);
+        write_piece(p);
+        pthread_mutex_lock(&pieces.lock);
+    }
+    return with;
+}
+
+static void on_file_thread(Piece *p) {
+    pthread_mutex_lock(&pieces.lock);
+    *pieces.last = p, pieces.last = &p->next;
+    int start = ++pieces.waiting > pieces.idle && pieces.threads < FILE_THREADS;
+    if (start) pieces.threads++;
+    pthread_cond_signal(&pieces.more);
+    pthread_mutex_unlock(&pieces.lock);
+    if (!start || !spawn(file_thread, NULL)) return;
+    pthread_mutex_lock(&pieces.lock);
+    Piece *left = --pieces.threads ? NULL : pieces.first; /* there's nobody else to do it */
+    if (left) pieces.first = NULL, pieces.last = &pieces.first, pieces.waiting = 0;
+    pthread_mutex_unlock(&pieces.lock);
+    while ((p = left)) left = p->next, write_piece(p);
+}
+
+void ob_file_append(int64_t id, const char *path, const void *data, size_t len, int first) {
+    size_t name = strlen(path) + 1;
+    Piece *p = malloc(sizeof *p + len + name);
+    if (!p) abort();
+    *p = (Piece){.id = id, .first = first, .len = len, .path = p->bytes + len};
+    memcpy(p->bytes, data, len);
+    memcpy(p->path, path, name);
+    on_file_thread(p);
+}
+void ob_file_fetch(int64_t id, int fd, int64_t at, uint64_t len) {
+    Piece *p = malloc(sizeof *p);
+    if (!p) abort();
+    *p = (Piece){.id = id, .len = len, .fd = fcntl(fd, F_DUPFD_CLOEXEC, 3), .at = at};
+    on_file_thread(p);
+}
+/* How much from there on is in memory, about. Where the system can't tell, all of it. */
+uint64_t ob_file_there(int fd, int64_t at, uint64_t len) {
+    const uint64_t step = 64 << 10;
+    char c;
+    for (uint64_t n = 0; n < len; n += step - (at + n) % step)
+        if (preadv2(fd, &(struct iovec){&c, 1}, 1, at + n, RWF_NOWAIT) < 0 && errno == EAGAIN) return n;
+    return len;
+}
+
 /* ---------- SHA-256, which signs function handles and names long indexes: used without libcrypto ---------- */
 
 static uint32_t turn(uint32_t x, int n) { return x >> n | x << (32 - n); }
@@ -810,37 +943,72 @@ static void sha256_block(uint32_t h[8], const uint8_t *p) {
     for (int i = 0; i < 8; i++) h[i] += s[i];
 }
 
+/* As it goes on: ob_sha256_add() may be called any number of times in between. With libcrypto, that does it with the instructions the
+   processor has for this, which is several times as fast. `state` has room for either. */
+typedef struct { uint32_t h[8]; uint64_t total; size_t used; uint8_t block[64]; } Sha256;
+_Static_assert(sizeof(Sha256) <= OB_SHA256 && 112 <= OB_SHA256, "libcrypto's SHA256_CTX has 112 bytes");
+static int (*crypto_start)(void *), (*crypto_add)(void *, const void *, size_t), (*crypto_end)(uint8_t *, void *);
+static pthread_once_t looked = PTHREAD_ONCE_INIT;
+static void look_for_sha256(void) {
+    void *lib = dlopen("libcrypto.so.3", RTLD_NOW);
+    if (!lib || !(crypto_add = dlsym(lib, "SHA256_Update")) || !(crypto_end = dlsym(lib, "SHA256_Final"))) return;
+    crypto_start = dlsym(lib, "SHA256_Init");
+}
+static void sha256_start(Sha256 *s) { *s = (Sha256){.h = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19}}; }
+static void sha256_add(Sha256 *s, const uint8_t *p, size_t n) {
+    s->total += n;
+    while (n) {
+        if (!s->used && n >= 64) {
+            sha256_block(s->h, p);
+            p += 64, n -= 64;
+            continue;
+        }
+        size_t take = 64 - s->used < n ? 64 - s->used : n;
+        memcpy(s->block + s->used, p, take);
+        s->used += take, p += take, n -= take;
+        if (s->used == 64) sha256_block(s->h, s->block), s->used = 0;
+    }
+}
+static void sha256_end(Sha256 *s, uint8_t out[32]) {
+    s->block[s->used++] = 0x80;
+    if (s->used > 56) {
+        memset(s->block + s->used, 0, 64 - s->used);
+        sha256_block(s->h, s->block), s->used = 0;
+    }
+    memset(s->block + s->used, 0, 56 - s->used);
+    for (int i = 0; i < 8; i++) s->block[56 + i] = s->total * 8 >> (56 - i * 8);
+    sha256_block(s->h, s->block);
+    for (int i = 0; i < 32; i++) out[i] = s->h[i / 4] >> (24 - i % 4 * 8);
+}
+void ob_sha256_start(void *state) {
+    pthread_once(&looked, look_for_sha256);
+    if (crypto_start) crypto_start(state);
+    else sha256_start(state);
+}
+void ob_sha256_add(void *state, const void *data, size_t len) {
+    if (crypto_start) crypto_add(state, data, len);
+    else sha256_add(state, data, len);
+}
+void ob_sha256_end(void *state, uint8_t out[32]) {
+    if (crypto_start) crypto_end(out, state);
+    else sha256_end(state, out);
+}
+
 /* Of two pieces, one after the other. */
 static void sha256_two(const uint8_t *a, size_t an, const uint8_t *b, size_t bn, uint8_t out[32]) {
-    uint32_t h[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
-    uint8_t block[64];
-    size_t used = 0, total = an + bn;
-    for (int piece = 0; piece < 2; piece++) {
-        const uint8_t *p = piece ? b : a;
-        size_t n = piece ? bn : an;
-        while (n) {
-            if (!used && n >= 64) {
-                sha256_block(h, p);
-                p += 64, n -= 64;
-                continue;
-            }
-            size_t take = 64 - used < n ? 64 - used : n;
-            memcpy(block + used, p, take);
-            used += take, p += take, n -= take;
-            if (used == 64) sha256_block(h, block), used = 0;
-        }
-    }
-    block[used++] = 0x80;
-    if (used > 56) {
-        memset(block + used, 0, 64 - used);
-        sha256_block(h, block), used = 0;
-    }
-    memset(block + used, 0, 56 - used);
-    for (int i = 0; i < 8; i++) block[56 + i] = (uint64_t)total * 8 >> (56 - i * 8);
-    sha256_block(h, block);
-    for (int i = 0; i < 32; i++) out[i] = h[i / 4] >> (24 - i % 4 * 8);
+    Sha256 s;
+    sha256_start(&s);
+    sha256_add(&s, a, an);
+    sha256_add(&s, b, bn);
+    sha256_end(&s, out);
 }
-void ob_sha256(const void *data, size_t len, uint8_t out[32]) { sha256_two(data, len, NULL, 0, out); }
+void ob_sha256(const void *data, size_t len, uint8_t out[32]) {
+    if (len < 65536) return sha256_two(data, len, NULL, 0, out);
+    _Alignas(16) uint8_t state[OB_SHA256];
+    ob_sha256_start(state);
+    ob_sha256_add(state, data, len);
+    ob_sha256_end(state, out);
+}
 
 void ob_hmac_sha256(const void *key, size_t key_len, const void *data, size_t len, uint8_t out[32]) {
     uint8_t inner[64] = {0}, outer[64], hash[32];
@@ -936,4 +1104,29 @@ const char *ob_aes_gcm(int seal, const uint8_t key[32], const uint8_t iv[12], co
     if (*valid && seal) fine = evp.CIPHER_CTX_ctrl(c, 0x10, 16, out + len) == 1;
     evp.CIPHER_CTX_free(c);
     return fine ? NULL : "the key can't be used";
+}
+
+/* ---------- Files on their way to a client: see server.blood ---------- */
+
+/* Opens one to send from. Returns its descriptor, or -1. */
+int ob_file_open(const char *path) {
+    struct stat st;
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode)) return close(fd), -1;
+    posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+    return fd;
+}
+void ob_file_close(int fd) { close(fd); }
+/* Sends some of it, from the system's own memory. Returns how much, 0 if the client has to take what it was sent first, and
+   -1 if it can't be done: the client has left, or the file has become shorter. */
+int64_t ob_file_send(int to, int fd, int64_t at, uint64_t most) {
+    off_t from = at;
+    ssize_t n;
+    /* What the system holds for a client, it holds in memory that's ours: up to 4 MB for each that's slow, if we let it. */
+    setsockopt(to, IPPROTO_TCP, TCP_NOTSENT_LOWAT, &(int){256 << 10}, sizeof(int));
+    do n = sendfile(to, fd, &from, most);
+    while (n < 0 && errno == EINTR);
+    if (n < 0) return errno == EAGAIN ? 0 : -1;
+    return n ? n : -1;
 }

@@ -1,9 +1,10 @@
-// Bun.S3Client for any S3-compatible store: signed requests (AWS Signature Version 4) sent with fetch().
+// Bun.S3Client for any S3-compatible store: signed requests (AWS Signature Version 4) sent with fetch(). What comes as a stream is
+// stored in parts, and streams are read in parts, so that large files needn't fit in memory.
 
 import { native } from "./native";
 import { Buffer } from "./node/buffer";
 import { fetch, TYPES } from "./shims"; // fetch: the app's is one that mutations may not use, but confirmUpload() asks the store
-import { Blob, ReadableStream, Response } from "./web";
+import { Blob, joined, ReadableStream, Response } from "./web";
 
 type Options = { bucket?: string; endpoint?: string; region?: string; accessKeyId?: string; secretAccessKey?: string; sessionToken?: string };
 type Presign = { method?: string; expiresIn?: number; type?: string; contentDisposition?: string };
@@ -11,11 +12,22 @@ type Presign = { method?: string; expiresIn?: number; type?: string; contentDisp
 const encode = (text: string) => encodeURIComponent(text).replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
 const hex = (b: Uint8Array) => Buffer.from(b).toString("hex");
 const hmac = (key: Uint8Array, text: string) => native.hmac(key, native.encode(text));
+const unescaped = (xml: string) => xml.replace(/&quot;/g, '"').replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
 /** Bun says which characters a type has, for these. */
 const CHARSET = /^(text\/(plain|html|css|javascript)|application\/json)$/;
 const typed = (type: string) => (type === "application/javascript" ? "text/javascript" : type).replace(CHARSET, "$&;charset=utf-8");
 const typeOf = (key: string) => TYPES[/\.([^./]+)$/.exec(key)?.[1]?.toLowerCase() ?? ""] ?? "application/octet-stream";
 const EMPTY = hex(native.digest("SHA256", new Uint8Array(0)));
+
+/** S3 takes no smaller ones, but for the last. */
+const PART = 5 * 2 ** 20;
+/** What a stream may keep here in any case, and how many may have more than that. The others wait, and so do their clients. */
+const FREE = 2 ** 20;
+const MANY = 8;
+let full = 0;
+const queue: (() => void)[] = [];
+const enter = async () => void (full < MANY ? full++ : await new Promise<void>((resolve) => queue.push(resolve)));
+const leave = () => void (queue.length ? queue.shift()!() : full--);
 
 class S3Error extends Error {
   override name = "S3Error";
@@ -53,15 +65,16 @@ export class S3Client {
   private static time = () => new Date(Date.now()).toISOString().replace(/[-:]|\.\d+/g, "");
 
   /** @internal */
-  async send(method: string, key: string, body: Uint8Array | null = null, more: Record<string, string> = {}) {
+  async send(method: string, key: string, body: Uint8Array | null = null, more: Record<string, string> = {}, ask: Record<string, string> = {}) {
     const { origin, host, path } = this.place(key);
     const time = S3Client.time();
     const bodyHash = body ? hex(native.digest("SHA256", body)) : EMPTY;
     const session = this.options.sessionToken;
     const headers = Object.entries({ ...more, host, "x-amz-content-sha256": bodyHash, "x-amz-date": time, ...(session && { "x-amz-security-token": session }) }).sort(([a], [b]) => (a < b ? -1 : 1));
-    const { names, scope, signature } = this.signature(time, method, path, "", headers, bodyHash);
+    const query = Object.entries(ask).map(([k, v]) => `${encode(k)}=${encode(v)}`).sort().join("&");
+    const { names, scope, signature } = this.signature(time, method, path, query, headers, bodyHash);
     const { host: _, ...sent } = Object.fromEntries(headers);
-    const res = await fetch(origin + path, {
+    const res = await fetch(origin + path + (query && `?${query}`), {
       method,
       headers: { ...sent, Authorization: `AWS4-HMAC-SHA256 Credential=${this.keys().accessKeyId}/${scope}, SignedHeaders=${names}, Signature=${signature}` },
       body: body as Uint8Array<ArrayBuffer> | null,
@@ -94,9 +107,52 @@ export class S3Client {
 
   file(key: string) { return new S3File(this, key); }
   async write(key: string, data: string | Uint8Array | Blob | Response | S3File, { type }: { type?: string } = {}) {
-    const bytes = data instanceof S3File ? await data.bytes() : await (data instanceof Response ? data : new Response(data as string)).bytes();
-    await this.send("PUT", key, bytes, { "content-type": typed(type ?? typeOf(key)) });
+    const headers = { "content-type": typed(type ?? typeOf(key)) };
+    const from = data instanceof Response ? data : new Response(data as string);
+    if (from.streams || from.file instanceof S3File) return this.writeParts(key, from.body!, headers);
+    const bytes = await from.bytes();
+    await this.send("PUT", key, bytes, headers);
     return bytes.length;
+  }
+  /** As one object if that's all there is, otherwise in parts. */
+  private async writeParts(key: string, body: ReadableStream<Uint8Array | string>, headers: Record<string, string>) {
+    const reader = body.getReader();
+    const tags: string[] = [];
+    let uploadId = "", total = 0, waiting: Uint8Array[] = [], size = 0, entered = false;
+    const send = async (last: boolean) => {
+      const bytes = joined([new Uint8Array(0), ...waiting]);
+      waiting = [], size = 0;
+      if (last && !uploadId) return void (await this.send("PUT", key, bytes, headers));
+      uploadId ||= unescaped(/<UploadId>([^<]+)<\/UploadId>/.exec(await (await this.send("POST", key, null, headers, { uploads: "" })).text())?.[1] ?? "");
+      if (!uploadId) throw new S3Error("The store doesn't take uploads in parts.", "InvalidResponse");
+      if (bytes.length) tags.push((await this.send("PUT", key, bytes, {}, { partNumber: String(tags.length + 1), uploadId })).headers.get("etag") ?? "");
+      if (!last) return;
+      const list = tags.map((tag, i) => `<Part><PartNumber>${i + 1}</PartNumber><ETag>${tag.replace(/&/g, "&amp;").replace(/</g, "&lt;")}</ETag></Part>`).join("");
+      const answer = await (await this.send("POST", key, native.encode(`<CompleteMultipartUpload>${list}</CompleteMultipartUpload>`), {}, { uploadId })).text();
+      // It may find out late that it can't, and has said it could by then.
+      const code = /<Error>[^]*<Code>([^<]+)<\/Code>/.exec(answer)?.[1];
+      if (code) throw new S3Error(/<Message>([^<]+)<\/Message>/.exec(answer)?.[1] ?? "The store couldn't put the parts together.", code);
+    };
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        const bytes = typeof value === "string" ? native.encode(value) : value!;
+        waiting.push(bytes), (size += bytes.length), (total += bytes.length);
+        if (size > FREE && !entered) await enter().then(() => (entered = true));
+        if (size < PART) continue;
+        await send(false);
+        leave(), (entered = false);
+      }
+      await send(true);
+    } catch (err) {
+      void reader.cancel(err).catch(() => {});
+      if (uploadId) await this.send("DELETE", key, null, {}, { uploadId }).catch(() => {});
+      throw err;
+    } finally {
+      if (entered) leave();
+    }
+    return total;
   }
   async delete(key: string) {
     await this.send("DELETE", key);
@@ -119,11 +175,25 @@ export class S3File extends Blob {
   override async arrayBuffer() { return (await this.bytes()).slice().buffer; }
   override async text() { return native.decode(await this.bytes()); }
   override stream() {
+    let at = this.from, etag = "", end = this.to;
     return new ReadableStream<Uint8Array<ArrayBuffer>>({
       pull: async (c) => {
-        const all = await this.bytes();
-        if (all.length) c.enqueue(all);
-        c.close();
+        if (at >= end) return c.close();
+        // All parts have to be of the same object, should somebody replace it meanwhile.
+        const res = await this.client.send("GET", this.name, null, { range: `bytes=${at}-${Math.min(end, at + PART) - 1}`, ...(etag && { "if-match": etag }) }).catch((err: S3Error) => {
+          if (err.code === "InvalidRange" || err.code === "HTTP416") return null; // it's empty, or ends before that
+          throw err;
+        });
+        if (!res) return c.close();
+        const bytes = await res.bytes();
+        const size = Number(/\/(\d+)$/.exec(res.headers.get("content-range") ?? "")?.[1] ?? NaN);
+        etag = res.headers.get("etag") ?? "";
+        at += bytes.length;
+        // Without a size, that was all of it.
+        end = Number.isNaN(size) ? at : Math.min(end, size);
+        if (bytes.length) c.enqueue(bytes);
+        if (at >= end) c.close();
+        else if (!bytes.length) throw new S3Error("The store sent less of the file than there is.", "InvalidResponse");
       },
     });
   }

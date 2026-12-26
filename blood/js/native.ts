@@ -72,9 +72,11 @@ export type Native = {
   encode(text: string): Uint8Array<ArrayBuffer>;
   decode(bytes: ArrayBufferView): string;
   writeFile(path: string, bytes: ArrayBufferView, mode?: number): void;
-  readFile(path: string): Uint8Array<ArrayBuffer>;
-  /** 0: its size, or -1. 1: remove it. 2: make a folder. 3, 4: how much the disk has left, and in all. */
-  file(path: string, what: 0 | 1 | 2 | 3 | 4): number;
+  readFile(path: string, from?: number, to?: number): Uint8Array<ArrayBuffer>;
+  /** Adds to a file that comes in pieces, on another thread. It's there once file(path, 5) says that was all. */
+  append(id: number, path: string, bytes: ArrayBufferView, first: boolean): void;
+  /** 0: its size, or -1. 1: remove it. 2: make a folder. 3, 4: how much the disk has left, and in all. 5, 6: append() is over, or nobody wants what it made. */
+  file(path: string, what: 0 | 1 | 2 | 3 | 4 | 5 | 6): number;
   env(): Record<string, string>;
   log(line: string, isError: boolean): void;
   fetch(id: number, method?: string, url?: string, headers?: string, body?: Uint8Array | null, redirects?: boolean): void;
@@ -93,6 +95,10 @@ export type Native = {
   /** The rows that finished() has just told of. As from sql(), `doc` is the whole document if there's an `id` and a `ct` before it. */
   rows(): any[] & { count: number };
   digest(name: string, data: ArrayBufferView): Uint8Array<ArrayBuffer>;
+  /** Nothing: a new hash. With bytes, adds them. With null, ends it. */
+  sha256(): Uint8Array<ArrayBuffer>;
+  sha256(state: Uint8Array, data: ArrayBufferView): void;
+  sha256(state: Uint8Array, data: null): Uint8Array<ArrayBuffer>;
   hmac(key: ArrayBufferView, data: ArrayBufferView): Uint8Array<ArrayBuffer>;
   verify(digest: string | null, pss: boolean, key: Uint8Array, signature: Uint8Array, data: Uint8Array): boolean;
   sign(digest: string | null, key: Uint8Array, data: Uint8Array): Uint8Array<ArrayBuffer>;

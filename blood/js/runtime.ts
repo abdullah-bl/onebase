@@ -13,7 +13,7 @@ import { EnvVars } from "../../src/engine/env-vars";
 import { LocalBlobs, parseS3Url, S3Blobs, type BlobBackend } from "../../src/engine/files";
 import { currentFunction } from "../../src/engine/guard";
 import { CALL_LIMIT_ENV } from "../../src/engine/limits";
-import { serve as serveHttp } from "../../src/engine/http";
+import { parseSize, serve as serveHttp } from "../../src/engine/http";
 import { TokenRejected } from "../../src/engine/jwt";
 import { formatMs, Runtime, type ProjectCode } from "../../src/engine/runtime";
 import type { UserIdentity } from "../../src/server";
@@ -29,7 +29,7 @@ import { basename, extname, join } from "./node/path";
 import { format } from "./node/util";
 import { hooks } from "./postgres";
 import { beginTurn, clearTimeout, enqueue, here, later, resumes, runNext, sayWhen, setInterval, setTimeout, turn, whenFinished } from "./tasks";
-import { Request, Response } from "./web";
+import { ReadableStream, Request, Response } from "./web";
 
 /** build.ts exports these. */
 const { capture, reasonOf } = calllog as any;
@@ -55,7 +55,9 @@ type Message =
   | { log: 1 }
   | { id: number; call: string; kind: "mutation" | "action"; args: unknown; who: Identity; from: "client" | "http" }
   | { id: number; token: string }
-  | { id: number; method: string; url: string; ip: string; headers: [string, string][] }
+  /** `arrives`: its body comes later, in pieces. */
+  | { id: number; method: string; url: string; ip: string; headers: [string, string][]; arrives?: 1 }
+  | { piece: number; last?: 1 }
   | { more: number; bytes: number }
   | { gone: number }
   | { here: number; subscriptions: number; mb: number }
@@ -494,8 +496,10 @@ async function boot(deployment: string | null, pushed?: Uint8Array) {
   // What came from the database is in `env` already, and mustn't count as the server's own.
   let first = true;
   const envVars = new EnvVars(() => (first ? ((first = false), startupEnv) : env));
+  const maxUpload = startupEnv.ONEBASE_MAX_UPLOAD?.trim() ? parseSize(startupEnv.ONEBASE_MAX_UPLOAD) : undefined;
   runtime = new Runtime({
     driver, ...code, blobs, envVars, siteUrl: options.site, loadCode: off(startupEnv.ONEBASE_DEPLOY) ? null : loadCode, actionWorkers: 0, queryWorkers: 0, timeLimits: { queryMs: 0, mutationMs: 0 },
+    maxUploadBytes: maxUpload,
     callLimits: Object.fromEntries(Object.entries(CALL_LIMIT_ENV).map(([limit, name]) => [limit, callLimit(name, /_MB$/.test(name))])),
     log: rehearses ? { info() {}, warn() {}, error() {} } : { info: (m) => native.log(m, false), warn: (m) => native.log(`warn ${m}`, true), error: (m) => native.log(`error ${m}`, true) },
   });
@@ -525,6 +529,7 @@ async function boot(deployment: string | null, pushed?: Uint8Array) {
   const admin = off(startupEnv.ONEBASE_DASHBOARD) ? null : loadAdminKey(dir, { dev: false });
   serveHttp({
     runtime,
+    maxBodyBytes: maxUpload,
     memoryUse: null, // the Blood half looks after that
     clientBundle: clientBundle(),
     assets: (path) => (runtime.deployment?.assets ? deployments.serveAsset(runtime.deployment.assets, path) : (folder?.(path) ?? null)),
@@ -663,14 +668,46 @@ function assets(root: string) {
   };
 }
 
-/** What a Range header asks for, as Bun serves it from a file: one part, or all of it if that can't be. */
-function partOf(bytes: Uint8Array, header: string | null) {
+/** What a Range header asks for, as Bun serves it from a file: one part, or all of it (null) if it isn't understood. */
+function partOf(size: number, header: string | null) {
   const [, from, to] = /^bytes=(\d*)-(\d*)$/.exec(header ?? "") ?? [];
   if (!from && !to) return null;
-  const start = from ? Number(from) : Math.max(0, bytes.length - Number(to));
-  const end = from && to ? Math.min(Number(to) + 1, bytes.length) : bytes.length;
+  const start = from ? Number(from) : Math.max(0, size - Number(to));
+  const end = from && to ? Math.min(Number(to) + 1, size) : size;
+  if (start >= size) return { start: 0, end: 0, range: `bytes */${size}` };
   if (start >= end) return null;
-  return { bytes: bytes.subarray(start, end), range: `bytes ${start}-${end - 1}/${bytes.length}` };
+  return { start, end, range: `bytes ${start}-${end - 1}/${size}` };
+}
+
+/** Files up to this size are sent with the answer. The Blood half sends larger ones from the disk. */
+const SMALL_FILE = 65_536;
+
+// ---------- Uploads, as they arrive ----------
+
+/** The bodies still arriving. */
+const arriving = new Map<number, (bytes: Uint8Array | undefined, last: boolean) => void>();
+
+/** A body that comes in pieces. The Blood half hears when one has been taken, and lets the client send more. */
+function arrivingBody(id: number, gone: AbortSignal) {
+  const pieces: Uint8Array[] = [];
+  let over = false;
+  let wake: (() => void) | undefined;
+  arriving.set(id, (bytes, last) => {
+    if (bytes?.length) pieces.push(bytes);
+    if (last) over = true;
+    wake?.();
+  });
+  gone.addEventListener("abort", () => wake?.());
+  return new ReadableStream<Uint8Array>({
+    async pull(c) {
+      while (!pieces.length && !over && !gone.aborted) await new Promise<void>((resolve) => (wake = resolve));
+      if (gone.aborted) throw new Error("The client left before it had sent everything.");
+      const next = pieces.shift();
+      if (!next) return c.close();
+      emit({ id, part: "took", bytes: next.length });
+      c.enqueue(next);
+    },
+  });
 }
 
 // ---------- Answers in parts ----------
@@ -795,7 +832,7 @@ function step(m: Message, body?: Uint8Array<ArrayBuffer>) {
     const answer = { gone: new AbortController(), sent: 0 };
     answering.set(m.id, answer);
     const respond = async () => {
-      const req = new Request(m.url, { method: m.method, headers: m.headers, body: body ?? null, signal: answer.gone.signal as any });
+      const req = new Request(m.url, { method: m.method, headers: m.headers, body: m.arrives ? (arrivingBody(m.id, answer.gone.signal as any) as any) : (body ?? null), signal: answer.gone.signal as any });
       const server = { requestIP: () => ({ address: m.ip }), timeout() {}, upgrade: () => false };
       const res = (await served.fetch(req, server))!;
       const headers = [...res.headers.lines()];
@@ -806,12 +843,20 @@ function step(m: Message, body?: Uint8Array<ArrayBuffer>) {
         return done(scope, new Uint8Array(0), about);
       }
       const file = req.method === "GET" && res.status === 200 && res.file instanceof FileBlob ? res.file : null;
-      const bytes = await res.bytes();
-      const part = file && partOf(bytes, req.headers.get("range"));
-      if (part) done(scope, part.bytes, { status: 206, headers: [...headers, ["content-range", part.range]] });
-      else done(scope, bytes, { status: res.status, headers });
+      if (file && native.file(file.name, 0) < 0) {
+        native.log(`${m.url.replace(/\?.*/, "")}: ${file.name} is missing on the disk.`, true);
+        return done(scope, new Uint8Array(0), { status: 404, headers: [] });
+      }
+      const size = file?.size ?? 0;
+      const part = file && partOf(size, req.headers.get("range"));
+      const about = part ? { status: part.end ? 206 : 416, headers: [...headers, ["content-range", part.range]] } : { status: res.status, headers };
+      const { start, end } = part ?? { start: 0, end: size };
+      if (file && end - start > SMALL_FILE) return done(scope, new Uint8Array(0), { ...about, file: file.name, from: file.from + start, length: end - start });
+      done(scope, part ? await file!.slice(start, end).bytes() : await res.bytes(), about);
     };
-    respond().catch((err) => failed(scope, err)).finally(() => answering.delete(m.id));
+    respond().catch((err) => failed(scope, err)).finally(() => (answering.delete(m.id), arriving.delete(m.id)));
+  } else if ("piece" in m) {
+    arriving.get(m.piece)?.(body, !!m.last);
   } else if ("more" in m) {
     const answer = answering.get(m.more);
     if (answer) (answer.sent -= m.bytes), answer.go?.();

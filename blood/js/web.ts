@@ -1,5 +1,5 @@
 // The parts of the web platform that apps and onebase use and a bare engine lacks: URLs, requests and
-// responses, streams. Bodies are kept whole in memory: a request arrives complete and an answer leaves complete.
+// responses, streams. Bodies are kept whole in memory, but for streams, files on the disk (shims.ts) and uploads (runtime.ts).
 
 import { native } from "./native";
 

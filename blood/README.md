@@ -75,7 +75,7 @@ These were measured before results were [kept for every kind of read](#what-the-
 - **Most calls run little of an app's code.** What cost the most was onebase's own code around it, so that's what was cut.
 - **Reads use several cores,** where onebase answers simple queries on one: 2.5 times the reads for 2.7 times the processor time. Writes happen one after another, so they need the first engine to be quick.
 - **Memory:** 18 MB idle, where onebase has 49 MB, and 24 MB after a few seconds of reads and writes on one core, where onebase has 91. Under load, counting database pages that the system can take back, both peaked at about 140 MB on one core.
-- **Size:** one file of 3.9 MB. onebase's is 147 MB.
+- **Size:** one file of 4.4 MB. onebase's is 147 MB.
 
 ### How writes got faster
 
@@ -240,10 +240,33 @@ What differs from onebase:
 
 To start with nothing and push the app later, make the bundle from an empty folder.
 
+## Files
+
+Files don't have to fit in memory, neither on their way in nor out.
+
+- **Downloads:** onebase's code decides what to answer, and the event loop sends the file from the disk with `sendfile`. Parts that aren't in memory yet are first read by a thread of their own, so nobody else waits for the disk.
+- **Uploads** go to onebase's code in pieces as they arrive, and it checks and hashes them. Other threads write them to the disk. When either falls behind, the server stops reading from that client: at most 512 KB of each upload wait here, less when there are many. `ONEBASE_MAX_UPLOAD` works as in onebase, 1 GB by default.
+- **S3-compatible storage** gets them in parts of 5 MB, and eight uploads at a time may collect one. Anything smaller goes in one piece.
+
+Eight files of 60 MB at once, on ten cores, next to a client that writes:
+
+| | onebase | Blood |
+|---|---|---|
+| Uploads: memory, before → at most | 69 → 109 MB | 27 → 33 MB |
+| Uploads: time | 1.0 s | 0.6 s |
+| Uploads: how long the other client's writes took, median | 93 ms | 3.5 ms |
+| Downloads: memory at most | 109 MB | 33 MB |
+| Downloads: time | 0.39 s | 0.36 s |
+| 24 uploads of 20 MB into S3 at once: memory at most, two runs | 411 and 282 MB | 176 and 188 MB |
+
+With 2 cores and 512 MB, 300 uploads of 20 MB at once all arrived, and so did 300 downloads, half of them by slow clients. Other clients' writes took 5 and 2 ms (median), and at worst 137 and 390 ms. With a disk that reads 20 MB a second, others waited 1 ms during downloads (median); without the thread for reading it was 195 ms.
+
+A client that stops sending, or doesn't take what it asked for, is let go of after two minutes. What it had sent is removed. Only when the server itself is killed does a half-sent file stay, with `.part` at the end of its name: nothing cleans those up yet.
+
 ## What's missing
 
 - **The dashboard** doesn't say when a newer onebase is out. Queries appear in its logs up to a quarter of a second late, and when there are very many, only the first 250 of each quarter of a second from each engine. The counts have them all.
-- **Uploads** are held in memory whole: up to 64 MB, or 30 to 40 MB on a server with 512 MB.
+- **Bodies for an app's own HTTP routes** are held in memory whole: up to 64 MB, or 30 to 40 MB on a server with 512 MB. Uploads to file storage [aren't](#files).
 - **An action or HTTP route that computes without a pause** holds up all writes for up to the 5 seconds it gets. Reads go on.
 - **Live queries** run again a little more often than in onebase. Clients don't notice: an answer that didn't change isn't sent.
 - MySQL and libSQL.
@@ -265,7 +288,8 @@ Each of these makes the same calls to onebase and to this server and compares ev
 - [`compare/calls.ts`](compare/calls.ts), 19 answers: queries in the dashboard's logs and counts, over HTTP and sockets, live, from the cache, and failing in every way.
 - [`compare/endless.ts`](compare/endless.ts): endless mutations next to other writes, called by clients, actions, jobs and other mutations. No confirmed write was lost, and nothing of a mutation that was only tried was saved.
 - [`compare/platform.ts`](compare/platform.ts), 91 answers: scheduler, crons, HTTP routes, variables, `fetch`, timers, components, accounts over HTTP and sockets, files, `kill -9`, and a new schema.
-- [`compare/files.ts`](compare/files.ts), 347 answers: files in S3-compatible storage, here SeaweedFS, also when it's down, silent or cut off halfway. 41 signed links are the same as those of Bun's own client. AWS and R2 themselves weren't tested.
+- [`compare/files.ts`](compare/files.ts), 363 answers: files in S3-compatible storage, here SeaweedFS, also in parts, 24 at once, and when it's down, silent or cut off halfway. 41 signed links are the same as those of Bun's own client. AWS and R2 themselves weren't tested.
+- [`compare/large.ts`](compare/large.ts), 29 answers: files of 60 MB up and down, parts of files, bodies without a length or over the limit, clients that leave halfway, files missing on the disk. Then memory, and how long others wait.
 - [`compare/check.ts`](compare/check.ts), 67 checks: the protocol, limits on what one call may read and write, concurrent writes, `kill -9` during writes, a database passed from onebase to this server and back, and vector search against a plain comparison of every vector. No answered write was lost, also not in 200 more kills while the log was being moved. A power cut wasn't tested.
 - [`compare/undo.ts`](compare/undo.ts): 20,000 mutations, of which a quarter fail in one of nine ways, most after they have written, next to others in the same transaction. Then `kill -9`. Everything answered was there and nothing of the others. It was also run with a disk that refuses some writes or does half of them, and with 38 deploys meanwhile (`DEPLOYS=1`).
 - [`compare/http.ts`](compare/http.ts), 20 answers: bodies in chunks, however they're cut and with other requests behind them, and IPv6. Then 11 broken ones that a proxy in front could take for something else: each is refused and the connection closed.

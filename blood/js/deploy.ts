@@ -1,8 +1,8 @@
 // Code that comes with `onebase deploy`: one module, which imports onebase and Node's modules from this server. It takes the
 // place of importBundle() in src/project.ts, which writes a file for Bun to load.
 
-import { OnebaseError } from "../../../src/engine/database";
-import type { ProjectCode } from "../../../src/engine/runtime";
+import { OnebaseError } from "../../src/engine/database";
+import type { ProjectCode } from "../../src/engine/runtime";
 import { native } from "./native";
 
 /** What the app's code can import, by name. build.ts makes the list: these are the same modules the server itself uses. */

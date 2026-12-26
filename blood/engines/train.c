@@ -1,6 +1,6 @@
 /* Runs an app in the engine without a server around it, over and over: engines/build.sh uses it to show the compiler
    which paths matter, and it tells how long each kind of call takes.
-     train <bundle of ../compare/onebase> <new database file> [times] */
+     train <bundle of compare/onebase> <new database file> [times] */
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>

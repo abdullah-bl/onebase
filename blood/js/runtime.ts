@@ -3,19 +3,19 @@
 // others hold the same app and only answer queries.
 
 import { startupEnv, env, memory, FileBlob, served } from "./shims"; // first: it sets up what the rest expects
-import type { FunctionType } from "../../../src/api";
-import { createAdmin, loadAdminKey, type DashboardAssets } from "../../../src/engine/admin";
-import { AuthError } from "../../../src/engine/auth";
-import { getPath, OnebaseError, type ReadSet, type Write } from "../../../src/engine/database";
-import * as deployments from "../../../src/engine/deployments";
-import { EnvVars } from "../../../src/engine/env-vars";
-import { LocalBlobs, parseS3Url, S3Blobs, type BlobBackend } from "../../../src/engine/files";
-import { currentFunction } from "../../../src/engine/guard";
-import { serve as serveHttp } from "../../../src/engine/http";
-import { TokenRejected } from "../../../src/engine/jwt";
-import { formatMs, Runtime, type ProjectCode } from "../../../src/engine/runtime";
-import type { UserIdentity } from "../../../src/server";
-import { VERSION } from "../../../src/version";
+import type { FunctionType } from "../../src/api";
+import { createAdmin, loadAdminKey, type DashboardAssets } from "../../src/engine/admin";
+import { AuthError } from "../../src/engine/auth";
+import { getPath, OnebaseError, type ReadSet, type Write } from "../../src/engine/database";
+import * as deployments from "../../src/engine/deployments";
+import { EnvVars } from "../../src/engine/env-vars";
+import { LocalBlobs, parseS3Url, S3Blobs, type BlobBackend } from "../../src/engine/files";
+import { currentFunction } from "../../src/engine/guard";
+import { serve as serveHttp } from "../../src/engine/http";
+import { TokenRejected } from "../../src/engine/jwt";
+import { formatMs, Runtime, type ProjectCode } from "../../src/engine/runtime";
+import type { UserIdentity } from "../../src/server";
+import { VERSION } from "../../src/version";
 import { AsyncLocalStorage } from "./async_hooks";
 import { checkImports, load } from "./deploy";
 import { HostDriver, type Tx } from "./driver";

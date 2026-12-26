@@ -1,4 +1,4 @@
-/// An experiment: a small onebase-style server in Blood. See README.md.
+/// onebase's next server. See README.md.
 Package {
     name: "onebase_blood"
     version: "0.3.0"

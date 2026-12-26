@@ -1,8 +1,8 @@
 // onebase's own Postgres driver, as it is, over postgres.ts. This adds what the server around it asks of a driver.
 
-import { postgresDialect, type Dialect } from "../../../src/engine/dialect";
-import { OnebaseError } from "../../../src/engine/database";
-import { PostgresDriver, whileOpen, type Exec, type Row } from "../../../src/engine/driver";
+import { postgresDialect, type Dialect } from "../../src/engine/dialect";
+import { OnebaseError } from "../../src/engine/database";
+import { PostgresDriver, whileOpen, type Exec, type Row } from "../../src/engine/driver";
 import { LATE, PostgresError, type Pool, type Transaction } from "./postgres";
 
 /** The database can't be reached, or doesn't answer. The log says why; a client is told what that means for it. */

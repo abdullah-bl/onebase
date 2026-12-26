@@ -1,6 +1,6 @@
-# The next version, in Blood
+# Moving onebase to Blood
 
-Steps 1 to 5 are done as far as an experiment goes: a real onebase app runs on it. What each left open comes before step 6.
+Steps 1 to 5 work: a real onebase app runs on [the new server](README.md). What each left open comes before step 6.
 
 1. **Run users' TypeScript.** Done, in QuickJS. onebase's own code runs in there. [What it costs](README.md#what-running-typescript-costs): sending messages is twice as fast as onebase on one core and 2.5 times on two. Finding documents by an index is 2.6 and 3.2 times as fast.
    - *Open:* mutations that only change a document are 1.55 times as fast on two cores and 1.17 times on one, and reading one document 1.65 and 1.45 times. Twice as fast isn't possible for them on one core with an interpreter: [the numbers](README.md#how-writes-got-faster).

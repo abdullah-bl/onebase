@@ -2,14 +2,14 @@
 // one JavaScript file. bun js/build.ts <functions folder> <output file>
 
 import { join, resolve } from "node:path";
-import { projectEntry, SERVER_MODULES } from "../../../src/project";
+import { projectEntry, SERVER_MODULES } from "../../src/project";
 
 const [dir, out] = process.argv.slice(2);
 if (!dir || !out) {
   console.error("Usage: bun js/build.ts <functions folder> <output file>");
   process.exit(2);
 }
-const src = resolve(import.meta.dir, "../../../src");
+const src = resolve(import.meta.dir, "../../src");
 const here = (file: string) => join(import.meta.dir, file);
 
 /** Node's modules that this server has something in place of. */

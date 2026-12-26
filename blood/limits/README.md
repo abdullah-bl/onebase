@@ -2,7 +2,7 @@
 
 [`run.ts`](run.ts) gives a server 2 CPU cores, 512 MB of memory and a 1 GB disk, and adds load until it breaks. Then it starts the server again on the same disk and looks for everything that was confirmed as saved.
 
-The servers are onebase (commit `9381d54`, compiled with Bun 1.5.0), self-hosted Convex (`ghcr.io/convex/convex-backend:latest` on December 25, 2026), and the two experiments, in [Blood](../blood/README.md) and [Rust](../rust/README.md). They ran on an NVIDIA DGX Spark (arm64, Linux) on December 25, 2026.
+The servers are onebase (commit `9381d54`, compiled with Bun 1.5.0), self-hosted Convex (`ghcr.io/convex/convex-backend:latest` on December 25, 2026), and the two experiments, in [Blood](../README.md) and [Rust](../../experiments/rust/README.md). They ran on an NVIDIA DGX Spark (arm64, Linux) on December 25, 2026.
 
 ## What broke them
 
@@ -49,7 +49,7 @@ Only onebase and Blood were tested, with 10,000 made-up vectors of 1,536 numbers
 
 ## Blood running TypeScript
 
-The Blood column above is the version with its functions ported by hand. These are the ones that [run the app's own TypeScript](../blood/README.md#what-running-typescript-costs), in JavaScriptCore or QuickJS, tested later the same day.
+The Blood column above is the version with its functions ported by hand. These are the ones that [run the app's own TypeScript](../README.md#what-running-typescript-costs), in JavaScriptCore or QuickJS, tested later the same day.
 
 | | onebase | Blood, by hand | JavaScriptCore | QuickJS |
 |---|---|---|---|---|
@@ -106,8 +106,8 @@ Every confirmed message that was looked for was there. [`stress.ts`](stress.ts) 
 You need Linux with Docker, Bun, `udisksctl` and `mkfs.ext4`. Build the servers as their READMEs say, then from this folder:
 
 ```sh
-export WORK=/tmp/limits ONEBASE_SERVER=$PWD/../../dist/onebase BLOOD_SERVER=$PWD/../blood/onebase_blood RUST_SERVER=$PWD/../rust/target/release/onebase-rust
-export BLOOD_APP=$PWD/../blood/app.js
+export WORK=/tmp/limits ONEBASE_SERVER=$PWD/../../dist/onebase BLOOD_SERVER=$PWD/../onebase_blood RUST_SERVER=$PWD/../../experiments/rust/target/release/onebase-rust
+export BLOOD_APP=$PWD/../app.js
 mkdir -p $WORK
 # Only with JavaScriptCore, which isn't in the container:
 export BLOOD_LIBS=$WORK/libs && mkdir -p $BLOOD_LIBS

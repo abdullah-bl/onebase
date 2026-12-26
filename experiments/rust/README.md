@@ -1,6 +1,6 @@
 # onebase in Rust: an experiment
 
-The [Blood experiment](../blood/README.md) again, in Rust: the same small server without its vector search, the same functions ported by hand, the same checks and load. It isn't a product, and nothing in `src/` uses it.
+The first draft of the [Blood server](../../blood/README.md) again, in Rust: the same small server without its vector search, the same functions ported by hand, the same checks and load. It isn't a product, and nothing in `src/` uses it.
 
 Both use the real SQLite, with onebase's own table layout, indexes and ids. onebase and these servers can carry on with each other's database files. They also cache repeated reads, as onebase does.
 
@@ -22,7 +22,7 @@ December 25, 2026, on an NVIDIA DGX Spark (arm64, Linux). Median of three rounds
 
 Blood and Rust use the same SQLite version, nearly the same build settings (`.cargo/config.toml` here, `package.blood` there) and the same design, so most of what separates them is the language and its libraries. That is 10 to 20% either way. onebase uses the SQLite that comes with Bun.
 
-[`limits/`](../limits/README.md) has what happens on a small server, with Convex too.
+[`limits/`](../../blood/limits/README.md) has what happens on a small server, with Convex too.
 
 These flatter Rust and Blood. Neither has accounts, a call log, metrics, a dashboard, schema checks, a scheduler, files or text search, and their functions are compiled in rather than loaded from a user's TypeScript.
 
@@ -60,8 +60,8 @@ To compare it with onebase, run `bun install && bun run build:binary` at the top
 
 ```sh
 export RUST_SERVER=$PWD/target/release/onebase-rust ONEBASE_SERVER=$PWD/../../dist/onebase
-bun ../compare/check.ts
-SECONDS=1.2 SERVER_CPUS=5-9 LOAD_CPUS=15-19 bun ../compare/bench.ts
+bun ../../blood/compare/check.ts
+SECONDS=1.2 SERVER_CPUS=5-9 LOAD_CPUS=15-19 bun ../../blood/compare/bench.ts
 ```
 
 Set `BLOOD_SERVER` too to include that one. Choose CPU numbers that suit your machine, or leave them out.

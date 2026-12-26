@@ -1,8 +1,18 @@
-# onebase in Blood: an experiment
+# onebase in Blood
 
-How much could onebase gain from being rewritten in [Blood](https://github.com/anomalyco/blood)? This is a small server that answers the question without a full rewrite. It isn't a product, and nothing in `src/` uses it.
+onebase's next server, in [Blood](https://github.com/anomalyco/blood). It isn't released: what people install is still the server in [`src/`](../src), and nothing there uses this one. [MIGRATION.md](MIGRATION.md) has what's done and what's left before it can take over.
 
-It speaks onebase's [client protocol](../../docs/client-protocol.md): queries and mutations over HTTP and WebSocket, live queries, and SQLite storage. onebase's own browser client works with it unchanged.
+| | |
+|---|---|
+| [`src/`](src) | The server, and its unit tests |
+| [`engines/`](engines) | What's in C: around the JavaScript engine, Postgres's `libpq` and other system libraries |
+| [`js/`](js) | What runs in the JavaScript engine, around onebase's own code from [`../src`](../src) |
+| [`compare/`](compare) | Tests that make the same calls to this server and to onebase, and the apps they use |
+| [`limits/`](limits) | What happens on a small server under too much load |
+
+`vendor/` isn't in the repository: see [Run it](#run-it). Files named here without a folder are in `src/`.
+
+It speaks onebase's [client protocol](../docs/client-protocol.md): queries and mutations over HTTP and WebSocket, live queries, and SQLite storage. onebase's own browser client works with it unchanged.
 
 It runs an app's own TypeScript in [QuickJS](https://github.com/quickjs-ng/quickjs), a small JavaScript engine that's compiled in. onebase's own code from `src/engine` runs in there unchanged, apart from [a few functions with a faster version](js/build.ts): `ctx.db`, schemas and argument checks, the scheduler, components, accounts, HTTP routes, files and environment variables. Blood does the network, SQLite, transactions, live queries, vector search and limits.
 
@@ -116,7 +126,7 @@ An earlier version could also use JavaScriptCore, which Bun uses. It computed te
 
 `vectors.blood` does what onebase does: it keeps a copy of the vectors in memory and compares every one. Both return the same ten documents with the same scores.
 
-It's [several times faster under load](../limits/README.md#vector-search), and mostly not because of the language. Searches that arrive together go through the vectors together, so each vector is read from memory once for all of them. onebase could do the same.
+It's [several times faster under load](limits/README.md#vector-search), and mostly not because of the language. Searches that arrive together go through the vectors together, so each vector is read from memory once for all of them. onebase could do the same.
 
 The index loads in the background, and a changed document changes only its own vector. With 200 clients searching, other clients' reads took under 5 ms in 99 of 100 cases. Writes do suffer: half took more than 62 ms, because searches start in the engine that writes.
 
@@ -200,13 +210,13 @@ To start with nothing and push the app later, make the bundle from an empty fold
 - **The dashboard** doesn't have queries in its logs and call counts, only mutations, actions, jobs and HTTP requests. It doesn't say when a newer onebase is out.
 - **Uploads** are held in memory whole: up to 64 MB, or 30 to 40 MB on a server with 512 MB.
 - **An endless mutation** holds up all other writes for the 5 seconds it gets. Reads go on.
-- **Overload:** with 512 MB, 80,000 connections that all send requests still end the server. See [what broke it](../limits/README.md#blood-running-typescript).
+- **Overload:** with 512 MB, 80,000 connections that all send requests still end the server. See [what broke it](limits/README.md#blood-running-typescript).
 - **Live queries** run again a little more often than in onebase. Clients don't notice: an answer that didn't change isn't sent.
 - MySQL and libSQL.
 
 Also, Blood calls itself early pre-alpha, changes without compatibility, and has unaudited cryptography. The C functions of SQLite and the JavaScript engine, and those in `engines/`, are outside what its compiler can check.
 
-[NEXT.md](NEXT.md) is the plan from here.
+[MIGRATION.md](MIGRATION.md) is the plan from here.
 
 ## Writes side by side
 
@@ -216,30 +226,30 @@ It follows the rules onebase has since [#89](https://github.com/abdullah-bl/oneb
 
 Each of these makes the same calls to onebase and to this server and compares every answer and error message.
 
-- [`compare/features.ts`](../compare/features.ts), 214 answers: indexes, ranges, filters, text search, pages, nested calls, wrong arguments.
-- [`compare/writes.ts`](../compare/writes.ts), 1,957 answers: odd values, every form of query right and wrong, 60 live queries while documents change, the call log and its counts, what an app can do with `ctx`, how many steps each call takes, and hundreds of made-up mutations that write side by side, also after they have returned or failed. 6,000 more of those didn't differ either. On Postgres the made-up ones are left out: what comes back first depends on the network, and there onebase differs from itself just as often.
-- [`compare/platform.ts`](../compare/platform.ts), 91 answers: scheduler, crons, HTTP routes, variables, `fetch`, timers, components, accounts over HTTP and sockets, files, `kill -9`, and a new schema.
-- [`compare/files.ts`](../compare/files.ts), 347 answers: files in S3-compatible storage, here SeaweedFS, also when it's down, silent or cut off halfway. 41 signed links are the same as those of Bun's own client. AWS and R2 themselves weren't tested.
-- [`compare/check.ts`](../compare/check.ts), 61 checks: the protocol, concurrent writes, `kill -9` during writes, a database passed from onebase to this server and back, and vector search against a plain comparison of every vector. No answered write was lost, also not in 200 more kills while the log was being moved. A power cut wasn't tested.
-- [`compare/undo.ts`](../compare/undo.ts): 20,000 mutations, of which a quarter fail in one of nine ways, most after they have written, next to others in the same transaction. Then `kill -9`. Everything answered was there and nothing of the others. It was also run with a disk that refuses some writes or does half of them, and with 38 deploys meanwhile (`DEPLOYS=1`).
-- [`compare/doors.ts`](../compare/doors.ts), 59 answers: calls over the limit on every route, addresses made up by the client, live queries that have to wait, and the dashboard's files.
-- [`compare/streams.ts`](../compare/streams.ts), 13 checks: parts that arrive as they're made, answers that break off, clients that leave or don't read, 200 MB, and the dashboard's live events.
-- [`compare/deploy.ts`](../compare/deploy.ts), 185 answers: pushes by onebase's CLI, 20 that are refused, rollbacks, restarts, variables, and a database passed on to the other server and back. Then 30 deploys while 30 clients read, write and watch, about 900,000 calls each time. No answer came from old code after a deploy was confirmed, and no confirmed write or index entry was lost. After 110 deploys memory was where it was after 10. And 17 deploys while 120 mutations at a time wait (`waiting`): none ran old code after a deploy, and none was missing from a new search index.
-- [`compare/cache.ts`](../compare/cache.ts): results older than a confirmed write, shared random numbers, somebody else's answer, and memory. None were found, and memory stayed level for 600,000 calls.
-- [`compare/postgres.ts`](../compare/postgres.ts), 51 checks: 40 clients writing one document, two servers on one database, 400 writes at once of which some fail, `kill -9` during writes, and a database that restarts or freezes. No answered write was lost. The first three comparisons were also run on Postgres, with the same result; of `writes.ts` that's 1,051 answers. Besides, connections were cut in the middle of an answer and right before or after a `COMMIT`, and the database was killed seven times: every confirmed write was there once, and none that was said to have failed.
-- [`limits/stress.ts`](../limits/stress.ts): endless and greedy functions, large uploads, clients that never read, and searching while vectors change.
+- [`compare/features.ts`](compare/features.ts), 214 answers: indexes, ranges, filters, text search, pages, nested calls, wrong arguments.
+- [`compare/writes.ts`](compare/writes.ts), 1,957 answers: odd values, every form of query right and wrong, 60 live queries while documents change, the call log and its counts, what an app can do with `ctx`, how many steps each call takes, and hundreds of made-up mutations that write side by side, also after they have returned or failed. 6,000 more of those didn't differ either. On Postgres the made-up ones are left out: what comes back first depends on the network, and there onebase differs from itself just as often.
+- [`compare/platform.ts`](compare/platform.ts), 91 answers: scheduler, crons, HTTP routes, variables, `fetch`, timers, components, accounts over HTTP and sockets, files, `kill -9`, and a new schema.
+- [`compare/files.ts`](compare/files.ts), 347 answers: files in S3-compatible storage, here SeaweedFS, also when it's down, silent or cut off halfway. 41 signed links are the same as those of Bun's own client. AWS and R2 themselves weren't tested.
+- [`compare/check.ts`](compare/check.ts), 61 checks: the protocol, concurrent writes, `kill -9` during writes, a database passed from onebase to this server and back, and vector search against a plain comparison of every vector. No answered write was lost, also not in 200 more kills while the log was being moved. A power cut wasn't tested.
+- [`compare/undo.ts`](compare/undo.ts): 20,000 mutations, of which a quarter fail in one of nine ways, most after they have written, next to others in the same transaction. Then `kill -9`. Everything answered was there and nothing of the others. It was also run with a disk that refuses some writes or does half of them, and with 38 deploys meanwhile (`DEPLOYS=1`).
+- [`compare/doors.ts`](compare/doors.ts), 59 answers: calls over the limit on every route, addresses made up by the client, live queries that have to wait, and the dashboard's files.
+- [`compare/streams.ts`](compare/streams.ts), 13 checks: parts that arrive as they're made, answers that break off, clients that leave or don't read, 200 MB, and the dashboard's live events.
+- [`compare/deploy.ts`](compare/deploy.ts), 185 answers: pushes by onebase's CLI, 20 that are refused, rollbacks, restarts, variables, and a database passed on to the other server and back. Then 30 deploys while 30 clients read, write and watch, about 900,000 calls each time. No answer came from old code after a deploy was confirmed, and no confirmed write or index entry was lost. After 110 deploys memory was where it was after 10. And 17 deploys while 120 mutations at a time wait (`waiting`): none ran old code after a deploy, and none was missing from a new search index.
+- [`compare/cache.ts`](compare/cache.ts): results older than a confirmed write, shared random numbers, somebody else's answer, and memory. None were found, and memory stayed level for 600,000 calls.
+- [`compare/postgres.ts`](compare/postgres.ts), 51 checks: 40 clients writing one document, two servers on one database, 400 writes at once of which some fail, `kill -9` during writes, and a database that restarts or freezes. No answered write was lost. The first three comparisons were also run on Postgres, with the same result; of `writes.ts` that's 1,051 answers. Besides, connections were cut in the middle of an answer and right before or after a `COMMIT`, and the database was killed seven times: every confirmed write was there once, and none that was said to have failed.
+- [`limits/stress.ts`](limits/stress.ts): endless and greedy functions, large uploads, clients that never read, and searching while vectors change.
 - The `chat`, `jobs` and `notes-auth` examples run on it as they are. `chat` was used in a browser, the other two over HTTP.
 
 ## Older results
 
-The version ported by hand is compared with onebase and Rust in the [Rust experiment](../rust/README.md#results). [`limits/`](../limits/README.md) has what happens on a small server.
+The version ported by hand is compared with onebase and Rust in the [Rust experiment](../experiments/rust/README.md#results). [`limits/`](limits/README.md) has what happens on a small server.
 
 ## Run it
 
-You need Blood 0.0.23, Clang 16 or newer, and Bun. The C sources aren't kept here. This takes QuickJS 0.19.0 from its release page, and the copy of SQLite that the Rust experiment uses (3.53.2), and needs Cargo. The two files from SQLite's own amalgamation download do as well. From this folder:
+The server is a native program with no Bun in it. To build it you need Blood 0.0.23, Clang 16 or newer, and Bun, which turns the TypeScript that its JavaScript engine runs into one file. The C sources aren't kept here. This takes QuickJS 0.19.0 from its release page, and the copy of SQLite that the Rust experiment uses (3.53.2), and needs Cargo. The two files from SQLite's own amalgamation download do as well. From this folder:
 
 ```sh
-(cd ../rust && cargo fetch)
+(cd ../experiments/rust && cargo fetch)
 mkdir -p vendor
 cp ~/.cargo/registry/src/*/libsqlite3-sys-0.38.2/sqlite3/sqlite3.{c,h} vendor/
 curl -fsSLO https://github.com/quickjs-ng/quickjs/releases/download/v0.19.0/quickjs-amalgam.zip
@@ -247,7 +257,7 @@ echo "755a7a2f1c432402e31d7b7e903be09ce30d73a3be6ed4c9f219e1c0621946c7  quickjs-
 unzip quickjs-amalgam.zip -d vendor && rm quickjs-amalgam.zip
 ```
 
-Then compile the JavaScript engine. This takes about 15 seconds and also needs `llvm-profdata`, which comes with Clang, and `patch`:
+Then compile the JavaScript engine. This takes about a minute and also needs `llvm-profdata`, which comes with Clang, and `patch`:
 
 ```sh
 sh engines/build.sh
@@ -258,23 +268,23 @@ For `fetch`, passwords and signed tokens the server uses the system's `libcurl`,
 ```sh
 blood test
 blood build -o onebase_blood
-bun js/build.ts ../compare/onebase app.js     # turns the app into one file; needs `bun install` at the top
+bun js/build.ts compare/onebase app.js     # turns the app into one file; needs `bun install` at the top
 ./onebase_blood app.js 8090 app.sqlite
 ```
 
 To compare it with onebase, run `bun install && bun run build:binary` at the top of the repository, then here:
 
 ```sh
-export BLOOD_SERVER=$PWD/onebase_blood BLOOD_APP=$PWD/app.js ONEBASE_SERVER=$PWD/../../dist/onebase
-bun ../compare/check.ts
-bun js/build.ts ../compare/features features.js && BLOOD_APP=$PWD/features.js bun ../compare/features.ts
-for a in platform platform-next platform-wrong; do bun js/build.ts ../compare/$a $a.js; done
-bun js/build.ts ../compare/deploy/one deploy.js && BLOOD_APP=$PWD/deploy.js bun ../compare/deploy.ts
-BLOOD_APP=$PWD/platform.js BLOOD_APP_NEXT=$PWD/platform-next.js BLOOD_APP_WRONG=$PWD/platform-wrong.js bun ../compare/platform.ts
-SECONDS=1.2 SERVER_CPUS=5-9 LOAD_CPUS=15-19 bun ../compare/bench.ts
-bun js/build.ts ../compare/kinds kinds.js && export BLOOD_APP=$PWD/kinds.js
-bun ../compare/undo.ts
-LOAD_CPUS=15-19 taskset -c 5-6 bun ../compare/kinds.ts     # other kinds of mutation
+export BLOOD_SERVER=$PWD/onebase_blood BLOOD_APP=$PWD/app.js ONEBASE_SERVER=$PWD/../dist/onebase
+bun compare/check.ts
+bun js/build.ts compare/features features.js && BLOOD_APP=$PWD/features.js bun compare/features.ts
+for a in platform platform-next platform-wrong; do bun js/build.ts compare/$a $a.js; done
+bun js/build.ts compare/deploy/one deploy.js && BLOOD_APP=$PWD/deploy.js bun compare/deploy.ts
+BLOOD_APP=$PWD/platform.js BLOOD_APP_NEXT=$PWD/platform-next.js BLOOD_APP_WRONG=$PWD/platform-wrong.js bun compare/platform.ts
+SECONDS=1.2 SERVER_CPUS=5-9 LOAD_CPUS=15-19 bun compare/bench.ts
+bun js/build.ts compare/kinds kinds.js && export BLOOD_APP=$PWD/kinds.js
+bun compare/undo.ts
+LOAD_CPUS=15-19 taskset -c 5-6 bun compare/kinds.ts     # other kinds of mutation
 ```
 
 Choose CPU numbers that suit your machine, or leave them out.

@@ -1,0 +1,484 @@
+// The JavaScript half of the server: onebase's own Runtime, with this server around it in place of Bun. The
+// Blood half passes messages in and reads what's emitted. One engine runs everything that writes; the
+// others hold the same app and only answer queries.
+
+import { startupEnv, env, FileBlob, served } from "./shims"; // first: it sets up what the rest expects
+import type { FunctionType } from "../../../src/api";
+import { createAdmin, loadAdminKey } from "../../../src/engine/admin";
+import { AuthError } from "../../../src/engine/auth";
+import { getPath, OnebaseError, type ReadSet, type Write } from "../../../src/engine/database";
+import { EnvVars } from "../../../src/engine/env-vars";
+import { LocalBlobs, parseS3Url, S3Blobs, type BlobBackend } from "../../../src/engine/files";
+import { currentFunction } from "../../../src/engine/guard";
+import { serve as serveHttp } from "../../../src/engine/http";
+import { TokenRejected } from "../../../src/engine/jwt";
+import { formatMs, Runtime, type ProjectCode } from "../../../src/engine/runtime";
+import type { UserIdentity } from "../../../src/server";
+import { VERSION } from "../../../src/version";
+import { AsyncLocalStorage } from "./async_hooks";
+import { HostDriver, type Tx } from "./driver";
+import { HostPostgres, Unreachable, unreachable } from "./driver-postgres";
+import { Change, mutate, query, setUp } from "./fast";
+import { native } from "./native";
+import { basename, extname, join } from "./node/path";
+import { format } from "./node/util";
+import { hooks } from "./postgres";
+import { beginTurn, clearTimeout, enqueue, here, later, runNext, sayWhen, setInterval, setTimeout, turn, whenFinished } from "./tasks";
+import { Request, Response } from "./web";
+
+// ---------- Messages ----------
+
+type Identity = UserIdentity | null;
+/** `ms` and `mb`: the limits on one turn. */
+type Options = { path: string; site: string; public: string; reader: boolean; ms: number; mb: number };
+
+type Message =
+  | { boot: Options }
+  | { id: number; query: string; as: FunctionType | null; args: unknown; who: Identity }
+  | { id: number; call: string; kind: "mutation" | "action"; args: unknown; who: Identity; from: "client" | "http" }
+  | { id: number; token: string }
+  | { id: number; method: string; url: string; ip: string; headers: [string, string][] }
+  | { commit: 1 }
+  | { wake: 1 };
+
+const emit = (about: object, value: unknown = null) => native.emit(JSON.stringify(about), value);
+
+let runtime: Runtime;
+let driver: HostDriver | HostPostgres;
+let options: Options;
+
+// ---------- Calls under way, and their limits ----------
+
+/** Something a client waits for. `expired`: why it no longer does. `saved`: a Postgres database has what it wrote. */
+type Scope = { id: number; name: string; kind: FunctionType | "other"; over: boolean; expired?: Error; saved?: boolean };
+const scopes = new AsyncLocalStorage<Scope>();
+
+function begin(id: number, name: string, kind: Scope["kind"]): Scope {
+  const scope = { id, name, kind, over: false };
+  scopes.enterWith(scope);
+  beginTurn();
+  return scope;
+}
+
+function done(scope: Scope, value: unknown, about: object = {}) {
+  if (scope.over) return;
+  try {
+    emit({ id: scope.id, ...about }, value);
+    scope.over = true;
+  } catch (err) {
+    failed(scope, err, about);
+  }
+}
+function failed(scope: Scope, err: unknown, about: object = {}) {
+  if (scope.over) return;
+  scope.over = true;
+  runtime.logFailure(scope.name, err);
+  const { message, data } = runtime.toClientError(err, scope.name);
+  emit({ id: scope.id, ...about, failed: message, data });
+}
+
+/** A function that's running. This takes the place of onebase's Deadline, whose timer can't stop a loop: here the engine does. */
+class Running {
+  tx: { dead: Error | null } | null = null;
+  expired: Error | null = null;
+  timer: ReturnType<typeof setTimeout> | null = null;
+  constructor(readonly kind: FunctionType, readonly name: string, readonly scope: Scope | undefined, private readonly reject: (err: Error) => void) {}
+
+  end(err: Error) {
+    this.expired = err;
+    if (this.tx) this.tx.dead = err;
+    this.reject(err);
+  }
+  check() {
+    if (this.expired) throw this.expired;
+  }
+  exec(tx: Tx) {
+    tx.rounds = 2;
+    return (this.tx = tx);
+  }
+  guard(fn: (...args: unknown[]) => Promise<unknown>) {
+    return async (...args: unknown[]) => {
+      this.check();
+      return fn(...args);
+    };
+  }
+}
+/** Also the calls in fast.ts, which are like it. */
+const running = new Set<Running>();
+
+function withinLimit(kind: FunctionType, name: string, body: (limit: Running) => Promise<unknown>): Promise<unknown> {
+  return new Promise((resolve, reject) => {
+    const r = new Running(kind, name, scopes.getStore(), reject);
+    running.add(r);
+    if (kind === "action") startTimer(r);
+    const end = () => {
+      running.delete(r);
+      if (r.timer) clearTimeout(r.timer);
+    };
+    body(r).then((value) => (end(), resolve(value)), (err) => (end(), reject(err)));
+  });
+}
+const LIMIT_MS = { query: 0, mutation: 10_000, action: 10 * 60_000 };
+function startTimer(r: Running) {
+  const ms = LIMIT_MS[r.kind];
+  r.timer = setTimeout(() => {
+    running.delete(r);
+    r.end(new OnebaseError(`${r.name} didn't finish within the ${r.kind} time limit (${formatMs(ms)}).`));
+  }, ms);
+}
+
+/** How many answers from a Postgres database each call waits for. */
+const waiting = new Map<Scope | undefined, number>();
+hooks.waiting = (by) => {
+  const scope = scopes.getStore();
+  const n = (waiting.get(scope) ?? 0) + by;
+  if (n) waiting.set(scope, n);
+  else waiting.delete(scope);
+};
+
+/** How long a client waits at most when a Postgres database doesn't answer. That includes waiting for the writes before it. */
+const PATIENCE_MS = { query: 10_000, mutation: 30_000 };
+const PATIENCE_CHECK_MS = 1000;
+/** How long one statement may take, in seconds, and one that no client waits for. */
+const STATEMENT_S = 10;
+const OWN_STATEMENT_S = 60;
+/** The calls clients wait for, and until when. */
+const patient = { query: new Map<Scope, number>(), mutation: new Map<Scope, number>() };
+
+function limitWait(scope: Scope, kind: "query" | "mutation", result: Promise<unknown>) {
+  if (!(driver instanceof HostPostgres)) return;
+  patient[kind].set(scope, native.now() + PATIENCE_MS[kind]);
+  const end = () => void patient[kind].delete(scope);
+  result.then(end, end);
+}
+
+function losePatience() {
+  for (const kind of ["query", "mutation"] as const) {
+    for (const [scope, until] of patient[kind]) {
+      if (!scope.over && until > native.now()) break;
+      patient[kind].delete(scope);
+      if (!scope.over) expire(scope, driver as HostPostgres);
+    }
+  }
+}
+
+function expire(scope: Scope, database: HostPostgres) {
+  const mine = (context: unknown) => scopes.within(context) === scope;
+  const unsure = database.committing(mine);
+  if (unsure) database.doubt();
+  const err = unreachable("The database didn't answer in time", true, scope.kind === "query" ? null : { unsure: unsure || !!scope.saved });
+  scope.expired = err;
+  for (const r of running) {
+    if (r.scope !== scope) continue;
+    running.delete(r);
+    if (r.timer) clearTimeout(r.timer);
+    r.end(err);
+  }
+  database.stop(mine, err);
+  failed(scope, err, { reads: [], lost: true });
+}
+
+hooks.seconds = () => (!ready ? 0 : scopes.getStore()?.id ? STATEMENT_S : OWN_STATEMENT_S);
+hooks.saved = () => {
+  const scope = scopes.getStore();
+  if (scope) scope.saved = true;
+};
+hooks.check = () => {
+  const why = scopes.getStore()?.expired;
+  if (why) throw why;
+};
+
+/** As surviveStrayErrors() in guard.ts. `context`: what AsyncLocalStorage held then. */
+function logStray(err: unknown, context: unknown) {
+  const name = (currentFunction as unknown as AsyncLocalStorage<{ name: string }>).within(context)?.name;
+  runtime.log.error(`${name ? `${name}: ` : ""}an error nobody handled (is an await missing?): ${err instanceof OnebaseError ? err.message : format(err)}`);
+}
+
+/** Nothing is left to do in this turn: whatever hasn't ended waits for something outside. Returns whether that led to more. */
+function idle(): boolean {
+  const strays = ready ? native.strays() : undefined;
+  for (let i = 0; strays && i < strays.length; i += 2) logStray(strays[i], strays[i + 1]);
+  let more = false;
+  for (const r of running) {
+    if (r.kind === "query") {
+      if (waiting.has(r.scope)) continue;
+      running.delete(r);
+      r.end(new OnebaseError(`${r.name} waits for something that doesn't come from the database, like a timer. A query can't: do it in an action.`));
+      more = true;
+    } else if (!r.timer) startTimer(r);
+  }
+  if (more) return true;
+  if (written.length) {
+    const writes = written;
+    written = []; // first: if this fails, it shouldn't fail in every turn from now on
+    emit({ wrote: [...writeKeys(writes)] });
+  }
+  sayWhen();
+  return false;
+}
+
+/** This turn went over a limit, and what it still had to do is gone. `why`: 2, its time was up; 3, it wanted too much memory. */
+function stopped(why: number) {
+  const scope = scopes.within(turn);
+  const mine = [...running].filter((r) => r.scope === scope);
+  const name = mine.at(-1)?.name ?? scope?.name ?? "A background task";
+  const err = new OnebaseError(
+    why === 2 ? `${name} ran for more than ${formatMs(options.ms)}, the limit for one call.` : `${name} needed more than ${options.mb} MB of memory, the limit for one call.`,
+  );
+  for (const r of mine) {
+    running.delete(r);
+    if (r.timer) clearTimeout(r.timer);
+    r.end(err);
+  }
+  driver.stop((context) => scopes.within(context) === scope, err);
+  // Not left to the function's promise: if it was stopped before its first `await`, nobody is listening to that yet.
+  if (scope) failed(scope, err);
+}
+
+// ---------- What was read and written, as keys the Blood half can match ----------
+
+const keyValue = (value: unknown) => JSON.stringify(value ?? null);
+const indexesOf = (table: string) => ((runtime.catalog?.tables[table] as any)?.indexes ?? []) as { name: string; fields: string[] }[];
+
+/**
+ * A read is one document, everything with some values in the first fields of an index, or a whole table.
+ * That's coarser than onebase's own check (a range, or where a page ends, doesn't count), so a live
+ * query may re-run for nothing, but never misses a change.
+ */
+function readKeys(reads: ReadSet): string[] {
+  const keys = new Set<string>();
+  for (const id of reads.ids) keys.add(`i|${id}`);
+  for (const { table, eq } of reads.ranges) {
+    const values = new Map(eq);
+    let best: string[] = [];
+    for (const { fields } of indexesOf(table)) {
+      let n = 0;
+      while (n < fields.length && values.has(fields[n]!)) n++;
+      if (n > best.length) best = fields.slice(0, n);
+    }
+    keys.add(best.length ? `k|${table}|${best.map((f) => `${f}=${keyValue(values.get(f))}`).join("|")}` : `t|${table}`);
+  }
+  // Read the clock or a random number: the result can't be used again.
+  if (reads.impure) keys.add("!");
+  // Asked who is calling: the result is only for them.
+  if (reads.identity) keys.add("@");
+  return [...keys];
+}
+
+let written: Write[] = [];
+/** Without the gaps that onebase leaves in the list when nested mutations side by side fail in the order they began. */
+const wrote = (writes: Write[]) => void written.push(...writes.filter(Boolean));
+let ready = false;
+/** Any result may be another now: every live query runs again. */
+const changedAnywhere = () => void (ready && emit({ functions: functionTypes() }));
+
+function writeKeys(writes: Write[]): Set<string> {
+  const keys = new Set<string>();
+  for (const write of writes) {
+    if (write instanceof Change) {
+      for (const key of write.keys) keys.add(key);
+      continue;
+    }
+    const { table, id, before, after } = write;
+    keys.add(`i|${id}`);
+    keys.add(`t|${table}`);
+    for (const doc of [before, after]) {
+      if (!doc) continue;
+      for (const { fields } of indexesOf(table)) {
+        let key = `k|${table}`;
+        for (const field of fields) {
+          key += `|${field}=${keyValue(getPath(doc, field))}`;
+          keys.add(key);
+        }
+      }
+    }
+  }
+  return keys;
+}
+
+// ---------- Startup ----------
+
+let code: ProjectCode;
+/** The function each scheduled job runs in: see `runJob` below. */
+type Job = { fn: string };
+
+async function boot() {
+  const postgres = /^postgres(ql)?:/.test(options.path);
+  driver = postgres ? new HostPostgres(options.path) : new HostDriver(options.path, {
+    opened: () => emit({ opened: true }),
+    isPlain: (context) => scopes.within(context)?.kind === "mutation",
+    vectors: (changed) => emit({ vectors: changed }),
+    search: (index, select, dimensions, vector, limit, tag) =>
+      new Promise((resolve, reject) => {
+        const id = enqueue((ok, text) => (ok ? resolve(JSON.parse(text)) : reject(new Error(text))));
+        emit({ search: id, index, select, dimensions, limit, tag }, vector);
+      }),
+    tableOf: (index) => Object.keys(runtime.catalog!.tables).find((t) => ((runtime.catalog!.tables[t] as any).vectorIndexes ?? []).includes(index))!,
+  }, options.reader);
+  hooks.resumed = changedAnywhere;
+  const dir = postgres ? `${(env.ONEBASE_DATA || "./onebase_data").replace(/\/$/, "")}/` : options.path.replace(/[^/]*$/, "") || "./";
+  if (postgres) native.file(dir, 2);
+  const blobs = options.reader ? ({} as BlobBackend) : env.ONEBASE_FILES ? new S3Blobs(parseS3Url(env.ONEBASE_FILES)) : new LocalBlobs(join(dir, "files"));
+  // What came from the database is in `env` already, and mustn't count as the server's own.
+  let first = true;
+  const envVars = new EnvVars(() => (first ? ((first = false), startupEnv) : env));
+  runtime = new Runtime({
+    driver, ...code, blobs, envVars, siteUrl: options.site, loadCode: null, actionWorkers: 0, queryWorkers: 0, timeLimits: { queryMs: 0, mutationMs: 0 },
+    log: { info: (m) => native.log(m, false), warn: (m) => native.log(`warn ${m}`, true), error: (m) => native.log(`error ${m}`, true) },
+  });
+  (runtime as any).withinLimit = withinLimit;
+  if (driver instanceof HostDriver) setUp({ runtime, driver, scopes, running, done, failed, wrote, readKeys });
+  if (options.reader) {
+    const key = await driver.read((tx) => tx.get(`SELECT value FROM _meta WHERE "key" = 'handles'`));
+    (runtime as any).handleKey = Buffer.from(key!.value, "base64");
+    return;
+  }
+
+  const { created } = await runtime.init();
+  await driver.fillVectors(created);
+  // Another server may say only which tables it wrote to.
+  runtime.onCommit(Object.assign(async ({ writes }: { writes?: Write[] }) => (writes ? wrote(writes) : changedAnywhere()), { idle: () => true }));
+  runtime.onSessionsRevoked((ids) => emit({ revoked: ids }));
+  runtime.onDeploy(() => emit({ functions: functionTypes() }));
+  // So that a job stopped by a limit is known by itself, and not taken for others.
+  const scheduler = (runtime as any).scheduler;
+  const runJob = scheduler.runJob.bind(scheduler);
+  scheduler.runJob = (job: Job) => scopes.run({ id: 0, name: job.fn, kind: "other", over: true }, () => runJob(job));
+
+  const admin = loadAdminKey(dir, { dev: false });
+  serveHttp({
+    runtime,
+    memoryUse: null, // the Blood half looks after that
+    clientBundle: clientBundle(),
+    assets: options.public ? assets(options.public) : null,
+    admin: admin ? (createAdmin({ runtime, key: admin.key, assets: { js: "", css: "" }, version: VERSION }) as any) : null,
+  });
+  if (postgres) {
+    queueByCall();
+    setInterval(losePatience, PATIENCE_CHECK_MS);
+  }
+  await runtime.startScheduler();
+}
+
+/**
+ * Writes wait for each other in onebase's queue, and there each would run as part of the call before it, which settled the
+ * promise it waits for. This gives every one a turn of its own, as the call it belongs to.
+ */
+function queueByCall() {
+  const queue = (runtime as any).mutations;
+  const run = queue.run.bind(queue);
+  queue.run = (fn: () => Promise<unknown>) => {
+    const go = here((resolve: (value: unknown) => void, reject: (err: unknown) => void) => {
+      try {
+        hooks.check();
+      } catch (err) {
+        return reject(err);
+      }
+      fn().then(resolve, reject);
+    });
+    return run(() => new Promise((resolve, reject) => later(() => go(resolve, reject))));
+  };
+}
+
+const functionTypes = () => Object.fromEntries([...runtime.functions].map(([name, fn]) => [name, fn.type]));
+
+/** build.ts puts the browser's client in the bundle, for /_onebase/client.js. */
+let client = "";
+const clientBundle = () => client;
+
+/** Files of a folder, as directoryAssets() in src/app.ts serves them. */
+function assets(root: string) {
+  return (path: string) => {
+    const wanted = decodeURIComponent(path);
+    if (wanted.split("/").includes("..") || wanted.includes("\0")) return null;
+    const names = [join(root, wanted), join(root, wanted, "index.html"), ...(extname(basename(wanted)) ? [] : [join(root, "index.html")])];
+    const name = names.find((n) => native.file(n, 0) >= 0);
+    return name ? (new Response(Bun.file(name) as any) as any) : null;
+  };
+}
+
+/** What a Range header asks for, as Bun serves it from a file: one part, or all of it if that can't be. */
+function partOf(bytes: Uint8Array, header: string | null) {
+  const [, from, to] = /^bytes=(\d*)-(\d*)$/.exec(header ?? "") ?? [];
+  if (!from && !to) return null;
+  const start = from ? Number(from) : Math.max(0, bytes.length - Number(to));
+  const end = from && to ? Math.min(Number(to) + 1, bytes.length) : bytes.length;
+  if (start >= end) return null;
+  return { bytes: bytes.subarray(start, end), range: `bytes ${start}-${end - 1}/${bytes.length}` };
+}
+
+// ---------- One turn ----------
+
+const endsSession = (err: unknown) => (err instanceof AuthError || err instanceof TokenRejected) && err.status === 401;
+
+function step(m: Message, body?: Uint8Array<ArrayBuffer>) {
+  if ("query" in m) {
+    if (m.as === "query" && driver instanceof HostDriver && query(m.query, m)) return;
+    const scope = begin(m.id, m.query, "query");
+    const readSet: ReadSet = { ids: new Set(), ranges: [] };
+    try {
+      const { name, fn, mount } = runtime.resolve(m.query, m.as, false);
+      // Without a record in the call log, which only the first engine has.
+      const result = (runtime as any).queryHere(name, fn, mount, m.args, { identity: m.who, readSet });
+      limitWait(scope, "query", result);
+      result.then(
+        ({ value }: { value: unknown }) => done(scope, value, { reads: readKeys(readSet) }),
+        // `lost`: it isn't the query's answer, only the database that's away.
+        (err: unknown) => failed(scope, err, { reads: readKeys(readSet), lost: err instanceof Unreachable || undefined }),
+      );
+    } catch (err) {
+      failed(scope, err, { reads: [] });
+    }
+  } else if ("call" in m) {
+    if (m.kind === "mutation" && driver instanceof HostDriver && mutate(m.call, m, m.from)) return;
+    const scope = begin(m.id, m.call, m.kind);
+    const how = { identity: m.who, source: m.from, settle: "none" as const };
+    const result = m.kind === "mutation" ? runtime.runMutation(m.call, m.args, how) : runtime.runAction(m.call, m.args, how);
+    if (m.kind === "mutation") limitWait(scope, "mutation", result);
+    result.then((value) => done(scope, value), (err) => failed(scope, err));
+  } else if ("commit" in m) {
+    beginTurn();
+    driver.commit();
+  } else if ("wake" in m) {
+    try {
+      runNext();
+    } catch (err) {
+      logStray(err, native.context()); // thrown in a timer
+    }
+  } else if ("token" in m) {
+    const scope = begin(m.id, "auth", "other");
+    runtime.identify(m.token).then(
+      (who) => done(scope, who, { session: who?.sessionId ?? null, subject: who?.subject ?? null }),
+      (err) => !scope.over && ((scope.over = true), emit({ id: m.id, failed: runtime.toClientError(err).message, ended: endsSession(err) })),
+    );
+  } else if ("method" in m) {
+    const scope = begin(m.id, `HTTP ${m.method} ${m.url}`, "other");
+    const respond = async () => {
+      const req = new Request(m.url, { method: m.method, headers: m.headers, body: body ?? null });
+      const server = { requestIP: () => ({ address: m.ip }), timeout() {}, upgrade: () => false };
+      const res = (await served.fetch(req, server))!;
+      const headers = [...res.headers.lines()];
+      const file = req.method === "GET" && res.status === 200 && res.file instanceof FileBlob ? res.file : null;
+      const bytes = await res.bytes();
+      const part = file && partOf(bytes, req.headers.get("range"));
+      return part ? { status: 206, headers: [...headers, ["content-range", part.range]], bytes: part.bytes } : { status: res.status, headers, bytes };
+    };
+    respond().then(({ bytes, ...about }) => done(scope, bytes, about), (err) => failed(scope, err));
+  } else {
+    const scope = begin(0, "startup", "other");
+    options = m.boot;
+    boot().then(
+      () => ((ready = true), emit({ ready: VERSION, functions: functionTypes() })),
+      (err) => ((scope.over = true), emit({ broken: err instanceof Error ? err.message : String(err) })),
+    );
+  }
+}
+
+/** Called by the bundle's entry file. */
+export function serve(app: Omit<ProjectCode, "auth" | "crons"> & { authConfig: ProjectCode["auth"]; crons: { jobs: ProjectCode["crons"] } | null }, browserClient: string) {
+  const { authConfig, crons, ...rest } = app;
+  code = { ...rest, auth: authConfig, crons: crons?.jobs ?? [] };
+  client = browserClient;
+  Object.assign(globalThis, { step, idle, stopped });
+}
+

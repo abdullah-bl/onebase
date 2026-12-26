@@ -1,22 +1,39 @@
-/// Live queries. Connections subscribed to the same query and arguments share one result, and a
-/// commit re-runs only the queries that read something it wrote.
+/// Live queries, and the cache of repeated ones. Everyone asking for the same query and arguments
+/// shares one result, and a commit re-runs or forgets only what read something it wrote. A query that asks
+/// who is calling has a result for each person instead, which is found out by running it.
 namespace onebase.live
+
+/// Results kept for `/api/query` while nobody is subscribed to them.
+const MAX_CACHED: u64 = 1000
+/// A result larger than this isn't kept for later, so all of them together stay below 64 MB.
+const MAX_KEPT: u64 = 65_536
+/// Among a query's reads: it also read the clock or a random number.
+const IMPURE: str = "!"
+/// ...or asked who is calling.
+const PERSONAL: str = "@"
 
 pub struct Watcher {
     pub slot: u64
     /// The client's own number for the subscription, as it sent it.
     pub id: str
+    /// Who it is, as JSON.
+    pub who: str
 }
 
 pub struct Query {
-    pub path: str
-    pub args: str
-    priv key: str
+    /// What to run. `who`: whoever it was last run for.
+    priv ask: onebase.app.Ask
+    pub key: str = ""
     priv reads: Vec<str>
-    /// The end of the update message, after `"id":…,`: the value or the error.
-    pub tail: str
+    /// The end of the answer, from `"ok"` on: the value or the error.
+    pub tail: str = ""
     pub watchers: Vec<Watcher>
     priv dirty: bool = false
+    /// The round it last ran in.
+    priv ran: u64 = 0
+    priv used: bool = false
+    /// How many answers with it are still to come this round, if that's being counted.
+    pub wanted: u64 = 0
 }
 
 pub struct Hub {
@@ -24,56 +41,57 @@ pub struct Hub {
     priv free: Vec<u64>
     priv by_key: std.SecureMap<str, u64>
     priv by_read: std.SecureMap<str, Vec<u64>>
-    priv dirty: Vec<u64>
+    /// Calls, as `path|args`, known to have a result for each person.
+    priv personal: std.SecureMap<str, bool>
+    /// How many different queries are being watched.
+    pub watched: u64
+    priv round: u64
 }
 
 pub fn Hub.new() -> Hub needs { std.sys.Random } fails { std.sys.IoError } {
-    Hub { queries: [], free: [], by_key: std.SecureMap.new()?, by_read: std.SecureMap.new()?, dirty: [] }
+    Hub { queries: [], free: [], by_key: std.SecureMap.new()?, by_read: std.SecureMap.new()?, personal: std.SecureMap.new()?, watched: 0, round: 1 }
 }
 
-/// How many different queries are being watched.
-pub fn Hub.len(h: Hub) -> u64 { h.by_key.len() }
+pub fn ask(path: str, args: str, who: str) -> onebase.app.Ask {
+    onebase.app.Ask { path: path.clone(), kind: "\"query\"", args: args.clone(), who: who.clone() }
+}
 
-/// Runs a query and returns the end of its message, noting what it read.
-pub fn answer(path: str, args: str, mut reads: Vec<str>) -> str needs { sql.Db, std.sys.Stdio } {
-    let ctx = onebase.store.Ctx.new()
-    let out = std.bytes.Bytes.with_capacity(256)
-    out.push_str("\"ok\":true,\"value\":")
-    let failed: Option<str> = try {
-        onebase.functions.run_query(mut ctx, path, std.json.Cursor.new(args), mut out)?
-        .None
-    } catch {
-        onebase.functions.AppError { message } => .Some(message)
-        e => {
-            std.sys.Stdio.eprintln("$path: $e")
-            .Some("Server Error")
-        }
+priv fn empty() -> Query { Query { ask: ask("", "", ""), reads: [], watchers: [] } }
+
+/// Under what a call's result is kept.
+pub fn Hub.key(h: Hub, a: onebase.app.Ask) -> str {
+    let base = "${a.path}|${a.args}"
+    if h.personal.contains_str(base) { "$base|${a.who}" } else { base }
+}
+
+/// Where the answer to a call is, if it needn't run for that.
+pub fn Hub.find(h: Hub, a: onebase.app.Ask) -> Option<u64> {
+    let at = h.by_key.get_cloned_str(h.key(a))
+    if at is .Some(q) {
+        if h.queries[q].reads.contains(IMPURE) && h.queries[q].ran != h.round { return .None }
     }
-    reads = std.mem.take(mut ctx.reads)
-    if failed is .Some(message) { return failure(message) }
-    out.push_byte('}')
-    out.to_str() ?? failure("Server Error")
+    at
 }
 
-pub fn failure(message: str) -> str {
-    let out = std.bytes.Bytes.new()
-    out.push_str("\"ok\":false,\"error\":")
-    std.json.push_str(mut out, message)
-    out.push_byte('}')
-    out.to_str() ?? "\"ok\":false,\"error\":\"Server Error\"}"
-}
-
-/// Subscribes and returns the query's place in `queries`, whose `tail` is up to date.
-pub fn Hub.watch(mut h: Hub, slot: u64, id: str, path: str, args: str) -> u64 needs { sql.Db, std.sys.Stdio } {
-    let key = "$path|$args"
-    let known = h.by_key.get_view(key)
-    if known is .Some(at) {
-        let q: u64 = at.to_owned()
-        // If a write in this round changed it, settle() sends every watcher the new result.
-        h.queries[q].watchers.push(Watcher { slot, id: id.clone() })
+/// Takes the answer to a call, and returns its place in `queries`. One that read the clock or a random number
+/// only holds for the rest of this round.
+pub fn Hub.learn(mut h: Hub, a: onebase.app.Ask, move answer: onebase.app.Answer) -> u64 {
+    if answer.reads.contains(PERSONAL) { let _ = h.personal.put("${a.path}|${a.args}", true) }
+    let key = h.key(a)
+    if h.by_key.get_cloned_str(key) is .Some(q) {
+        h.refile(q, answer.reads)
+        h.queries[q].tail = answer.tail
+        h.queries[q].ran = h.round
         return q
     }
-    let fresh = Query { path: path.clone(), args: args.clone(), key: key.clone(), reads: [], tail: "", watchers: [Watcher { slot, id: id.clone() }] }
+    if h.by_key.len() - h.watched >= MAX_CACHED {
+        for q in 0..h.queries.len() {
+            // What this round has found out may still be asked for in it.
+            if h.queries[q].used && h.queries[q].watchers.is_empty() && h.queries[q].ran != h.round { h.forget(q) }
+        }
+        if h.personal.len() > 100 * MAX_CACHED { h.personal.clear() }
+    }
+    let fresh = Query { ask: a.clone(), key: key.clone(), reads: [], tail: answer.tail, watchers: [], used: true, ran: h.round }
     let q = match (try h.free.pop()) {
         .Ok(at) => {
             h.queries[at] = move fresh
@@ -85,18 +103,60 @@ pub fn Hub.watch(mut h: Hub, slot: u64, id: str, path: str, args: str) -> u64 ne
         }
     }
     h.by_key.insert(move key, q)
-    h.refresh(q)
+    h.file(q, answer.reads.clone())
     q
+}
+
+pub fn Hub.next_round(mut h: Hub) { h.round += 1 }
+
+/// Forgets an error, something no write will ever change, what has to run again anyway, and what's too large to keep.
+pub fn Hub.let_go(mut h: Hub, q: u64) {
+    if !h.queries[q].used || !h.queries[q].watchers.is_empty() { return }
+    if h.queries[q].reads.is_empty() || h.queries[q].reads.contains(IMPURE) || h.queries[q].tail.len() > MAX_KEPT || !h.queries[q].tail.starts_with(onebase.app.OK_START) { h.forget(q) }
+}
+
+/// Forgets every result that nobody watches.
+pub fn Hub.clear(mut h: Hub) {
+    for q in 0..h.queries.len() {
+        if h.queries[q].used && h.queries[q].watchers.is_empty() { h.forget(q) }
+    }
+}
+
+pub fn Hub.watch(mut h: Hub, q: u64, slot: u64, id: str, who: str) {
+    if h.queries[q].watchers.is_empty() { h.watched += 1 }
+    h.queries[q].watchers.push(Watcher { slot, id: id.clone(), who: who.clone() })
 }
 
 pub fn Hub.unwatch(mut h: Hub, q: u64, slot: u64, id: str) {
     h.queries[q].watchers.retain { w => !(w.slot == slot && w.id == id) }
-    if h.queries[q].watchers.len() > 0 { return }
+    if h.queries[q].watchers.is_empty() {
+        h.watched -= 1
+        h.forget(q)
+    }
+}
+
+pub fn Hub.call_of(h: Hub, q: u64) -> onebase.app.Ask { h.queries[q].ask.clone() }
+
+priv fn Hub.forget(mut h: Hub, q: u64) {
     h.unfile(q)
     let _ = h.by_key.remove(h.queries[q].key)
-    h.queries[q].dirty = false
-    h.queries[q].tail = ""
+    h.queries[q] = empty()
     h.free.push(q)
+}
+
+/// Notes what a query read, to find it again when that is written.
+priv fn Hub.file(mut h: Hub, q: u64, move reads: Vec<str>) {
+    for r in reads {
+        let at = h.by_read.ensure_str(r, [])
+        h.by_read.push_at(at, q)
+    }
+    h.queries[q].reads = move reads
+}
+
+priv fn Hub.refile(mut h: Hub, q: u64, reads: Vec<str>) {
+    if reads == h.queries[q].reads { return }
+    h.unfile(q)
+    h.file(q, reads.clone())
 }
 
 priv fn Hub.unfile(mut h: Hub, q: u64) {
@@ -109,45 +169,69 @@ priv fn Hub.unfile(mut h: Hub, q: u64) {
     }
 }
 
-/// Runs a query again. Returns whether its result changed.
-priv fn Hub.refresh(mut h: Hub, q: u64) -> bool needs { sql.Db, std.sys.Stdio } {
-    let reads: Vec<str> = []
-    let tail = answer(h.queries[q].path, h.queries[q].args, mut reads)
-    h.queries[q].dirty = false
-    if reads != h.queries[q].reads {
-        h.unfile(q)
-        for r in reads {
-            let at = h.by_read.ensure_str(r, [])
-            h.by_read.push_at(at, q)
-        }
-        h.queries[q].reads = move reads
-    }
-    if tail == h.queries[q].tail { return false }
-    h.queries[q].tail = move tail
-    true
-}
-
-/// Marks the queries that read any of `writes`.
-pub fn Hub.touch(mut h: Hub, writes: Vec<str>) {
+/// After a commit: the watched queries that read any of `writes`, which have to run again. Forgets the others.
+pub fn Hub.stale(mut h: Hub, writes: Vec<str>) -> Vec<u64> {
+    let marked: Vec<u64> = []
     for w in writes {
         if h.by_read.get_view(w) is .Some(list) {
             for q in list.view_of() {
                 if !h.queries[q].dirty {
                     h.queries[q].dirty = true
-                    h.dirty.push(q)
+                    marked.push(q)
                 }
             }
         }
     }
+    h.watched_of(marked)
 }
 
-/// Runs every marked query once, and returns those whose result changed.
-pub fn Hub.settle(mut h: Hub) -> Vec<u64> needs { sql.Db, std.sys.Stdio } {
-    let changed: Vec<u64> = []
-    let marked = std.mem.take(mut h.dirty)
+/// As `stale`, when everything may have changed.
+pub fn Hub.stale_all(mut h: Hub) -> Vec<u64> {
+    let all: Vec<u64> = []
+    for q in 0..h.queries.len() {
+        if h.queries[q].used { all.push(q) }
+    }
+    h.watched_of(all)
+}
+
+priv fn Hub.watched_of(mut h: Hub, marked: Vec<u64>) -> Vec<u64> {
+    let watched: Vec<u64> = []
     for q in marked {
-        // Not marked any more: it ran since, for a new subscriber, or nobody watches it.
-        if h.queries[q].dirty && h.refresh(q) { changed.push(q) }
+        if h.queries[q].watchers.is_empty() {
+            h.forget(q)
+        } else {
+            h.queries[q].dirty = false
+            watched.push(q)
+        }
+    }
+    watched
+}
+
+/// Takes the new answer to a watched query. Returns whether it's another than before.
+/// If it now asks who is calling, the result is only for the person it ran for: `strangers` gets the others,
+/// who are no longer watching it.
+pub fn Hub.renew(mut h: Hub, q: u64, answer: onebase.app.Answer, mut strangers: Vec<(Watcher, onebase.app.Ask)>) -> bool {
+    let ask = h.queries[q].ask.clone()
+    let base = "${ask.path}|${ask.args}"
+    if answer.reads.contains(PERSONAL) && h.queries[q].key == base {
+        let _ = h.personal.put(base.clone(), true)
+        let _ = h.by_key.remove(base)
+        let key = h.key(ask)
+        h.queries[q].key = key.clone()
+        h.by_key.insert(move key, q)
+        for w in h.queries[q].watchers {
+            if w.who != ask.who { strangers.push((Watcher { slot: w.slot, id: w.id.clone(), who: w.who.clone() }, onebase.live.ask(ask.path, ask.args, w.who))) }
+        }
+        h.queries[q].watchers.retain { w => w.who == ask.who }
+    }
+    h.refile(q, answer.reads)
+    h.queries[q].ran = h.round
+    let changed = answer.tail != h.queries[q].tail
+    if changed { h.queries[q].tail = answer.tail.clone() }
+    if h.queries[q].watchers.is_empty() {
+        h.watched -= 1
+        h.forget(q)
+        return false
     }
     changed
 }

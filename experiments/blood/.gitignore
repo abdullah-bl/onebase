@@ -8,3 +8,5 @@
 *.obj
 /onebase_blood
 *.sqlite*
+/vendor/
+/*.js

@@ -1,0 +1,178 @@
+/// The real SQLite, called through its C interface: only the few functions this server needs.
+namespace onebase.sqlite
+
+@repr(transparent)
+@derive(Copy)
+pub struct Db { priv raw: u64 }
+
+/// A prepared statement. Made once, and reset after each use.
+@repr(transparent)
+@derive(Copy)
+pub struct Stmt { priv raw: u64 }
+
+pub shareable extern service C {
+    fn open(@ptr path: [u8], mut db: Db, flags: i32, vfs: u64) -> i32 = "sqlite3_open_v2";
+    fn close(db: Db) -> i32 = "sqlite3_close_v2";
+    fn busy_timeout(db: Db, ms: i32) -> i32 = "sqlite3_busy_timeout";
+    fn exec(db: Db, @ptr sql: [u8], callback: u64, arg: u64, message: u64) -> i32 = "sqlite3_exec";
+    fn prepare(db: Db, @ptr sql: [u8], bytes: i32, flags: u32, mut out: Stmt, tail: u64) -> i32 = "sqlite3_prepare_v3";
+    fn bind_text(s: Stmt, at: i32, @ptr text: [u8], bytes: i32, destructor: i64) -> i32 = "sqlite3_bind_text";
+    fn bind_floats(s: Stmt, at: i32, @ptr floats: [f32], bytes: i32, destructor: i64) -> i32 = "sqlite3_bind_blob";
+    fn bind_double(s: Stmt, at: i32, x: f64) -> i32 = "sqlite3_bind_double";
+    fn bind_int64(s: Stmt, at: i32, x: i64) -> i32 = "sqlite3_bind_int64";
+    fn step(s: Stmt) -> i32 = "sqlite3_step";
+    fn reset(s: Stmt) -> i32 = "sqlite3_reset";
+    fn clear_bindings(s: Stmt) -> i32 = "sqlite3_clear_bindings";
+    fn column_text(s: Stmt, at: i32) -> u64 = "sqlite3_column_text";
+    fn column_blob(s: Stmt, at: i32) -> u64 = "sqlite3_column_blob";
+    fn column_bytes(s: Stmt, at: i32) -> i32 = "sqlite3_column_bytes";
+    fn column_double(s: Stmt, at: i32) -> f64 = "sqlite3_column_double";
+    fn column_int64(s: Stmt, at: i32) -> i64 = "sqlite3_column_int64";
+    fn column_type(s: Stmt, at: i32) -> i32 = "sqlite3_column_type";
+    fn column_name(s: Stmt, at: i32) -> u64 = "sqlite3_column_name";
+    fn column_count(s: Stmt) -> i32 = "sqlite3_column_count";
+    fn bind_null(s: Stmt, at: i32) -> i32 = "sqlite3_bind_null";
+    fn finalize(s: Stmt) -> i32 = "sqlite3_finalize";
+    fn changes(db: Db) -> i32 = "sqlite3_changes";
+    /// Checkpoints are this server's own business from now on: see engines/services.c.
+    fn watch_wal(db: Db) = "ob_wal_watch";
+    fn autocommit(db: Db) -> i32 = "sqlite3_get_autocommit";
+    fn errmsg(db: Db) -> u64 = "sqlite3_errmsg";
+    fn copy(@ptr mut to: [u8], from: u64, bytes: u64) -> u64 = "memcpy";
+    fn copy_floats(@ptr mut to: [f32], from: u64, bytes: u64) -> u64 = "memcpy";
+    fn length(text: u64) -> u64 = "strlen";
+}
+
+const ROW: i32 = 100
+const DONE: i32 = 101
+const READWRITE_CREATE: i32 = 6
+const PERSISTENT: u32 = 1
+/// SQLite copies the text before the call returns, so nothing here has to outlive it.
+const TRANSIENT: i64 = -1
+
+/// What SQLite said when a call failed.
+@derive(Show)
+pub struct Failed { pub message: str }
+
+priv fn zero_ended(text: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 1)
+    out.push_str(text)
+    out.push_byte(0)
+    out
+}
+
+/// Copies `n` bytes of SQLite's own memory to the end of `out`.
+priv fn take_bytes(mut out: std.bytes.Bytes, from: u64, n: u64) needs { C } {
+    if n == 0 { return }
+    let at = out.len()
+    out.resize(at + n, 0)
+    let _ = C.copy(mut out.slice_mut(at, at + n), from, n)
+}
+
+pub fn Db.failed(db: Db) -> Failed needs { C } {
+    let text = C.errmsg(db)
+    let out = std.bytes.Bytes.new()
+    if text != 0 { take_bytes(mut out, text, C.length(text)) }
+    Failed { message: out.to_str() ?? "unknown error" }
+}
+
+pub fn open(path: str) -> Db needs { C } fails { Failed } {
+    let db = Db { raw: 0 }
+    let name = zero_ended(path)
+    if C.open(name.view_of(), mut db, READWRITE_CREATE, 0) != 0 {
+        fail Failed { message: "can't open $path" }
+    }
+    let _ = C.busy_timeout(db, 5000)
+    db
+}
+
+pub fn Db.close(db: Db) needs { C } { let _ = C.close(db) }
+
+/// Runs a script of statements.
+pub fn Db.exec(db: Db, sql: str) needs { C } fails { Failed } {
+    let text = zero_ended(sql)
+    if C.exec(db, text.view_of(), 0, 0, 0) != 0 { fail db.failed() }
+}
+
+pub fn Db.prepare(db: Db, sql: str) -> Stmt needs { C } fails { Failed } {
+    let s = Stmt { raw: 0 }
+    if C.prepare(db, sql, sql.len().to_i32(), PERSISTENT, mut s, 0) != 0 { fail db.failed() }
+    s
+}
+
+pub fn Db.watch_wal(db: Db) needs { C } { C.watch_wal(db) }
+
+/// How many rows the last write changed.
+pub fn Db.changes(db: Db) -> i64 needs { C } { C.changes(db).to_i64() }
+pub fn Db.in_transaction(db: Db) -> bool needs { C } { C.autocommit(db) == 0 }
+
+pub fn Stmt.text(s: Stmt, at: i32, text: str) needs { C } { let _ = C.bind_text(s, at, text, text.len().to_i32(), TRANSIENT) }
+/// Stores 32-bit floats as onebase and libSQL do: their bytes, one after another.
+pub fn Stmt.floats(s: Stmt, at: i32, floats: [f32]) needs { C } { let _ = C.bind_floats(s, at, floats, (floats.len() * 4).to_i32(), TRANSIENT) }
+pub fn Stmt.real(s: Stmt, at: i32, x: f64) needs { C } { let _ = C.bind_double(s, at, x) }
+pub fn Stmt.null(s: Stmt, at: i32) needs { C } { let _ = C.bind_null(s, at) }
+/// Gives up a statement's memory. It can't be used again.
+pub fn Stmt.finish(s: Stmt) needs { C } { let _ = C.finalize(s) }
+pub fn Stmt.int(s: Stmt, at: i32, x: i64) needs { C } { let _ = C.bind_int64(s, at, x) }
+
+/// Moves to the next row. At the end, or on an error, the statement is ready to be used again.
+pub fn Stmt.next(s: Stmt, db: Db) -> bool needs { C } fails { Failed } {
+    let got = C.step(s)
+    if got == ROW { return true }
+    if got == DONE {
+        s.done()
+        return false
+    }
+    let why = db.failed()
+    s.done()
+    fail why
+}
+
+/// Ends a statement before its last row.
+pub fn Stmt.done(s: Stmt) needs { C } {
+    let _ = C.reset(s)
+    let _ = C.clear_bindings(s)
+}
+
+/// Runs a statement that returns no rows.
+pub fn Stmt.run(s: Stmt, db: Db) needs { C } fails { Failed } {
+    while s.next(db)? {}
+}
+
+/// Appends a text column to `out`.
+pub fn Stmt.push_column(s: Stmt, at: i32, mut out: std.bytes.Bytes) needs { C } {
+    let from = C.column_text(s, at)
+    take_bytes(mut out, from, C.column_bytes(s, at).to_u64())
+}
+
+/// What kind of value a column holds in this row.
+@derive(Copy, Eq)
+pub enum Holds { Int, Real, Text, Blob, Null }
+
+pub fn Stmt.holds(s: Stmt, at: i32) -> Holds needs { C } {
+    match C.column_type(s, at) {
+        1 => .Int
+        2 => .Real
+        3 => .Text
+        4 => .Blob
+        _ => .Null
+    }
+}
+
+pub fn Stmt.columns(s: Stmt) -> i32 needs { C } { C.column_count(s) }
+pub fn Stmt.column_name(s: Stmt, at: i32) -> str needs { C } {
+    let from = C.column_name(s, at)
+    let out = std.bytes.Bytes.new()
+    if from != 0 { take_bytes(mut out, from, C.length(from)) }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+pub fn Stmt.column_int(s: Stmt, at: i32) -> i64 needs { C } { C.column_int64(s, at) }
+pub fn Stmt.column_real(s: Stmt, at: i32) -> f64 needs { C } { C.column_double(s, at) }
+
+/// Copies a column of 32-bit floats into `out`, or returns false if it isn't that long.
+pub fn Stmt.read_floats(s: Stmt, at: i32, mut out: [f32]) -> bool needs { C } {
+    let from = C.column_blob(s, at)
+    if C.column_bytes(s, at).to_u64() != out.len() * 4 || from == 0 { return false }
+    let _ = C.copy_floats(mut out, from, out.len() * 4)
+    true
+}

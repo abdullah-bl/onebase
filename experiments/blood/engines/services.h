@@ -1,0 +1,49 @@
+/* What a script can't do for itself and shouldn't hold up the server: see services.c. */
+#pragma once
+#include <stddef.h>
+#include <stdint.h>
+
+/* Something that has finished. `status`: the HTTP status, or 1 for yes and 0 for no; -1, it failed, and `body` says why. */
+typedef struct ObDone {
+    struct ObDone *next;
+    int64_t id;
+    int status;
+    char *head, *body;
+    size_t head_len, body_len;
+} ObDone;
+
+void ob_give_back(void);
+int ob_memory_used(int trim_above);
+uint64_t ob_memory_limit(void);
+
+uint64_t ob_cores(void);
+
+int ob_loop_fd(void);
+void ob_loop_wake(void);
+void ob_loop_woken(void);
+void ob_writer_wake(void);
+void ob_writer_rest(int64_t ms);
+
+struct sqlite3;
+void ob_wal_watch(struct sqlite3 *db);
+void ob_wal_tend(void);
+
+int ob_wake_fd(void);
+int ob_done_waiting(void);
+ObDone *ob_done(void);
+void ob_done_free(ObDone *d);
+void ob_done_say(int64_t id, int fine, const char *text, size_t len);
+
+void ob_fetch(int64_t id, const char *method, const char *url, const char *headers, const void *body, size_t len, int redirects);
+void ob_fetch_stop(int64_t id);
+void ob_password_hash(int64_t id, const void *password, size_t len);
+void ob_password_verify(int64_t id, const void *password, size_t len, const char *hash);
+
+void ob_sha256(const void *data, size_t len, uint8_t out[32]);
+void ob_hmac_sha256(const void *key, size_t key_len, const void *data, size_t len, uint8_t out[32]);
+/* These return NULL when done, or what went wrong. */
+const char *ob_digest(const char *name, const void *data, size_t len, uint8_t out[64], unsigned *out_len);
+const char *ob_verify(const char *digest, int pss, const void *key, size_t key_len, const void *sig, size_t sig_len, const void *data, size_t len, int *valid);
+const char *ob_sign(const char *digest, const void *key, size_t key_len, const void *data, size_t len, uint8_t *out, size_t *out_len);
+/* AES-256-GCM. `seal`: out gets len + 16 bytes. Otherwise it gets len - 16, and `valid` tells whether the tag was right. */
+const char *ob_aes_gcm(int seal, const uint8_t key[32], const uint8_t iv[12], const void *more, size_t more_len, const uint8_t *in, size_t len, uint8_t *out, int *valid);

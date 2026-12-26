@@ -1,0 +1,43 @@
+/// Queries that take too long for the event loop. They run again from the start here, in an engine of their own and with
+/// the whole time limit: they change nothing, so that does no harm. Two tasks do this, so that one endless query
+/// doesn't hold up all other slow ones.
+namespace onebase.slow
+
+pub struct Asked {
+    pub number: u64
+    pub ask: onebase.app.Ask
+    /// Which code and variables it should see: another number, another engine.
+    pub version: u64
+}
+
+pub struct Found {
+    pub number: u64
+    pub answer: onebase.app.Answer
+    /// How long it took.
+    pub ns: u64
+}
+
+/// Runs what's asked until there's no more. The engine is started for the first one.
+pub fn work(asked: std.sync.Channel<Asked>, found: std.sync.Channel<Found>, path: str, plan: onebase.app.Plan)
+    needs { onebase.engine.Js, onebase.sqlite.C, std.sys.Clock }
+{
+    let engine: Option<onebase.engine.Engine> = .None
+    let version: u64 = 0
+    while true {
+        let next = match (try asked.recv()) {
+            .Ok(a) => a
+            .Err(_) => return
+        }
+        if version != next.version {
+            if engine is .Some(old) { onebase.engine.Js.free(old) }
+            engine = .None
+            version = next.version
+        }
+        if engine is .None { engine = onebase.app.another(path, plan, plan.limits.memory) }
+        let from = std.sys.Clock.now()
+        let answer = if engine is .Some(js) { onebase.app.run(js, next.number, next.ask, plan.limits.ms) }
+            else { onebase.app.Answer { tail: onebase.app.failure("Server Error", .None), reads: [] } }
+        let _ = found.try_send(Found { number: next.number, answer: move answer, ns: std.sys.Clock.now() - from })
+        onebase.engine.Js.wake_loop()
+    }
+}

@@ -1,0 +1,221 @@
+// As features.ts, for the way a client's queries and mutations take through the server (blood/js/fast.ts): what an app does
+// with ctx, writes side by side, errors, odd values, limits and calls that go on after the answer.
+// bun compare/writes.ts, with BLOOD_APP a bundle of compare/writes.
+import { OnebaseClient } from "../../src/client/index";
+import { SERVERS, start, type Server } from "./servers";
+
+type Step = { name: string; answer: unknown };
+process.env.ONEBASE_ADMIN_KEY = "an-admin-key-that-is-long-enough";
+/** Where Blood's server has always answered otherwise, with why. They're printed, but don't fail the comparison. */
+const KNOWN: [name: RegExp, why: string][] = [
+  [/^ways:viaAction .*throws(Text|Nothing)/, "what isn't an Error reaches an action as it is"],
+  [/^(ways:useKept|after keepsCtx)/, "a kept ctx can't write once its mutation is over, and queries run in another process"],
+  [/"tooMany/, "the engine writes numbers without the commas"],
+  [/(circle|deep(999|1000|1200))\b/, "the engine's stack ends before a thousand levels"],
+];
+/**
+ * How many made-up mutations to run, and from which number on. None on Postgres: which of two steps side by side ends first depends on
+ * the network there, and onebase differs from itself just as often.
+ */
+const MANY = Number(process.env.MANY ?? (process.env.COMPARE_DB ? 0 : 300));
+const SEED = Number(process.env.SEED ?? 1);
+/** Also endless loops, which onebase stops in its own way: to compare two versions of the Blood server, the older as ONEBASE_SERVER. */
+const { LOOPS } = process.env;
+
+/** Ids become the place where they first appear in an answer, whatever was asked before. How an engine words its own errors isn't compared. */
+function normal(x: unknown) {
+  if (x === undefined) return null;
+  const seen = new Map<string, string>();
+  return JSON.parse(
+    JSON.stringify(x)
+      .replace(/(?<=\b|sp_)(?!0{20})[0-9a-hjkmnp-tv-z]{20}\b/gi, (id) => {
+        const low = id.toLowerCase();
+        if (!seen.has(low)) seen.set(low, `${id === low ? "id" : "ID"}${seen.size}`);
+        return seen.get(low)!;
+      })
+      .replace(/TypeError: (?:[^"\\]|\\.)*/g, "TypeError"),
+  );
+}
+
+/**
+ * Nested mutations, and other writes, that are asked for side by side. SQLite's savepoints lie inside each other, so if these ran at
+ * once, the end of one would also be the end of those that began after it. They have to wait for each other: see turns.ts.
+ */
+const within = (name: string, ticks: number, fail: boolean) => ["within", [[["insert", { name }], ["tick", ticks]]], fail];
+const SIDE_BY_SIDE: Record<string, unknown[][][]> = {
+  "the first fails, after the second is done": [[within("A", 60, true)], [within("B", 1, false)]],
+  "the first fails, while the second runs": [[within("A", 1, true)], [within("B", 60, false)]],
+  "the second fails, after the first is done": [[within("A", 1, false)], [within("B", 60, true)]],
+  "the second ends after the first": [[within("A", 1, false)], [within("B", 60, false)]],
+  "the first ends after the second": [[within("A", 60, false)], [within("B", 1, false)]],
+  "both fail": [[within("A", 1, true)], [["insert", { name: "own" }], within("B", 60, true)], [["tick", 200], ["insert", { name: "last" }]]],
+  "nobody waits for either": [[within("A", 30, true)], [within("B", 1, false)]],
+  "one fails beside another write": [[within("A", 30, true)], [["tick", 12], ["insert", { name: "own" }]]],
+};
+
+const STORED: Record<string, string> = {
+  "the first fails, after the second is done": "B", "the first fails, while the second runs": "B", "the second fails, after the first is done": "A", "the second ends after the first": "A,B",
+  "the first ends after the second": "A,B", "both fail": "last,own", "one fails beside another write": "own", "nobody waits for either": "B",
+};
+
+/** The same numbers every time. */
+function dice(seed: number) {
+  let x = (seed * 2654435761) >>> 0 || 1;
+  return (n: number) => ((x ^= x << 13), (x >>>= 0), (x ^= x >>> 17), (x ^= x << 5), (x >>>= 0), x % n);
+}
+
+/** Chains of writes and reads of a few documents, side by side. */
+function chains(roll: (n: number) => number, ids: string[], depth = 0): unknown[][][] {
+  const id = () => ids[roll(ids.length)]!;
+  const value = () => [{ n: roll(9) }, { a: { x: roll(3) } }, { b: roll(9) }, { n: undefined, b: "b" }, { a: undefined }, { n: "wrong" }][roll(6)];
+  const step = (): unknown[] => {
+    switch (roll(depth ? 9 : 11)) {
+      case 0: case 1: return ["insert", { name: `new${roll(3)}`, n: roll(5) }];
+      case 2: return ["get", id()];
+      case 3: case 4: return ["patch", id(), value()];
+      case 5: return ["add", id(), 1];
+      case 6: return ["replace", id(), { name: "d0", ...value() }];
+      case 7: return roll(3) ? ["named", "d0"] : ["delete", id()];
+      case 8: return roll(2) ? ["list"] : ["tick", 1 + roll(9)];
+      case 9: return ["asked"];
+      default: return ["within", chains(roll, ids, 1), !roll(3)];
+    }
+  };
+  return Array.from({ length: 1 + roll(depth ? 2 : 3) }, () => Array.from({ length: 1 + roll(4) }, step));
+}
+
+async function run(s: Server): Promise<Step[]> {
+  const steps: Step[] = [];
+  const raw = async (path: string, args: unknown = {}, token?: string) => {
+    const res = await fetch(`${s.url}/api/run`, { method: "POST", headers: token ? { Authorization: `Bearer ${token}` } : {}, body: JSON.stringify({ path, args }) });
+    return [res.status, await res.json()] as [number, any];
+  };
+  const call = async (path: string, args: unknown = {}, token?: string) => {
+    const answer = await raw(path, args, token);
+    steps.push({ name: `${path} ${JSON.stringify(normal(args))}`.slice(0, 700), answer: normal(answer) });
+    return answer[1].value;
+  };
+  /** What's stored, which is then removed: the next step starts from nothing. */
+  const docs = async (name: string) => {
+    steps.push({ name: `after ${name}`, answer: normal(await raw("chains:all")) });
+    await raw("chains:clear");
+  };
+
+  for (const way of (await raw("ways:allNames"))[1].value as string[]) {
+    if (process.env.SHORT && /^(tooMany|never)/.test(way)) continue;
+    if (!LOOPS && way.startsWith("loops")) continue; // onebase stops a loop in its own way
+    for (const how of ["change", "ask", "viaAction"]) {
+      // In a query these say what this server says about time: features.ts and platform.ts look at that.
+      if ((how === "ask" && /^(waits|never)/.test(way)) || (how !== "change" && /^(too|never)/.test(way))) continue;
+      await call(`ways:${how}`, { way });
+      if (way === "keepsCtx") await call("ways:useKept");
+      if (way === "schedules") await Bun.sleep(50);
+    }
+    await docs(way);
+  }
+  for (const value of (await raw("ways:valueNames"))[1].value as string[]) for (const table of ["docs", "loose"]) {
+    await call("ways:write", { value, table });
+    await docs(`${value} in ${table}`);
+  }
+
+  // Arguments and answers.
+  const [doc, other] = [(await raw("chains:seed", { n: 1 }))[1].value[0], "0".repeat(20)];
+  const some = [null, 0, 1, -0, 1.5, "", "a", "1", true, [], [1], [1, "2"], [[1]], {}, { a: "a" }, { a: "a", b: 1 }, { a: "a", b: null }, { a: "a", c: 1 }, { a: 1 }, { 1: 1, a: "x" }, { x: 1 }, { x: 2 }, { x: [doc] }, { x: [other] }, { k: doc }, { k: other }, { k: doc, l: 1 }, doc, other, doc.toUpperCase(), `${doc} `, "é".repeat(20)];
+  for (const kind of (await raw("ways:kindNames"))[1].value as string[]) {
+    for (const x of some) await call(`ways:${kind}`, { x });
+    await call(`ways:${kind}`, {});
+    await call(`ways:${kind}`, { x: "a", y: 1 });
+  }
+  for (const args of [null, [], "text", 5, { x: { a: 1 } }]) for (const path of ["text", "free", "returns", "change", "none", "inner"]) await call(`ways:${path}`, args);
+  for (const x of [{ a: 1 }, { a: 1, b: "b" }, { a: "1" }, { a: 1, c: 1 }, null, 5]) await call("ways:returns", { x });
+  await docs("answers that don't fit");
+
+  // An account, which a mutation can sign out.
+  const signedUp: any = await (await fetch(`${s.url}/api/auth/signin`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ provider: "password", params: { flow: "signUp", email: "ada@example.com", password: "correct horse battery" } }) })).json();
+  steps.push({ name: "who it is", answer: (await raw("ways:change", { way: "whoIs" }, signedUp.token))[1].value.map((x: any) => (x && typeof x === "object" ? Object.keys(x).toSorted() : x)) });
+  await call("ways:end", {}, signedUp.token);
+  steps.push({ name: "after its sessions ended", answer: (await raw("ways:change", { way: "whoIs" }, signedUp.token))[0] });
+
+  await raw("chains:clear");
+
+  // Mutations at once, some of which fail or wait, and what a live query makes of them.
+  const client = new OnebaseClient(s.url);
+  let last: any;
+  client.onUpdate("chains:all" as any, {} as any, (x: any) => (last = x));
+  const told = await Promise.all(Array.from({ length: 60 }, (_, i) => client.mutation("ways:change" as any, { way: ["throws", "forgets", "catches", "waits", "schedules", "logs"][i % 6] } as any).then((x: any) => x ?? null, (err: any) => [err.message, err.data ?? null])));
+  steps.push({ name: "many at once", answer: normal(told) });
+  await Bun.sleep(200);
+  const now = (await raw("chains:all"))[1].value;
+  steps.push({ name: "the live query has it all", answer: Bun.deepEquals(last, now) && now.length > 0 });
+  for (const [name, chains] of Object.entries(SIDE_BY_SIDE)) {
+    await raw("chains:clear");
+    await Bun.sleep(100);
+    const answer = await raw("chains:run", name.startsWith("nobody") ? { chains: [], behind: chains } : { chains });
+    await Bun.sleep(100);
+    // Said without onebase, which once did it wrong: what was answered is stored, and nothing else.
+    const kept = ((await raw("chains:all"))[1].value as any[]).map((d) => d.name).toSorted().join();
+    if (kept !== STORED[name]) throw new Error(`${s.name}: after "${name}" there is "${kept}", not "${STORED[name]}".`);
+    steps.push({ name: `side by side: ${name}`, answer: normal([answer, await raw("chains:all")]) }, { name: `a live query after side by side: ${name}`, answer: normal(last) });
+  }
+  const [id] = (await raw("chains:seed", { n: 1 }))[1].value;
+  await raw("chains:run", { chains: [[["add", id, 1]], [["add", id, 1]]] });
+  await Bun.sleep(100);
+  steps.push({ name: "a live query is still told", answer: normal(last) });
+  client.close();
+  steps.push({ name: "how many there are of each", answer: Object.entries(Object.groupBy(now, (d: any) => d.name)).map(([k, l]) => [k, l!.length]).toSorted() });
+
+  // The call log.
+  const admin = async (path: string) => (await (await fetch(`${s.url}/_admin/api/${path}`, { method: "POST", headers: { Authorization: `Bearer ${process.env.ONEBASE_ADMIN_KEY}` }, body: "{}" })).json()) as any;
+  const logged = await admin("calls");
+  const records = (logged.value ?? logged.calls ?? logged) as any[];
+  // The server's own word about a scheduled call is in the log of whichever call it came along with.
+  const ofClients = records.filter((r) => r.source === "client").map(({ id, at, ms, lines, ...r }) => ({ ...r, at: typeof at, ms: typeof ms, lines: lines.filter((l: any) => !/Scheduled .* failed/.test(l.text)) }));
+  steps.push({ name: "the call log", answer: normal(ofClients.toSorted((a, b) => (JSON.stringify(a) < JSON.stringify(b) ? -1 : 1))) });
+
+  // How long everything takes, in rounds of the queue of jobs.
+  await raw("chains:clear");
+  for (const path of ["ask", "change", "viaAction"]) await call(`rounds:${path}`, { id: await raw("rounds:make").then((x) => x[1].value) });
+  await docs("rounds");
+  await call("rounds:goesOn");
+  await docs("goesOn");
+
+  // Made up.
+  for (let i = SEED; i < SEED + MANY; i++) {
+    const roll = dice(i);
+    await raw("chains:clear");
+    const ids = (await raw("chains:seed", { n: 3 }))[1].value;
+    const [behind, fail] = [!roll(4), !roll(8)];
+    // From an action it takes onebase's own way through the server, not the one of fast.ts.
+    const answer = await raw(i % 2 ? "chains:run" : "chains:viaAction", { chains: chains(roll, ids), ...(fail && { fail }), ...(behind && { behind: chains(roll, ids, 1) }) });
+    steps.push({ name: `made up ${i}`, answer: normal([answer, await Promise.all(ids.map((id: string) => raw("chains:one", { id }))), await raw("chains:all")]) });
+  }
+  return steps;
+}
+
+const answers = await Promise.all(
+  SERVERS.map(async (which, i) => {
+    const s = await start(which, Number(process.env.COMPARE_PORT ?? 3960) + i, undefined, "writes");
+    try {
+      return await run(s);
+    } finally {
+      await s.stop();
+    }
+  }),
+);
+let differ = 0;
+for (const [i, which] of SERVERS.entries()) {
+  if (i === 0) continue;
+  if (answers[i]!.length !== answers[0]!.length) throw new Error("Not the same steps: is one of the bundles an old one?");
+  const known = new Map<string, number>();
+  answers[0]!.forEach((want, n) => {
+    const got = answers[i]![n]!;
+    if (Bun.deepEquals(got.answer, want.answer)) return;
+    const why = KNOWN.find(([name]) => name.test(want.name))?.[1];
+    if (why) return void known.set(why, (known.get(why) ?? 0) + 1);
+    differ++;
+    console.log(`DIFFERS ${want.name}\n  ${SERVERS[0]}: ${JSON.stringify(want.answer).slice(0, 900)}\n  ${which}: ${JSON.stringify(got.answer).slice(0, 900)}`);
+  });
+  console.log(`${which}: ${answers[0]!.length} answers compared with ${SERVERS[0]}'s, ${differ} differ`);
+  for (const [why, n] of known) console.log(`  and ${n} as before: ${why}`);
+}
+process.exit(differ ? 1 : 0);

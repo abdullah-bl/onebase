@@ -1,0 +1,171 @@
+// What an app may do in a mutation or query apart from the usual, each by its name.
+import { action, anyApi, internalMutation, internalQuery, mutation, query } from "onebase/server";
+import { OneBaseError, v } from "onebase/values";
+
+const { ways } = anyApi as any;
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+const said = (fn: () => unknown) => { try { return fn(); } catch (err: any) { return `threw ${err.name}: ${err.message}`; } };
+const tried = async (fn: () => unknown) => { try { return (await fn()) ?? null; } catch (err: any) { return `threw ${err.name}: ${err.message}`; } };
+const add = (ctx: any, name: string, more = {}) => ctx.db.insert("docs", { name, ...more });
+
+class Point { constructor(readonly x: number) {} }
+const circle: any = { name: "circle" };
+circle.a = circle;
+const deep = (n: number) => { let d: any = 1; for (let i = 0; i < n; i++) d = i % 2 ? [d] : { d }; return d; };
+const holes: any[] = [1];
+holes[3] = 2;
+const parent = { inherited: 1 };
+/** Values a client can't send. */
+const values: Record<string, () => any> = {
+  undefinedField: () => ({ name: "v", n: undefined, a: 1 }), nestedUndefined: () => ({ name: "v", a: { x: undefined, y: [{ z: undefined }] } }), onlyUndefined: () => ({ name: undefined }),
+  undefinedInList: () => ({ name: "v", a: [1, undefined] }), holes: () => ({ name: "v", a: holes }), minusZero: () => ({ name: "v", n: -0, a: [-0, { x: -0 }] }),
+  nan: () => ({ name: "v", n: NaN }), infinity: () => ({ name: "v", a: [Infinity] }), date: () => ({ name: "v", a: new Date(5) }), nestedDate: () => ({ name: "v", a: { when: [new Date(5)] } }),
+  point: () => ({ name: "v", a: new Point(1) }), pointItself: () => new Point(1), map: () => ({ name: "v", a: new Map([[1, 2]]) }), bytes: () => ({ name: "v", a: new Uint8Array(2) }), boxed: () => ({ name: "v", a: new String("s") }),
+  fn: () => ({ name: "v", a: () => 1 }), symbol: () => ({ name: "v", a: Symbol("s") }), bigint: () => ({ name: "v", a: 1n }), error: () => ({ name: "v", a: new Error("e") }),
+  toJSON: () => ({ name: "v", a: { toJSON: () => 5 } }), toJSONText: () => ({ name: "v", a: { toJSON: "text" } }), symbolKey: () => ({ name: "v", [Symbol("k")]: 1 }),
+  getter: () => ({ name: "v", get a() { return 7; } }), nestedGetter: () => ({ name: "v", a: { get x() { return { y: undefined, z: 1 }; } } }), badGetter: () => ({ name: "v", get a() { throw new Error("no"); } }),
+  hidden: () => Object.defineProperty({ name: "v" }, "a", { value: 1, enumerable: false }), noPrototype: () => ({ name: "v", a: Object.assign(Object.create(null), { x: 1 }) }), noPrototypeItself: () => Object.assign(Object.create(null), { name: "v" }),
+  otherPrototype: () => ({ name: "v", a: Object.assign(Object.create(parent), { x: 1 }) }), frozen: () => Object.freeze({ name: "v", a: Object.freeze([1]) }), proxy: () => new Proxy({ name: "v", a: 1 }, {}), nestedProxy: () => ({ name: "v", a: new Proxy([1, 2], {}) }),
+  protoKey: () => JSON.parse('{"name":"v","a":{"__proto__":{"x":1},"y":2}}'), numbers: () => ({ name: "v", a: { 10: 1, b: 2, 2: 3, "-1": 4, "01": 5 } }), half: () => ({ name: "half \ud83e", a: ["\udd84 a", "\\ud83e", { "\ud83e": 1 }] }), pair: () => ({ name: "🩸", a: "\u0000\u2028" }),
+  joined: () => ({ name: "v".repeat(300) + "w".repeat(3000), a: "é" + "x".repeat(9000) }), circle: () => circle, deep150: () => ({ name: "v", a: deep(150) }), deep198: () => ({ name: "v", a: deep(198) }), deep199: () => ({ name: "v", a: deep(199) }), deep200: () => ({ name: "v", a: deep(200) }), deep500: () => ({ name: "v", a: deep(500) }), deep999: () => ({ name: "v", a: deep(999) }), deep1000: () => ({ name: "v", a: deep(1000) }), deep1200: () => ({ name: "v", a: deep(1200) }),
+  same: () => { const x = { y: 1 }; return { name: "v", a: [x, x], b: x }; }, list: () => [1], text: () => "text", nothing: () => null, missing: () => undefined, number: () => 5, empty: () => ({}), unknown: () => ({ name: "v", z: 1 }), unknownUndefined: () => ({ name: "v", z: undefined }),
+  wrong: () => ({ name: 5, n: "five" }), withId: () => ({ _id: "x", name: "v" }), withTime: () => ({ _creationTime: 5, name: "v" }), undefinedId: () => ({ _id: undefined, _creationTime: undefined, name: "v" }), extended: () => { const a: any = [1, 2]; a.more = 1; return { name: "v", a }; }, resized: () => { const a: any = [1, 2]; a.length = 4; return { name: "v", a }; },
+};
+export const valueNames = query({ args: {}, handler: async () => Object.keys(values) });
+/** Writes one of those in every way, and says what's stored after each. */
+export const write = mutation({
+  args: { value: v.string(), table: v.string() },
+  handler: async (ctx: any, { value, table }: any) => {
+    const seen: unknown[] = [];
+    const look = async (id: any) => { const d = typeof id === "string" && id.length === 20 ? await ctx.db.get(id) : id; return d && typeof d === "object" ? JSON.stringify(d, (k, x) => (k === "_id" || k === "_creationTime" ? undefined : x)) + Object.keys(d).join() : d; };
+    seen.push(await look(await tried(() => ctx.db.insert(table, values[value]!()))));
+    const id = await add(ctx, "before", { n: 5, a: { x: 1 }, b: "kept" });
+    for (const how of ["patch", "replace"]) seen.push(await tried(() => ctx.db[how](id, values[value]!())), await look(id));
+    return seen;
+  },
+});
+
+const all: Record<string, (ctx: any) => unknown> = {
+  // ctx itself.
+  keys: (ctx) => [Object.keys(ctx), Object.keys(ctx.db), Object.keys(ctx.auth), Object.keys(ctx.storage), ctx.scheduler && Object.keys(ctx.scheduler)],
+  forIn: (ctx) => { const seen = []; for (const k in ctx) seen.push([k, typeof ctx[k]]); for (const k in ctx.db) seen.push([k, typeof ctx.db[k]]); return seen; },
+  json: (ctx) => [JSON.stringify(ctx), JSON.stringify(ctx.db), String(ctx), "db" in ctx, "nope" in ctx, ctx.nope, Object.hasOwn(ctx, "auth"), Object.hasOwn(ctx.db, "get"), ctx instanceof Object],
+  same: (ctx) => [ctx.db === ctx.db, ctx.db.get === ctx.db.get, ctx.auth === ctx.auth, ctx.storage === ctx.storage, ctx.runQuery === ctx.runQuery, ctx.scheduler === ctx.scheduler, { ...ctx }.db === ctx.db, { ...ctx }.auth === ctx.auth],
+  spread: async (ctx) => { const mine = { ...ctx, user: "ada" }; await tried(() => add(mine, "spread")); return [mine.user, Object.keys(mine), await mine.runQuery(ways.names, {}), (await mine.db.query("docs").collect()).length]; },
+  taken: async ({ db: { insert, get, query, patch }, auth: { getUserIdentity }, runQuery }) => { const id = await tried(() => insert("docs", { name: "taken" })); await tried(() => patch(id, { n: 1 })); return [await getUserIdentity(), (await tried(() => get(id)) as any)?.n, (await query("docs").collect()).length, await runQuery(ways.names, {})]; },
+  wrapped: async (ctx) => {
+    const seen: string[] = [];
+    const db = { ...ctx.db, insert: (table: string, doc: any) => (seen.push(table), ctx.db.insert(table, { ...doc, b: "wrapped" })) };
+    const id = await tried(() => add({ ...ctx, db }, "wrapped"));
+    return [seen, (await tried(() => db.get(id)) as any)?.b];
+  },
+  proxied: async (ctx) => { const seen: string[] = []; const p = new Proxy(ctx, { get: (t, k, r) => (seen.push(String(k)), Reflect.get(t, k, r)) }); await tried(() => add(p, "proxied")); return [typeof p.auth.getUserIdentity, seen.filter((k) => !k.startsWith("Symbol"))]; },
+  derived: async (ctx) => { const mine = Object.create(ctx); mine.own = 1; const db = Object.create(ctx.db); return [Object.keys(mine), typeof mine.storage.getUrl, await tried(() => db.insert("docs", { name: "derived" })).then((x) => String(x).length === 20 || x), mine.auth === ctx.auth]; },
+  changed: (ctx) => { ctx.db = 1; ctx.auth = 2; ctx.more = 3; delete ctx.storage; const db = ctx.db; return [db, ctx.auth, ctx.more, Object.keys(ctx), "storage" in ctx]; },
+  changedDb: async (ctx) => { ctx.db.insert = async () => "mine"; ctx.db.extra = 1; delete ctx.db.patch; return [await ctx.db.insert("docs", {}), Object.keys(ctx.db), typeof ctx.db.patch]; },
+  frozen: (ctx) => { Object.freeze(ctx); return [Object.isFrozen(ctx), said(() => { ctx.db = 1; }) !== undefined, typeof ctx.runQuery, Object.keys(ctx)]; },
+  assigned: (ctx) => [Object.keys(Object.assign({}, ctx)), Object.entries(ctx).map(([k, x]) => [k, typeof x]), Object.values(ctx.db).map((x) => typeof x)],
+
+  // Errors.
+  throws: async (ctx) => { await add(ctx, "lost"); throw new OneBaseError({ code: "no", n: 1 } as any); },
+  throwsAtOnce: () => { throw new Error("at once"); },
+  throwsText: async () => { throw "text"; },
+  throwsNothing: async () => { throw undefined; },
+  rejects: () => Promise.reject(new OneBaseError("rejected")),
+  plain: () => 5,
+  nothing: () => {},
+  thenable: () => ({ then: (ok: (x: unknown) => void) => ok("from a thenable") }),
+  catches: async (ctx) => { await add(ctx, "kept 1"); const why = await tried(() => ctx.runMutation(ways.inner, { fail: true })); await add(ctx, "kept 2"); return why; },
+  catchesDeeper: async (ctx) => [await tried(() => ctx.runMutation(ways.outer, { fail: false, inner: true })), await tried(() => ctx.runMutation(ways.outer, { fail: true, inner: false })), await tried(() => ctx.runMutation(ways.inner, { fail: "yes" }))],
+  nested: async (ctx) => [await ctx.runMutation(ways.inner, { fail: false }), await ctx.runQuery(ways.innerQuery, { n: 2 }), await tried(() => ctx.runQuery(ways.innerQuery, { n: "x" })), await tried(() => ctx.runMutation(ways.innerQuery, { n: 1 })), await tried(() => ctx.runMutation("ways:none", {}))],
+  nestedTogether: async (ctx) => await Promise.all([ctx.runMutation(ways.inner, { fail: false }), ctx.runQuery(ways.innerQuery, { n: 1 }), tried(() => add(ctx, "beside"))]).then((l) => l.length),
+  badIds: async (ctx) => {
+    const seen = [];
+    const id = await add(ctx, "there");
+    const other = await ctx.db.insert("loose", {});
+    for (const how of ["get", "patch", "replace", "delete"]) {
+      for (const args of [[], [undefined], [null], [""], [5], ["nope"], ["0".repeat(20)], ["docs", other], ["docs", "nope"], ["nope", id], ["docs", 5], [5, id], [id.toUpperCase()]]) {
+        if (how === "patch" || how === "replace") args.push({ name: "x" } as any);
+        seen.push(await tried(() => ctx.db[how](...args)));
+      }
+    }
+    return [seen.map((x) => (x && typeof x === "object" ? "a document" : x)), await tried(() => ctx.db.patch("docs", id, { n: 3 })), await tried(() => ctx.db.replace("docs", id, { name: "y" })), (await ctx.db.get("docs", id)).name, await tried(() => ctx.db.delete("docs", id)), await ctx.db.get(id), await tried(() => ctx.db.delete(id))];
+  },
+  badTables: async (ctx) => { const seen = []; for (const t of [undefined, null, 5, "", "nope", "limiter.rateLimits", "_scheduled", "__proto__", "constructor", {}]) seen.push(await tried(() => ctx.db.insert(t, { name: "x" })), said(() => ctx.db.normalizeId(t, "x"))); return seen; },
+  patches: async (ctx) => {
+    const id = await add(ctx, "p", { n: 1, a: { x: 1, y: 2 }, b: 3 });
+    const doc = await ctx.db.get(id);
+    const seen = [];
+    for (const value of [{ ...doc, n: 2 }, { _id: id, n: 3 }, { _id: "other" }, { _creationTime: 1 }, { b: undefined }, { name: undefined }, {}, { a: { z: 1 } }, { n: null }, 5, null, [1]]) seen.push(await tried(() => ctx.db.patch(id, value)), Object.entries(await ctx.db.get(id)).filter(([k]) => k[0] !== "_"));
+    return seen;
+  },
+  wrongShape: async (ctx) => {
+    const id = await add(ctx, "s");
+    const good = { text: "t", count: 1, yes: true, nothing: null, any: [1], doc: id, file: "0".repeat(20), one: 1, list: [1, 2.5], object: { a: "a" }, record: { a: 1, 2: 3 }, either: { x: 1 } };
+    const other: unknown[] = [undefined, null, 0, 1, NaN, "", "text", true, [], [1], ["1"], [undefined], {}, { a: "a" }, { a: "a", b: undefined }, { a: "a", c: 1 }, { a: 1 }, { x: 1 }, { x: "1" }, id, new Point(1)];
+    const seen: unknown[] = [];
+    for (const field of [...Object.keys(good), "maybe", "more"]) for (const x of other) { const r: any = await tried(() => ctx.db.insert("typed", { ...good, [field]: x })); seen.push(r.length === 20 ? 1 : r); }
+    return seen;
+  },
+
+  // After the call has ended, or beside it.
+  keepsCtx: async (ctx) => { kept = ctx; kept.taken = ctx.db.insert; await add(ctx, "kept"); },
+  forgets: async (ctx) => { add(ctx, "not waited for"); const id = await add(ctx, "f"); ctx.db.patch(id, { n: 9 }); },
+  forgetsMore: async (ctx) => { const ids = await Promise.all(["f1", "f2", "f3"].map((n) => add(ctx, n))); ids.forEach(async (id: string) => { const d = await ctx.db.get(id); await ctx.db.patch(id, { b: d.name }); }); },
+  waits: async (ctx) => { await add(ctx, "before waiting"); await sleep(20); await add(ctx, "after waiting"); return "waited"; },
+
+  // What few mutations use.
+  schedules: async (ctx) => { const a = await ctx.scheduler.runAfter(0, ways.later, { name: "scheduled" }); const b = await ctx.scheduler.runAt(Date.now() + 5, ways.later, { name: "canceled" }); await ctx.scheduler.cancel(b); return [typeof a, await tried(() => ctx.scheduler.runAfter(0, "ways:none", {})), (await ctx.db.query("docs").collect()).filter((d: any) => d.name === "scheduled").length]; },
+  schedulesAndFails: async (ctx) => { await ctx.scheduler.runAfter(0, ways.later, { name: "never" }); throw new OneBaseError("after scheduling"); },
+  stores: async (ctx) => [typeof (await ctx.storage.generateUploadUrl()), await ctx.storage.getUrl("nope"), await ctx.storage.getMetadata("nope"), await tried(() => ctx.storage.confirmUpload("nope")), await tried(() => ctx.storage.delete("nope"))],
+  whoIs: async (ctx) => [await ctx.auth.getUserIdentity(), await tried(() => ctx.auth.setPassword("x", "y")), await tried(() => ctx.auth.endSessions("nobody"))],
+  limits: async (ctx) => { const seen = []; for (let i = 0; i < 3; i++) seen.push((await ctx.components.limiter.limit({ name: "posts", key: "k" })).ok); return [...seen, said(() => ctx.components.nope), said(() => ctx.components.limiter.nope)]; },
+  fetches: async () => await fetch("http://127.0.0.1:1/"),
+  logs: async (ctx) => { console.log("one", { two: 3 }); await add(ctx, "logs"); console.warn("three"); },
+  ofUser: async (ctx) => { const id = await ctx.db.insert("users", { email: "x@example.com" }); await ctx.db.patch(id, { email: "y@example.com" }); await ctx.db.delete(id); return await ctx.db.get(id); },
+  otherTables: async (ctx) => {
+    const f = await ctx.db.insert("found", { name: "f", text: "some words" });
+    await ctx.db.patch(f, { text: "other words" });
+    const t = await ctx.db.insert("timed", { name: "t" });
+    await ctx.db.replace(t, { name: "u" });
+    const found = async (w: string) => (await ctx.db.query("found").withSearchIndex("by_text", (q: any) => q.search("text", w)).collect()).length;
+    const before = [await found("some"), await found("other")];
+    await ctx.db.delete(f);
+    return [...before, await found("other"), (await ctx.db.query("timed").withIndex("by_time").first()).name];
+  },
+
+  // Too long.
+  neverEnds: async (ctx) => { await add(ctx, "never saved"); await new Promise(() => {}); },
+  loops: async (ctx) => { await add(ctx, "never saved"); for (;;); },
+  loopsAtOnce: () => { for (;;); },
+
+  // Too much.
+  tooMany: async (ctx) => { for (let i = 0; i < 128_001; i++) await ctx.db.insert("loose", { i }); },
+  tooManyCaught: async (ctx) => { try { for (let i = 0; i < 128_001; i++) await ctx.db.insert("loose", { i }); } catch (err: any) { await tried(() => add(ctx, "more")); return err.message; } },
+  tooBig: async (ctx) => { const why = await tried(() => ctx.db.insert("loose", { text: "é".repeat(9 * 2 ** 20) })); await add(ctx, "small"); return why; },
+};
+let kept: any;
+export const names = query({ args: {}, handler: async () => Object.keys(all).length });
+export const allNames = query({ args: {}, handler: async () => Object.keys(all) });
+const args = { way: v.string() };
+export const change = mutation({ args, handler: (ctx: any, { way }: any) => all[way]!(ctx) as any });
+export const ask = query({ args, handler: (ctx: any, { way }: any) => all[way]!(ctx) as any });
+export const useKept = mutation({ args: {}, handler: async () => [await tried(() => kept.db.insert("docs", { name: "too late" })), await tried(() => kept.taken("docs", { name: 5 })), typeof kept.auth.getUserIdentity, Object.keys(kept).length] });
+
+export const inner = internalMutation({ args: { fail: v.boolean() }, handler: async (ctx: any, { fail }: any) => { const id = await add(ctx, "inner"); await ctx.db.patch(id, { n: 1 }); if (fail) throw new Error("inner failed"); return (await ctx.db.get(id)).n; } });
+export const outer = internalMutation({ args: { fail: v.boolean(), inner: v.boolean() }, handler: async (ctx: any, a: any) => { await add(ctx, "outer"); const why = await tried(() => ctx.runMutation(ways.inner, { fail: a.inner })); if (a.fail) throw new Error("outer failed"); return why; } });
+export const innerQuery = internalQuery({ args: { n: v.number() }, handler: async (ctx: any, { n }: any) => [n, (await ctx.db.query("docs").collect()).length] });
+export const later = internalMutation({ args: { name: v.string() }, handler: async (ctx: any, { name }: any) => void (await add(ctx, name)) });
+export const viaAction = action({ args, handler: async (ctx: any, { way }: any) => await tried(() => ctx.runMutation(ways.change, { way })) });
+
+// Arguments and answers.
+const kinds = {
+  text: v.string(), count: v.number(), yes: v.boolean(), nothing: v.null(), any: v.any(), doc: v.id("docs"), file: v.id("_storage"), one: v.literal(1), word: v.literal("a"), list: v.array(v.number()),
+  object: v.object({ a: v.string(), b: v.optional(v.number()), "1": v.optional(v.any()) }), record: v.record(v.string(), v.id("docs")), either: v.union(v.string(), v.null(), v.object({ x: v.union(v.literal(1), v.array(v.id("docs"))) })), maybe: v.optional(v.string()), none: v.union(),
+};
+export const kindNames = query({ args: {}, handler: async () => Object.keys(kinds) });
+const taking = (kind: keyof typeof kinds) => query({ args: { x: kinds[kind] } as any, returns: v.object({ got: kinds[kind] }) as any, handler: async (_ctx: any, { x }: any) => ({ got: x }) });
+export const text = taking("text"), count = taking("count"), yes = taking("yes"), nothing = taking("nothing"), any = taking("any"), doc = taking("doc"), file = taking("file"), one = taking("one"), word = taking("word"), list = taking("list"), object = taking("object"), record = taking("record"), either = taking("either"), maybe = taking("maybe"), none = taking("none");
+export const free = mutation({ handler: async (_ctx: any, args: any) => args } as any);
+export const returns = mutation({ args: { x: v.any() }, returns: v.object({ a: v.number(), b: v.optional(v.string()) }), handler: async (ctx: any, { x }: any) => { await add(ctx, "returned"); return x; } });
+export const end = mutation({ args: {}, handler: async (ctx: any) => { const who = await ctx.auth.getUserIdentity(); await ctx.auth.endSessions(who.subject); await add(ctx, "signed out"); } });

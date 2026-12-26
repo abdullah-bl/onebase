@@ -1,0 +1,138 @@
+/// The JavaScript engine: engines/quickjs.c. What this needs from it is small: load a script, pass in a
+/// message, and get back what the script has to say.
+namespace onebase.engine
+
+/// An engine and its script, in C's memory. One thread at a time may use it.
+@repr(transparent)
+@derive(Copy)
+pub struct Engine { priv raw: u64 }
+
+/// Bytes in the engine's memory, until the next call.
+@repr(transparent)
+@derive(Copy)
+pub struct Text { priv raw: u64 }
+
+pub shareable extern service Js {
+    fn create(db: onebase.sqlite.Db, reader: onebase.sqlite.Db, memory: u64) -> Engine = "ob_js_new";
+    fn free(e: Engine) = "ob_js_free";
+    fn load(e: Engine, @ptr script: [u8], len: u64) -> i32 = "ob_js_load";
+    fn ready(e: Engine) -> i32 = "ob_js_ready";
+    fn step(e: Engine, @ptr text: [u8], len: u64, @ptr body: [u8], body_len: u64, ms: u64) -> i32 = "ob_js_step";
+    fn out(e: Engine, mut len: u64) -> Text = "ob_js_out";
+    fn thrown(e: Engine, mut len: u64) -> Option<Text> = "ob_js_thrown";
+    fn due(e: Engine) -> i64 = "ob_js_due";
+    fn memory(e: Engine) -> u64 = "ob_js_memory";
+    fn give_back() = "ob_give_back";
+    fn memory_limit() -> u64 = "ob_memory_limit";
+    fn memory_used(trim_above: i32) -> i32 = "ob_memory_used";
+    fn cores() -> u64 = "ob_cores";
+    /// Readable when `wake_loop` has been called, until `woken` is.
+    fn loop_fd() -> i32 = "ob_loop_fd";
+    fn wake_loop() = "ob_loop_wake";
+    fn woken() = "ob_loop_woken";
+    /// Sleeps until something for the first engine has finished, `wake_writer` is called or `ms` have gone by; below 0, without end.
+    fn writer_rest(ms: i64) = "ob_writer_rest";
+    fn wake_writer() = "ob_writer_wake";
+    /// Between two transactions of the first engine: starts a checkpoint, or finishes one, if it's time.
+    fn tend_wal() = "ob_wal_tend";
+    fn say_done(id: i64, fine: i32, @ptr text: [u8], len: u64) = "ob_done_say";
+    /// Postgres instead of SQLite, for every engine: the database's URL, ending in a zero.
+    fn use_postgres(@ptr url: [u8]) = "ob_pg_use";
+    fn copy(@ptr mut to: [u8], from: Text, len: u64) -> u64 = "memcpy";
+}
+
+/// Why a script can't be used.
+@derive(Show)
+pub struct Thrown { pub message: str }
+
+/// What one turn may use: 0 turns the time limit off.
+@derive(Copy)
+pub struct Limits { pub ms: u64, pub memory: u64 }
+
+/// How a turn ended. If it went over a limit, the script has been told, and has said so in its own way.
+@derive(Copy, Eq)
+pub enum Ended { Well, Threw, Late, Full, Lost }
+
+/// What a script said in a turn: any number of messages, each with a value that may be anything.
+pub struct Said {
+    priv bytes: std.bytes.Bytes
+    priv at: u64 = 0
+    pub ended: Ended
+}
+
+pub struct Event {
+    /// JSON.
+    pub about: str
+    /// Where the value is in what was said.
+    priv from: u64
+    priv to: u64
+}
+
+priv fn read(t: Text, len: u64) -> std.bytes.Bytes needs { Js } {
+    let out = std.bytes.Bytes.with_capacity(len)
+    if len == 0 { return move out }
+    out.resize(len, 0)
+    let _ = Js.copy(mut out.slice_mut(0, len), t, len)
+    out
+}
+
+/// What the script threw last.
+pub fn Engine.thrown(e: Engine) -> str needs { Js } {
+    let len: u64 = 0
+    if Js.thrown(e, mut len) is .Some(t) { return std.bytes.Bytes.into_str_lossy(read(t, len)) }
+    "an error that can't be shown"
+}
+
+/// Starts an engine and loads a script that defines the functions `step`, `idle` and `stopped`: see runtime.ts.
+/// `reader`: a connection that only sees what has been committed.
+pub fn start(script: str, db: onebase.sqlite.Db, reader: onebase.sqlite.Db, limits: Limits) -> Engine needs { Js } fails { Thrown } {
+    let e = Js.create(db, reader, limits.memory)
+    let source = std.bytes.of_str("$script\0")
+    let failed: Option<str> = if Js.load(e, source.view_of(), script.len()) != 0 {
+        .Some(e.thrown())
+    } else if Js.ready(e) == 0 {
+        .Some("The app's bundle has no step(), idle() and stopped().")
+    } else { .None }
+    if move failed is .Some(message) {
+        Js.free(e)
+        fail Thrown { message }
+    }
+    e
+}
+
+/// Passes a message in, which is JSON, and lets the script run until it has nothing left to do in this turn.
+pub fn Engine.step(e: Engine, message: str, body: [u8], ms: u64) -> Said needs { Js } {
+    let input = std.bytes.Bytes.with_capacity(message.len() + 1)
+    input.push_str(message)
+    input.push_byte(0)
+    let ended: Ended = match Js.step(e, input.view_of(), message.len(), body, body.len(), ms) {
+        0 => .Well
+        1 => .Threw
+        2 => .Late
+        3 => .Full
+        _ => .Lost
+    }
+    let len: u64 = 0
+    let text = Js.out(e, mut len)
+    Said { bytes: read(text, len), ended }
+}
+
+/// The next thing it said. Before each stand two lengths, of ten digits: of what it's about, and of the value.
+pub fn Said.next(mut s: Said) -> Option<Event> {
+    if s.at + 22 > s.bytes.len() { return .None }
+    let head = s.at + 22
+    let about = number(s.bytes.view_range(s.at, s.at + 10))
+    let value = number(s.bytes.view_range(s.at + 11, s.at + 21))
+    s.at = head + about + value
+    .Some(Event { about: std.bytes.to_str(s.bytes.view_range(head, head + about)) ?? "{}", from: head + about, to: s.at })
+}
+
+pub fn Said.value(s: Said, e: Event) -> [u8] { s.bytes.view_range(e.from, e.to) }
+
+priv fn number(digits: [u8]) -> u64 {
+    let n: u64 = 0
+    for d in digits {
+        if d >= '0' && d <= '9' { n = n * 10 + (d - '0').to_u64() }
+    }
+    n
+}

@@ -1,0 +1,651 @@
+// What a client calls most: the app's own queries and mutations. onebase takes them through a dozen functions that wait
+// for each other, and makes everything a function may use before it runs. That's little work for Bun, but most of what a
+// call costs in an interpreter. This does the same in one go, and makes things when somebody asks for them.
+//
+// Whatever is out of the ordinary goes to onebase's own code: calls that aren't here, components, table hooks, search
+// and vector indexes, and every error in a value. build.ts stops if one of the functions this repeats has changed.
+
+import * as calllog from "../../../src/engine/calllog";
+import { TableScope, validatesTable, type Catalog } from "../../../src/engine/catalog";
+import { DatabaseImpl, getPath, readerView, type Doc, type ReadSet, type Write as Written } from "../../../src/engine/database";
+import { isIdForTable } from "../../../src/engine/dialect";
+import type { Exec } from "../../../src/engine/driver";
+import { currentFunction, type FunctionFrame } from "../../../src/engine/guard";
+import { CallBudget } from "../../../src/engine/limits";
+import { Turns } from "../../../src/engine/turns";
+import type { RegisteredFunction, UserIdentity } from "../../../src/server";
+import { isPlainObject } from "../../../src/values";
+import type { AsyncLocalStorage } from "./async_hooks";
+import { GET, READER, RUN, Tx, type HostDriver, type Write } from "./driver";
+import { native } from "./native";
+import { beginTurn, clearTimeout, type setTimeout } from "./tasks";
+
+const { capture, reasonOf } = calllog as any; // build.ts exports them
+/** The clocks without onebase's guard, which only looks at what queries do. */
+const now = Date.now;
+
+type Scope = { id: number; name: string; kind: "query" | "mutation"; over: boolean };
+type Identity = UserIdentity | null;
+export type Call = { id: number; args: unknown; who: Identity };
+
+/** What runtime.ts has for calls. */
+export type Host = {
+  runtime: any;
+  driver: HostDriver;
+  scopes: AsyncLocalStorage<any>;
+  running: Set<any>;
+  done(scope: Scope, value: unknown, about?: object): void;
+  failed(scope: Scope, err: unknown, about?: object): void;
+  wrote(writes: Written[]): void;
+  readKeys(reads: ReadSet): string[];
+};
+let host: Host;
+let runtime: any;
+
+// ---------- The code as it is now ----------
+
+/** One of the app's functions, and what's the same for all its calls. */
+type Known = { name: string; type: string; fn: RegisteredFunction; frame: FunctionFrame; budget: CallBudget };
+/** `simple`: its documents can be written here. `indexes`: for each, its fields, and how they're called in a key of what was written. */
+type Table = { name: string; simple: boolean; validator: unknown; indexes: { path: string; key: string }[][] };
+
+let generation = -1;
+let known = new Map<string, Known>();
+let tables = new Map<string, Table>();
+let hooked = false;
+/** What every query's database has in common, and every mutation's: see Local and Own. */
+let common: Local;
+let commonOwn: Own;
+
+function readCode() {
+  generation = runtime.codeGeneration;
+  known = new Map();
+  tables = new Map();
+  hooked = [...runtime.mounts.values()].some((m) => m.hooks.length > 0);
+  const catalog = runtime.catalog as Catalog | null;
+  for (const [name, def] of Object.entries((catalog?.tables ?? {}) as Record<string, any>)) {
+    if (name.includes(".")) continue; // a component's
+    const indexes = def.indexes.map(({ fields }: { fields: string[] }) => fields.map((path) => ({ path, key: `|${path}=` })));
+    const simple = !def.searchIndexes?.length && !def.vectorIndexes?.length && !indexes.flat().some(({ path }: { path: string }) => path.startsWith("_"));
+    tables.set(name, { name, simple, indexes, validator: validatesTable(catalog!, name) ? def.validator : null });
+  }
+  const { dialect } = runtime.driver;
+  const nextCreationTime = () => runtime.nextCreationTime();
+  const same = { dialect, catalog, nextCreationTime, warned: runtime.warnedQueries, onWarning: runtime.dev ? runtime.warn : undefined };
+  common = new Local({ ...same, tx: null! });
+  commonOwn = new Own({ ...same, tx: null! });
+  // For a database of another scope, which onebase then makes from these.
+  const opts = {
+    get(this: Local) {
+      const { tx, readSet, writes, budget, call } = this as any;
+      return { ...same, tx, readSet, writes, budget, revokeSessions: call && ((ids: string[]) => void call.revoked.push(...ids)) };
+    },
+  };
+  Object.defineProperty(common, "opts", opts);
+  Object.defineProperties(commonOwn, { opts, tx: { get(this: Own) { return this.call.gate; } } });
+}
+
+/** The function a client means. null: onebase finds out what's wrong, or what to do. */
+function find(name: string, type: "query" | "mutation"): Known | null {
+  if (generation !== runtime.codeGeneration) readCode();
+  const k = known.get(name) ?? learn(name);
+  return k && k.type === type && !(hooked && type === "mutation") ? k : null;
+}
+function learn(name: string): Known | null {
+  const fn = runtime.functions.get(name) as RegisteredFunction | undefined;
+  if (!fn || fn.type === "action" || fn.visibility === "internal" || runtime.componentFunctions.has(name) || /\.(ts|js):/.test(name)) return null;
+  const frame = { type: fn.type, name, handle: (ref: unknown) => runtime.createHandle(ref, null) };
+  const k = { name, type: fn.type, fn, frame, budget: new CallBudget(name, fn.type as "query" | "mutation", runtime.callLimits) };
+  known.set(name, k);
+  return k;
+}
+
+// ---------- The database ----------
+
+const INSERT = "INSERT INTO documents (id, tbl, ct, doc) VALUES (?, ?, ?, ?)";
+const READ = "SELECT id, tbl, ct, doc FROM documents WHERE id = ?";
+const UPDATE = "UPDATE documents SET doc = ? WHERE id = ?";
+const DELETE = "DELETE FROM documents WHERE id = ?";
+
+/** What was written, as a commit listener sees it. `keys`: as the Blood half matches it with what was read. */
+export class Change implements Written {
+  readonly keys: string[];
+  constructor(readonly table: string, readonly id: string, readonly before: Doc | null, private readonly ct: number, private readonly text: string | null) {
+    this.keys = [`i|${id}`, `t|${table}`];
+  }
+  get after(): Doc | null {
+    return this.text === null ? null : { _id: this.id, _creationTime: this.ct, ...JSON.parse(this.text) };
+  }
+  /** Adds the values it has in indexes, now: the app may change the document later. */
+  of(table: Table, doc: Record<string, unknown>) {
+    for (const fields of table.indexes) {
+      let key = `k|${table.name}`;
+      for (const { path, key: name } of fields) this.keys.push((key += name + JSON.stringify(getPath(doc, path) ?? null)));
+    }
+    return this;
+  }
+}
+
+/** The text of the document that prepare() saw last. */
+let text: string;
+
+/** onebase's database over SQLite, for the app's tables. Each function takes as many rounds as onebase's: see `soon` in native.ts. */
+class Local extends DatabaseImpl {
+  /** The mutation it belongs to. */
+  declare call: Mutation | undefined;
+  /** Where its statements go. */
+  protected get direct() { return (this.call ? this.call.tx : this.tx) as Tx; }
+
+  /** The table, if its documents can be written here. */
+  protected simple(name: unknown): Table | null {
+    const table = tables.get(name as string);
+    return table?.simple ? table : null;
+  }
+
+  /** The document as it's going to be. */
+  protected prepare(table: Table, value: any, verb: string): Record<string, unknown> {
+    if (isPlainObject(value) && value._id === undefined && value._creationTime === undefined) {
+      const stored = native.stored(value);
+      if (stored !== undefined && (!table.validator || native.fits(table.validator, value, undefined))) {
+        text = stored;
+        return value;
+      }
+    }
+    const clean = (this as any).prepareValue(table.name, value, verb);
+    text = JSON.stringify(clean);
+    return clean;
+  }
+
+  /** An existing document, for a call with the table first or without. undefined: onebase has something to say about it. */
+  protected find(args: unknown[], withTable: boolean): { id: string; tbl: string; ct: number; doc: Doc } | null | undefined {
+    const id = args[withTable ? 1 : 0];
+    if (typeof id !== "string" || !id || (withTable && !(tables.has(args[0] as string) && isIdForTable(id, args[0] as string)))) return undefined;
+    const row = this.direct.send(GET, READ, [id])[0];
+    return !row ? null : (withTable && row.tbl !== args[0]) || row.tbl.includes(".") ? undefined : row;
+  }
+
+  /** Stores a document that was prepared, and returns its id. */
+  protected add(table: Table, doc: Record<string, unknown>, text: string): string {
+    this.budget!.write(table.name, text);
+    const id = native.id(table.name);
+    const ct = runtime.nextCreationTime();
+    this.direct.send(RUN, INSERT, [id, table.name, ct, text]);
+    (this as any).writes.push(new Change(table.name, id, null, ct, text).of(table, doc));
+    return id;
+  }
+
+  override prepareInsert(name: unknown, value: unknown): () => Promise<string> {
+    const table = this.simple(name);
+    if (!table) return super.prepareInsert(name, value);
+    const doc = this.prepare(table, value, "insert");
+    const stored = text;
+    return () => {
+      try {
+        return native.soon(5, this.add(table, doc, stored));
+      } catch (err) {
+        return Promise.reject(err);
+      }
+    };
+  }
+
+  override get(...args: unknown[]): Promise<Doc | null> {
+    try {
+      const row = this.find(args, args.length > 1);
+      if (row !== undefined) {
+        this.readSet?.ids.add(args[args.length > 1 ? 1 : 0] as string);
+        this.budget!.read(row ? 1 : 0);
+        return native.soon(4, row && row.doc);
+      }
+    } catch (err) {
+      return Promise.reject(err);
+    }
+    return super.get(...args);
+  }
+
+  override patch(...args: unknown[]): Promise<void> {
+    return this.change("patch", args) ?? super.patch(...args);
+  }
+  override replace(...args: unknown[]): Promise<void> {
+    return this.change("replace", args) ?? super.replace(...args);
+  }
+  override delete(...args: unknown[]): Promise<void> {
+    return this.remove(args) ?? super.delete(...args);
+  }
+
+  /** Both return null if onebase has to do it. `over`: for a mutation's own, whose turn ends a round later. */
+  protected change(verb: "patch" | "replace", args: unknown[], over?: () => void): Promise<void> | null {
+    const value = args[args.length > 2 ? 2 : 1] as Record<string, unknown>;
+    if (!isPlainObject(value) || value._id !== undefined || value._creationTime !== undefined) return null;
+    try {
+      const row = this.find(args, args.length > 2);
+      const table = row && this.simple(row.tbl);
+      if (!table) return null;
+      return native.after(5, () => {
+        const { doc: before, id, ct } = row!;
+        let next: Record<string, unknown>;
+        const { _id, _creationTime, ...rest } = verb === "patch" ? before : value;
+        next = rest;
+        if (verb === "patch") {
+          for (const k of Object.keys(value)) {
+            if (value[k] !== undefined) next[k] = value[k];
+            else delete next[k];
+          }
+        }
+        next = this.prepare(table, next, verb);
+        this.budget!.write(table.name, text);
+        this.direct.send(RUN, UPDATE, [text, id]);
+        (this as any).writes.push(new Change(table.name, id, before, ct, text).of(table, before).of(table, next));
+      }, over ? 7 : 6, over);
+    } catch (err) {
+      return over ? native.soon(1, err as never, over, 0, true) : Promise.reject(err);
+    }
+  }
+
+  protected remove(args: unknown[], over?: () => void): Promise<void> | null {
+    try {
+      const row = this.find(args, args.length > 1);
+      const table = row && this.simple(row.tbl);
+      // Deleting a user ends their sign-ins too.
+      if (table && table.name !== "users") {
+        return native.after(5, () => {
+          this.budget!.write(table.name, null);
+          this.direct.send(RUN, DELETE, [row!.id]);
+          (this as any).writes.push(new Change(table.name, row!.id, row!.doc, row!.ct, null).of(table, row!.doc));
+        }, over ? 6 : 5, over);
+      }
+    } catch (err) {
+      return over ? native.soon(1, err as never, over, 0, true) : Promise.reject(err);
+    }
+    return null;
+  }
+}
+
+/**
+ * A mutation's ctx.db, which waits its turn (see turns.ts in onebase): what onebase's writerView() is. While nothing nested runs, it
+ * is its turn. Then a write only has to count as one until it's over, since a nested mutation that begins meanwhile waits for it.
+ */
+class Own extends Local {
+  declare call: Mutation;
+
+  override insert(...args: [unknown, unknown]): Promise<string> {
+    const { call } = this;
+    const table = call.waits() ? null : this.simple(args[0]);
+    if (!table) return call.whole().db.insert(...args);
+    let doc: Record<string, unknown>;
+    try {
+      doc = this.prepare(table, args[1], "insert");
+    } catch (err) {
+      return Promise.reject(err);
+    }
+    (call.turns as any).writing++;
+    try {
+      return native.soon(6, this.add(table, doc, text), call.over, 1);
+    } catch (err) {
+      return native.soon(1, err as never, call.over, 1, true);
+    }
+  }
+  override get(...args: unknown[]): Promise<Doc | null> {
+    return this.call.waits() ? this.call.whole().db.get(...args) : super.get(...args);
+  }
+  override patch(...args: unknown[]): Promise<void> {
+    return this.now((over) => this.change("patch", args, over)) ?? this.call.whole().db.patch(...args);
+  }
+  override replace(...args: unknown[]): Promise<void> {
+    return this.now((over) => this.change("replace", args, over)) ?? this.call.whole().db.replace(...args);
+  }
+  override delete(...args: unknown[]): Promise<void> {
+    return this.now((over) => this.remove(args, over)) ?? this.call.whole().db.delete(...args);
+  }
+  private now(write: (over: () => void) => Promise<void> | null): Promise<void> | null {
+    const { call } = this;
+    if (call.waits()) return null;
+    const written = write(call.over);
+    if (written) (call.turns as any).writing++;
+    return written;
+  }
+}
+
+/** What a mutation reads with, apart from ctx.db.get(). */
+class Gate implements Exec {
+  constructor(private readonly call: Mutation) {}
+  all(sql: string, params?: unknown[]) {
+    const { call } = this;
+    return call.waits() ? call.turns.read(() => call.tx.all(sql, params)) : call.tx.all(sql, params);
+  }
+  get(sql: string, params?: unknown[]) {
+    const { call } = this;
+    return call.waits() ? call.turns.read(() => call.tx.get(sql, params)) : call.tx.get(sql, params);
+  }
+  run(sql: string, params?: unknown[]) {
+    const { call } = this;
+    return call.turns.write(() => call.tx.run(sql, params));
+  }
+}
+
+/** The database of one call. Making a DatabaseImpl costs more than this. */
+function database(of: Local, k: Known): any {
+  const db = Object.create(of);
+  db.budget = Object.create(k.budget); // its counters are the call's own once they're counted
+  return db;
+}
+
+// ---------- ctx ----------
+
+const of = Symbol("call");
+
+/** An object for each call to copy, whose `parts` are made when somebody asks for them. In every other way they're plain properties. */
+function template<C extends { made: Record<string, unknown> | null }>(plain: object, parts: Record<string, ((call: C) => unknown) | null>): any {
+  const object = {};
+  for (const [name, make] of Object.entries(parts)) {
+    if (!make) (object as any)[name] = (plain as any)[name];
+    else {
+      Object.defineProperty(object, name, {
+        enumerable: true,
+        configurable: true,
+        get(this: any) {
+          const call = this[of] as C;
+          return ((call.made ??= {})[name] ??= make(call));
+        },
+        set(this: object, value) {
+          Object.defineProperty(this, name, { value, enumerable: true, configurable: true, writable: true });
+        },
+      });
+    }
+  }
+  return Object.defineProperty(object, of, { value: null, writable: true });
+}
+
+const bound = (name: string) => (call: { ctxDb: any }) => call.ctxDb[name].bind(call.ctxDb);
+const refusals = readerView(DatabaseImpl.prototype) as any;
+const readerDb = template<Query>(refusals, { get: bound("get"), query: bound("query"), normalizeId: bound("normalizeId"), insert: null, patch: null, replace: null, delete: null });
+const writerDb = template<Mutation>({}, Object.fromEntries(["get", "query", "normalizeId", "insert", "patch", "replace", "delete"].map((name) => [name, bound(name)])));
+
+/** All of it, as onebase makes it. */
+const queryParts = (q: Query) => (q.all ??= runtime.queryCtx(q.ctxDb, q.who, null));
+const readerCtx = template<Query>({ db: null }, {
+  db: null,
+  auth: (q) => runtime.authFor(q.who, q.reads),
+  storage: (q) => runtime.storageReader(q.tx, q.reads),
+  runQuery: (q) => queryParts(q).runQuery,
+  components: (q) => queryParts(q).components,
+});
+const writerCtx = template<Mutation>({ db: null }, {
+  db: null,
+  auth: (m) => ({ ...runtime.authFor(m.who), ...runtime.authInMutation(m, m.turns) }),
+  storage: (m) => runtime.storageWriter(m, m.turns, m.gate),
+  scheduler: (m) => runtime.schedulerFor({ state: m, turns: m.turns }, null),
+  runQuery: (m) => m.whole().runQuery,
+  runMutation: (m) => m.whole().runMutation,
+  components: (m) => m.whole().components,
+});
+
+// ---------- Calls ----------
+
+/** Sets what AsyncLocalStorage holds in a call: who waits for it, its console lines, and which function runs. */
+function enter(scope: Scope, lines: unknown[] | undefined, frame: FunctionFrame): unknown[] {
+  const context: unknown[] = [undefined, undefined, undefined];
+  context[host.scopes.place] = scope;
+  context[capture.place] = lines;
+  context[(currentFunction as any).place] = frame;
+  native.context(context);
+  return context;
+}
+
+/** Runs the handler, and calls one of these when it's done. */
+function handle({ name, fn }: Known, ctx: unknown, args: unknown, ok: (value: unknown) => void, failed: (err: unknown) => void) {
+  const checked = fn.args?.kind === "object" && native.fits(fn.args, args, null) ? args : runtime.checkArgs(name, fn, args);
+  const result = (fn.handler as any)(ctx, checked);
+  if (!native.settled(result, ok, failed)) Promise.resolve(result).then(ok, failed);
+}
+const checkReturn = ({ name, fn }: Known, value: unknown) => (fn.returns ? runtime.checkReturn(name, fn, value) : value === undefined ? null : value);
+
+/** A mutation: what onebase calls TxState, what the driver runs, and what the time limit stops. */
+class Mutation implements Write {
+  declare readonly name: string;
+  declare readonly context: unknown[];
+  declare readonly tx: Tx;
+  declare readonly ctxDb: Own;
+  declare readonly turns: Turns;
+  /** Says that one of its own writes is over. */
+  declare readonly over: () => void;
+  declare readonly writes: Written[];
+  declare scheduled: boolean;
+  declare lost: { error: unknown } | null;
+  declare timer: ReturnType<typeof setTimeout> | null;
+  declare made: Record<string, unknown> | null;
+  declare private all: any;
+  declare private inner: any;
+  declare private reads: Gate | null;
+  declare private value: unknown;
+  declare private readonly at: number;
+  declare private readonly start: number;
+  declare private later: (() => Promise<void> | void)[] | null;
+  declare private signedOut: string[] | null;
+  declare private cursors: Map<string, number> | null;
+
+  constructor(private readonly known: Known, readonly scope: Scope, readonly who: Identity, private readonly args: unknown, private readonly source: string) {
+    this.at = now();
+    this.start = native.now();
+    this.name = known.name;
+    this.tx = new Tx(0);
+    this.tx.rounds = 2;
+    this.writes = [];
+    this.scheduled = false;
+    this.lost = this.timer = this.made = this.all = this.inner = this.reads = this.later = this.signedOut = this.cursors = null;
+    const turns = (this.turns = new Turns()) as any;
+    this.over = () => {
+      turns.writing--;
+      turns.next();
+    };
+    this.context = enter(scope, [], known.frame);
+    const db = (this.ctxDb = database(commonOwn, known));
+    db.writes = this.writes;
+    db.call = this;
+  }
+  get kind() { return "mutation" as const; }
+  /** Whether a call of the function has to wait, or is refused, as in Turns. */
+  waits(): boolean {
+    const turns = this.turns as any;
+    return turns.nesting || turns.closed || turns.queue.length > 0;
+  }
+  /** The database that whoever has its turn uses. */
+  get db() {
+    if (!this.inner) {
+      const db = (this.inner = Object.create(common));
+      db.tx = this.tx;
+      db.budget = this.ctxDb.budget;
+      db.writes = this.writes;
+      db.call = this;
+    }
+    return this.inner;
+  }
+  get gate() { return (this.reads ??= new Gate(this)); }
+  /** ctx as onebase makes it. */
+  whole() { return (this.all ??= runtime.mutationCtx(this, this.turns, this.who, null)); }
+  // Few mutations have any of these.
+  get afterCommit() { return (this.later ??= []); }
+  get revoked() { return (this.signedOut ??= []); }
+  get hookCursors() { return (this.cursors ??= new Map()); }
+  set hookCursors(cursors) { this.cursors = cursors; }
+
+  run() {
+    runtime.stats.writes++;
+    runtime.stats.writeWaitMs += native.now() - this.start;
+    host.running.add(this);
+    const ctx = native.copy(writerCtx, this);
+    ctx.db = native.copy(writerDb, this);
+    const failed = (err: unknown) => this.undo(err);
+    try {
+      handle(this.known, ctx, this.args, (value) => native.wait(1, () => this.close(value)) || this.close(value), failed);
+    } catch (err) {
+      // Not here: undo() starts the next one, and a long queue of these would go ever deeper.
+      Promise.reject(err).catch(failed);
+    }
+  }
+
+  private undo(err: unknown) {
+    this.turns.abort();
+    host.driver.undo(this, this.lost ? this.lost.error : err);
+  }
+  /** The function has returned: it may start nothing more, but what it has started is part of it. */
+  private close(value: unknown) {
+    if (host.driver.running !== this) return; // stopped meanwhile
+    try {
+      this.value = checkReturn(this.known, value);
+    } catch (err) {
+      return this.undo(err);
+    }
+    const turns = this.turns as any;
+    if (!turns.writing && !turns.nesting) {
+      turns.closed = true;
+      return this.finish();
+    }
+    turns.close().then(() => this.finish());
+  }
+  private finish() {
+    if (host.driver.running !== this) return;
+    try {
+      if (this.lost) throw this.lost.error;
+      this.ctxDb.budget!.check(); // a limit error the function caught still undoes it
+    } catch (err) {
+      return this.undo(err);
+    }
+    if (runtime.precheck && this.writes.length) runtime.precheck.overflowed = true; // a deploy then checks every document again
+    this.leave();
+    host.driver.keep(this);
+  }
+
+  /** It went over a limit. */
+  end(err: Error) {
+    this.tx.dead = err;
+    host.driver.undo(this, err);
+  }
+  private leave() {
+    host.running.delete(this);
+    if (this.timer) clearTimeout(this.timer);
+  }
+
+  saved() {
+    if (this.later?.length || this.signedOut?.length || this.scheduled || runtime.commitListeners.some((l: any) => !l.idle?.())) {
+      const context = this.context.slice();
+      context[(currentFunction as any).place] = undefined;
+      const before = native.context(context);
+      this.tell().then(() => this.answer(), (err) => this.failed(err));
+      native.context(before);
+      return;
+    }
+    if (this.writes.length) host.wrote(this.writes);
+    this.answer();
+  }
+  /** As the end of onebase's transact(). */
+  private async tell() {
+    if (this.signedOut?.length) runtime.notifyRevoked(this.signedOut);
+    for (const fn of this.later ?? []) await fn();
+    if (this.scheduled) runtime.pokeScheduler();
+    if (this.writes.length) await runtime.notifyCommit({ writes: this.writes, settle: undefined });
+  }
+
+  private answer() {
+    this.record(true);
+    host.done(this.scope, this.value);
+  }
+  failed(err: unknown) {
+    this.leave();
+    this.record(false, err instanceof Error ? err.message : String(err), reasonOf(err, this.name, this.source));
+    host.failed(this.scope, err);
+  }
+
+  /** In the call log, as its track() does. */
+  private record(ok: boolean, error?: string, reason?: string) {
+    const log = runtime.calls;
+    const { at, name, source } = this;
+    const ms = native.now() - this.start;
+    const lines = this.context[capture.place];
+    const id = log.nextId++;
+    const type = "mutation";
+    log.add(ok ? { id, at, name, type, source, ms, ok, lines } : { id, at, name, type, source, ms, ok, error, reason, lines }, false, this.known.fn.expectedMs);
+    log.active--;
+  }
+}
+
+/** A query. */
+class Query {
+  declare readonly name: string;
+  declare readonly tx: Tx;
+  declare readonly ctxDb: any;
+  declare readonly reads: ReadSet;
+  declare made: Record<string, unknown> | null;
+  declare all: any;
+
+  constructor(private readonly known: Known, readonly scope: Scope, readonly who: Identity) {
+    this.name = known.name;
+    this.reads = { ids: new Set(), ranges: [] };
+    this.tx = new Tx(READER);
+    this.tx.rounds = 2;
+    this.made = this.all = null;
+    const db = (this.ctxDb = database(common, known));
+    db.tx = this.tx;
+    db.readSet = this.reads;
+  }
+  get kind() { return "query" as const; }
+  get timer() { return null; }
+
+  run(args: unknown) {
+    host.running.add(this);
+    const ctx = native.copy(readerCtx, this);
+    ctx.db = native.copy(readerDb, this);
+    try {
+      handle(this.known, ctx, args, (value) => native.wait(4, () => this.finish(value)) || this.finish(value), (err) => this.failed(err));
+    } catch (err) {
+      this.failed(err);
+    }
+  }
+  private finish(value: unknown) {
+    host.running.delete(this);
+    try {
+      value = checkReturn(this.known, value);
+      this.ctxDb.budget.check(); // a limit error the function caught still fails the query
+    } catch (err) {
+      return this.failed(err);
+    }
+    this.tx.end();
+    host.done(this.scope, value, { reads: host.readKeys(this.reads) });
+  }
+  end(err: Error) {
+    this.tx.dead = err;
+    this.failed(err);
+  }
+  private failed(err: unknown) {
+    this.tx.end();
+    host.running.delete(this);
+    host.failed(this.scope, err, { reads: host.readKeys(this.reads) });
+  }
+}
+
+export function setUp(by: Host) {
+  host = by;
+  runtime = by.runtime;
+  runtime.nextCreationTime = () => {
+    const at = now();
+    return (runtime.lastCreationTime = at > runtime.lastCreationTime ? at : runtime.lastCreationTime + 0.001);
+  };
+}
+
+/** Both return false if onebase has to do it. */
+export function mutate(name: string, call: Call, source: string): boolean {
+  const k = find(name, "mutation");
+  if (!k) return false;
+  runtime.calls.active++;
+  const m = new Mutation(k, { id: call.id, name, kind: "mutation", over: false }, call.who, call.args ?? {}, source);
+  beginTurn(m.context);
+  host.driver.add(m);
+  return true;
+}
+export function query(name: string, call: Call): boolean {
+  const k = find(name, "query");
+  if (!k) return false;
+  const q = new Query(k, { id: call.id, name, kind: "query", over: false }, call.who);
+  beginTurn(enter(q.scope, undefined, { ...k.frame, reads: q.reads }));
+  q.run(call.args ?? {});
+  return true;
+}

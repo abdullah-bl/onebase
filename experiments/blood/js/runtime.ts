@@ -35,8 +35,8 @@ type Identity = UserIdentity | null;
 type Options = { path: string; site: string; public: string; hops: number; reader: boolean; ms: number; mb: number };
 
 type Message =
-  /** `deployment`: for a reader, the one whose code it runs. That's in the database, or comes along if it isn't yet. */
-  | { boot: Options; deployment?: string | null }
+  /** `deployment`: for a reader, the one whose code it runs. That's in the database, or comes along if it isn't yet. `mb`: all the memory it has. */
+  | { boot: Options; deployment?: string | null; mb?: number }
   | { id: number; query: string; as: FunctionType | null; args: unknown; who: Identity }
   | { id: number; call: string; kind: "mutation" | "action"; args: unknown; who: Identity; from: "client" | "http" }
   | { id: number; token: string }
@@ -636,7 +636,7 @@ function step(m: Message, body?: Uint8Array<ArrayBuffer>) {
     answering.get(m.gone)?.gone.abort();
   } else {
     const scope = begin(0, "startup", "other");
-    options = m.boot;
+    options = { ...m.boot, mb: m.mb ?? m.boot.mb };
     boot(m.deployment ?? null, body).then(
       () => ((ready = true), emit({ ready: VERSION, ...whatRuns() })),
       (err) => ((scope.over = true), emit({ broken: err instanceof Error ? err.message : String(err), plain: err instanceof OnebaseError })),

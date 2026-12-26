@@ -61,7 +61,7 @@ pub fn start(path: str, plan: onebase.app.Plan, memory: u64, deployment: Option<
         started.ok()
     } catch { onebase.sqlite.Failed { .. } => .None }
     let .Some(e) = made else { return .Broken(NO_ENGINE) }
-    let boot = if deployment is .Some(id) { "${plan.boot_reader[0..plan.boot_reader.len() - 1]},\"deployment\":\"$id\"}" } else { plan.boot_reader.clone() }
+    let boot = if deployment is .Some(id) { "${plan.boot_reader[0..plan.boot_reader.len() - 1]},\"deployment\":\"$id\",\"mb\":${memory >> 20}}" } else { plan.boot_reader.clone() }
     onebase.engine.Js.waits(e, 1)
     let from = std.sys.Clock.now()
     let said = e.step(boot, code, plan.limits.ms)

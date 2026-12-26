@@ -8,8 +8,8 @@ Steps 1 to 5 are done as far as an experiment goes: a real onebase app runs on i
    - *Open:* functions that compute a lot are six to seven times slower. An app like that is better off with today's onebase.
 2. **Contain them.** Done: limits on time and memory for each call, and threads, so a stuck or greedy function doesn't stop the server.
    - *Open:* an endless mutation holds up other writes until its 5 seconds are over.
-3. **Do the rest of what onebase's engine does.** Done: scheduler, accounts, components, HTTP routes, variables, `fetch`, timers, and checking documents when the schema changes. Comparisons with onebase decided when each was done, not its own test suite, which starts onebase from inside Bun.
-   - *Open:* `onebase deploy`, and queries in the dashboard's logs.
+3. **Do the rest of what onebase's engine does.** Done: scheduler, accounts, components, HTTP routes, variables, `fetch`, timers, checking documents when the schema changes, and `onebase deploy`. Comparisons with onebase decided when each was done, not its own test suite, which starts onebase from inside Bun.
+   - *Open:* queries in the dashboard's logs.
 4. **Fix what the draft did badly.** Done: vector search on its own thread, its index loaded in the background and changed in place, and work turned away when memory runs low.
    - *Open:* 80,000 busy connections on 512 MB still end the server. At 120,000 live subscribers it stays up but disconnects them all, and why hasn't been found out.
    - *Open:* searching slows down writes, since both use the first engine.

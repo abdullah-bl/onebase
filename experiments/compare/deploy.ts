@@ -59,6 +59,15 @@ async function until<T>(get: () => T | Promise<T>, good: (value: T) => boolean, 
   }
 }
 
+/** Another server on the database of the first. */
+function startOn(which: Which, port: number, s: Server) {
+  const all = process.env.COMPARE_DB;
+  if (all) process.env.COMPARE_DB = all.replace("WHICH", s.name);
+  const started = start(which, port, s.data, "deploy/one"); // looks at the variable at once
+  if (all) process.env.COMPARE_DB = all;
+  return started;
+}
+
 /** A client on a socket: what each of its live queries has been given, and calls. */
 async function connect(s: Server) {
   const ws = new WebSocket(`${s.url.replace("http", "ws")}/api/sync`);
@@ -232,7 +241,7 @@ async function answers(s: Server, port: number) {
   await s.crash();
   // A database either of them has used runs in the other.
   const other = SERVERS.find((w) => w !== s.name) ?? (s.name as Which);
-  let swapped = await start(other, port, s.data, "deploy/one");
+  const swapped = await startOn(other, port, s);
   note("the other server on it", [await run(swapped, "notes:version"), await run(swapped, "notes:near", { vector: [1, 0.1, 0] }), await run(swapped, "notes:add", { text: "by the other", n: 9 })]);
   note("...rolls back", (await admin(swapped, "rollback", {})).ok);
   await swapped.crash();
@@ -263,8 +272,10 @@ if (wants("answers")) {
 
 // ---------- Deploys while many clients read, write and watch ----------
 
-const DEPLOYS = 30;
+/** onebase takes seconds for each under this load. */
+const DEPLOYS = { onebase: 6, blood: 30, rust: 0 };
 async function load(s: Server) {
+  const deploys = DEPLOYS[s.name as Which];
   const stamped = (n: number) => (n % 2 ? two : one).replace(/STAMP-(one|two)/, `v${n};`);
   const numberIn = (value: unknown) => Number(/^v(\d+);/.exec(String(value))?.[1] ?? NaN);
   await deployed(s, stamped(1));
@@ -326,7 +337,7 @@ async function load(s: Server) {
     unindexed += (db.query(`SELECT count(*) AS n FROM documents WHERE tbl = 'notes' AND id NOT IN (SELECT s.doc_id FROM _search_ids s JOIN sx_notes__search_text t ON t.rowid = s.rid)`).get() as any).n;
     db.close();
   };
-  for (let n = 2; n <= DEPLOYS + 1; n++) {
+  for (let n = 2; n <= deploys + 1; n++) {
     await Bun.sleep(100);
     const from = performance.now();
     if (n % 5 === 0) await push(s, `throw new Error("not this one");`);
@@ -345,7 +356,7 @@ async function load(s: Server) {
   const kept = new Set(there);
   const lost = saved.filter((t) => !kept.has(t));
   took.sort((a, b) => a - b);
-  console.log(`     ${s.name}: ${DEPLOYS} deploys (${took[took.length >> 1]!.toFixed(0)} ms, at most ${took.at(-1)!.toFixed(0)}), ${calls} calls, ${writes} writes confirmed, the longest call ${longest.toFixed(0)} ms`);
+  console.log(`     ${s.name}: ${deploys} deploys (${took[took.length >> 1]!.toFixed(0)} ms, at most ${took.at(-1)!.toFixed(0)}), ${calls} calls, ${writes} writes confirmed, the longest call ${longest.toFixed(0)} ms`);
   const all = (list: string[]) => `${list.length}${list.length ? ` (${[...new Set(list)].slice(0, 3).join("; ")})` : ""}`;
   // What onebase itself does isn't on trial.
   const good = (ok: boolean) => ok || s.name === "onebase";

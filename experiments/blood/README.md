@@ -18,6 +18,7 @@ Given a `postgres://` URL instead of a file, it keeps the data [in Postgres](#po
 - **More engines** answer queries, on as many cores as there are. Each is started when several queries arrive at once.
 - **Slow queries** (`slow.blood`) run again in one of two engines kept for them, so an endless one doesn't hold up anyone else.
 - **Vector search** (`background.blood`) has a thread of its own.
+- **Pushed code** (`trial.blood`) loads on a thread of its own first: see [Deploys](#deploys).
 
 A call may run for 5 seconds without a pause and use 256 MB, less on a small server. After that it gets an error that names the function, and nothing it wrote is saved.
 
@@ -116,9 +117,30 @@ Identical reads that arrive together run once.
 
 An HTTP route may answer with a stream. Its parts are sent as they're made, and the app waits while a client is slow to read them. When a client leaves, the request's `signal` says so.
 
+## Deploys
+
+`onebase deploy`, `--dry-run` and `--rollback` work as they do with onebase, with the same CLI: functions, schema, crons, HTTP routes, components, sign-in and the frontend change without a restart. A restart runs what was pushed last, `ONEBASE_DEPLOY=off` turns deploys off, and `/api/health` says which one runs. With Postgres, a deploy to one server reaches the others on the same database, onebase and Blood together too.
+
+A push goes through these steps:
+
+1. **The code loads in an engine of its own,** on its own thread. If it fails, never ends or takes too much memory, the push is refused and the old code goes on.
+2. **The first engine loads it too,** checks the documents and saves the deploy in one transaction. Nobody else writes from then until its code is in place, or a write by the old code would be missing from a new index.
+3. **The event loop swaps its engines** before it passes on any answer from the new code, or says that the deploy is done. Results that were kept are forgotten and live queries run again. A slow query that began with the old code starts over.
+
+What was pushed imports onebase and Node's modules from the server (`js/deploy.ts`), so the server's own bundle has all of them now. That made it about 120 KB larger, an idle server 2 MB larger, and reads about 4% slower than in the tables above.
+
+What differs from onebase:
+
+- **Limits while loading:** 5 seconds without a pause and 48 MB of memory, where onebase has none. Code that never ends stops onebase.
+- **Code loads several times,** once for each engine. Whatever it does while it loads happens each time.
+- **Node modules** are only those that `js/build.ts` lists. A push that imports another one is refused.
+- **The app given at the start** can't use `await` at its top level. Pushed code can.
+- When code can't be read at all, the error is QuickJS's and worded differently.
+
+To start with nothing and push the app later, make the bundle from an empty folder.
+
 ## What's missing
 
-- **`onebase deploy`:** the app is a bundle given at the start.
 - **HTTP:** a request needs a `Content-Length`. It listens on IPv4 only.
 - **The dashboard** doesn't have queries in its logs and call counts, only mutations, actions, jobs and HTTP requests. It doesn't say when a newer onebase is out.
 - **Uploads** are held in memory whole: up to 64 MB, or 30 to 40 MB on a server with 512 MB.
@@ -146,6 +168,7 @@ Each of these makes the same calls to onebase and to this server and compares ev
 - [`compare/check.ts`](../compare/check.ts), 61 checks: the protocol, concurrent writes, `kill -9` during writes, a database passed from onebase to this server and back, and vector search against a plain comparison of every vector. No answered write was lost, also not in 200 more kills while the log was being moved. A power cut wasn't tested.
 - [`compare/doors.ts`](../compare/doors.ts), 59 answers: calls over the limit on every route, addresses made up by the client, live queries that have to wait, and the dashboard's files.
 - [`compare/streams.ts`](../compare/streams.ts), 13 checks: parts that arrive as they're made, answers that break off, clients that leave or don't read, 200 MB, and the dashboard's live events.
+- [`compare/deploy.ts`](../compare/deploy.ts), 185 answers: pushes by onebase's CLI, 20 that are refused, rollbacks, restarts, variables, and a database passed on to the other server and back. Then 30 deploys while 30 clients read, write and watch, about 900,000 calls each time. No answer came from old code after a deploy was confirmed, and no confirmed write or index entry was lost. After 110 deploys memory was where it was after 10.
 - [`compare/cache.ts`](../compare/cache.ts): results older than a confirmed write, shared random numbers, somebody else's answer, and memory. None were found, and memory stayed level for 600,000 calls.
 - [`compare/postgres.ts`](../compare/postgres.ts), 51 checks: 40 clients writing one document, two servers on one database, 400 writes at once of which some fail, `kill -9` during writes, and a database that restarts or freezes. No answered write was lost. The first three comparisons were also run on Postgres, with the same result; of `writes.ts` that's 993 answers.
 - [`limits/stress.ts`](../limits/stress.ts): endless and greedy functions, large uploads, clients that never read, and searching while vectors change.
@@ -190,6 +213,7 @@ export BLOOD_SERVER=$PWD/onebase_blood BLOOD_APP=$PWD/app.js ONEBASE_SERVER=$PWD
 bun ../compare/check.ts
 bun js/build.ts ../compare/features features.js && BLOOD_APP=$PWD/features.js bun ../compare/features.ts
 for a in platform platform-next platform-wrong; do bun js/build.ts ../compare/$a $a.js; done
+bun js/build.ts ../compare/deploy/one deploy.js && BLOOD_APP=$PWD/deploy.js bun ../compare/deploy.ts
 BLOOD_APP=$PWD/platform.js BLOOD_APP_NEXT=$PWD/platform-next.js BLOOD_APP_WRONG=$PWD/platform-wrong.js bun ../compare/platform.ts
 SECONDS=1.2 SERVER_CPUS=5-9 LOAD_CPUS=15-19 bun ../compare/bench.ts
 ```

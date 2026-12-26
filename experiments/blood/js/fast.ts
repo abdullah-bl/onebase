@@ -6,7 +6,8 @@
 // and vector indexes, and every error in a value. build.ts stops if one of the functions this repeats has changed.
 
 import * as calllog from "../../../src/engine/calllog";
-import { TableScope, validatesTable, type Catalog } from "../../../src/engine/catalog";
+import { indexIdent, TableScope, validatesTable, type Catalog } from "../../../src/engine/catalog";
+import * as database_ from "../../../src/engine/database";
 import { DatabaseImpl, getPath, readerView, type Doc, type ReadSet, type Write as Written } from "../../../src/engine/database";
 import { isIdForTable } from "../../../src/engine/dialect";
 import type { Exec } from "../../../src/engine/driver";
@@ -20,7 +21,9 @@ import { GET, READER, RUN, Tx, type HostDriver, type Write } from "./driver";
 import { native } from "./native";
 import { beginTurn, clearTimeout, type setTimeout } from "./tasks";
 
-const { capture, reasonOf } = calllog as any; // build.ts exports them
+// build.ts exports these.
+const { capture, reasonOf } = calllog as any;
+const { wellFormed } = database_ as any;
 /** The clocks without onebase's guard, which only looks at what queries do. */
 const now = Date.now;
 
@@ -46,6 +49,9 @@ let runtime: any;
 
 /** One of the app's functions, and what's the same for all its calls. */
 type Known = { name: string; type: string; fn: RegisteredFunction; frame: FunctionFrame; budget: CallBudget };
+/** Tables whose queries the engine takes (engines/hot.c and hot.blood), by their numbers there. */
+let queried: { name: string; indexes: string[] }[] = [];
+let numbers = new Map<string, number>();
 /** `simple`: its documents can be written here. `indexes`: for each, its fields, and how they're called in a key of what was written. */
 type Table = { name: string; simple: boolean; validator: unknown; indexes: { path: string; key: string }[][] };
 
@@ -69,6 +75,7 @@ function readCode() {
     const simple = !def.searchIndexes?.length && !def.vectorIndexes?.length && !indexes.flat().some(({ path }: { path: string }) => path.startsWith("_"));
     tables.set(name, { name, simple, indexes, validator: validatesTable(catalog!, name) ? def.validator : null });
   }
+  readTables(catalog);
   const { dialect } = runtime.driver;
   const nextCreationTime = () => runtime.nextCreationTime();
   const same = { dialect, catalog, nextCreationTime, warned: runtime.warnedQueries, onWarning: runtime.dev ? runtime.warn : undefined };
@@ -83,6 +90,56 @@ function readCode() {
   };
   Object.defineProperty(common, "opts", opts);
   Object.defineProperties(commonOwn, { opts, tx: { get(this: Own) { return this.call.gate; } } });
+}
+
+/** Tells the engine about the tables it takes queries of: all of the app's, but for those with an index on what onebase adds to a document. */
+function readTables(catalog: Catalog | null) {
+  queried = [];
+  numbers = new Map();
+  const all: unknown[] = [];
+  for (const name of tables.keys()) {
+    const { indexes } = catalog!.tables[name] as unknown as { indexes: { name: string; fields: string[] }[] };
+    if (indexes.some(({ fields }) => !fields.length || fields.some((f) => f.startsWith("_")))) continue;
+    numbers.set(name, queried.length);
+    queried.push({ name, indexes: indexes.map((i) => i.name) });
+    all.push([name, tables.get(name)!.simple, indexes.map((i) => [i.name, indexIdent("cl", name, i.name), i.fields])]);
+  }
+  if (!native.tables(JSON.stringify(all), runtime.callLimits.documentsRead, whole, ready, slowly, wellFormed, notUnique)) numbers = new Map();
+}
+
+// What the engine asks for when a query isn't one of the usual.
+
+/** The query as onebase makes it. `bounds`: which comparison, the field and the value, one after another. */
+function whole(db: Local, table: number, index: number, bounds: unknown[], descending: boolean): any {
+  const { name, indexes } = queried[table]!;
+  const query = DatabaseImpl.prototype.query.call(db, name) as any;
+  if (index !== NO_INDEX) {
+    query.withIndex(indexes[index] ?? "by_creation_time", bounds.length ? (q: any) => {
+      for (let i = 0; i < bounds.length; i += 3) q[COMPARISONS[bounds[i] as number]!](bounds[i + 1], bounds[i + 2]);
+    } : undefined);
+  }
+  if (descending) query.order("desc");
+  return query;
+}
+const NO_INDEX = 255;
+const COMPARISONS = ["eq", "gt", "gte", "lt", "lte"] as const;
+/** Which connection a statement goes to now: 0, or READER. -1: it has to wait, or can't run any more. */
+function ready(db: Local): number {
+  const { call } = db;
+  return call && call.waits() ? -1 : db.on;
+}
+/** Runs a query as onebase's own code would. `named`: the SQL with the index's name in it, which a deploy may just have dropped. */
+function slowly(db: any, sql: string, named: string, params: unknown[], most: number, ok: (rows: unknown[]) => void, failed: (err: unknown) => void) {
+  const limit = sql.includes(" LIMIT ") || !Number.isSafeInteger(most) ? "" : ` LIMIT ${most}`;
+  const run = (text: string, otherwise: (err: any) => void) => void native.settled(db.tx.all(text + limit, params), ok, otherwise);
+  if (named === sql) run(sql, failed);
+  else run(named, (err) => (/no such index|no query solution/.test(err instanceof Error ? err.message : "") ? run(sql, failed) : failed(err)));
+}
+/** .unique() found two. */
+function notUnique(table: number, docs: Doc[], promise: Promise<unknown>, rounds: number) {
+  const query = DatabaseImpl.prototype.query.call(common, queried[table]!.name) as any;
+  query.run = async () => ({ docs });
+  native.settled(query.unique(), () => {}, (err) => native.settle(rounds, promise, err));
 }
 
 /** The function a client means. null: onebase finds out what's wrong, or what to do. */
@@ -107,6 +164,20 @@ const READ = "SELECT id, tbl, ct, doc FROM documents WHERE id = ?";
 const UPDATE = "UPDATE documents SET doc = ? WHERE id = ?";
 const DELETE = "DELETE FROM documents WHERE id = ?";
 
+/**
+ * A value in a key of what was read or written. Two that a database takes for the same have to be the same here: to SQLite true is 1, and
+ * an object is its text. To Postgres the order of an object's fields doesn't matter.
+ */
+export function keyValue(value: unknown): string {
+  switch (typeof value) {
+    case "string": return value[0] === "{" || value[0] === "[" ? "{}" : JSON.stringify(value);
+    case "boolean": return value ? "1" : "0";
+    case "number": return JSON.stringify(value);
+    case "bigint": return String(value);
+    default: return typeof value === "object" && value ? "{}" : "null";
+  }
+}
+
 /** What was written, as a commit listener sees it. `keys`: as the Blood half matches it with what was read. */
 export class Change implements Written {
   readonly keys: string[];
@@ -120,7 +191,7 @@ export class Change implements Written {
   of(table: Table, doc: Record<string, unknown>) {
     for (const fields of table.indexes) {
       let key = `k|${table.name}`;
-      for (const { path, key: name } of fields) this.keys.push((key += name + JSON.stringify(getPath(doc, path) ?? null)));
+      for (const { path, key: name } of fields) this.keys.push((key += name + keyValue(getPath(doc, path))));
     }
     return this;
   }
@@ -135,6 +206,14 @@ class Local extends DatabaseImpl {
   declare call: Mutation | undefined;
   /** Where its statements go. */
   protected get direct() { return (this.call ? this.call.tx : this.tx) as Tx; }
+
+  /** The connection its statements go to. -1: none will any more. */
+  get on(): number { return this.direct.on_; }
+
+  override query(name: unknown): any {
+    const table = numbers.get(name as string);
+    return table === undefined ? super.query(name) : native.query(this, table);
+  }
 
   /** The table, if its documents can be written here. */
   protected simple(name: unknown): Table | null {
@@ -591,7 +670,7 @@ class Query {
 
   constructor(private readonly known: Known, readonly scope: Scope, readonly who: Identity) {
     this.name = known.name;
-    this.reads = { ids: new Set(), ranges: [] };
+    this.reads = { ids: new Set(), ranges: [], keys: [] } as ReadSet;
     this.tx = new Tx(READER);
     this.tx.rounds = 2;
     this.made = this.all = null;

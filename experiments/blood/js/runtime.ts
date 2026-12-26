@@ -18,7 +18,7 @@ import { VERSION } from "../../../src/version";
 import { AsyncLocalStorage } from "./async_hooks";
 import { HostDriver, type Tx } from "./driver";
 import { HostPostgres, Unreachable, unreachable } from "./driver-postgres";
-import { Change, mutate, query, setUp } from "./fast";
+import { Change, keyValue, mutate, query, setUp } from "./fast";
 import { native } from "./native";
 import { basename, extname, join } from "./node/path";
 import { format } from "./node/util";
@@ -240,7 +240,6 @@ function stopped(why: number) {
 
 // ---------- What was read and written, as keys the Blood half can match ----------
 
-const keyValue = (value: unknown) => JSON.stringify(value ?? null);
 const indexesOf = (table: string) => ((runtime.catalog?.tables[table] as any)?.indexes ?? []) as { name: string; fields: string[] }[];
 
 /**
@@ -249,7 +248,7 @@ const indexesOf = (table: string) => ((runtime.catalog?.tables[table] as any)?.i
  * query may re-run for nothing, but never misses a change.
  */
 function readKeys(reads: ReadSet): string[] {
-  const keys = new Set<string>();
+  const keys = new Set<string>((reads as { keys?: string[] }).keys); // those of queries that the engine took
   for (const id of reads.ids) keys.add(`i|${id}`);
   for (const { table, eq } of reads.ranges) {
     const values = new Map(eq);

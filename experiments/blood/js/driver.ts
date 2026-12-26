@@ -96,6 +96,10 @@ export class Tx implements Exec {
   private refusal() {
     return this.dead === ENDED ? alreadyFinished() : this.dead!;
   }
+  /** Which connection a statement would go to now, 0 or READER. -1: neither, it's refused. */
+  get on_() {
+    return this.dead || (!this.on && gone) ? -1 : this.on;
+  }
   end() {
     this.dead ??= ENDED;
   }

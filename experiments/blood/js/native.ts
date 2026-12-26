@@ -31,6 +31,12 @@ export type Native = {
   last(fn: () => void): boolean;
   /** promise.then(ok, failed). false: it isn't a promise. */
   settled(promise: unknown, ok: (value: any) => void, failed: (err: unknown) => void): boolean;
+  /** ctx.db.query() of a table by its number: see engines/hot.c. */
+  query(db: object, table: number): unknown;
+  /** The app's tables, as JSON, and what those queries need from fast.ts. false: the engine can't take queries of them. */
+  tables(json: string, mostReads: number, ...hosts: ((...args: any[]) => unknown)[]): boolean;
+  /** Rejects a promise of the engine's with an error, after some rounds. */
+  settle(rounds: number, promise: Promise<unknown>, err: unknown): void;
   random<T extends ArrayBufferView>(into: T): T;
   byteLength(text: string): number;
   /** What AsyncLocalStorage holds. With a value, sets it and returns the old one. */

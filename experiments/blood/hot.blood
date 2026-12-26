@@ -1,0 +1,312 @@
+/// What onebase does around an app's own code in every ordinary call, called by the JavaScript engine: engines/hot.c passes
+/// JavaScript's values in and out, and what's to be done with them is decided here. Whatever is out of the ordinary goes
+/// back to onebase's own TypeScript, so errors are worded in one place. js/build.ts stops if a function this repeats has changed.
+namespace onebase.hot
+
+/// The engine, and a value in it. Only valid during the call they come with.
+@repr(transparent)
+@derive(Copy)
+pub struct Engine { priv raw: u64 }
+
+@repr(C)
+@derive(Copy)
+pub struct Value { bits: u64, tag: i64 }
+
+pub shareable extern service Values {
+    /// The number the engine knows a name by. It's kept for as long as the engine is.
+    fn name(e: Engine, @ptr text: [u8], len: u64) -> u32 = "ob_hot_name";
+    /// Keeps the tables for later calls, which get them back as they are.
+    fn keep(e: Engine, words: [u32], text: [u8]) = "ob_hot_keep";
+    /// Adds a value to the text that's being made, as JSON. 0: it can't be done here.
+    fn write(e: Engine, move v: Value) -> i32 = "ob_hot_write";
+    fn add(e: Engine, text: [u8]) = "ob_hot_add";
+    /// Adds a document to the list that's being made: its id and its text are in SQLite's memory. 0: there's no memory for it.
+    fn document(e: Engine, id: u64, id_len: i32, ct: f64, text: u64, len: i32) -> i32 = "ob_hot_document";
+}
+
+// ---------- Tables ----------
+
+// Numbers and text, in memory the engine keeps:
+//   0       how many tables there are; then for each, where it begins
+//   table   name, length; 1 if its documents may be written here; how many indexes; then for each, where it begins
+//   index   name, length; its name in SQLite, length; how many fields; then for each, where it begins
+//   field   path, length; how many parts it has; then the name of each, as the engine knows it
+const CREATION: str = "_creationTime"
+/// The index every table has.
+pub const BY_CREATION: u32 = 254
+/// No index: .withIndex() wasn't called.
+pub const NONE: u32 = 255
+
+priv fn text_at(words: [u32], text: [u8], at: u64) -> [u8] from { text } {
+    let from = words[at].to_u64()
+    text[from..from + words[at + 1].to_u64()]
+}
+
+priv fn table_at(words: [u32], table: u32) -> u64 { words[1 + table.to_u64()].to_u64() }
+priv fn index_at(words: [u32], table: u32, index: u32) -> u64 { words[table_at(words, table) + 4 + index.to_u64()].to_u64() }
+priv fn field_at(words: [u32], index: u64, field: u64) -> u64 { words[index + 5 + field].to_u64() }
+
+priv fn put_text(mut words: Vec<u32>, mut text: std.bytes.Bytes, s: str) {
+    words.push(text.len().to_u32())
+    words.push(s.len().to_u32())
+    text.push_str(s)
+}
+
+/// Letters, digits and _, in parts with a dot between: what onebase allows in a name that goes into SQL.
+priv fn is_path(s: str) -> bool {
+    let first = true
+    for c in std.bytes.of_str(s) {
+        let letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+        if first { if !letter { return false } }
+        else if !(letter || (c >= '0' && c <= '9') || c == '.') { return false }
+        first = c == '.'
+    }
+    !first
+}
+
+/// Takes the tables in: JSON, [[name, writable, [[index, its name in SQLite, [field, ...]], ...]], ...]. Returns 0 if it can't.
+@export("ob_blood_tables")
+pub fn tables(e: Engine, json: [u8]) -> i32 needs { Values } {
+    let words: Vec<u32> = []
+    let text = std.bytes.Bytes.new()
+    let read = try {
+        let all = std.json.Cursor.new(json)
+        let count: u64 = 0
+        let counting = std.json.Cursor.new(json)
+        while counting.next_elem()? is .Some(_) { count += 1 }
+        words.push(count.to_u32())
+        for _ in 0..count { words.push(0) }
+        let n: u64 = 0
+        while all.next_elem()? is .Some(one) {
+            let table = one
+            let .Some(name_at) = table.next_elem()? else { return 0 }
+            let name = name_at.as_str()?
+            let .Some(writable_at) = table.next_elem()? else { return 0 }
+            let writable = writable_at.as_bool()?
+            let .Some(list_at) = table.next_elem()? else { return 0 }
+            let list = list_at
+            let indexes: Vec<u32> = []
+            while list.next_elem()? is .Some(i) {
+                let index = i
+                let .Some(called_at) = index.next_elem()? else { return 0 }
+                let called = called_at.as_str()?
+                let .Some(in_sqlite_at) = index.next_elem()? else { return 0 }
+                let in_sqlite = in_sqlite_at.as_str()?
+                let .Some(paths_at) = index.next_elem()? else { return 0 }
+                let paths = paths_at
+                let fields: Vec<u32> = []
+                while paths.next_elem()? is .Some(p) {
+                    let path = p.as_str()?
+                    if !is_path(path) { return 0 }
+                    fields.push(words.len().to_u32())
+                    put_text(mut words, mut text, path)
+                    let parts = path.split(".")
+                    words.push(parts.len().to_u32())
+                    for part in parts { words.push(Values.name(e, part, part.len())) }
+                }
+                indexes.push(words.len().to_u32())
+                put_text(mut words, mut text, called)
+                put_text(mut words, mut text, in_sqlite)
+                words.push(fields.len().to_u32())
+                for f in fields { words.push(f) }
+            }
+            if !is_path(name) || indexes.len() >= BY_CREATION.to_u64() { return 0 }
+            words[1 + n] = words.len().to_u32()
+            n += 1
+            put_text(mut words, mut text, name)
+            words.push(if writable { 1 } else { 0 })
+            words.push(indexes.len().to_u32())
+            for i in indexes { words.push(i) }
+        }
+        true
+    } catch { std.json.Bad { .. } => false }
+    if !read { return 0 }
+    Values.keep(e, words.view_of(), text.view_of())
+    1
+}
+
+/// The number of a table's index, or -1.
+@export("ob_blood_index")
+pub fn index_named(words: [u32], text: [u8], table: u32, name: [u8]) -> i32 {
+    let usual: [u8] = "by_creation_time"
+    if name == usual { return BY_CREATION.to_i32() }
+    let at = table_at(words, table)
+    for i in 0..words[at + 3].to_u64() {
+        if text_at(words, text, words[at + 4 + i].to_u64()) == name { return i.to_i32() }
+    }
+    -1
+}
+
+// ---------- Queries ----------
+
+/// Everything about a query that its SQL depends on, in 64 bits. A statement is prepared once for each.
+/// From the lowest bit: table 12, index 8, conditions with eq() 4, which of them ask for null 8, lower bound 2, upper bound 2,
+/// descending 1, limited 1, limit 26.
+const MOST_TABLES: u64 = 4096
+const MOST_EQ: u64 = 8
+const MOST_LIMIT: u64 = 67_108_864
+
+priv fn bits(p: u64, from: u64, n: u64) -> u64 { (p >> from) & ((1u64 << n) - 1) }
+priv fn table_of(p: u64) -> u32 { bits(p, 0, 12).to_u32() }
+priv fn index_of(p: u64) -> u32 { bits(p, 12, 8).to_u32() }
+priv fn eq_of(p: u64) -> u64 { bits(p, 20, 4) }
+
+/// One condition of a range. `op`: 0 eq, 1 gt, 2 gte, 3 lt, 4 lte.
+@repr(C)
+@derive(Copy)
+pub struct Condition { op: u32, null: u32, name: u64, len: u64 }
+
+/// The plan of a query with this range, as checkRange() in database.ts would let it through. 0: it wouldn't, or it's one for onebase.
+/// `limit`: below 0, there's none.
+@export("ob_blood_plan")
+pub fn plan(words: [u32], text: [u8], table: u32, index: u32, descending: i32, limit: i64, conditions: [Condition]) -> u64 {
+    provide { std.Unsafe } {
+        if table.to_u64() >= MOST_TABLES || limit >= MOST_LIMIT.to_i64() { return 0 }
+        let declared: u64 = if index >= BY_CREATION { 0 } else { words[index_at(words, table, index) + 4].to_u64() }
+        let eq: u64 = 0
+        let nulls: u64 = 0
+        let lower: u64 = 0
+        let upper: u64 = 0
+        for c in conditions {
+            // Every index ends with the creation time.
+            let ranged = lower + upper > 0
+            if eq > declared || (c.op == 0 && (ranged || eq == MOST_EQ)) { return 0 }
+            let wanted: [u8] = if eq < declared { text_at(words, text, field_at(words, index_at(words, table, index), eq)) } else { CREATION }
+            if c.len != wanted.len() { return 0 }
+            let name = std.ffi.Ptr.from_raw<u8>(c.name)
+            for i in 0..c.len { if std.ffi.Ptr.read_at(name, i) != wanted[i] { return 0 } }
+            if c.op == 0 {
+                if c.null != 0 { nulls = nulls | (1 << eq) }
+                eq += 1
+            } else if c.op <= 2 {
+                if lower > 0 { return 0 }
+                lower = c.op.to_u64()
+            } else {
+                if upper > 0 { return 0 }
+                upper = c.op.to_u64() - 2
+            }
+        }
+        let p = table.to_u64() | (index.to_u64() << 12) | (eq << 20) | (nulls << 24) | (lower << 32) | (upper << 34)
+        let ordered = if descending != 0 { 1u64 << 36 } else { 0 }
+        p | ordered | (if limit >= 0 { (1u64 << 37) | (limit.to_u64() << 38) } else { 0 })
+    }
+}
+
+/// A field in SQL.
+priv fn push_column(mut out: std.bytes.Bytes, path: [u8]) {
+    let creation: [u8] = CREATION
+    if path == creation { out.push_str("ct") }
+    else {
+        out.push_str("json_extract(doc, '$$.")
+        out.push_bytes(path)
+        out.push_str("')")
+    }
+}
+
+/// The SQL that QueryImpl.run() makes, but for the columns it orders by: nobody asks for them here.
+/// `by_name`: names the index if onebase would, see shouldNameIndex().
+priv fn sql_of(words: [u32], text: [u8], p: u64, by_name: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(400)
+    let index = index_of(p)
+    let named = index < BY_CREATION
+    let at = if named { index_at(words, table_of(p), index) } else { 0 }
+    let declared: u64 = if named { words[at + 4].to_u64() } else { 0 }
+    let eq = eq_of(p)
+    out.push_str("SELECT id, ct, doc FROM documents")
+    if by_name && named && eq == 0 {
+        out.push_str(" INDEXED BY \"")
+        out.push_bytes(text_at(words, text, at + 2))
+        out.push_byte('"')
+    }
+    out.push_str(" WHERE tbl = '")
+    out.push_bytes(text_at(words, text, table_at(words, table_of(p))))
+    out.push_byte('\'')
+    for i in 0..eq {
+        out.push_str(" AND ")
+        push_column(mut out, if i < declared { text_at(words, text, field_at(words, at, i)) } else { CREATION })
+        out.push_str(if bits(p, 24 + i, 1) == 1 { " IS NULL" } else { " = ?" })
+    }
+    for (from, less) in [(32u64, false), (34u64, true)] {
+        let bound = bits(p, from, 2)
+        if bound > 0 {
+            out.push_str(" AND ")
+            push_column(mut out, if eq < declared { text_at(words, text, field_at(words, at, eq)) } else { CREATION })
+            out.push_str(if less { " <" } else { " >" })
+            out.push_str(if bound == 2 { "= ?" } else { " ?" })
+        }
+    }
+    // A field with one value for all doesn't change the order, and without it SQLite reads the index as it is.
+    let way = if bits(p, 36, 1) == 1 { " DESC" } else { " ASC" }
+    out.push_str(" ORDER BY ")
+    for i in eq..std.num.max(eq, declared) {
+        push_column(mut out, text_at(words, text, field_at(words, at, i)))
+        out.push_str(way)
+        out.push_str(", ")
+    }
+    out.push_str("ct")
+    out.push_str(way)
+    out.push_str(", id")
+    out.push_str(way)
+    if bits(p, 37, 1) == 1 {
+        out.push_str(" LIMIT ")
+        out.push_u64(bits(p, 38, 26))
+    }
+    out.push_byte(0)
+    out
+}
+
+/// Adds a plan's SQL to the text that's being made.
+@export("ob_blood_sql")
+pub fn sql(e: Engine, words: [u32], text: [u8], plan: u64, by_name: i32) needs { Values } {
+    let made = sql_of(words, text, plan, by_name != 0)
+    Values.add(e, made.view_of()[0..made.len() - 1])
+}
+
+/// Prepares a plan's statement. 0 if it can't be: onebase finds out why.
+@export("ob_blood_prepare")
+pub fn prepare(words: [u32], text: [u8], db: onebase.sqlite.Db, plan: u64) -> u64 needs { onebase.sqlite.C } {
+    for by_name in [true, false] {
+        // Without the index's name if there's no such index: a deploy may just have dropped it.
+        let sql = sql_of(words, text, plan, by_name)
+        if db.prepare_raw(sql.view_of()) is .Some(s) { return s }
+    }
+    0
+}
+
+/// What the query reads, as a key that whoever writes to it has too: all with some values in the first fields of an index, or the
+/// whole table. See readKeys() in runtime.ts. `values`: those of the eq() conditions. 0: it can't be written here.
+@export("ob_blood_read_key")
+pub fn read_key(e: Engine, words: [u32], text: [u8], plan: u64, values: [Value]) -> i32 needs { Values } {
+    let index = index_of(plan)
+    let at = if index < BY_CREATION { index_at(words, table_of(plan), index) } else { 0 }
+    let n = if at > 0 { std.num.min(eq_of(plan), words[at + 4].to_u64()) } else { 0 }
+    Values.add(e, if n > 0 { "k|" } else { "t|" })
+    Values.add(e, text_at(words, text, table_at(words, table_of(plan))))
+    for i in 0..n {
+        Values.add(e, "|")
+        Values.add(e, text_at(words, text, field_at(words, at, i)))
+        Values.add(e, "=")
+        if Values.write(e, values[i]) == 0 { return 0 }
+    }
+    1
+}
+
+const ROW: i32 = 100
+const DONE: i32 = 101
+
+/// Steps through a statement that was made here, and adds each row's document to the engine's list, `most` at most. Returns SQLite's
+/// last answer, which is 101 at the end and 100 if there was more; -1, the engine has no memory left.
+@export("ob_blood_rows")
+pub fn rows(e: Engine, statement: onebase.sqlite.Stmt, most: u64) -> i32 needs { Values, onebase.sqlite.C } {
+    let n: u64 = 0
+    while true {
+        let got = onebase.sqlite.C.step(statement)
+        if got != ROW { return got }
+        if n == most { return ROW }
+        n += 1
+        let id = onebase.sqlite.C.column_text(statement, 0)
+        let text = onebase.sqlite.C.column_text(statement, 2)
+        if Values.document(e, id, onebase.sqlite.C.column_bytes(statement, 0), onebase.sqlite.C.column_double(statement, 1), text, onebase.sqlite.C.column_bytes(statement, 2)) == 0 { return -1 }
+    }
+    DONE
+}

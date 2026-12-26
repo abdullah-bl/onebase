@@ -55,6 +55,11 @@ typedef struct {
 
 enum { KIND, OPTIONAL, TABLE, ELEMENT, FIELDS, VALUES, MEMBERS, VALUE, NAMES };
 
+/* What fast.ts does for hot.c, and names hot.c looks up. */
+enum { WHOLE, READY, SLOW, WELL_FORMED, NOT_UNIQUE, HOSTS };
+enum { BUDGET, READS, EXCEEDED, READ, READ_SET, READ_KEYS, ATOMS };
+#define PLANS 128
+
 /* A promise that failed while nobody waited for it. */
 typedef struct {
     JSValue promise, reason, context;
@@ -99,6 +104,21 @@ typedef struct {
     Template templates[TEMPLATES];
     Template *last[8]; /* the last one at each depth */
     Key keys[KEYS];
+
+    /* hot.c's. */
+    JSClassID query;
+    JSValue range, hosts[HOSTS];
+    void *ranging;      /* the query whose range is being made */
+    JSAtom atoms[ATOMS];
+    double most_reads;  /* how many documents a call may read, or 0 */
+    Text made;          /* text that hot.blood puts together */
+    uint32_t *words, tables; /* the tables, as hot.blood has written them down, and how often they've changed */
+    uint8_t *names_text;
+    size_t words_len, names_len;
+    struct Planned {
+        uint64_t plan;
+        sqlite3_stmt *s;
+    } plans[PLANS * 2]; /* on the first connection, then on the reader */
 } ObEngine;
 
 static inline ObEngine *engine_of(JSContext *ctx) { return JS_GetRuntimeOpaque(ctx->rt); }
@@ -902,54 +922,61 @@ static int statement_start(ObEngine *e, sqlite3 *db, Statement *st, JSValueConst
     return fine ? 0 : -1;
 }
 
+/* Returns whether it threw. */
+static int bind_value(ObEngine *e, sqlite3_stmt *s, int at, JSValueConst v) {
+    JSContext *ctx = e->ctx;
+    int bad = 0;
+    switch (JS_VALUE_GET_NORM_TAG(v)) {
+    case JS_TAG_UNDEFINED:
+    case JS_TAG_NULL: bad = sqlite3_bind_null(s, at); break;
+    case JS_TAG_BOOL:
+    case JS_TAG_INT: bad = sqlite3_bind_int64(s, at, JS_VALUE_GET_INT(v)); break;
+    case JS_TAG_FLOAT64: {
+        /* Whole numbers go in as such, as bun:sqlite does. */
+        double d = JS_VALUE_GET_FLOAT64(v);
+        if (d == floor(d) && fabs(d) < 9e18) bad = sqlite3_bind_int64(s, at, (int64_t)d);
+        else if (isnan(d)) bad = sqlite3_bind_null(s, at);
+        else bad = sqlite3_bind_double(s, at, d);
+        break;
+    }
+    case JS_TAG_STRING:
+    case JS_TAG_STRING_ROPE: {
+        size_t len;
+        const char *text = JS_ToCStringLen(ctx, &len, v);
+        if (!text) return -1;
+        bad = sqlite3_bind_text(s, at, text, (int)len, SQLITE_TRANSIENT);
+        JS_FreeCString(ctx, text);
+        break;
+    }
+    case JS_TAG_SHORT_BIG_INT:
+    case JS_TAG_BIG_INT: {
+        int64_t n;
+        if (JS_ToBigInt64(ctx, &n, v)) return -1;
+        bad = sqlite3_bind_int64(s, at, n);
+        break;
+    }
+    default: {
+        size_t len;
+        const uint8_t *bytes = JS_GetTypedArrayType(v) >= 0 ? bytes_of(ctx, v, &len) : NULL;
+        if (!bytes) {
+            JS_ThrowTypeError(ctx, "A value of this kind can't go into a query.");
+            return -1;
+        }
+        bad = sqlite3_bind_blob(s, at, bytes, (int)len, SQLITE_TRANSIENT);
+    }
+    }
+    if (bad) sql_failed(e, sqlite3_db_handle(s));
+    return bad ? -1 : 0;
+}
 static int statement_bind(ObEngine *e, Statement *st, JSValueConst params) {
     JSContext *ctx = e->ctx;
     int64_t n;
     if (JS_GetLength(ctx, params, &n)) return -1;
     for (int64_t i = 0; i < n; i++) {
         JSValue v = JS_GetPropertyInt64(ctx, params, i);
-        int at = (int)i + 1, bad = 0;
-        switch (JS_VALUE_GET_NORM_TAG(v)) {
-        case JS_TAG_UNDEFINED:
-        case JS_TAG_NULL: bad = sqlite3_bind_null(st->s, at); break;
-        case JS_TAG_BOOL:
-        case JS_TAG_INT: bad = sqlite3_bind_int64(st->s, at, JS_VALUE_GET_INT(v)); break;
-        case JS_TAG_FLOAT64: {
-            /* Whole numbers go in as such, as bun:sqlite does. */
-            double d = JS_VALUE_GET_FLOAT64(v);
-            if (d == floor(d) && fabs(d) < 9e18) bad = sqlite3_bind_int64(st->s, at, (int64_t)d);
-            else if (!isfinite(d)) bad = sqlite3_bind_null(st->s, at);
-            else bad = sqlite3_bind_double(st->s, at, d);
-            break;
-        }
-        case JS_TAG_STRING:
-        case JS_TAG_STRING_ROPE: {
-            size_t len;
-            const char *text = JS_ToCStringLen(ctx, &len, v);
-            if (!text) {
-                JS_FreeValue(ctx, v);
-                return -1;
-            }
-            bad = sqlite3_bind_text(st->s, at, text, (int)len, SQLITE_TRANSIENT);
-            JS_FreeCString(ctx, text);
-            break;
-        }
-        default: {
-            size_t len;
-            const uint8_t *bytes = JS_GetTypedArrayType(v) >= 0 ? bytes_of(ctx, v, &len) : NULL;
-            if (!bytes) {
-                JS_FreeValue(ctx, v);
-                JS_ThrowPlainError(ctx, "A value of this kind can't go into a query.");
-                return -1;
-            }
-            bad = sqlite3_bind_blob(st->s, at, bytes, (int)len, SQLITE_TRANSIENT);
-        }
-        }
+        int bad = bind_value(e, st->s, (int)i + 1, v);
         JS_FreeValue(ctx, v);
-        if (bad) {
-            sql_failed(e, sqlite3_db_handle(st->s));
-            return -1;
-        }
+        if (bad) return -1;
     }
     return 0;
 }
@@ -962,19 +989,16 @@ static JSValue column_text(ObEngine *e, sqlite3_stmt *s, int i) {
     return js_new_string8_len(e->ctx, text, n);
 }
 
-/* The document in a row, with its id and creation time in front, as onebase hands it out. */
-static JSValue column_document(ObEngine *e, Statement *st) {
+/* A stored document, with its id and creation time in front, as onebase hands it out. */
+static JSValue whole_document(ObEngine *e, const uint8_t *id, size_t id_len, double ct, const char *json, size_t n) {
     JSContext *ctx = e->ctx;
-    const char *json = (const char *)sqlite3_column_text(st->s, st->doc);
-    size_t n = sqlite3_column_bytes(st->s, st->doc);
-    if (!json) return JS_NULL;
-    if (st->id < 0 || st->ct < 0 || n < 2 || json[0] != '{') return parse(e, json, n);
+    if (n < 2 || json[0] != '{') return parse(e, json, n);
     Text *t = &e->spare;
     text_clear(t);
     text_add(t, "{\"_id\":", 7);
-    text_quoted8(t, sqlite3_column_text(st->s, st->id), sqlite3_column_bytes(st->s, st->id));
+    text_quoted8(t, id, id_len);
     text_add(t, ",\"_creationTime\":", 17);
-    text_double(t, sqlite3_column_double(st->s, st->ct));
+    text_double(t, ct);
     if (json[1] != '}') text_byte(t, ',');
     Document *d = js_malloc(ctx, sizeof *d + t->len + n);
     if (!d) return JS_EXCEPTION;
@@ -996,6 +1020,13 @@ static JSValue column_document(ObEngine *e, Statement *st) {
     }
     JS_VALUE_GET_OBJ(v)->u.opaque = d;
     return v;
+}
+static JSValue column_document(ObEngine *e, Statement *st) {
+    const char *json = (const char *)sqlite3_column_text(st->s, st->doc);
+    size_t n = sqlite3_column_bytes(st->s, st->doc);
+    if (!json) return JS_NULL;
+    if (st->id < 0 || st->ct < 0) return parse(e, json, n);
+    return whole_document(e, sqlite3_column_text(st->s, st->id), sqlite3_column_bytes(st->s, st->id), sqlite3_column_double(st->s, st->ct), json, n);
 }
 
 /* `before`: the row before, or undefined. */
@@ -1851,6 +1882,9 @@ NATIVE(soon) {
     return promise;
 }
 
+/* settle(rounds, promise, error): fails a promise that new_promise() made. */
+NATIVE(settle) { return answer(ctx, argv[0], argv[1], argv[2], true, JS_UNDEFINED, JS_UNDEFINED) ? JS_EXCEPTION : JS_UNDEFINED; }
+
 static JSValue call_job(JSContext *ctx, int argc, JSValueConst *argv) {
     int r = again(ctx, call_job, argc, argv);
     if (r) return r < 0 ? JS_EXCEPTION : JS_UNDEFINED;
@@ -1909,6 +1943,8 @@ NATIVE(settled) {
     return perform_promise_then(ctx, argv[0], none, argv + 1) ? JS_EXCEPTION : JS_TRUE;
 }
 
+#include "hot.c"
+
 /* ---------- The calls engine.blood makes ---------- */
 
 /* Stops the script. No `catch` in it can prevent that. */
@@ -1965,11 +2001,12 @@ ObEngine *ob_js_new(sqlite3 *db, sqlite3 *reader, uint64_t memory) {
         {"fetch", native_fetch, 1}, {"password", native_password, 3}, {"finished", native_finished, 0}, {"digest", native_digest, 2}, {"hmac", native_hmac, 2},
         {"verify", native_verify, 5}, {"sign", native_sign, 3}, {"aes", native_aes, 5}, {"postgres", native_postgres, 8}, {"postgresNow", native_postgres_now, 1},
         {"id", native_id, 1}, {"fits", native_fits, 3}, {"stored", native_stored, 1}, {"copy", native_copy, 2}, {"soon", native_soon, 5}, {"after", native_after, 4}, {"strays", native_strays, 0},
-        {"wait", native_wait, 2}, {"last", native_last, 1}, {"settled", native_settled, 3},
+        {"wait", native_wait, 2}, {"last", native_last, 1}, {"settled", native_settled, 3}, {"query", native_query, 2}, {"tables", native_tables, 7}, {"settle", native_settle, 3},
     };
     static const char *const names[NAMES] = {"kind", "isOptional", "tableName", "element", "fields", "values", "members", "value"};
     for (int i = 0; i < NAMES; i++) e->names[i] = JS_NewAtom(ctx, names[i]);
     for (size_t i = 0; i < countof(calls); i++) JS_SetPropertyStr(ctx, native, calls[i].name, JS_NewCFunction(ctx, calls[i].call, calls[i].name, calls[i].args));
+    hot_start(e);
     JS_SetPropertyStr(ctx, global, "onebaseNative", native);
     JS_SetPropertyStr(ctx, json, "stringify", JS_NewCFunction(ctx, native_stringify, "stringify", 3));
     JS_SetPropertyStr(ctx, json, "parse", JS_NewCFunction(ctx, native_parse, "parse", 2));
@@ -1989,6 +2026,7 @@ void ob_js_free(ObEngine *e) {
     JS_SetHostPromiseRejectionTracker(e->rt, NULL, NULL);
     drop_strays(e);
     for (int i = 0; i < MAX_STATEMENTS; i++) statement_end(e, &e->statements[i]);
+    hot_end(e);
     for (int i = 0; i < TEMPLATES; i++) js_free_shape_null(e->rt, e->templates[i].shape);
     for (int i = 0; i < KEYS; i++) JS_FreeAtom(e->ctx, e->keys[i].atom);
     for (int i = 0; i < NAMES; i++) JS_FreeAtom(e->ctx, e->names[i]);

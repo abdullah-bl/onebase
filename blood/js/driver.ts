@@ -7,12 +7,12 @@
 // after it has written, all of it is rolled back and the statements before it run again. They're the same ones
 // on the same data, so they do the same. After that there are savepoints for a while, in case more fail.
 
-import { diskRoom, describeFullDisk, StorageFullError } from "../../../src/engine/disk";
-import { getPath } from "../../../src/engine/database";
-import { sqliteDialect, tableLiteral, type Dialect } from "../../../src/engine/dialect";
-import type { Driver, Exec, Row } from "../../../src/engine/driver";
-import { alreadyFinished } from "../../../src/engine/guard";
-import type { VectorIndexDef } from "../../../src/schema";
+import { diskRoom, describeFullDisk, StorageFullError } from "../../src/engine/disk";
+import { getPath } from "../../src/engine/database";
+import { sqliteDialect, tableLiteral, type Dialect } from "../../src/engine/dialect";
+import type { Driver, Exec, Row } from "../../src/engine/driver";
+import { alreadyFinished } from "../../src/engine/guard";
+import type { VectorIndexDef } from "../../src/schema";
 import { native } from "./native";
 import { later } from "./tasks";
 

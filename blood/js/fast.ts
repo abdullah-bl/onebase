@@ -5,16 +5,16 @@
 // Whatever is out of the ordinary goes to onebase's own code: calls that aren't here, components, table hooks, search
 // and vector indexes, and every error in a value. build.ts stops if one of the functions this repeats has changed.
 
-import * as calllog from "../../../src/engine/calllog";
-import { indexIdent, TableScope, validatesTable, type Catalog } from "../../../src/engine/catalog";
-import * as database_ from "../../../src/engine/database";
-import { DatabaseImpl, readerView, type Doc, type ReadSet, type Write as Written } from "../../../src/engine/database";
-import { isIdForTable } from "../../../src/engine/dialect";
-import type { Exec } from "../../../src/engine/driver";
-import { currentFunction, type FunctionFrame } from "../../../src/engine/guard";
-import { CallBudget } from "../../../src/engine/limits";
-import { Turns } from "../../../src/engine/turns";
-import type { RegisteredFunction, UserIdentity } from "../../../src/server";
+import * as calllog from "../../src/engine/calllog";
+import { indexIdent, TableScope, validatesTable, type Catalog } from "../../src/engine/catalog";
+import * as database_ from "../../src/engine/database";
+import { DatabaseImpl, readerView, type Doc, type ReadSet, type Write as Written } from "../../src/engine/database";
+import { isIdForTable } from "../../src/engine/dialect";
+import type { Exec } from "../../src/engine/driver";
+import { currentFunction, type FunctionFrame } from "../../src/engine/guard";
+import { CallBudget } from "../../src/engine/limits";
+import { Turns } from "../../src/engine/turns";
+import type { RegisteredFunction, UserIdentity } from "../../src/server";
 import type { AsyncLocalStorage } from "./async_hooks";
 import { DELETE, INSERT, READER, Tx, UPDATE, type HostDriver, type Write } from "./driver";
 import { native } from "./native";

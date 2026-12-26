@@ -1,7 +1,7 @@
 #!/bin/sh
 # Compiles the JavaScript engine and SQLite to vendor/lib/libengine.a, which package.blood links. First with counters in
 # them, to run an app and see which paths matter, then for real: every call takes 10 to 20% less than with -O3 alone.
-# Run it once, and again when quickjs.c, hot.c, quickjs.patch or vendor/ has changed. Needs clang and its
+# Run it once, and again when quickjs.c, hot.c, src/hot.blood, quickjs.patch or vendor/ has changed. Needs clang and its
 # llvm-profdata, patch, bun and blood.
 set -e
 cd "$(dirname "$0")/.."
@@ -21,7 +21,7 @@ patch -s -F0 -o "$work/quickjs-amalgam.c" vendor/quickjs-amalgam.c engines/quick
 }
 # What the engine calls in hot.blood, for the program that counts. The server has its own copy, from the same file.
 mkdir "$work/hot"
-cp hot.blood sqlite.blood "$work/hot/"
+cp src/hot.blood src/sqlite.blood "$work/hot/"
 cat > "$work/hot/package.blood" << 'END'
 Package {
     name: "onebase_hot"
@@ -30,7 +30,7 @@ Package {
 }
 END
 (cd "$work/hot" && blood build . --emit staticlib -o "$work/libhot.a")
-bun js/build.ts ../compare/onebase "$work/app.js" > /dev/null
+bun js/build.ts compare/onebase "$work/app.js" > /dev/null
 clang $flags -c engines/services.c -o "$work/services.o" &
 clang $flags -c engines/postgres.c -o "$work/postgres.o" &
 clang $flags -c engines/train.c -o "$work/train.o" &
@@ -40,6 +40,7 @@ wait
 link="$work/train.o $work/services.o $work/postgres.o $work/libhot.a -lm -lpthread -ldl"
 clang -fprofile-generate="$work/counts" "$work/counting.o" "$work/counting-sqlite.o" $link -o "$work/counting"
 "$work/counting" "$work/app.js" "$work/a.sqlite" 4000 > /dev/null
+"$work/counting" "$work/app.js" "$work/b.sqlite" 2000 long > /dev/null
 "$profdata" merge "$work/counts" -o "$work/profile"
 clang $flags $sqlite -fprofile-use="$work/profile" -c vendor/sqlite3.c -o "$work/sqlite.o"
 clang $flags -fprofile-use="$work/profile" -c engines/quickjs.c -o "$work/quickjs.o"
@@ -47,4 +48,6 @@ mkdir -p vendor/lib
 rm -f vendor/lib/libengine.a
 ar rcs vendor/lib/libengine.a "$work/quickjs.o" "$work/sqlite.o"
 clang "$work/quickjs.o" "$work/sqlite.o" $link -o "$work/train"
-"$work/train" "$work/app.js" "$work/b.sqlite" 8000
+"$work/train" "$work/app.js" "$work/c.sqlite" 8000
+echo "The same, run by onebase's own code:"
+"$work/train" "$work/app.js" "$work/d.sqlite" 4000 long

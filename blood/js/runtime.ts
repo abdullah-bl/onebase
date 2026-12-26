@@ -32,7 +32,8 @@ import { Request, Response } from "./web";
 
 type Identity = UserIdentity | null;
 /** `ms` and `mb`: the limits on one turn. */
-type Options = { path: string; site: string; public: string; hops: number; reader: boolean; ms: number; mb: number };
+/** `long`: no call takes the way of fast.ts. For engines/train.c. */
+type Options = { path: string; site: string; public: string; hops: number; reader: boolean; ms: number; mb: number; long?: boolean };
 
 type Message =
   /** `deployment`: for a reader, the one whose code it runs. That's in the database, or comes along if it isn't yet. `mb`: all the memory it has. */
@@ -51,6 +52,8 @@ const emit = (about: object, value: unknown = null) => native.emit(JSON.stringif
 
 let runtime: Runtime;
 let driver: HostDriver | HostPostgres;
+/** Whether calls may take the way of fast.ts, which needs SQLite. */
+let short = false;
 let options: Options;
 
 // ---------- Calls under way, and their limits ----------
@@ -354,6 +357,7 @@ async function boot(deployment: string | null, pushed?: Uint8Array) {
   });
   (runtime as any).withinLimit = withinLimit;
   if (driver instanceof HostDriver) setUp({ runtime, driver, scopes, running, done, failed, wrote, readKeys, whole });
+  short = driver instanceof HostDriver && !options.long;
   if (options.reader) {
     if (postgres) return; // it's only to see whether the code loads
     const key = await driver.read((tx) => tx.get(`SELECT value FROM _meta WHERE "key" = 'handles'`));
@@ -575,7 +579,7 @@ function whole(id: number, name: string, args: unknown, who: Identity, source: a
 function step(m: Message, body?: Uint8Array<ArrayBuffer>) {
   if ("query" in m) {
     // null, from /api/run: whatever it is. It gets here only if it isn't a mutation or an action.
-    if ((m.as === "query" || m.as === null) && driver instanceof HostDriver && query(m.query, m)) return;
+    if ((m.as === "query" || m.as === null) && short && query(m.query, m)) return;
     const scope = begin(m.id, m.query, "query");
     const readSet: ReadSet = { ids: new Set(), ranges: [] };
     try {
@@ -592,7 +596,7 @@ function step(m: Message, body?: Uint8Array<ArrayBuffer>) {
       failed(scope, err, { reads: [] });
     }
   } else if ("call" in m) {
-    if (m.kind === "mutation" && driver instanceof HostDriver && mutate(m.call, m, m.from)) return;
+    if (m.kind === "mutation" && short && mutate(m.call, m, m.from)) return;
     if (m.kind === "mutation") return whole(m.id, m.call, m.args, m.who, m.from);
     const scope = begin(m.id, m.call, m.kind);
     runtime.runAction(m.call, m.args, { identity: m.who, source: m.from }).then((value) => done(scope, value), (err) => failed(scope, err));

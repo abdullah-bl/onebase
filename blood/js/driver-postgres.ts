@@ -37,6 +37,8 @@ class Tx implements Exec {
 /** Changes whose answer onebase doesn't look at. If one fails, the mutation runs again, and waits for each: see writes.ts. */
 const UNSEEN = /^(INSERT INTO documents|UPDATE documents|DELETE FROM documents|INSERT INTO _scheduled|SAVEPOINT|RELEASE|ROLLBACK TO) /;
 
+const ONE = Object.assign([], { count: 1 }) as never;
+
 const wholeDoc = (row: Row) => ({ _id: row.id, _creationTime: Number(row.ct), ...postgresDialect.parseDoc(row.doc) });
 
 export class HostPostgres extends PostgresDriver {
@@ -56,8 +58,11 @@ export class HostPostgres extends PostgresDriver {
   };
   /** Without waiting for the answer. */
   private tells(tx: Transaction): Exec {
-    return this.inner.exec({ unsafe: async (sql, params = []) => (tx.tell(sql, params), Object.assign([], { count: 1 })) });
+    if (this.telling?.tx !== tx) this.telling = { tx, exec: this.inner.exec({ unsafe: async (sql, params = []) => (tx.tell(sql, params), ONE) }) };
+    return this.telling.exec;
   }
+  /** What tells() made last: writes run one after another. */
+  private telling: { tx: Transaction; exec: Exec } | null = null;
 
   override read<T>(fn: (tx: Exec) => Promise<T>): Promise<T> {
     return this.inner.sql.begin(this.within(fn), true).catch((err) => {
@@ -65,16 +70,14 @@ export class HostPostgres extends PostgresDriver {
     });
   }
   /** `committed`: as in driver.ts. */
-  override async write<T>(fn: (tx: Exec) => Promise<T>, committed?: (result: T) => void): Promise<T> {
+  override write<T>(fn: (tx: Exec) => Promise<T>, committed?: (result: T) => void): Promise<T> {
     const saved = this.inner.sql.write(this.within(fn)).catch((err): never => {
       if (!(err instanceof PostgresError && err.lost)) throw err;
       if (err.unsure) this.doubt();
       throw unreachable(err.message, err.errno === LATE, err);
     });
     if (!committed) return saved;
-    const value = await saved;
-    committed(value);
-    return value;
+    return saved.then((value) => (committed(value), value));
   }
   /** Nobody waits for the answer: if it fails, so does saving. */
   override publish(tx: Exec, message: string) {

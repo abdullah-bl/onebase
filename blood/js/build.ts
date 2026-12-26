@@ -57,6 +57,13 @@ const FASTER: Record<string, [from: string, to: string][]> = {
     ],
   ],
   // For fast.ts.
+  // The same few statements again and again. Those without a value may have a name made up for them, so they aren't kept.
+  "engine/driver.ts": [
+    [
+      `function numbered(sql: string): string {\n  let i = 0;\n  return sql.replace(/\\?/g, () => \`$\${++i}\`);\n}`,
+      `const known = new Map<string, string>();\nfunction numbered(sql: string): string {\n  const before = known.get(sql);\n  if (before !== undefined) return before;\n  let i = 0;\n  const made = sql.replace(/\\?/g, () => \`$\${++i}\`);\n  if (i && known.size < 1000) known.set(sql, made);\n  return made;\n}`,
+    ],
+  ],
   "engine/calllog.ts": [
     [`const capture = new AsyncLocalStorage`, `export const capture = new AsyncLocalStorage`],
     [`function reasonOf(`, `export function reasonOf(`],

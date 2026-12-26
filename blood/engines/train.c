@@ -1,6 +1,7 @@
 /* Runs an app in the engine without a server around it, over and over: engines/build.sh uses it to show the compiler
    which paths matter, and it tells how long each kind of call takes.
-     train <bundle of compare/onebase> <new database file> [times] */
+     train <bundle of compare/onebase> <new database file> [times] [long]
+   With `long`, every call is run by onebase's own code, as with Postgres, and none takes the way of js/fast.ts. */
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -84,7 +85,7 @@ int main(int count, char **args) {
     if (ob_js_load(e, script, n) || !ob_js_ready(e)) return fprintf(stderr, "The bundle doesn't load.\n"), 1;
 
     char message[2000], channel[100];
-    snprintf(message, sizeof message, "{\"boot\":{\"path\":\"%s\",\"site\":\"http://localhost:1\",\"public\":\"\",\"reader\":false,\"ms\":10000,\"mb\":256}}", args[2]);
+    snprintf(message, sizeof message, "{\"boot\":{\"path\":\"%s\",\"site\":\"http://localhost:1\",\"public\":\"\",\"reader\":false,\"long\":%s,\"ms\":10000,\"mb\":256}}", args[2], count > 4 ? "true" : "false");
     step(message);
     settle();
     step("{\"id\":1,\"call\":\"channels:getOrCreate\",\"kind\":\"mutation\",\"args\":{\"name\":\"g\"},\"who\":null,\"from\":\"client\"}");

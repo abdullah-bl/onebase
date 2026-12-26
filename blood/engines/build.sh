@@ -40,6 +40,7 @@ wait
 link="$work/train.o $work/services.o $work/postgres.o $work/libhot.a -lm -lpthread -ldl"
 clang -fprofile-generate="$work/counts" "$work/counting.o" "$work/counting-sqlite.o" $link -o "$work/counting"
 "$work/counting" "$work/app.js" "$work/a.sqlite" 4000 > /dev/null
+"$work/counting" "$work/app.js" "$work/b.sqlite" 2000 long > /dev/null
 "$profdata" merge "$work/counts" -o "$work/profile"
 clang $flags $sqlite -fprofile-use="$work/profile" -c vendor/sqlite3.c -o "$work/sqlite.o"
 clang $flags -fprofile-use="$work/profile" -c engines/quickjs.c -o "$work/quickjs.o"
@@ -48,3 +49,5 @@ rm -f vendor/lib/libengine.a
 ar rcs vendor/lib/libengine.a "$work/quickjs.o" "$work/sqlite.o"
 clang "$work/quickjs.o" "$work/sqlite.o" $link -o "$work/train"
 "$work/train" "$work/app.js" "$work/c.sqlite" 8000
+echo "The same, run by onebase's own code:"
+"$work/train" "$work/app.js" "$work/d.sqlite" 4000 long

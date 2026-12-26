@@ -5,7 +5,8 @@ Database: a SQLite file, or a postgres:// URL. Without one, ONEBASE_DB says whic
 Address: 127.0.0.1 (the default) or 0.0.0.0. The app sees this program's environment variables;
 ONEBASE_SITE_URL is where people reach it, and ONEBASE_ADMIN_KEY the key for the dashboard at /_admin.
 ONEBASE_RATE_LIMIT, like 100/10s or 600/m, is how often one client may call functions. Behind a proxy that sets
-X-Forwarded-For, ONEBASE_TRUST_PROXY=1 says so (or how many proxies there are)."
+X-Forwarded-For, ONEBASE_TRUST_PROXY=1 says so (or how many proxies there are).
+With ONEBASE_LIBPQ=1, Postgres is reached through libpq even without encryption."
 
 /// What one call may take.
 const MS: u64 = 5000
@@ -56,7 +57,8 @@ pub fn main() -> u8 {
         let address = std.sys.Ipv4Addr.from_bits(if everywhere { 0 } else { 0x7f00_0001 })
         let site = (try std.os.env("ONEBASE_SITE_URL")).ok() ?? (if everywhere { "http://localhost:$port" } else { "http://127.0.0.1:$port" })
         provide { onebase.engine.Js, onebase.sqlite.C, std.tasks.PoolTasks } {
-            let direct: Option<pg.Config> = if onebase.store.is_postgres(path) { onebase.postgres.direct(path) } else { .None }
+            // Without libpq, unless the connection needs it or it's asked for.
+            let direct: Option<pg.Config> = if onebase.store.is_postgres(path) && env("ONEBASE_LIBPQ") != "1" { onebase.postgres.direct(path) } else { .None }
             if onebase.store.is_postgres(path) { onebase.engine.Js.use_postgres(std.bytes.of_str("$path\0").view_of(), if direct is .Some(_) { 1 } else { 0 }) }
             let failed: Option<str> = try {
                 let remote = onebase.store.is_postgres(path)

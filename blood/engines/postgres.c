@@ -1,7 +1,7 @@
-/* Connections to Postgres, for js/postgres.ts, which looks after pools and transactions. Each request has a number, and its
+/* Connections to Postgres, for js/postgres.ts, which looks after transactions. All engines share them, and take turns. Each request has a number, and its
    answer comes as in services.c: JSON, with the rows in it,
 
-     {"count":1,"rows":[{"id":"a","ct":5,"doc":{...}}]}        or when it failed        {"message":"...","code":"40001","lost":false}
+     {"rows":[{"id":"a","ct":5,"doc":{...}}],"count":1}        or when it failed        {"message":"...","code":"40001","lost":false}
 
    postgres.blood does the work: requests are written down for it here. What it can't do is left to libpq, in the second half
    of this file: encrypted connections above all. libpq is only loaded for that. */
@@ -94,6 +94,7 @@ typedef struct Wait { struct Wait *next; int64_t id; int fine; char *text; } Wai
 static Wait *waits;
 static pthread_cond_t answered = PTHREAD_COND_INITIALIZER;
 
+/* `fine`: 0, it failed; 2, it's rows; 1, anything else. */
 void ob_pg_say(int64_t id, int fine, const char *text, size_t len) {
     if (id > 0) return ob_done_say(id, fine, text, len);
     pthread_mutex_lock(&lock);
@@ -103,6 +104,164 @@ void ob_pg_say(int64_t id, int fine, const char *text, size_t len) {
         if (!w->text) abort();
     }
     pthread_cond_broadcast(&answered);
+    pthread_mutex_unlock(&lock);
+}
+
+/* ---------- Whose turn it is ---------- */
+
+/* Statements each connection keeps prepared. Any others are planned each time. */
+#define STATEMENTS 500
+#define PLACES 1024
+typedef struct Link {
+    struct Link *next;
+    int number;
+    int64_t owner;           /* the engine that uses it; FREE, it waits for one */
+    int count;               /* the statements it has seen: the number of each is its place in `sql` */
+    char **sql;              /* NULL for one that may not have worked */
+    uint16_t places[PLACES]; /* where to find them: their numbers plus one, by what the text comes to */
+} Link;
+enum { FREE = -2 };
+static Link *links, *unused; /* the unused ones are in `unused`, the last to be used first */
+
+/* An engine that waits for a connection. */
+typedef struct Waiter { struct Waiter *next; int64_t id; } Waiter;
+static Waiter *waiters, **last_waiter = &waiters;
+static int places_taken, places_held[OB_OWNERS]; /* by all, those that opened connections keep; and by each engine */
+
+static Link **find(Link **at, int number) {
+    while (*at && (*at)->number != number) at = &(*at)->next;
+    return at;
+}
+static void free_link(Link *l) {
+    for (int i = 0; i < l->count; i++) free(l->sql[i]);
+    free(l->sql), free(l);
+}
+
+/* These want `lock`, and give what's left to say to ob_pg_say, which takes it itself, in `told`. */
+typedef struct { int64_t id; char text[16]; } Told;
+/* The next engine in line gets this connection, or with none, the place of one. Returns whether there was any. */
+static int pass_on(Link *l, Told *told) {
+    Waiter *w = waiters;
+    if (!w) return 0;
+    if (!(waiters = w->next)) last_waiter = &waiters;
+    told->id = w->id;
+    snprintf(told->text, sizeof told->text, "%d", l ? l->number : -1);
+    places_held[(w->id >> OB_OWN) % OB_OWNERS]++;
+    if (l) l->owner = w->id >> OB_OWN, l->next = links, links = l;
+    free(w);
+    return 1;
+}
+static void tell(const Told *told) {
+    if (told->id) ob_pg_say(told->id, 1, told->text, strlen(told->text));
+}
+
+static int ask_blood(int what, int64_t id, int conn);
+static void close_it(int conn);
+
+/* A connection that nobody uses, or -1 for a place to open one in, of which there are `most`. If there's neither, `id` hears
+   of the next, and this returns 0. Only the engine matters in an `id` that has no number: then nobody hears. */
+int ob_pg_borrow(int64_t id, int most) {
+    int64_t owner = id >> OB_OWN;
+    int nameless = !(id & ((1ll << OB_OWN) - 1)), got = 0;
+    Told told = {0};
+    pthread_mutex_lock(&lock);
+    Link *l = unused;
+    if (l) {
+        unused = l->next;
+        l->owner = owner, l->next = links, links = l;
+        got = l->number;
+    } else if (places_taken < most) {
+        places_taken++;
+        got = -1;
+    }
+    if (got) {
+        places_held[owner % OB_OWNERS]++;
+        if (!nameless) told.id = id, snprintf(told.text, sizeof told.text, "%d", got);
+    } else if (!nameless) {
+        Waiter *w = malloc(sizeof *w);
+        if (!w) abort();
+        *w = (Waiter){.id = id};
+        *last_waiter = w, last_waiter = &w->next;
+    }
+    pthread_mutex_unlock(&lock);
+    tell(&told);
+    return got;
+}
+
+/* Gives a connection back, or with 0, the place of one that was closed. */
+void ob_pg_give(int64_t owner, int conn) {
+    Told told = {0};
+    pthread_mutex_lock(&lock);
+    places_held[owner % OB_OWNERS]--;
+    Link **at = find(&links, conn), *l = conn ? *at : NULL;
+    if (l) *at = l->next;
+    if (!pass_on(l, &told)) {
+        if (l) l->owner = FREE, l->next = unused, unused = l;
+        else places_taken--;
+    }
+    pthread_mutex_unlock(&lock);
+    tell(&told);
+}
+
+/* Closes those that nobody uses: they may be gone. */
+void ob_pg_renew(void) {
+    pthread_mutex_lock(&lock);
+    Link *all = unused;
+    unused = NULL;
+    for (Link *l = all; l; l = l->next) places_taken--;
+    pthread_mutex_unlock(&lock);
+    for (Link *l; (l = all);) all = l->next, close_it(l->number), free_link(l);
+}
+
+/* An engine has ended, whatever it was doing. */
+void ob_pg_leave(int64_t owner) {
+    Link *mine = NULL;
+    Told told[OB_OWNERS * 4] = {0};
+    size_t n = 0;
+    pthread_mutex_lock(&lock);
+    for (Link **at = &links, *l; (l = *at);) {
+        if (l->owner == owner) *at = l->next, l->next = mine, mine = l;
+        else at = &l->next;
+    }
+    last_waiter = &waiters;
+    for (Waiter *w; (w = *last_waiter);) {
+        if (w->id >> OB_OWN == owner) *last_waiter = w->next, free(w);
+        else last_waiter = &w->next;
+    }
+    int left = places_held[owner % OB_OWNERS];
+    places_held[owner % OB_OWNERS] = 0;
+    for (; left; left--)
+        if (n == sizeof told / sizeof *told || !pass_on(NULL, &told[n])) places_taken--;
+        else n++;
+    pthread_mutex_unlock(&lock);
+    for (Link *l; (l = mine);) mine = l->next, close_it(l->number), free_link(l);
+    for (size_t i = 0; i < n; i++) tell(&told[i]);
+    ob_pg_ring();
+}
+
+/* The number of a statement on a connection, or -1 if it isn't kept. `fresh`: the database hasn't seen it there. */
+static int name_of(int conn, const char *sql, int *fresh) {
+    *fresh = 1;
+    Link *l = *find(&links, conn);
+    if (!l) return -1;
+    uint64_t h = 14695981039346656037ull;
+    for (const char *c = sql; *c; c++) h = (h ^ (unsigned char)*c) * 1099511628211ull;
+    uint16_t *at = &l->places[(h ^ h >> 32) % PLACES];
+    for (; *at; at = at == &l->places[PLACES - 1] ? l->places : at + 1)
+        if (l->sql[*at - 1] && !strcmp(l->sql[*at - 1], sql)) return *fresh = 0, *at - 1;
+    if (l->count == STATEMENTS) return -1;
+    if (!l->sql && !(l->sql = calloc(STATEMENTS, sizeof *l->sql))) abort();
+    if (!(l->sql[l->count] = strdup(sql))) abort();
+    *at = l->count + 1;
+    return l->count++;
+}
+/* It may not have been prepared. The next time it gets another number. */
+void ob_pg_forget(int conn, const char *sql) {
+    int fresh;
+    pthread_mutex_lock(&lock);
+    Link *l = *find(&links, conn);
+    int name = l ? name_of(conn, sql, &fresh) : -1;
+    if (name >= 0) free(l->sql[name]), l->sql[name] = NULL;
     pthread_mutex_unlock(&lock);
 }
 
@@ -212,7 +371,7 @@ static int add_result(Text *t, PGresult *r) {
         return 0;
     }
     const char *count = pq.cmdTuples(r);
-    add_text(t, "{\"count\":"), add_text(t, *count ? count : "0"), add_text(t, ",\"rows\":[");
+    add_text(t, "{\"rows\":[");
     int rows = pq.ntuples(r), columns = pq.nfields(r);
     enum { PLAIN, RAW, NUMBER, BOOL } kinds[columns + 1];
     Text names[columns + 1];
@@ -237,7 +396,7 @@ static int add_result(Text *t, PGresult *r) {
         }
         add(t, "}", 1);
     }
-    add_text(t, "]}");
+    add_text(t, "],\"count\":"), add_text(t, *count ? count : "0"), add(t, "}", 1);
     for (int c = 0; c < columns; c++) free(names[c].at);
     return 1;
 }
@@ -371,7 +530,7 @@ static void finish_first(Conn *c) {
         add(&c->spoiled, c->text.at, c->text.len - 1); /* without the brace at its end */
         add_text(&c->spoiled, ",\"spoiled\":true}");
     }
-    answer(&o->id, c->fine, &c->text);
+    answer(&o->id, c->fine ? 2 : 0, &c->text);
     if (!(c->first = o->next)) c->last = NULL;
     free_order(o);
     begin_first(c);
@@ -561,18 +720,27 @@ int ob_pg_open(int64_t id) {
     static _Atomic int count;
     if (!url) return fail(&id, "This server has no Postgres database.", 0), 0;
     int conn = ++count;
+    Link *l = calloc(1, sizeof *l);
+    if (!l) abort();
+    l->number = conn, l->owner = id >> OB_OWN;
+    pthread_mutex_lock(&lock);
+    l->next = links, links = l;
+    pthread_mutex_unlock(&lock);
     if (ask_blood(0, id, conn)) return conn;
-    if (missing) return fail(&id, missing, 0), 0;
-    order((Order){.what = OPEN, .id = id, .conn = conn});
+    if (missing) fail(&id, missing, 0);
+    else order((Order){.what = OPEN, .id = id, .conn = conn});
     return conn;
 }
 
-/* `name`: the number to keep the statement under, -1 for not at all. `fresh`: the database hasn't seen it on this connection.
-   After `seconds` without an answer the connection is given up, unless that's 0. Queries on one connection run in order, and
-   needn't wait for each other's answers. Without an `id` nobody hears of it, but if it fails, so does everything after it. */
-void ob_pg_query(int64_t id, int conn, const char *sql, int name, int fresh, int seconds, int count, const char **values) {
+/* `kept`: the statement is worth preparing. Returns whether it is prepared now, and wasn't before: if this fails, that may not
+   have worked. After `seconds` without an answer the connection is given up, unless that's 0. Queries on one connection run in
+   order, and needn't wait for each other's answers. Without an `id` nobody hears of it, but if it fails, so does everything
+   after it. */
+int ob_pg_query(int64_t id, int conn, const char *sql, int kept, int seconds, int count, const char **values) {
+    int fresh = 1;
     pthread_mutex_lock(&lock);
-    int mine = !by_libpq;
+    int mine = !by_libpq, name = kept ? name_of(conn, sql, &fresh) : -1;
+    if (!fresh) sql = "";
     if (mine) {
         note(1, id, conn), note_number(name), note_number(fresh), note_number(seconds), note_text(sql), note_number(count);
         size_t from = asked.len;
@@ -582,11 +750,13 @@ void ob_pg_query(int64_t id, int conn, const char *sql, int name, int fresh, int
         memcpy(asked.at + from, &size, 4);
     }
     pthread_mutex_unlock(&lock);
-    if (mine) return;
+    fresh = fresh && name >= 0;
+    if (mine) return fresh;
     Order o = {.what = QUERY, .id = id, .conn = conn, .name = name, .fresh = fresh, .seconds = seconds, .count = count, .sql = strdup(sql), .values = calloc(count + 1, sizeof(char *))};
     if (!o.sql || !o.values) abort();
     for (int i = 0; i < count; i++) o.values[i] = values[i] ? strdup(values[i]) : NULL;
     order(o);
+    return fresh;
 }
 
 /* The next notification that comes over a connection, or that it was lost. */
@@ -594,9 +764,17 @@ void ob_pg_notified(int64_t id, int conn) {
     if (!ask_blood(2, id, conn)) order((Order){.what = NOTIFIED, .id = id, .conn = conn});
 }
 
-/* Whatever it was doing ends. */
-void ob_pg_close(int conn) {
+static void close_it(int conn) {
     if (!ask_blood(3, 0, conn)) order((Order){.what = CLOSE, .conn = conn});
+}
+/* Whatever it was doing ends. If it has a place among those that engines share, that's still taken. */
+void ob_pg_close(int conn) {
+    pthread_mutex_lock(&lock);
+    Link **at = find(&links, conn), *l = *at;
+    if (l) *at = l->next;
+    pthread_mutex_unlock(&lock);
+    if (l) free_link(l);
+    close_it(conn);
 }
 
 /* The server stops, and postgres.blood with it. */
@@ -619,7 +797,7 @@ int ob_pg_now(const char *sql, char **out) {
         pthread_mutex_lock(&lock);
         w.id = --count, w.next = waits, waits = &w;
         pthread_mutex_unlock(&lock);
-        if (step) ob_pg_query(w.id, conn, sql, -1, 1, 10, 0, NULL);
+        if (step) ob_pg_query(w.id, conn, sql, 0, 10, 0, NULL);
         else conn = ob_pg_open(w.id);
         ob_pg_ring();
         pthread_mutex_lock(&lock);

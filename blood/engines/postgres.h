@@ -6,7 +6,12 @@
 void ob_pg_use(const char *url, int blood);
 int ob_pg_environment(void);
 int ob_pg_open(int64_t id);
-void ob_pg_query(int64_t id, int conn, const char *sql, int name, int fresh, int seconds, int count, const char **values);
+int ob_pg_borrow(int64_t id, int most);
+void ob_pg_give(int64_t owner, int conn);
+void ob_pg_renew(void);
+void ob_pg_leave(int64_t owner);
+int ob_pg_query(int64_t id, int conn, const char *sql, int kept, int seconds, int count, const char **values);
+void ob_pg_forget(int conn, const char *sql);
 void ob_pg_notified(int64_t id, int conn);
 void ob_pg_close(int conn);
 void ob_pg_ring(void);

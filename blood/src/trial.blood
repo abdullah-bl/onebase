@@ -30,7 +30,7 @@ pub fn work(orders: std.sync.Channel<Order>, tried: std.sync.Channel<Tried>, pat
         match move next {
             .End(engine) => onebase.engine.Js.end(engine)
             .Try { number, deployment, code } => {
-                match start(path, plan, plan.quick, .Some(deployment), code.view_of()) {
+                match start(path, plan, plan.quick, .Some(deployment), code.view_of(), 0) {
                     .Ready(engine) => {
                         if remote { onebase.engine.Js.end(engine) } else { let _ = tried.try_send(Tried { number, engine }) }
                         say(number, true, "")
@@ -51,7 +51,8 @@ pub enum Started { Ready(onebase.engine.Engine), Broken(str) }
 
 /// An engine that only answers queries, with this much memory and the code of a deployment: `code`, or if that's empty, what the
 /// database has. Without a deployment it's the app the server was started with. The code gets as much time as a call.
-pub fn start(path: str, plan: onebase.app.Plan, memory: u64, deployment: Option<str>, code: [u8]) -> Started
+/// `bell`: with a Postgres database, what to ring for the engine, which goes on asking for things. 0 otherwise.
+pub fn start(path: str, plan: onebase.app.Plan, memory: u64, deployment: Option<str>, code: [u8], bell: i32) -> Started
     needs { onebase.engine.Js, onebase.sqlite.C, std.sys.Clock, std.tasks.Tasks }
 {
     let made: Option<onebase.engine.Engine> = try {
@@ -62,26 +63,28 @@ pub fn start(path: str, plan: onebase.app.Plan, memory: u64, deployment: Option<
     } catch { onebase.sqlite.Failed { .. } => .None }
     let .Some(e) = made else { return .Broken(NO_ENGINE) }
     let boot = if deployment is .Some(id) { "${plan.boot_reader[0..plan.boot_reader.len() - 1]},\"deployment\":\"$id\",\"mb\":${memory >> 20}}" } else { plan.boot_reader.clone() }
-    onebase.engine.Js.waits(e, 1)
+    onebase.engine.Js.waits(e, bell)
     let from = std.sys.Clock.now()
     let said = e.step(boot, code, plan.limits.ms)
     while true {
         let broken: Option<str> = .None
         while said.next() is .Some(event) {
             if event.about.starts_with("{\"ready\"") {
-                onebase.engine.Js.waits(e, 0)
+                if bell == 0 { onebase.engine.Js.waits(e, -1) }
                 return .Ready(e)
             }
             if event.about.starts_with("{\"broken\"") { broken = .Some(event.about.clone()) }
         }
         let due = onebase.engine.Js.due(e)
-        // Nothing will ever wake it, or nobody waits any more.
-        if broken is .None && (due < 0 || std.sys.Clock.now() - from > PATIENCE_NS) { broken = .Some("{\"never\":true}") }
+        // Nothing will ever wake it, unless that's the database, or nobody waits any more.
+        if broken is .None && ((due < 0 && bell == 0) || std.sys.Clock.now() - from > PATIENCE_NS) { broken = .Some("{\"never\":true}") }
         if broken is .Some(why) {
             onebase.engine.Js.end(e)
             return .Broken(why)
         }
-        if due > 0 { let _ = try std.tasks.sleep(std.time.millis(std.num.min(due, NAP_MS))) }
+        if due != 0 {
+            if bell > 0 { onebase.engine.Js.rest(bell, if due < 0 { 1000 } else { std.num.min(due, 1000) }) } else { let _ = try std.tasks.sleep(std.time.millis(std.num.min(due, NAP_MS))) }
+        }
         said = e.step("{\"wake\":1}", b"", plan.limits.ms)
     }
     .Broken(NO_ENGINE)

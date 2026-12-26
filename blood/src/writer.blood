@@ -29,6 +29,8 @@ pub struct News {
     pub unused: Vec<u64>
     /// Why the app can't start.
     pub broken: Option<str>
+    /// An engine for queries has started, or couldn't.
+    pub reader: Option<onebase.reader.Started>
 }
 
 pub struct Writer {
@@ -51,19 +53,20 @@ const AGAIN_MS: i64 = 10
 /// News is held back this long at most while there's more to do.
 const HOLD_NS: u64 = 3_000_000
 
-pub fn Writer.new(js: onebase.engine.Engine, limits: onebase.engine.Limits) -> Writer { Writer { js, limits, opened: false, news: empty() } }
+pub fn Writer.new(js: onebase.engine.Engine, limits: onebase.engine.Limits) -> Writer { Writer { js, limits, opened: false, news: nothing() } }
 
-pub fn Writer.news(mut w: Writer) -> News { std.mem.replace(mut w.news, empty()) }
+pub fn Writer.news(mut w: Writer) -> News { std.mem.replace(mut w.news, nothing()) }
 
-priv fn empty() -> News { News { done: [], wrote: [], revoked: [], functions: .None, unused: [], broken: .None } }
+pub fn nothing() -> News { News { done: [], wrote: [], revoked: [], functions: .None, unused: [], broken: .None, reader: .None } }
 
-priv fn is_empty(n: News) -> bool { n.done.is_empty() && n.wrote.is_empty() && n.revoked.is_empty() && n.functions is .None && n.unused.is_empty() && n.broken is .None }
+priv fn is_empty(n: News) -> bool { n.done.is_empty() && n.wrote.is_empty() && n.revoked.is_empty() && n.functions is .None && n.unused.is_empty() && n.broken is .None && n.reader is .None }
 
 /// Follows messages until it's told to stop. The event loop is woken for its news.
 pub fn work(js: onebase.engine.Engine, limits: onebase.engine.Limits, lines: onebase.app.Lines)
     needs { onebase.engine.Js, std.sys.Clock, std.sys.Stdio }
 {
     let w = Writer.new(js, limits)
+    let bell = onebase.engine.Js.first_bell()
     let running = true
     while running {
         let all: Vec<Message> = []
@@ -91,11 +94,12 @@ pub fn work(js: onebase.engine.Engine, limits: onebase.engine.Limits, lines: one
         let _ = w.work(TASKS, lines)
         w.tell(lines.from_writer)
         onebase.engine.Js.tend_wal()
-        if lines.to_writer.len() == 0 && running { onebase.engine.Js.writer_rest(if w.opened { AGAIN_MS } else { onebase.engine.Js.due(w.js) }) }
+        if lines.to_writer.len() == 0 && running { onebase.engine.Js.rest(bell, if w.opened { AGAIN_MS } else { onebase.engine.Js.due(w.js) }) }
     }
 }
 
-priv fn Writer.tell(mut w: Writer, out: std.sync.Channel<News>) needs { onebase.engine.Js } {
+/// Passes the news on, if there's any.
+pub fn Writer.tell(mut w: Writer, out: std.sync.Channel<News>) needs { onebase.engine.Js } {
     if is_empty(w.news) { return }
     let _ = out.try_send(w.news())
     onebase.engine.Js.wake_loop()

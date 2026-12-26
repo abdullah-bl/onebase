@@ -94,6 +94,7 @@ typedef struct {
     int contexts_first, contexts_used, contexts_room;
     struct list_head *newest_job; /* the last one with a context */
 
+    ObDone *answer; /* of a Postgres database, that hasn't been looked at */
     Stray *strays;
     int strays_used, strays_room;
 
@@ -1000,6 +1001,20 @@ static JSValue column_text(ObEngine *e, sqlite3_stmt *s, int i) {
     return js_new_string8_len(e->ctx, text, n);
 }
 
+static JSValue document_from(ObEngine *e, const Text *t) {
+    JSContext *ctx = e->ctx;
+    Document *d = js_malloc(ctx, sizeof *d + t->len + 1);
+    if (!d) return JS_EXCEPTION;
+    d->parsed = JS_UNDEFINED;
+    d->len = t->len;
+    memcpy(d->text, t->at, t->len);
+    d->text[d->len] = 0;
+    JSValue v = JS_NewObjectFromShape(ctx, js_dup_shape(e->document_shape), e->document, NULL);
+    if (JS_IsException(v)) js_free(ctx, d);
+    else JS_VALUE_GET_OBJ(v)->u.opaque = d;
+    return v;
+}
+
 /* A stored document, with its id and creation time in front, as onebase hands it out. */
 static JSValue whole_document(ObEngine *e, const uint8_t *id, size_t id_len, double ct, const char *json, size_t n) {
     JSContext *ctx = e->ctx;
@@ -1172,6 +1187,187 @@ NATIVE(put) {
     sqlite3_reset(st->s);
     sqlite3_clear_bindings(st->s);
     return bad ? JS_EXCEPTION : JS_UNDEFINED;
+}
+
+/* ---------- What Postgres answers ---------- */
+
+/* Adds JSON as Postgres writes it to a text, without the spaces after commas and colons. Returns where it ends, or NULL if it
+   doesn't. `differs`: JavaScript would write it in another way. */
+static const uint8_t *add_compact(Text *t, const uint8_t *s, const uint8_t *end, int *differs) {
+    const uint8_t *from = s;
+    for (int depth = 0; s < end;) {
+        int c = *s;
+        if (c == '"') {
+            const uint8_t *text = ++s;
+            for (;; s++) {
+                while (end - s >= 8 && plain8(s)) s += 8;
+                while (s < end && *s != '"' && *s != '\\') s++;
+                if (s >= end) return NULL;
+                if (*s == '"') break;
+                if (++s >= end) return NULL;
+            }
+            s++;
+            /* Names that are numbers come first in an object. */
+            if (s < end && *s == ':' && *text >= '0' && *text <= '9') *differs = 1;
+        } else if (c == ' ') {
+            text_add(t, (const char *)from, s - from);
+            from = ++s;
+            continue;
+        } else if (c == '{' || c == '[') {
+            depth++, s++;
+            continue;
+        } else if (c == '}' || c == ']') {
+            depth--, s++;
+        } else if (c == ',' || c == ':') {
+            s++;
+            continue;
+        } else {
+            const uint8_t *word = s;
+            int point = 0;
+            while (s < end && *s != ',' && *s != '}' && *s != ']' && *s != ' ') point |= *s++ == '.';
+            /* A number that's very large, very small, or not written as short as it can be. */
+            size_t n = s - word;
+            if (n > (point ? 18 : 15) || (point && s[-1] == '0') || (n > 8 && !memcmp(word + (*word == '-'), "0.00000", 7))) *differs = 1;
+        }
+        if (depth <= 0) return text_add(t, (const char *)from, s - from), depth < 0 ? NULL : s;
+    }
+    return NULL;
+}
+
+static int expect(ObEngine *e, const char *text) {
+    size_t n = strlen(text);
+    if ((size_t)(e->end - e->p) < n || memcmp(e->p, text, n)) return 0;
+    e->p += n;
+    return 1;
+}
+
+/* A column of an answer. `at` and `len`: the text of its last value, which is often the same in the next row, or in another
+   column of the same one. */
+typedef struct {
+    const uint8_t *name, *at;
+    size_t name_len, len;
+    JSAtom atom;
+} Seen;
+
+/* The next value, if it's the same as `seen`. */
+static int is_same(ObEngine *e, const Seen *seen) {
+    if (!seen->len || (size_t)(e->end - e->p) <= seen->len || memcmp(e->p, seen->at, seen->len)) return 0;
+    int after = e->p[seen->len];
+    return after == ',' || after == '}';
+}
+
+/* {"rows":[{"id":"a","ct":5,"doc":{...}}],"count":1}, exactly as postgres.blood and postgres.c write it. The document in a row with
+   an id and a creation time gets these and stays text, as from SQLite. */
+static JSValue parse_answer(ObEngine *e, const char *text, size_t len) {
+    JSContext *ctx = e->ctx;
+    e->p = (const uint8_t *)text;
+    e->end = e->p + len;
+    e->depth = 0;
+    int mark = e->used, columns = 0, id = -1, ct = -1, doc = -1;
+    Seen seen[MAX_COLUMNS];
+    JSShape *shape = NULL;
+    JSValue count = JS_UNDEFINED, rows, out;
+    if (!expect(e, "{\"rows\":[")) goto wrong;
+    for (int row = 0; e->p < e->end && *e->p != ']'; row++) {
+        int first = e->used;
+        if ((row && *e->p++ != ',') || e->p >= e->end || *e->p++ != '{') goto wrong;
+        for (int i = 0; row ? i < columns : e->p < e->end && *e->p != '}'; i++) {
+            Seen *s = &seen[i];
+            if (i && (e->p >= e->end || *e->p++ != ',')) goto wrong;
+            if (row) {
+                if ((size_t)(e->end - e->p) <= s->name_len || memcmp(e->p, s->name, s->name_len)) goto wrong;
+                e->p += s->name_len;
+            } else {
+                if (i == MAX_COLUMNS || *e->p != '"') goto wrong;
+                *s = (Seen){.name = e->p++};
+                while (e->p < e->end && *e->p != '"' && *e->p != '\\') e->p++;
+                size_t n = e->p - s->name - 1;
+                if (!expect(e, "\":")) goto wrong;
+                s->name_len = e->p - s->name;
+                s->atom = key_atom(e, s->name + 1, n);
+                if (s->atom == JS_ATOM_NULL) goto wrong;
+                columns++;
+                if (n == 2 && !memcmp(s->name + 1, "id", 2)) id = i;
+                else if (n == 2 && !memcmp(s->name + 1, "ct", 2)) ct = i;
+                else if (n == 3 && !memcmp(s->name + 1, "doc", 3)) doc = i;
+            }
+            JSValue v;
+            const uint8_t *at = e->p;
+            if (i == doc && id >= 0 && ct >= 0 && id < i && ct < i && e->p < e->end && *e->p == '{' && *seen[id].at == '"' && JS_IsNumber(e->stack[first + ct])) {
+                Text *t = &e->spare;
+                int differs = 0;
+                double created;
+                JS_ToFloat64(ctx, &created, e->stack[first + ct]);
+                text_clear(t);
+                text_add(t, "{\"_id\":", 7);
+                text_add(t, (const char *)seen[id].at, seen[id].len);
+                text_add(t, ",\"_creationTime\":", 17);
+                text_double(t, created);
+                if (e->p + 1 < e->end && e->p[1] != '}') text_byte(t, ',');
+                size_t brace = t->len;
+                const uint8_t *next = add_compact(t, e->p, e->end, &differs);
+                if (!next) goto wrong;
+                memmove(t->at + brace, t->at + brace + 1, --t->len - brace); /* its own opening brace */
+                if (differs) {
+                    text_byte(t, 0);
+                    const uint8_t *end = e->end;
+                    v = parse(e, t->at, t->len - 1);
+                    e->end = end;
+                } else {
+                    v = document_from(e, t);
+                }
+                e->p = next;
+            } else {
+                Seen *same = row && is_same(e, s) ? s : id >= 0 && id < i && is_same(e, &seen[id]) ? &seen[id] : ct >= 0 && ct < i && is_same(e, &seen[ct]) ? &seen[ct] : NULL;
+                if (same) {
+                    /* What's in this row yet, or in the one before. */
+                    int column = same - seen;
+                    v = js_dup(column < i ? e->stack[first + column] : JS_VALUE_GET_OBJ(e->stack[first - 1])->prop[column].u.value);
+                    e->p += same->len;
+                } else {
+                    v = parse_value(e);
+                }
+                s->at = at, s->len = e->p - at;
+            }
+            if (JS_IsException(v)) goto wrong;
+            push(e, v);
+        }
+        if (e->p >= e->end || *e->p++ != '}') goto wrong;
+        JSValue made;
+        if (row) {
+            e->used = first;
+            made = JS_NewObjectFromShape(ctx, js_dup_shape(shape), JS_CLASS_OBJECT, (JSProperty *)&e->stack[first]);
+        } else {
+            made = JS_NewObject(ctx);
+            if (JS_IsException(made)) goto wrong;
+            for (int i = 0; i < columns; i++) JS_DefinePropertyValue(ctx, made, seen[i].atom, e->stack[first + i], JS_PROP_C_W_E);
+            e->used = first;
+            shape = js_dup_shape(JS_VALUE_GET_OBJ(made)->shape);
+            if (shape->prop_count != columns) {
+                /* A name came twice. */
+                JS_FreeValue(ctx, made);
+                goto wrong;
+            }
+        }
+        if (JS_IsException(made)) goto wrong;
+        push(e, made);
+    }
+    if (!expect(e, "],\"count\":") || JS_IsException(count = parse_number(e)) || !expect(e, "}") || e->p != e->end) goto wrong;
+    int n = e->used - mark;
+    e->used = mark;
+    rows = JS_NewArrayFrom(ctx, n, n ? e->stack + mark : NULL);
+    if (JS_IsException(rows)) goto wrong;
+    out = rows;
+    if (JS_DefinePropertyValueStr(ctx, out, "count", count, JS_PROP_C_W_E) < 0) JS_FreeValue(ctx, out), out = JS_EXCEPTION;
+    goto end;
+wrong:
+    JS_FreeValue(ctx, count);
+    pop_to(e, mark);
+    out = JS_HasException(ctx) ? JS_EXCEPTION : JS_ThrowPlainError(ctx, "The database's answer can't be read.");
+end:
+    js_free_shape_null(e->rt, shape);
+    for (int i = 0; i < columns; i++) JS_FreeAtom(ctx, seen[i].atom);
+    return out;
 }
 
 /* documents(rows): the document in each row `native_sql` returned. */
@@ -1507,35 +1703,47 @@ NATIVE(password) {
     JS_FreeCString(ctx, hash);
     return JS_UNDEFINED;
 }
-/* postgres(id, 0, 0): another connection, and returns its number. postgres(id, 1, conn, sql, name, fresh, params, seconds): see postgres.c.
-   postgres(id, 2, conn): the next notification. postgres(0, 3, conn): closes it. */
+/* postgres(id, what, conn, sql, params, seconds): see native.ts and postgres.c. */
 NATIVE(postgres) {
-    int64_t id;
-    int what, conn, name, seconds;
+    int64_t id, count, owner = engine_of(ctx)->owner;
+    int what, conn, seconds;
     if (JS_ToInt64(ctx, &id, argv[0]) || JS_ToInt32(ctx, &what, argv[1]) || JS_ToInt32(ctx, &conn, argv[2])) return JS_EXCEPTION;
-    if (what == 0) return js_int32(ob_pg_open(id));
-    if (what == 2) return ob_pg_notified(id, conn), JS_UNDEFINED;
-    if (what == 3) return ob_pg_close(conn), JS_UNDEFINED;
-    int64_t count;
-    if (argc < 8 || JS_ToInt32(ctx, &name, argv[4]) || JS_ToInt32(ctx, &seconds, argv[7]) || JS_GetLength(ctx, argv[6], &count)) return JS_EXCEPTION;
-    if (count > 65535) return refused(ctx, "Too many parameters.");
-    const char *sql = JS_ToCString(ctx, argv[3]), **values = calloc(count + 1, sizeof *values);
+    if (id || what == 4) id |= owner << OB_OWN;
+    switch (what) {
+    case 0: return js_int32(ob_pg_open(id));
+    case 2: return ob_pg_notified(id, conn), JS_UNDEFINED;
+    case 3: return ob_pg_close(conn), JS_UNDEFINED;
+    case 4: return js_int32(ob_pg_borrow(id, conn));
+    case 5: return ob_pg_give(owner, conn), JS_UNDEFINED;
+    case 6: return ob_pg_renew(), JS_UNDEFINED;
+    }
+    const char *sql = JS_ToCString(ctx, argv[3]);
+    if (!sql) return JS_EXCEPTION;
+    if (what == 7) {
+        ob_pg_forget(conn, sql);
+        JS_FreeCString(ctx, sql);
+        return JS_UNDEFINED;
+    }
+    int fine = argc >= 6 && !JS_GetLength(ctx, argv[4], &count) && !JS_ToInt32(ctx, &seconds, argv[5]), fresh = 0;
+    if (fine && count > 65535) fine = 0, refused(ctx, "Too many parameters.");
+    const char *few[16], **values = !fine || count <= 16 ? few : malloc(count * sizeof *values);
     if (!values) abort();
-    int fine = sql != NULL;
-    for (int i = 0; fine && i < count; i++) {
-        JSValue v = JS_GetPropertyUint32(ctx, argv[6], i); /* text or null */
-        size_t n;
+    int64_t n = 0;
+    for (; fine && n < count; n++) {
+        JSValue v = JS_GetPropertyUint32(ctx, argv[4], n); /* text or null */
+        size_t len;
+        values[n] = NULL;
         if (!JS_IsNull(v)) {
-            fine = (values[i] = JS_ToCStringLen(ctx, &n, v)) != NULL;
-            if (fine && strlen(values[i]) != n) fine = 0, refused(ctx, "Postgres can't store text with a zero character (\\u0000) in it.");
+            fine = (values[n] = JS_ToCStringLen(ctx, &len, v)) != NULL;
+            if (fine && strlen(values[n]) != len) fine = 0, refused(ctx, "Postgres can't store text with a zero character (\\u0000) in it.");
         }
         JS_FreeValue(ctx, v);
     }
-    if (fine) ob_pg_query(id, conn, sql, name, JS_ToBool(ctx, argv[5]), seconds, count, values);
-    for (int i = 0; i < count; i++) if (values[i]) JS_FreeCString(ctx, values[i]);
-    free(values);
+    if (fine) fresh = ob_pg_query(id, conn, sql, count > 0, seconds, count, values);
+    while (n--) if (values[n]) JS_FreeCString(ctx, values[n]);
+    if (values != few) free(values);
     JS_FreeCString(ctx, sql);
-    return fine ? JS_UNDEFINED : JS_EXCEPTION;
+    return fine ? js_int32(fresh) : JS_EXCEPTION;
 }
 /* postgresNow(sql): waits for the answer. null: there's no Postgres database, undefined: it didn't work. */
 NATIVE(postgres_now) {
@@ -1548,10 +1756,18 @@ NATIVE(postgres_now) {
     JS_FreeCString(ctx, sql);
     return out;
 }
-/* finished(): [id, status, head, body] of something that has ended, or undefined. */
+/* finished(): [id, status, head, body] of something that has ended, or undefined. With status 2, only rows() says what the
+   answer is: that's for whoever asked to call, as it may take more time or memory than there is. */
 NATIVE(finished) {
-    ObDone *d = ob_done(engine_of(ctx)->owner);
+    ObEngine *e = engine_of(ctx);
+    ObDone *d = ob_done(e->owner);
     if (!d) return JS_UNDEFINED;
+    if (d->status == 2) {
+        if (e->answer) ob_done_free(e->answer);
+        e->answer = d;
+        JSValue parts[2] = {JS_NewInt64(ctx, d->id & ((1ll << OB_OWN) - 1)), js_int32(2)};
+        return JS_NewArrayFrom(ctx, 2, parts);
+    }
     JSValue parts[4] = {JS_NewInt64(ctx, d->id & ((1ll << OB_OWN) - 1)), js_int32(d->status), JS_NewStringLen(ctx, d->head ? d->head : "", d->head_len), new_bytes(ctx, d->body, d->body_len)};
     ob_done_free(d);
     if (JS_IsException(parts[2]) || JS_IsException(parts[3])) {
@@ -1559,6 +1775,16 @@ NATIVE(finished) {
         return JS_EXCEPTION;
     }
     return JS_NewArrayFrom(ctx, 4, parts);
+}
+/* rows(): the rows of the answer that finished() has just told of. Their `count` is how many they are, or how many were changed. */
+NATIVE(rows) {
+    ObEngine *e = engine_of(ctx);
+    ObDone *d = e->answer;
+    if (!d) return refused(ctx, "There's no answer.");
+    e->answer = NULL;
+    JSValue v = parse_answer(e, d->head, d->head_len);
+    ob_done_free(d);
+    return v;
 }
 /* digest(name, bytes), hmac(key, bytes) */
 NATIVE(digest) {
@@ -2139,7 +2365,7 @@ ObEngine *ob_js_new(sqlite3 *db, sqlite3 *reader, uint64_t memory) {
         {"context", native_context, 0}, {"wakeAt", native_wake_at, 1}, {"now", native_now, 0}, {"encode", native_encode, 1}, {"decode", native_decode, 1},
         {"writeFile", native_write_file, 2}, {"readFile", native_read_file, 1}, {"file", native_file, 2}, {"env", native_env, 0}, {"log", native_log, 2},
         {"fetch", native_fetch, 1}, {"password", native_password, 3}, {"finished", native_finished, 0}, {"digest", native_digest, 2}, {"hmac", native_hmac, 2},
-        {"verify", native_verify, 5}, {"sign", native_sign, 3}, {"aes", native_aes, 5}, {"postgres", native_postgres, 8}, {"postgresNow", native_postgres_now, 1},
+        {"verify", native_verify, 5}, {"sign", native_sign, 3}, {"aes", native_aes, 5}, {"postgres", native_postgres, 6}, {"rows", native_rows, 0}, {"postgresNow", native_postgres_now, 1},
         {"id", native_id, 1}, {"fits", native_fits, 3}, {"stored", native_stored, 1}, {"copy", native_copy, 2}, {"soon", native_soon, 5}, {"after", native_after, 4}, {"strays", native_strays, 0},
         {"wait", native_wait, 2}, {"last", native_last, 1}, {"settled", native_settled, 3},
         {"module", native_module, 4}, {"moduleOver", native_module_over, 1}, {"patience", native_patience, 1},
@@ -2181,6 +2407,7 @@ void ob_js_free(ObEngine *e) {
     JS_FreeValue(e->ctx, e->context);
     JS_FreeValue(e->ctx, e->modules);
     ob_disown(e->owner);
+    if (e->answer) ob_done_free(e->answer);
     JS_FreeContext(e->ctx);
     JS_FreeRuntime(e->rt);
     free(e->stack), free(e->wide), free(e->out.at), free(e->spare.at), free(e->contexts), free(e->strays), free(e);
@@ -2193,10 +2420,10 @@ void ob_js_end(ObEngine *e) {
     sqlite3_close_v2(reader);
 }
 
-/* Whether what its code asks for from outside comes to it: only until it has started. */
-void ob_js_waits(ObEngine *e, int waits) {
+/* What its code asks for from outside comes to it from now on, and rings `bell`, if that's above 0. Below 0: no longer. */
+void ob_js_waits(ObEngine *e, int bell) {
     ob_disown(e->owner);
-    e->owner = waits ? ob_own() : 0;
+    e->owner = bell < 0 ? 0 : ob_own(bell);
 }
 
 static void start_turn(ObEngine *e, uint64_t ms) {

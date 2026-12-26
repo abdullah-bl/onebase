@@ -76,13 +76,18 @@ export type Native = {
   fetch(id: number, method?: string, url?: string, headers?: string, body?: Uint8Array | null, redirects?: boolean): void;
   password(id: number, password: Uint8Array, hash?: string): void;
   /**
-   * 0: another connection, whose number it returns. 1: a query. 2: the next notification. 3: closes it. The answers come from finished().
-   * `seconds`: how long the database may take, 0 for as long as it needs.
+   * 0: another connection, whose number it returns. 1: a query; it returns 1 if that's when the statement is prepared. 2: the next
+   * notification. 3: closes it. 4: borrows one, of `conn` at most; it returns its number, -1 for a place to open one in, or 0 if
+   * there's none, and then the request gets that as its answer. 5: gives it back, or with 0 its place. 6: closes all that nobody
+   * uses. 7: forgets a statement. The answers come from finished(). `seconds`: how long the database may take, 0 for as long as it needs.
    */
-  postgres(id: number, what: 0 | 1 | 2 | 3, conn: number, sql?: string, name?: number, fresh?: boolean, params?: (string | null)[], seconds?: number): number;
+  postgres(id: number, what: 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7, conn: number, sql?: string, params?: (string | null)[], seconds?: number): number;
   /** Waits for the answer, as JSON. null: this server has no Postgres database. undefined: it didn't work. */
   postgresNow(sql: string): string | null | undefined;
+  /** Status 2: rows() has the answer. */
   finished(): [id: number, status: number, head: string, body: Uint8Array<ArrayBuffer>] | undefined;
+  /** The rows that finished() has just told of. As from sql(), `doc` is the whole document if there's an `id` and a `ct` before it. */
+  rows(): any[] & { count: number };
   digest(name: string, data: ArrayBufferView): Uint8Array<ArrayBuffer>;
   hmac(key: ArrayBufferView, data: ArrayBufferView): Uint8Array<ArrayBuffer>;
   verify(digest: string | null, pss: boolean, key: Uint8Array, signature: Uint8Array, data: Uint8Array): boolean;

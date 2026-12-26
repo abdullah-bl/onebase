@@ -122,6 +122,8 @@ priv fn fresh(number: i32, phase: Phase) -> Conn {
 priv fn say(id: i64, fine: bool, text: [u8]) needs { onebase.engine.Js } {
     if id != 0 { onebase.engine.Js.postgres_say(id, if fine { 1 } else { 0 }, text, text.len()) }
 }
+/// The answer to a query, which is rows: see ob_pg_say.
+priv fn say_rows(id: i64, text: [u8]) needs { onebase.engine.Js } { onebase.engine.Js.postgres_say(id, 2, text, text.len()) }
 
 priv fn failure(message: str, code: str, detail: str, lost: bool) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
@@ -230,7 +232,8 @@ priv fn finish(mut c: Conn, now: u64) needs { onebase.engine.Js } {
     let s = c.asked[c.first]
     if s.kind == .Rollback { c.spoiled.clear() }
     if !c.spoiled.is_empty() { say(s.id, false, c.spoiled.view_of()) }
-    else if s.id != 0 { say(s.id, c.fine, c.text.view_of()) }
+    else if s.id != 0 && c.fine { say_rows(s.id, c.text.view_of()) }
+    else if s.id != 0 { say(s.id, false, c.text.view_of()) }
     else if !c.fine {
         c.spoiled.push_bytes(c.text.view_range(0, c.text.len() - 1))
         c.spoiled.push_str(",\"spoiled\":true}")

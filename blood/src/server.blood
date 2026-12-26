@@ -53,6 +53,8 @@ const MANY_REMOTE: u64 = 5000
 const PATIENCE_NS: u64 = 10_000_000_000
 /// When it couldn't be reached, live queries are tried again after this long.
 const RETRY_NS: u64 = 5_000_000_000
+/// If an engine for a Postgres database's queries hasn't looked for messages for so long, others get the queries it was sent.
+const STUCK_NS: u64 = 20_000_000
 /// How long somebody may wait for a live query that's running again, before they get what there is.
 const SETTLE_NS: u64 = 2_000_000_000
 /// So many writes are noted for the queries under way before it's looked at which are too old to matter.
@@ -154,7 +156,7 @@ priv struct Refused { job: Job, at_ns: u64 }
 priv struct Pending { slot: u64, number: u64, job: Job }
 
 /// A query whose answer comes in a later round, and who waits for it: it runs in slow.blood, or with a Postgres
-/// database in the first engine.
+/// database in reader.blood.
 priv struct Slow {
     number: u64
     ask: onebase.app.Ask
@@ -169,6 +171,9 @@ priv struct Slow {
     /// For a Postgres database, only so many run at once. The others wait here, where more can join them.
     started: bool = true
     asked_ns: u64 = 0
+    /// Which engine of reader.blood has it, and the how manyeth message to it this was. None: the first engine.
+    reader: Option<u64> = .None
+    place: u64 = 0
 }
 
 /// The answer to a socket's write, which comes after its effect on the client's own live queries, as in onebase.
@@ -205,6 +210,11 @@ priv struct Server {
     free: Vec<u64>
     hub: onebase.live.Hub
     app: onebase.app.App
+    /// Engines for the queries of a Postgres database.
+    readers: Vec<onebase.reader.Reader>
+    /// Whether one of these may have queries it hasn't taken yet.
+    readers_wait: bool = false
+    first_bell: i32
     /// What sockets are read into. A connection borrows it while its data is looked at.
     buffer: std.bytes.Bytes
     jobs: Vec<Job>
@@ -300,15 +310,17 @@ priv fn guard_memory(mut s: Server, now: u64) needs { onebase.engine.Js, std.sys
 
 priv fn would_block(e: std.sys.IoError) -> bool { e.kind is std.sys.IoKind.WouldBlock }
 
-/// `ready`: what to print once clients can connect. `cache`: how many bytes of results to keep for whoever asks once.
-pub fn serve(address: std.sys.SocketAddr, move app: onebase.app.App, ready: str, cache: u64, move doors: Doors, lines: onebase.app.Lines)
+/// `bells`: of the engines for a Postgres database's queries. `ready`: what to print once clients can connect. `cache`: how many bytes of results to keep for whoever asks once.
+pub fn serve(address: std.sys.SocketAddr, move app: onebase.app.App, ready: str, cache: u64, move doors: Doors, bells: [i32], lines: onebase.app.Lines)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, onebase.engine.Js, onebase.sqlite.C } fails { std.sys.IoError }
 {
     let limit = onebase.engine.Js.memory_limit()
+    let readers: Vec<onebase.reader.Reader> = []
+    for bell in bells { readers.push(onebase.reader.Reader { bell }) }
     let limiter = onebase.limit.Limiter.new(doors.rate ?? onebase.limit.Rate { most: 0, ms: 1000 })?
     let s = Server {
         limiter: move limiter, doors: move doors, refused: [], notes: [],
-        conns: [], free: [], hub: onebase.live.Hub.new(cache)?, app: move app, buffer: std.bytes.Bytes.with_capacity(READ), jobs: [],
+        conns: [], free: [], hub: onebase.live.Hub.new(cache)?, app: move app, readers: move readers, first_bell: onebase.engine.Js.first_bell(), buffer: std.bytes.Bytes.with_capacity(READ), jobs: [],
         pending: std.SecureMap.new()?, active: [], resumed: [], accepted: 0, limit, refuse_above: refuse_above(limit), waiting: [], held_back: [], retry: [], joining: [],
         slow: [], slow_paths: std.SecureMap.new()?, large_paths: std.SecureMap.new()?, written: std.SecureMap.new()?,
     }
@@ -331,6 +343,7 @@ pub fn serve(address: std.sys.SocketAddr, move app: onebase.app.App, ready: str,
     while running {
         events.clear()
         let rest = if s.notes.is_empty() && s.jobs.is_empty() && s.resumed.is_empty() { if s.waiting.is_empty() && s.held_back.is_empty() && s.joining.is_empty() && s.refused.is_empty() { 1_000_000_000 } else { GAUGE_NS } } else { 0 }
+        if s.readers_wait { rest = std.num.min(rest, STUCK_NS) }
         onebase.engine.Js.loop_rests(1)
         if (try std.sys.Poll.wait(mut poller, mut events, .Some(rest))) is .Err(e) {
             std.sys.Stdio.eprintln("Polling failed: ${e.kind}")
@@ -951,7 +964,7 @@ priv fn round(mut s: Server, lines: onebase.app.Lines) needs { std.sys.Clock, on
         let _ = lines.to_writer.try_send(onebase.writer.Message.Step { text: note.clone(), body: std.bytes.Bytes.new() })
         handed = true
     }
-    if handed { onebase.engine.Js.wake_writer() }
+    if handed { onebase.engine.Js.ring(s.first_bell) }
 
     let news: Vec<onebase.writer.News> = []
     let _ = lines.from_writer.drain(mut news)
@@ -969,6 +982,16 @@ priv fn round(mut s: Server, lines: onebase.app.Lines) needs { std.sys.Clock, on
             renewed = true
         }
         for number in n.unused { s.app.drop_tried(number, lines) }
+        if n.reader is .Some(r) {
+            // Unless it has been told to start with yet other code since.
+            if s.readers[r.reader].told is .Some(code) && code == r.code {
+                s.readers[r.reader].ready = r.fine
+                if !r.fine {
+                    s.readers[r.reader].told = .None
+                    s.readers[r.reader].failed_ns = s.now
+                }
+            }
+        }
     }
     if !wrote.is_empty() && s.slow.len() > 0 {
         s.writes += 1
@@ -976,7 +999,10 @@ priv fn round(mut s: Server, lines: onebase.app.Lines) needs { std.sys.Clock, on
     }
     if renewed {
         s.version += 1
-        if s.app.code != code { with_new_code(mut s, mut reads) }
+        if s.app.code != code {
+            with_new_code(mut s, mut reads)
+            replace_readers(mut s)
+        }
         let all = s.hub.stale_all()
         renew(mut s, all, lines)
     } else if !wrote.is_empty() {
@@ -1508,9 +1534,121 @@ priv fn renew_slowly(mut s: Server, q: u64, lines: onebase.app.Lines) {
     start_slow(mut s, s.hub.call_of(q), [], .Some(q), s.hub.queries[q].key.clone(), lines)
 }
 
+/// The engines for a Postgres database's queries have old code: they're started again when they're next needed, and what runs in
+/// them starts from the beginning. That does no harm, as they change nothing.
+priv fn replace_readers(mut s: Server) {
+    for at in 0..s.readers.len() {
+        s.readers[at].told = .None
+        s.readers[at].ready = false
+        s.readers[at].running = 0
+        s.readers[at].failed_ns = 0
+        s.readers[at].stuck = false
+    }
+    for i in 0..s.slow.len() {
+        if !s.slow[i].started || s.slow[i].reader is .None { continue }
+        s.slow[i].started = false
+        s.slow[i].reader = .None
+        // The old engine may still answer.
+        s.slow[i].number = s.app.number()
+        s.running -= 1
+    }
+}
+
+/// Sends a message to one of the engines for queries. Returns how many that makes.
+priv fn send_reader(mut s: Server, at: u64, move message: onebase.reader.Message, lines: onebase.app.Lines) -> u64 {
+    let r = s.readers[at]
+    // It had nothing to take until now.
+    if r.sent == r.taken { s.readers[at].took_ns = s.now }
+    let _ = lines.to_readers[at].try_send(move message)
+    s.readers[at].sent += 1
+    r.sent + 1
+}
+
+/// Takes back the queries that an engine hasn't got to, because one of them computes and computes. Others can have them.
+priv fn relieve_readers(mut s: Server, lines: onebase.app.Lines) needs { onebase.engine.Js } {
+    s.readers_wait = false
+    for at in 0..s.readers.len() {
+        let r = s.readers[at]
+        if !r.ready { continue }
+        let waiting = lines.to_readers[at].len()
+        let taken = r.sent - waiting
+        if taken != r.taken {
+            s.readers[at].taken = taken
+            s.readers[at].took_ns = s.now
+        }
+        if waiting == 0 {
+            s.readers[at].stuck = false
+            continue
+        }
+        if r.stuck { continue }
+        if taken != r.taken || s.now - r.took_ns < STUCK_NS {
+            s.readers_wait = true
+            continue
+        }
+        let back: Vec<onebase.reader.Message> = []
+        let _ = lines.to_readers[at].drain(mut back)
+        if back.is_empty() { continue }
+        // The last ones.
+        s.readers[at].sent = r.sent - back.len()
+        s.readers[at].taken = r.sent - back.len()
+        for i in 0..s.slow.len() {
+            if s.slow[i].reader is .Some(of) && of == at && s.slow[i].place > s.readers[at].sent {
+                s.slow[i].started = false
+                s.slow[i].reader = .None
+                s.running -= 1
+                s.readers[at].running -= 1
+            }
+        }
+        let _ = send_reader(mut s, at, onebase.reader.Message.Here, lines)
+        s.readers[at].stuck = true
+        onebase.engine.Js.ring(r.bell)
+    }
+}
+
+/// Whether an engine is starting. One does at a time: each needs a connection of its own for a moment, besides those of the pool.
+/// One that still computes with old code doesn't count, or the others would have to wait for it.
+priv fn is_starting(s: Server, lines: onebase.app.Lines) -> bool {
+    for at in 0..s.readers.len() {
+        let r = s.readers[at]
+        if r.told is .Some(_) && !r.ready && (lines.to_readers[at].len() == 0 || s.now - r.took_ns < STUCK_NS) { return true }
+    }
+    false
+}
+
+/// Where a query goes.
+priv enum Place { First, Reader(u64), Nowhere }
+
+/// The engine that has the fewest queries. If there's none yet, it's the first engine; if all are stuck, the query has to wait.
+/// `wanted`: how many queries there are; for each there may be an engine.
+priv fn reader_for(mut s: Server, wanted: u64, lines: onebase.app.Lines) -> Place needs { onebase.engine.Js } {
+    let best: Option<u64> = .None
+    let stuck = false
+    for at in 0..s.readers.len() {
+        let r = s.readers[at]
+        if r.ready {
+            if r.stuck {
+                stuck = true
+                continue
+            }
+            if best is .Some(b) && s.readers[b].running <= r.running { continue }
+            best = .Some(at)
+        } else if r.told is .None && at < wanted && (r.failed_ns == 0 || s.now - r.failed_ns > RETRY_NS) && !is_starting(s, lines) {
+            s.readers[at].told = .Some(s.app.code)
+            let _ = send_reader(mut s, at, onebase.reader.Message.Start { code: s.app.code, deployment: s.app.deployment.clone() }, lines)
+            onebase.engine.Js.ring(r.bell)
+        }
+    }
+    match best {
+        .Some(at) => .Reader(at)
+        .None => if stuck { .Nowhere } else { .First }
+    }
+}
+
 /// Starts the queries for a Postgres database whose turn it is, after everything this round has brought.
 priv fn run_remote(mut s: Server, most: u64, lines: onebase.app.Lines) needs { onebase.engine.Js } {
-    let handed = false
+    let first = false
+    let handed: Vec<u64> = []
+    if s.running > 0 { relieve_readers(mut s, lines) }
     if s.slow.len() > s.running {
         s.slow.retain { x => x.started || x.renews is .Some(_) || !x.jobs.is_empty() }
         for i in 0..s.slow.len() {
@@ -1520,12 +1658,27 @@ priv fn run_remote(mut s: Server, most: u64, lines: onebase.app.Lines) needs { o
             s.slow[i].since = s.writes
             s.slow[i].version = s.version
             s.slow[i].code = s.app.code
+            let to = reader_for(mut s, s.slow.len(), lines)
+            if to is .Nowhere {
+                s.slow[i].started = false
+                break
+            }
             s.running += 1
-            let _ = lines.to_writer.try_send(onebase.writer.Message.Step { text: onebase.app.query_message(s.slow[i].number, s.slow[i].ask), body: std.bytes.Bytes.new() })
-            handed = true
+            let text = onebase.app.query_message(s.slow[i].number, s.slow[i].ask)
+            if to is .Reader(at) {
+                s.readers[at].running += 1
+                s.slow[i].reader = .Some(at)
+                s.slow[i].place = send_reader(mut s, at, onebase.reader.Message.Ask(move text), lines)
+                s.readers_wait = true
+                if !handed.contains(at) { handed.push(at) }
+            } else {
+                let _ = lines.to_writer.try_send(onebase.writer.Message.Step { text: move text, body: std.bytes.Bytes.new() })
+                first = true
+            }
         }
     }
-    if handed { onebase.engine.Js.wake_writer() }
+    if first { onebase.engine.Js.ring(s.first_bell) }
+    for at in handed { onebase.engine.Js.ring(s.readers[at].bell) }
     if s.written.len() > MANY_WRITTEN {
         let oldest = s.writes
         for x in s.slow {
@@ -1628,6 +1781,7 @@ priv fn take_slow(mut s: Server, move all: Vec<onebase.slow.Found>, lines: oneba
         let replaced = x.started && x.code != s.app.code
         if remote {
             if x.started { s.running -= 1 }
+            if x.reader is .Some(at) { s.readers[at].running -= 1 }
         } else if replaced {} else if f.ns < FINE_NS && !f.answer.late { let _ = s.slow_paths.remove(x.ask.path) } else { too_slow(mut s, x.ask.path) }
         if replaced {
             // By now there's other code, and nobody gets what the old one said.

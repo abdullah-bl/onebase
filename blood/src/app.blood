@@ -34,7 +34,7 @@ pub struct App {
     /// Engines that have loaded pushed code, which isn't in place yet.
     priv tried: Vec<onebase.trial.Tried>
     priv calls: u64
-    /// The database is a Postgres server: queries wait for its answers, so they all run in the first engine and none here. This
+    /// The database is a Postgres server: queries wait for its answers, so none run here but in the engines of reader.blood. This
     /// many at once.
     pub remote: Option<u64>
 }
@@ -49,10 +49,15 @@ pub struct Lines {
     pub from_slow: std.sync.Channel<onebase.slow.Found>
     pub trials: std.sync.Channel<onebase.trial.Order>
     pub tried: std.sync.Channel<onebase.trial.Tried>
+    /// For the engines that answer queries for a Postgres database, one for each.
+    pub to_readers: Vec<std.sync.Channel<onebase.reader.Message>>
 }
 
-pub fn Lines.new() -> Lines {
+pub fn Lines.new(readers: u64) -> Lines {
+    let to_readers = Vec.new_linear<std.sync.Channel<onebase.reader.Message>>()
+    for _ in 0..readers { to_readers.push(std.sync.Channel.unbounded<onebase.reader.Message>()) }
     Lines {
+        to_readers: move to_readers,
         to_writer: std.sync.Channel.unbounded<onebase.writer.Message>(), from_writer: std.sync.Channel.unbounded<onebase.writer.News>(),
         orders: std.sync.Channel.unbounded<onebase.background.Order>(), engines: std.sync.Channel.unbounded<Option<onebase.engine.Engine>>(),
         slow: std.sync.Channel.unbounded<onebase.slow.Asked>(), from_slow: std.sync.Channel.unbounded<onebase.slow.Found>(),
@@ -61,7 +66,7 @@ pub fn Lines.new() -> Lines {
 }
 
 pub fn Lines.release(move l: Lines) {
-    let Lines { to_writer, from_writer, orders, engines, slow, from_slow, trials, tried } = move l
+    let Lines { to_writer, from_writer, orders, engines, slow, from_slow, trials, tried, to_readers } = move l
     std.sync.Channel.release(move to_writer)
     std.sync.Channel.release(move from_writer)
     std.sync.Channel.release(move orders)
@@ -70,6 +75,7 @@ pub fn Lines.release(move l: Lines) {
     std.sync.Channel.release(move from_slow)
     std.sync.Channel.release(move trials)
     std.sync.Channel.release(move tried)
+    Vec.drain_with<std.sync.Channel<onebase.reader.Message>>(move to_readers) { move one => std.sync.Channel.release(move one) }
 }
 
 /// How a call ended.
@@ -259,7 +265,7 @@ pub fn App.number(mut a: App) -> u64 {
 pub fn another(path: str, plan: Plan, memory: u64, deployment: Option<str>) -> Option<onebase.engine.Engine>
     needs { onebase.engine.Js, onebase.sqlite.C, std.sys.Clock, std.tasks.Tasks }
 {
-    match onebase.trial.start(path, plan, memory, deployment, b"") {
+    match onebase.trial.start(path, plan, memory, deployment, b"", 0) {
         .Ready(e) => .Some(e)
         .Broken(_) => .None
     }

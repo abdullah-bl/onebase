@@ -3,6 +3,7 @@
 import { postgresDialect, type Dialect } from "../../src/engine/dialect";
 import { OnebaseError } from "../../src/engine/database";
 import { PostgresDriver, whileOpen, type Exec, type Row } from "../../src/engine/driver";
+import { native } from "./native";
 import { LATE, PostgresError, type Pool, type Transaction } from "./postgres";
 
 /** The database can't be reached, or doesn't answer. The log says why; a client is told what that means for it. */
@@ -39,11 +40,16 @@ const UNSEEN = /^(INSERT INTO documents|UPDATE documents|DELETE FROM documents|I
 
 const ONE = Object.assign([], { count: 1 }) as never;
 
-const wholeDoc = (row: Row) => ({ _id: row.id, _creationTime: Number(row.ct), ...postgresDialect.parseDoc(row.doc) });
+/** A document has its id and creation time in it when it gets here, and is still text until somebody looks inside: as in driver.ts. */
+const documents = {
+  parseDoc: ({ _id, _creationTime, ...fields }: any) => fields,
+  wholeDoc: (row: Row) => row.doc,
+  wholeDocs: native.documents,
+};
 
 export class HostPostgres extends PostgresDriver {
   /** With the two that build.ts makes database.ts call. */
-  override readonly dialect = { ...postgresDialect, wholeDoc, wholeDocs: (rows: Row[]) => rows.map(wholeDoc) } as Dialect;
+  override readonly dialect = { ...postgresDialect, ...documents } as Dialect;
 
   /** Writes that wait for each other are saved together: see writes.ts. */
   readonly pipelined = true;

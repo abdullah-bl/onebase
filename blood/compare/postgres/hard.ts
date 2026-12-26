@@ -56,3 +56,17 @@ export const spinInQuery = query({ args: {}, handler: async (ctx: any) => { awai
 export const spinAfterWrite = mutation({ args: {}, handler: async (ctx: any) => { await ctx.db.insert("counts", { name: "spinAfterWrite", n: 1 }); for (;;); } });
 export const hangs = mutation({ args: {}, handler: async (ctx: any) => { await ctx.db.insert("counts", { name: "hangs", n: 1 }); await never(); } });
 export const waits = query({ args: {}, handler: async (ctx: any) => { await find(ctx, "a"); await never(); } });
+
+// Documents as they are, looked into, changed and put in another order.
+export const keep = mutation({ args: { docs: v.any() }, handler: async (ctx: any, { docs }: any) => { for (const doc of docs) await ctx.db.insert("odd", doc); } });
+export const kept = query({
+  args: { group: v.string(), how: v.string() },
+  handler: async (ctx: any, { group, how }: any) => {
+    const by = (index: string) => ctx.db.query("odd").withIndex(index, (q: any) => q.eq("group", group));
+    if (how === "sorted") return await by("by_n").order("desc").collect();
+    const docs = await by("by_group").collect();
+    if (how === "as they are") return docs;
+    if (how === "one") return [await ctx.db.get(docs[0]._id), await by("by_group").first(), Object.keys(docs[0]), "n" in docs[0]];
+    return docs.map((d: any) => ({ ...d, more: 1, all: Object.entries(d), text: JSON.stringify(d.x) }));
+  },
+});

@@ -1,0 +1,85 @@
+/// Queries for a Postgres database, in engines of their own: each has a thread, and goes on with others while the database works
+/// on one. So they use every core, and one that computes for long holds up neither what writes nor the queries in other engines.
+///
+/// server.blood says which engine a query goes to. Until one has started, that's the first engine.
+namespace onebase.reader
+
+pub enum Message {
+    /// A query: see onebase.app.query_message.
+    Ask(str),
+    /// Starts the engine, or another in its place, with the code of a deployment. Whatever runs in the old one is dropped.
+    Start { code: u64, deployment: Option<str> },
+    /// To hear when it looks for messages again.
+    Here,
+    Stop
+}
+
+/// `code`: what the event loop calls the code it runs.
+pub struct Started { pub reader: u64, pub code: u64, pub fine: bool }
+
+/// What the event loop knows of one.
+@derive(Copy)
+pub struct Reader {
+    pub bell: i32
+    /// The code it has been told to start with.
+    pub told: Option<u64> = .None
+    pub ready: bool = false
+    /// How many queries it has.
+    pub running: u64 = 0
+    /// When it couldn't start.
+    pub failed_ns: u64 = 0
+    /// How many messages it was sent, how many of these it has taken, and when it last took one.
+    pub sent: u64 = 0
+    pub taken: u64 = 0
+    pub took_ns: u64 = 0
+    /// It has been computing for so long that it gets no more queries for now.
+    pub stuck: bool = false
+}
+
+/// How many timers and answers it takes on before looking for messages again.
+const TASKS: u64 = 64
+
+/// Follows messages until it's told to stop. `at`: which of them this is.
+pub fn work(at: u64, bell: i32, path: str, plan: onebase.app.Plan, lines: onebase.app.Lines)
+    needs { onebase.engine.Js, onebase.sqlite.C, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
+{
+    // One, or none.
+    let w: Vec<onebase.writer.Writer> = []
+    let engine: Option<onebase.engine.Engine> = .None
+    let running = true
+    while running {
+        let all: Vec<Message> = []
+        let _ = lines.to_readers[at].drain(mut all)
+        Vec.drain_with<Message>(move all) { move message =>
+            match move message {
+                .Ask(text) => { if w.len() > 0 { let _ = w[0].step(text, b"", lines) } }
+                .Start { code, deployment } => {
+                    w.clear()
+                    if engine is .Some(old) { onebase.engine.Js.end(old) }
+                    engine = match onebase.trial.start(path, plan, plan.limits.memory, deployment, b"", bell) {
+                        .Ready(e) => .Some(e)
+                        .Broken(why) => {
+                            std.sys.Stdio.eprintln("warn An engine for queries couldn't start: ${onebase.app.text_of(why, "broken")}")
+                            .None
+                        }
+                    }
+                    if engine is .Some(e) { w.push(onebase.writer.Writer.new(e, plan.limits)) }
+                    let news = onebase.writer.nothing()
+                    news.reader = .Some(Started { reader: at, code, fine: engine is .Some(_) })
+                    let _ = lines.from_writer.try_send(move news)
+                    onebase.engine.Js.wake_loop()
+                }
+                .Here => onebase.engine.Js.wake_loop()
+                .Stop => running = false
+            }
+        }
+        let due: i64 = -1
+        if w.len() > 0 {
+            let _ = w[0].work(TASKS, lines)
+            w[0].tell(lines.from_writer)
+        }
+        if engine is .Some(e) { due = onebase.engine.Js.due(e) }
+        if lines.to_readers[at].len() == 0 && running { onebase.engine.Js.rest(bell, due) }
+    }
+    if engine is .Some(e) { onebase.engine.Js.end(e) }
+}

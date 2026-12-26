@@ -2,6 +2,7 @@
    and libargon2. Each is loaded the first time an app needs it, so a server that doesn't has neither the
    memory nor the dependency. Requests share one thread; a password gets one of its own. */
 #define _GNU_SOURCE
+#include "postgres.h"
 #include "services.h"
 #include <arpa/inet.h>
 #include <sys/socket.h>
@@ -25,56 +26,67 @@
 /* ---------- What has finished ---------- */
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-static ObDone *first_done, **last_done = &first_done;
-static int wake = -1;
+/* The engines that things come to, each at the place `id % OB_OWNERS`: see OB_OWN in services.h. The first is there from the start. */
+static struct Owner {
+    int64_t id;
+    int bell; /* rung when something has finished for it, if it's above 0 */
+    ObDone *first, **last;
+} owners[OB_OWNERS];
 
-/* Readable when something has finished. */
-int ob_wake_fd(void) {
-    pthread_mutex_lock(&lock);
-    if (wake < 0) wake = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-    pthread_mutex_unlock(&lock);
-    return wake;
-}
-
-/* Whose it is: see OB_OWN in services.h. */
-static ObDone **first_of(int64_t owner) {
-    ObDone **at = &first_done;
-    while (*at && (*at)->id >> OB_OWN != owner) at = &(*at)->next;
-    return at;
+static struct Owner *owner_of(int64_t id) {
+    struct Owner *o = &owners[id % OB_OWNERS];
+    return o->id == id ? o : NULL;
 }
 
 int ob_done_waiting(int64_t owner) {
     pthread_mutex_lock(&lock);
-    int waiting = *first_of(owner) != NULL;
+    struct Owner *o = owner_of(owner);
+    int waiting = o && o->first;
     pthread_mutex_unlock(&lock);
     return waiting;
 }
 
 ObDone *ob_done(int64_t owner) {
-    uint64_t n;
     pthread_mutex_lock(&lock);
-    ObDone **at = first_of(owner), *d = *at;
-    if (d && !(*at = d->next)) last_done = at;
-    if (!first_done && wake >= 0 && read(wake, &n, sizeof n) < 0) {} /* nothing was written: fine */
+    struct Owner *o = owner_of(owner);
+    ObDone *d = o ? o->first : NULL;
+    if (d && !(o->first = d->next)) o->last = &o->first;
     pthread_mutex_unlock(&lock);
     return d;
 }
 
-/* The two threads that wait for each other: the first engine's, on ob_wake_fd, and the event loop's, on this. */
-static int loop_wake = -1;
+/* What a thread waits on while it has nothing to do. Whoever has something for it says so first, and then rings. */
+int ob_bell(void) {
+    int fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (fd <= 0) abort();
+    return fd;
+}
+void ob_ring(int bell) {
+    uint64_t one = 1;
+    if (write(bell, &one, sizeof one) < 0) {} /* it has been rung often enough */
+}
+static void slept(int bell) {
+    uint64_t n;
+    if (read(bell, &n, sizeof n) < 0) {}
+}
+void ob_rest(int bell, int64_t ms) {
+    struct pollfd p = {.fd = bell, .events = POLLIN};
+    if (poll(&p, 1, ms < 0 || ms > 60000 ? 60000 : (int)ms) > 0) slept(bell);
+}
+int ob_first_bell(void) {
+    pthread_mutex_lock(&lock);
+    if (!owners[0].bell) owners[0].bell = ob_bell();
+    pthread_mutex_unlock(&lock);
+    return owners[0].bell;
+}
+
+/* The event loop's bell. */
+static int loop_wake;
 int ob_loop_fd(void) {
-    if (loop_wake < 0) loop_wake = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (!loop_wake) loop_wake = ob_bell();
     return loop_wake;
 }
-static void wake_up(int fd) {
-    uint64_t one = 1;
-    if (write(fd, &one, sizeof one) < 0) {} /* it has been woken often enough */
-}
-static void slept(int fd) {
-    uint64_t n;
-    if (read(fd, &n, sizeof n) < 0) {}
-}
-void ob_loop_wake(void) { wake_up(loop_wake); }
+void ob_loop_wake(void) { ob_ring(loop_wake); }
 /* Whether the event loop has nothing to do, on a core of its own: then it can go on with what's finished right away. */
 static atomic_int loop_waits;
 void ob_loop_rests(int waits) { atomic_store_explicit(&loop_waits, waits, memory_order_relaxed); }
@@ -84,11 +96,6 @@ int ob_loop_idle(void) {
     return cores > 1 && atomic_load_explicit(&loop_waits, memory_order_relaxed);
 }
 void ob_loop_woken(void) { slept(loop_wake); }
-void ob_writer_wake(void) { wake_up(ob_wake_fd()); }
-void ob_writer_rest(int64_t ms) {
-    struct pollfd p = {.fd = ob_wake_fd(), .events = POLLIN};
-    if (poll(&p, 1, ms < 0 || ms > 60000 ? 60000 : (int)ms) > 0) slept(p.fd);
-}
 
 void ob_done_free(ObDone *d) { free(d->head), free(d->body), free(d); }
 
@@ -188,11 +195,12 @@ uint64_t ob_cores(void) {
     return sched_getaffinity(0, sizeof cores, &cores) ? 1 : (uint64_t)CPU_COUNT(&cores);
 }
 
-/* Five tasks mostly wait: the first engine's, the background's, the one for pushed code and the two for slow queries.
+/* Some tasks mostly wait: the first engine's, the background's, the one for pushed code and the two for slow queries. With
+   Postgres, those of the engines for queries and the one that talks to the database take the place of these two.
    Each keeps a thread, so there have to be that many more than there are cores. Blood reads this before main(). */
 __attribute__((constructor)) static void enough_threads(void) {
     char n[24];
-    snprintf(n, sizeof n, "%d", (int)ob_cores() + 5);
+    snprintf(n, sizeof n, "%d", (int)ob_cores() + 5 + OB_READERS);
     setenv("BLOOD_THREADS", n, 1);
 }
 
@@ -201,30 +209,27 @@ __attribute__((constructor)) static void enough_threads(void) {
    that doesn't last. */
 void ob_give_back(void) { mallopt(M_MMAP_THRESHOLD, 1 << 20); }
 
-/* The engines besides the first that wait for something: only while they start. */
-static int64_t owners[16];
-int64_t ob_own(void) {
-    static int64_t last;
+int64_t ob_own(int bell) {
+    static int64_t times;
     int64_t mine = 0;
     pthread_mutex_lock(&lock);
-    for (size_t i = 0; i < sizeof owners / sizeof *owners && !mine; i++)
-        if (!owners[i]) mine = owners[i] = ++last;
+    for (int i = 1; i < OB_OWNERS && !mine; i++) {
+        if (owners[i].id) continue;
+        mine = ++times * OB_OWNERS + i;
+        owners[i] = (struct Owner){.id = mine, .bell = bell, .last = &owners[i].first};
+    }
     pthread_mutex_unlock(&lock);
     return mine;
 }
 void ob_disown(int64_t owner) {
     if (!owner) return;
     pthread_mutex_lock(&lock);
-    for (size_t i = 0; i < sizeof owners / sizeof *owners; i++)
-        if (owners[i] == owner) owners[i] = 0;
+    struct Owner *o = owner_of(owner);
+    ObDone *left = o ? o->first : NULL;
+    if (o) *o = (struct Owner){0};
     pthread_mutex_unlock(&lock);
-    for (ObDone *d; (d = ob_done(owner));) ob_done_free(d);
-}
-static int is_owned(int64_t owner) {
-    if (!owner) return 1;
-    for (size_t i = 0; i < sizeof owners / sizeof *owners; i++)
-        if (owners[i] == owner) return 1;
-    return 0;
+    for (ObDone *d; (d = left);) left = d->next, ob_done_free(d);
+    ob_pg_leave(owner);
 }
 
 /* Takes over `head` and `body`. */
@@ -232,15 +237,16 @@ static void finish(int64_t id, int status, char *head, size_t head_len, char *bo
     ObDone *d = calloc(1, sizeof *d);
     if (!d) abort();
     *d = (ObDone){.id = id, .status = status, .head = head, .head_len = head_len, .body = body, .body_len = body_len};
-    uint64_t one = 1;
     pthread_mutex_lock(&lock);
-    if (!is_owned(id >> OB_OWN)) {
+    struct Owner *o = owner_of(id >> OB_OWN);
+    if (!o) {
         pthread_mutex_unlock(&lock);
         return ob_done_free(d);
     }
-    *last_done = d;
-    last_done = &d->next;
-    if (wake >= 0 && write(wake, &one, sizeof one) < 0) {} /* it's readable already */
+    if (!o->last) o->last = &o->first; /* the first engine's */
+    *o->last = d;
+    o->last = &d->next;
+    if (o->bell > 0) ob_ring(o->bell);
     pthread_mutex_unlock(&lock);
 }
 static void finish_failed(int64_t id, const char *why) {

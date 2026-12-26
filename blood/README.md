@@ -27,6 +27,7 @@ Given a `postgres://` URL instead of a file, it keeps the data [in Postgres](#po
 - **Checkpoints** (`engines/services.c`), which copy what was written from SQLite's WAL to the database file, have a thread of their own too, so writes needn't wait for the disk. Under constant load the WAL grows to 64 MB, then the first engine waits about 10 ms for the rest and it starts from the front again.
 - **More engines** answer queries, on as many cores as there are. Each is started when several queries arrive at once.
 - **Slow queries** (`slow.blood`) run again in one of two engines kept for them, so an endless one doesn't hold up anyone else.
+- **With Postgres,** queries have engines of their own instead (`reader.blood`), each on a thread: [one per core](#postgres).
 - **Vector search** (`background.blood`) has a thread of its own.
 - **Pushed code** (`trial.blood`) loads on a thread of its own first: see [Deploys](#deploys).
 
@@ -132,9 +133,22 @@ The index loads in the background, and a changed document changes only its own v
 
 ## Postgres
 
-onebase's own Postgres driver runs in QuickJS. A client written in Blood talks to the database (`postgres.blood`), on top of the messages and the sign-in of Blood's own `pg` package. Every query goes to the first engine and its answer comes back in a later round, so the event loop never waits for the database. Vector search needs pgvector, as in onebase. Several servers can share a database, onebase and Blood together too.
+onebase's own Postgres driver runs in QuickJS. A client written in Blood talks to the database (`postgres.blood`), on top of the messages and the sign-in of Blood's own `pg` package. An answer comes back in a later round, so the event loop never waits for the database. Vector search needs pgvector, as in onebase. Several servers can share a database, onebase and Blood together too.
 
-Requests per second on two cores, with Postgres on the same machine, and with 1 ms added to the way there and back:
+Queries run in engines of their own (`reader.blood`), one for each core, but two at least and eight at most, and fewer with little memory. While the database works on one query, its engine goes on with others. They start one after another when queries come in, and again after a deploy; until one is there, the first engine answers. All engines share the connections (`engines/postgres.c`), so `ONEBASE_DB_POOL` means the same as in onebase. One more connection listens for what other servers write, and one is open for a moment while an engine starts.
+
+A query goes to the engine that has the fewest. If an engine hasn't looked for messages for 20 ms, because a function computes, others get what it hadn't begun. Next to an endless query, 500 other reads took 23 ms at most, also on one core. With an endless one in every engine, other queries have to wait for the first to be stopped, 5 seconds at most; writes go on.
+
+Reads per second, 40 clients that each read another channel's last 50 messages, with Postgres on the same machine:
+
+| | onebase | Blood, all in the first engine | **Blood** |
+|---|---|---|---|
+| Two cores | 5,768–6,117 | 12,206–12,630 | **17,553–18,015** |
+| One core | 5,547–5,715 | 8,977–9,484 | **11,878–12,827** |
+
+The engines alone brought two cores to about 14,100. The rest comes from the documents: as with SQLite, one stays the text it was in the database until a function looks inside. With two engines the server took 44 MB, before that 24, and onebase about 100.
+
+Everything else, on two cores, and with 1 ms added to the way there and back:
 
 | | onebase | **Blood** | onebase, 1 ms away | **Blood, 1 ms away** |
 |---|---|---|---|---|
@@ -142,9 +156,9 @@ Requests per second on two cores, with Postgres on the same machine, and with 1 
 | Send a message, 40 clients | 334–390 | **5,900–6,144** | 62–65 | **3,260–3,500** |
 | Send a message, 200 clients | 381–407 | **8,926–9,470** | 63–64 | **8,037–8,145** |
 | Read 50 messages, everyone the same | 9,701–10,054 | **27,367–28,512** | 947–978 | **10,230–10,464** |
-| Read 50 messages, everyone others | 14,825–16,559 | **19,171–19,544** | 805–984 | **3,381–3,394** |
+| Read 1 message, everyone another | 14,825–16,559 | **19,171–19,544** | 805–984 | **3,381–3,394** |
 
-This was measured before the server had deploys and the hot path. Repeated with them on a busier machine, without the 1 ms, everything was slower, onebase too, and sending was about 1.3 times as fast as onebase with one client, 17 times with 40 and 33 times with 200.
+This was measured before the server had deploys, the hot path and engines for queries. Repeated with them on a busier machine, without the 1 ms, everything was slower, onebase too, and sending was about 1.3 times as fast as onebase with one client, 17 times with 40 and 33 times with 200.
 
 Compared with the same server through `libpq`, in 10 to 12 rounds that took turns, the client in Blood sends this many more messages:
 
@@ -173,7 +187,7 @@ The one in Blood does plain connections that sign in with SCRAM-SHA-256, Postgre
 Blood's cryptography is unaudited. Here it only does the sign-in, HMAC and SHA-256, and the server has to prove that it knows the password too. It never encrypts anything. As with `libpq`, without `sslmode=require` somebody on the network could claim that the server has no encryption, so use it (or better `verify-full`) for a database elsewhere.
 
 - **If the database stops answering,** health checks and live results that are already there go on. Everything else gets an error after 30 seconds at most. When it isn't known whether a write was saved, the error says so.
-- **Only one engine works,** so a function that computes for long holds up every other call for up to 5 seconds.
+- **Writes have one engine,** so a mutation or action that computes for long holds up other writes for up to 5 seconds.
 - **Not tested:** a hosted database, connection poolers and long runs. Encryption was only tried with a certificate made for it.
 
 ## Who may call, and how often
@@ -236,7 +250,7 @@ Each of these makes the same calls to onebase and to this server and compares ev
 - [`compare/streams.ts`](compare/streams.ts), 13 checks: parts that arrive as they're made, answers that break off, clients that leave or don't read, 200 MB, and the dashboard's live events.
 - [`compare/deploy.ts`](compare/deploy.ts), 185 answers: pushes by onebase's CLI, 20 that are refused, rollbacks, restarts, variables, and a database passed on to the other server and back. Then 30 deploys while 30 clients read, write and watch, about 900,000 calls each time. No answer came from old code after a deploy was confirmed, and no confirmed write or index entry was lost. After 110 deploys memory was where it was after 10. And 17 deploys while 120 mutations at a time wait (`waiting`): none ran old code after a deploy, and none was missing from a new search index.
 - [`compare/cache.ts`](compare/cache.ts): results older than a confirmed write, shared random numbers, somebody else's answer, and memory. None were found, and memory stayed level for 600,000 calls.
-- [`compare/postgres.ts`](compare/postgres.ts), 51 checks: 40 clients writing one document, two servers on one database, 400 writes at once of which some fail, `kill -9` during writes, and a database that restarts or freezes. No answered write was lost. The first three comparisons were also run on Postgres, with the same result; of `writes.ts` that's 1,051 answers. Besides, connections were cut in the middle of an answer and right before or after a `COMMIT`, and the database was killed seven times: every confirmed write was there once, and none that was said to have failed.
+- [`compare/postgres.ts`](compare/postgres.ts), 57 checks: 40 clients writing one document, made-up documents that have to come back as the same text, endless queries next to other calls, how many connections there are, two servers on one database, 400 writes at once of which some fail, `kill -9` during writes, and a database that restarts or freezes. No answered write was lost. The first three comparisons were also run on Postgres, with the same result; of `writes.ts` that's 1,051 answers. Besides, connections were cut in the middle of an answer and right before or after a `COMMIT`, and the database was killed seven times: every confirmed write was there once, and none that was said to have failed.
 - [`limits/stress.ts`](limits/stress.ts): endless and greedy functions, large uploads, clients that never read, and searching while vectors change.
 - The `chat`, `jobs` and `notes-auth` examples run on it as they are. `chat` was used in a browser, the other two over HTTP.
 

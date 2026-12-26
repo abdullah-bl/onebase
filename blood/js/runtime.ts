@@ -319,7 +319,8 @@ const isPlain = (context: unknown) => scopes.within(context)?.kind === "mutation
 
 async function boot(deployment: string | null, pushed?: Uint8Array) {
   const postgres = /^postgres(ql)?:/.test(options.path);
-  driver = postgres && !options.reader ? new HostPostgres(options.path) : new HostDriver(options.path, {
+  // Pushed code is only loaded, to see whether it can be.
+  driver = postgres && !pushed ? new HostPostgres(options.path) : new HostDriver(options.path, {
     opened: () => emit({ opened: true }),
     isPlain,
     isDeploy,
@@ -359,9 +360,10 @@ async function boot(deployment: string | null, pushed?: Uint8Array) {
   if (driver instanceof HostDriver) setUp({ runtime, driver, scopes, running, done, failed, wrote, readKeys, whole });
   short = driver instanceof HostDriver && !options.long;
   if (options.reader) {
-    if (postgres) return; // it's only to see whether the code loads
+    if (postgres && pushed) return;
     const key = await driver.read((tx) => tx.get(`SELECT value FROM _meta WHERE "key" = 'handles'`));
     (runtime as any).handleKey = Buffer.from(key!.value, "base64");
+    if (postgres) setInterval(losePatience, PATIENCE_CHECK_MS);
     return;
   }
 

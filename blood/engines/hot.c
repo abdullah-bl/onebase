@@ -605,6 +605,22 @@ NATIVE(spend) {
     return JS_TRUE;
 }
 
+/* rewrite(how, table, id, before, value, validator, budget): change(), spend() and the UPDATE in one, for a document that's there. If one
+   of the first two can't, nothing has happened, and it's undefined. */
+NATIVE(rewrite) {
+    ObEngine *e = engine_of(ctx);
+    JSValue text = native_change(ctx, this_val, 6, argv);
+    if (!JS_IsString(text)) return text;
+    JSValue counted = native_spend(ctx, this_val, 1, argv + 6);
+    if (JS_IsException(counted) || !JS_VALUE_GET_BOOL(counted)) return JS_FreeValue(ctx, text), JS_IsException(counted) ? counted : JS_UNDEFINED;
+    Statement *st = own_statement(e, 2, 0);
+    int bad = !st || bind_value(e, st->s, 1, text) || bind_value(e, st->s, 2, argv[2]);
+    if (!bad && sqlite3_step(st->s) != SQLITE_DONE) sql_failed(e, e->db), bad = 1;
+    if (st) sqlite3_reset(st->s), sqlite3_clear_bindings(st->s);
+    if (bad) return JS_FreeValue(ctx, text), JS_EXCEPTION;
+    return text;
+}
+
 /* tables(json, limits, whole, ready, slow, wellFormed, notUnique): see fast.ts. Returns whether hot.blood can use them. */
 NATIVE(tables) {
     ObEngine *e = engine_of(ctx);

@@ -13,7 +13,8 @@ flags="-I$work -Ivendor -Iengines -w -O3 -fPIC"
 # statistics.
 sqlite="-DSQLITE_THREADSAFE=2 -DSQLITE_DEFAULT_MEMSTATUS=0 -DSQLITE_DEFAULT_WAL_SYNCHRONOUS=1
   -DSQLITE_LIKE_DOESNT_MATCH_BLOBS -DSQLITE_MAX_EXPR_DEPTH=0 -DSQLITE_OMIT_DECLTYPE -DSQLITE_OMIT_DEPRECATED
-  -DSQLITE_OMIT_SHARED_CACHE -DSQLITE_OMIT_LOAD_EXTENSION -DSQLITE_USE_ALLOCA -DSQLITE_ENABLE_FTS5"
+  -DSQLITE_OMIT_SHARED_CACHE -DSQLITE_OMIT_LOAD_EXTENSION -DSQLITE_USE_ALLOCA -DSQLITE_ENABLE_FTS5
+  -DSQLITE_ENABLE_DBPAGE_VTAB"
 # No fuzz: made for another version of QuickJS, the changes could end up in the wrong place.
 patch -s -F0 -o "$work/quickjs-amalgam.c" vendor/quickjs-amalgam.c engines/quickjs.patch || {
   echo "engines/quickjs.patch doesn't fit vendor/quickjs-amalgam.c, which must be the one of QuickJS 0.19.0." >&2
@@ -33,11 +34,12 @@ END
 bun js/build.ts compare/onebase "$work/app.js" > /dev/null
 clang $flags -c engines/services.c -o "$work/services.o" &
 clang $flags -c engines/postgres.c -o "$work/postgres.o" &
+clang $flags -c engines/private.c -o "$work/private.o" &
 clang $flags -c engines/train.c -o "$work/train.o" &
 clang $flags $sqlite -fprofile-generate="$work/counts" -c vendor/sqlite3.c -o "$work/counting-sqlite.o" &
 clang $flags -fprofile-generate="$work/counts" -c engines/quickjs.c -o "$work/counting.o"
 wait
-link="$work/train.o $work/services.o $work/postgres.o $work/libhot.a -lm -lpthread -ldl"
+link="$work/train.o $work/services.o $work/postgres.o $work/private.o $work/libhot.a -lm -lpthread -ldl"
 clang -fprofile-generate="$work/counts" "$work/counting.o" "$work/counting-sqlite.o" $link -o "$work/counting"
 "$work/counting" "$work/app.js" "$work/a.sqlite" 4000 > /dev/null
 "$work/counting" "$work/app.js" "$work/b.sqlite" 2000 long > /dev/null

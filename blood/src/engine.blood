@@ -20,6 +20,11 @@ pub shareable extern service Js {
     /// What the code of an engine that only answers queries asks for from outside comes to it from now on, and rings `bell`, if
     /// that's above 0. Below 0: no longer.
     fn waits(e: Engine, bell: i32) = "ob_js_waits";
+    /// Only the time this engine's thread really runs counts for its limit, and this is how much that was, in ms.
+    fn own_time(e: Engine) = "ob_js_own_time";
+    fn time(e: Engine) -> u64 = "ob_js_time";
+    /// For an engine whose connection is a private one: takes a snapshot, or with 0 drops it and what was written. Not 0: it couldn't.
+    fn snapshot(e: Engine, take: i32) -> i32 = "ob_js_snapshot";
     fn load(e: Engine, @ptr script: [u8], len: u64) -> i32 = "ob_js_load";
     fn ready(e: Engine) -> i32 = "ob_js_ready";
     fn step(e: Engine, @ptr text: [u8], len: u64, @ptr body: [u8], body_len: u64, ms: u64) -> i32 = "ob_js_step";
@@ -41,6 +46,8 @@ pub shareable extern service Js {
     fn loop_rests(waits: i32) = "ob_loop_rests";
     /// 1: it waits, and has a core of its own to go on with as soon as there's something for it.
     fn loop_idle() -> i32 = "ob_loop_idle";
+    /// So many more calls wait for the first engine, or fewer. It gives them a turn sooner: see `putOff` in runtime.ts.
+    fn calls(n: i32) -> i32 = "ob_calls";
     /// What a thread with an engine waits on. It's rung when something has finished for the engine, or by whoever has sent a message.
     fn bell() -> i32 = "ob_bell";
     fn first_bell() -> i32 = "ob_first_bell";
@@ -70,9 +77,10 @@ pub struct Thrown { pub message: str }
 @derive(Copy)
 pub struct Limits { pub ms: u64, pub memory: u64 }
 
-/// How a turn ended. If it went over a limit, the script has been told, and has said so in its own way.
+/// How a turn ended. If it went over a limit, the script has been told, and has said so in its own way. `PutOff`: others waited, and
+/// it goes on later.
 @derive(Copy, Eq)
-pub enum Ended { Well, Threw, Late, Full, Lost }
+pub enum Ended { Well, Threw, Late, Full, PutOff, Lost }
 
 /// What a script said in a turn: any number of messages, each with a value that may be anything.
 pub struct Said {
@@ -131,6 +139,7 @@ pub fn Engine.step(e: Engine, message: str, body: [u8], ms: u64) -> Said needs {
         1 => .Threw
         2 => .Late
         3 => .Full
+        5 => .PutOff
         _ => .Lost
     }
     let len: u64 = 0

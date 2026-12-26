@@ -62,6 +62,9 @@ export class HostPostgres extends PostgresDriver {
     const run: Exec["run"] = (sql, params) => (UNSEEN.test(sql) ? this.tells(tx).run(sql, params) : asks.run(sql, params));
     return whileOpen(tx.careful ? asks : { ...asks, run }, (exec) => fn(new Tx(exec, tx)));
   };
+  /** For rehearsal.blood: whatever is written is undone. */
+  rehearses = false;
+
   /** Without waiting for the answer. */
   private tells(tx: Transaction): Exec {
     if (this.telling?.tx !== tx) this.telling = { tx, exec: this.inner.exec({ unsafe: async (sql, params = []) => (tx.tell(sql, params), ONE) }) };
@@ -77,6 +80,7 @@ export class HostPostgres extends PostgresDriver {
   }
   /** `committed`: as in driver.ts. */
   override write<T>(fn: (tx: Exec) => Promise<T>, committed?: (result: T) => void): Promise<T> {
+    if (this.rehearses) return this.inner.sql.begin(this.within(fn), "undone");
     const saved = this.inner.sql.write(this.within(fn)).catch((err): never => {
       if (!(err instanceof PostgresError && err.lost)) throw err;
       if (err.unsure) this.doubt();
@@ -106,6 +110,17 @@ export class HostPostgres extends PostgresDriver {
   }
   resume() {
     this.inner.sql.resume();
+  }
+  /** Ends a rehearsal, whatever it still does. */
+  drop() {
+    this.stop(() => true, new Error("tried"));
+  }
+  /** Whether what runs now is this one's write, which isn't being saved yet; and whether others wait for it. */
+  writing(which: (context: unknown) => boolean) {
+    return this.inner.sql.writing(which);
+  }
+  get others() {
+    return this.inner.sql.others;
   }
   committing(which: (context: unknown) => boolean) {
     return this.inner.sql.committing(which);

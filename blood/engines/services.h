@@ -25,6 +25,9 @@ void ob_loop_woken(void);
 void ob_loop_rests(int waits);
 int ob_loop_idle(void);
 
+/* Calls that wait for the first engine: `n` more. Returns how many there are then. */
+int ob_calls(int n);
+
 int ob_bell(void);
 void ob_ring(int bell);
 void ob_rest(int bell, int64_t ms);

@@ -19,7 +19,7 @@ pub struct Found {
 }
 
 /// Runs what's asked until there's no more. The engine is started for the first one.
-pub fn work(asked: std.sync.Channel<Asked>, found: std.sync.Channel<Found>, path: str, plan: onebase.app.Plan)
+pub fn work(asked: std.sync.Channel<Asked>, found: std.sync.Channel<Found>, path: str, plan: onebase.app.Plan, lines: onebase.app.Lines)
     needs { onebase.engine.Js, onebase.sqlite.C, std.sys.Clock, std.tasks.Tasks }
 {
     let engine: Option<onebase.engine.Engine> = .None
@@ -36,9 +36,10 @@ pub fn work(asked: std.sync.Channel<Asked>, found: std.sync.Channel<Found>, path
         }
         if engine is .None { engine = onebase.app.another(path, plan, plan.limits.memory, next.deployment) }
         let from = std.sys.Clock.now()
-        let answer = if engine is .Some(js) { onebase.app.run(js, next.number, next.ask, plan.limits.ms) }
+        let answer = if engine is .Some(js) { onebase.app.run(js, next.number, next.ask, plan.limits.ms, true) }
             else { onebase.app.Answer { tail: onebase.app.failure("Server Error", .None), reads: [] } }
         let _ = found.try_send(Found { number: next.number, answer: move answer, ns: std.sys.Clock.now() - from })
         onebase.engine.Js.wake_loop()
+        if engine is .Some(js) { onebase.app.tell_log(js, lines) }
     }
 }

@@ -27,3 +27,6 @@ pub fn reader(path: str) -> onebase.sqlite.Db needs { onebase.sqlite.C } fails {
     db.exec("PRAGMA query_only = 1; PRAGMA mmap_size = 268435456;")?
     db
 }
+
+/// A connection in which everything can be written and nothing is saved: see engines/private.c.
+pub fn private(path: str) -> onebase.sqlite.Db needs { onebase.sqlite.C } fails { onebase.sqlite.Failed } { onebase.sqlite.private(path)? }

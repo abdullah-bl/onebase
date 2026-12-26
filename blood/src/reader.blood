@@ -56,7 +56,7 @@ pub fn work(at: u64, bell: i32, path: str, plan: onebase.app.Plan, lines: onebas
                 .Start { code, deployment } => {
                     w.clear()
                     if engine is .Some(old) { onebase.engine.Js.end(old) }
-                    engine = match onebase.trial.start(path, plan, plan.limits.memory, deployment, b"", bell) {
+                    engine = match onebase.trial.start(path, plan, plan.limits.memory, deployment, b"", bell, false) {
                         .Ready(e) => .Some(e)
                         .Broken(why) => {
                             std.sys.Stdio.eprintln("warn An engine for queries couldn't start: ${onebase.app.text_of(why, "broken")}")

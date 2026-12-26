@@ -30,7 +30,7 @@ pub fn work(orders: std.sync.Channel<Order>, tried: std.sync.Channel<Tried>, pat
         match move next {
             .End(engine) => onebase.engine.Js.end(engine)
             .Try { number, deployment, code } => {
-                match start(path, plan, plan.quick, .Some(deployment), code.view_of(), 0) {
+                match start(path, plan, plan.quick, .Some(deployment), code.view_of(), 0, false) {
                     .Ready(engine) => {
                         if remote { onebase.engine.Js.end(engine) } else { let _ = tried.try_send(Tried { number, engine }) }
                         say(number, true, "")
@@ -51,18 +51,23 @@ pub enum Started { Ready(onebase.engine.Engine), Broken(str) }
 
 /// An engine that only answers queries, with this much memory and the code of a deployment: `code`, or if that's empty, what the
 /// database has. Without a deployment it's the app the server was started with. The code gets as much time as a call.
-/// `bell`: with a Postgres database, what to ring for the engine, which goes on asking for things. 0 otherwise.
-pub fn start(path: str, plan: onebase.app.Plan, memory: u64, deployment: Option<str>, code: [u8], bell: i32) -> Started
+/// `bell`: with a Postgres database, what to ring for the engine, which goes on asking for things. 0 otherwise. `rehearses`: it's
+/// for rehearsal.blood.
+pub fn start(path: str, plan: onebase.app.Plan, memory: u64, deployment: Option<str>, code: [u8], bell: i32, rehearses: bool) -> Started
     needs { onebase.engine.Js, onebase.sqlite.C, std.sys.Clock, std.tasks.Tasks }
 {
     let made: Option<onebase.engine.Engine> = try {
         let db = onebase.store.reader(path)?
-        let started = try onebase.engine.start(plan.script, db, db, onebase.engine.Limits { ms: plan.limits.ms, memory })
+        let own = if rehearses && bell == 0 { onebase.store.private(path)? } else { db }
+        let started = try onebase.engine.start(plan.script, own, db, onebase.engine.Limits { ms: plan.limits.ms, memory })
         if started is .Err(_) { db.close() }
         started.ok()
     } catch { onebase.sqlite.Failed { .. } => .None }
     let .Some(e) = made else { return .Broken(NO_ENGINE) }
-    let boot = if deployment is .Some(id) { "${plan.boot_reader[0..plan.boot_reader.len() - 1]},\"deployment\":\"$id\",\"mb\":${memory >> 20}}" } else { plan.boot_reader.clone() }
+    let boot = plan.boot_reader[0..plan.boot_reader.len() - 1].clone()
+    if deployment is .Some(id) { boot.push(",\"deployment\":\"$id\",\"mb\":${memory >> 20}") }
+    if rehearses { boot.push(",\"rehearses\":true") }
+    boot.push("}")
     onebase.engine.Js.waits(e, bell)
     let from = std.sys.Clock.now()
     let said = e.step(boot, code, plan.limits.ms)

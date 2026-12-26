@@ -10,12 +10,16 @@ type Done = (status: number, head: string, body: Uint8Array<ArrayBuffer>) => voi
 export let turn: unknown;
 export const beginTurn = (context: unknown = native.context()) => void (turn = context);
 
+/** Called when something goes on that a call waited for. */
+export const resumes: { call: ((context: unknown) => void) | null } = { call: null };
+
 /** With what AsyncLocalStorage holds now. */
 export function here<A extends unknown[]>(fn: (...args: A) => void): (...args: A) => void {
   const context = native.context();
   return (...args) => {
     native.context(context);
     turn = context;
+    resumes.call?.(context);
     fn(...args);
   };
 }

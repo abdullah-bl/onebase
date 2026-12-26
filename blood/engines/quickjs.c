@@ -78,7 +78,10 @@ typedef struct {
     Text out;         /* what the script has to say to the server */
     const char *thrown;
     int64_t deadline; /* when to stop the running function, in ns, or 0 */
-    int late;         /* it was stopped then */
+    int64_t hurry;    /* when to stop it if somebody else waits, or 0 */
+    int others;       /* somebody does, whatever ob_calls() says */
+    int own_time;     /* only the time this thread really runs counts */
+    int late;         /* it was stopped then: 1, or for others 2 */
     int full;         /* it asked for more memory than it may have */
     size_t memory, most;
 
@@ -139,10 +142,20 @@ static int64_t now_ns(void) {
     return t.tv_sec * 1000000000ll + t.tv_nsec;
 }
 
+static int64_t time_of(ObEngine *e) {
+    if (!e->own_time) return now_ns();
+    struct timespec t;
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
+    return t.tv_sec * 1000000000ll + t.tv_nsec;
+}
+
 static int is_late(ObEngine *e) {
-    if (!e->deadline || now_ns() < e->deadline) return 0;
-    e->late = 1;
-    return 1;
+    if (e->late) return 1;
+    if (!e->deadline && !e->hurry) return 0;
+    int64_t now = time_of(e);
+    if (e->deadline && now >= e->deadline) e->late = 1;
+    else if (e->hurry && now >= e->hurry && (e->others || ob_calls(0) > 0)) e->late = 2;
+    return e->late;
 }
 
 /* ---------- Memory ----------
@@ -2302,10 +2315,20 @@ NATIVE(module_over) {
 /* patience(ms): what runs now may go on for so long from now, or with 0 without end. Returns how long it could have before. */
 NATIVE(patience) {
     ObEngine *e = engine_of(ctx);
-    double ms, before = e->deadline ? fmax(1, (e->deadline - now_ns()) / 1e6) : 0;
+    double ms, before = e->deadline ? fmax(1, (e->deadline - time_of(e)) / 1e6) : 0;
     if (JS_ToFloat64(ctx, &ms, argv[0])) return JS_EXCEPTION;
-    if (!e->late) e->deadline = ms > 0 ? now_ns() + (int64_t)(ms * 1e6) : 0;
+    if (!e->late) e->deadline = ms > 0 ? time_of(e) + (int64_t)(ms * 1e6) : 0;
     return JS_NewFloat64(ctx, before);
+}
+
+/* hurry(ms, others): what runs now is stopped after so long if anybody waits for the engine, and stopped() is told 5. With 0
+   it isn't. `others`: somebody does wait. */
+NATIVE(hurry) {
+    ObEngine *e = engine_of(ctx);
+    int ms = JS_VALUE_GET_INT(argv[0]);
+    e->hurry = ms ? time_of(e) + ms * 1000000ll : 0;
+    e->others = JS_VALUE_GET_BOOL(argv[1]);
+    return JS_UNDEFINED;
 }
 
 #include "hot.c"
@@ -2368,9 +2391,9 @@ ObEngine *ob_js_new(sqlite3 *db, sqlite3 *reader, uint64_t memory) {
         {"verify", native_verify, 5}, {"sign", native_sign, 3}, {"aes", native_aes, 5}, {"postgres", native_postgres, 6}, {"rows", native_rows, 0}, {"postgresNow", native_postgres_now, 1},
         {"id", native_id, 1}, {"fits", native_fits, 3}, {"stored", native_stored, 1}, {"copy", native_copy, 2}, {"soon", native_soon, 5}, {"after", native_after, 4}, {"strays", native_strays, 0},
         {"wait", native_wait, 2}, {"last", native_last, 1}, {"settled", native_settled, 3},
-        {"module", native_module, 4}, {"moduleOver", native_module_over, 1}, {"patience", native_patience, 1},
+        {"module", native_module, 4}, {"moduleOver", native_module_over, 1}, {"patience", native_patience, 1}, {"hurry", native_hurry, 2},
         {"query", native_query, 2}, {"tables", native_tables, 7}, {"settle", native_settle, 3},
-        {"plain", native_plain, 1}, {"change", native_change, 6}, {"written", native_written, 0}, {"spend", native_spend, 1}, {"row", native_row, 2}, {"put", native_put, 2},
+        {"plain", native_plain, 1}, {"change", native_change, 6}, {"written", native_written, 0}, {"spend", native_spend, 1}, {"rewrite", native_rewrite, 7}, {"row", native_row, 2}, {"put", native_put, 2},
     };
     static const char *const names[NAMES] = {"kind", "isOptional", "tableName", "element", "fields", "values", "members", "value"};
     for (int i = 0; i < NAMES; i++) e->names[i] = JS_NewAtom(ctx, names[i]);
@@ -2415,10 +2438,18 @@ void ob_js_free(ObEngine *e) {
 
 /* One that only answers queries, with its connection. */
 void ob_js_end(ObEngine *e) {
-    sqlite3 *reader = e->reader;
+    sqlite3 *db = e->db, *reader = e->reader;
     ob_js_free(e);
+    if (db != reader) sqlite3_close_v2(db);
     sqlite3_close_v2(reader);
 }
+
+/* The time others take from its thread no longer counts for its limit. */
+void ob_js_own_time(ObEngine *e) { e->own_time = 1; }
+/* How much of that its thread has had, in ms. */
+uint64_t ob_js_time(ObEngine *e) { return time_of(e) / 1000000; }
+int ob_private_snapshot(sqlite3 *db, int take);
+int ob_js_snapshot(ObEngine *e, int take) { return ob_private_snapshot(e->db, take); }
 
 /* What its code asks for from outside comes to it from now on, and rings `bell`, if that's above 0. Below 0: no longer. */
 void ob_js_waits(ObEngine *e, int bell) {
@@ -2428,8 +2459,9 @@ void ob_js_waits(ObEngine *e, int bell) {
 
 static void start_turn(ObEngine *e, uint64_t ms) {
     drop_thrown(e);
-    e->late = e->full = 0;
-    e->deadline = ms ? now_ns() + ms * 1000000 : 0;
+    e->late = e->full = e->others = 0;
+    e->hurry = 0;
+    e->deadline = ms ? time_of(e) + ms * 1000000 : 0;
     JS_SetMaxStackSize(e->rt, stack_room());
     JS_UpdateStackTop(e->rt);
     JSValue old = e->context;
@@ -2471,7 +2503,7 @@ static int turn(ObEngine *e, JSValueConst function, int argc, JSValueConst *argv
 
 /* step(message, body), with the message as an object. The text must end in a zero byte that `len` doesn't count.
    `ms`: how long it may run, or 0. Returns 0, or why it didn't get to the end: 1, it threw; 2, its time was up; 3, it
-   wanted too much memory. After 2 and 3 the script has been told, and has said what there is to say. The engine is
+   wanted too much memory; 5, others waited, see `hurry`. After 2, 3 and 5 the script has been told, and has said what there is to say. The engine is
    fit for more calls after any of these. */
 int ob_js_step(ObEngine *e, const char *text, size_t len, const uint8_t *body, size_t body_len, uint64_t ms) {
     text_clear(&e->out);
@@ -2485,7 +2517,7 @@ int ob_js_step(ObEngine *e, const char *text, size_t len, const uint8_t *body, s
     JS_FreeValue(e->ctx, args[0]);
     JS_FreeValue(e->ctx, args[1]);
     e->most = usual;
-    int why = e->full ? 3 : e->late ? 2 : threw;
+    int why = e->full ? 3 : e->late == 2 ? 5 : e->late ? 2 : threw;
     if (why > 1) {
         /* What it left to be done isn't done. The script gets a little more to say so. */
         size_t most = e->most;
@@ -2503,7 +2535,7 @@ int ob_js_step(ObEngine *e, const char *text, size_t len, const uint8_t *body, s
         }
         e->most = most;
     }
-    e->deadline = 0;
+    e->deadline = e->hurry = 0;
     /* Left alone, it looks for garbage each time the heap has grown by half, and the heap is small. */
     if (e->rt->malloc_gc_threshold < GARBAGE) e->rt->malloc_gc_threshold = GARBAGE;
     ob_pg_ring();

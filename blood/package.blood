@@ -18,7 +18,7 @@ Package {
     ffi: Ffi {
         symbols: ["sqlite3_*", "memcpy", "strlen", "ob_*"]
         common: Link {
-            c_sources: ["engines/services.c", "engines/postgres.c"]
+            c_sources: ["engines/services.c", "engines/postgres.c", "engines/private.c"]
             // engines/quickjs.c, which includes the whole JavaScript engine, and SQLite.
             libs: ["engine"]
             ld_flags: ["-Lvendor/lib"]

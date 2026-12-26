@@ -69,6 +69,8 @@ const FASTER: Record<string, [from: string, to: string][]> = {
     [`function reasonOf(`, `export function reasonOf(`],
     [`const bucketOf =`, `export const bucketOf =`],
     [`const FN_SLOT_MS =`, `export const FN_SLOT_MS =`],
+    // It runs again later, and counts then.
+    [`    } catch (err) {\n      const error =`, `    } catch (err) {\n      if ((err as any)?.putOff) throw err;\n      const error =`],
   ],
   // The Blood half has the live queries. This one only has those asked for over HTTP with a token.
   "engine/sync.ts": [

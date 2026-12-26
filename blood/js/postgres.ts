@@ -275,7 +275,9 @@ export class Pool {
   }
 
   /** Runs `fn` in a transaction of its own. `reads`: it changes nothing, so nobody has to wait for its end. */
-  async begin<T>(fn: (tx: Transaction) => Promise<T>, reads = false): Promise<T> {
+  /** `how`: true, it only reads; "undone", nothing it writes is kept. */
+  async begin<T>(fn: (tx: Transaction) => Promise<T>, how: boolean | "undone" = false): Promise<T> {
+    const reads = how === true;
     if (this.closed) throw new Error("The database is closed.");
     const on = await this.take();
     try {
@@ -288,12 +290,13 @@ export class Pool {
     const tx = new Transaction(on, async (again) => {
       if (again) tx.on = await new Connection().open();
       begun = true;
-      tx.on.tell(reads ? "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY" : "BEGIN");
+      tx.on.tell(reads ? "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY" : how ? "BEGIN ISOLATION LEVEL REPEATABLE READ" : "BEGIN");
     });
     this.open.set(tx, native.context());
     try {
       const value = await tx.run(fn);
-      if (begun && reads) tx.on.tell("COMMIT");
+      if (begun && how === "undone") tx.on.undo();
+      else if (begun && reads) tx.on.tell("COMMIT");
       else if (begun) await tx.on.query("COMMIT");
       tx.on.proven();
       return value;
@@ -317,6 +320,13 @@ export class Pool {
   committing = (which: (context: unknown) => boolean) => this.writes.saves(which);
 
   /** Ends the transactions of a call that went over a limit. */
+  writing(which: (context: unknown) => boolean) {
+    return this.writes.runs(which);
+  }
+  get others() {
+    return this.writes.others;
+  }
+
   stop(which: (context: unknown) => boolean, err: Error) {
     for (const [tx, context] of this.open) if (which(context)) tx.stop(err);
     this.writes.stop(which, err);

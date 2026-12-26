@@ -12,6 +12,7 @@ pub struct Stmt { priv raw: u64 }
 
 pub shareable extern service C {
     fn open(@ptr path: [u8], mut db: Db, flags: i32, vfs: u64) -> i32 = "sqlite3_open_v2";
+    fn open_private(@ptr path: [u8]) -> Option<Db> = "ob_private_open";
     fn close(db: Db) -> i32 = "sqlite3_close_v2";
     fn busy_timeout(db: Db, ms: i32) -> i32 = "sqlite3_busy_timeout";
     fn exec(db: Db, @ptr sql: [u8], callback: u64, arg: u64, message: u64) -> i32 = "sqlite3_exec";
@@ -84,6 +85,14 @@ pub fn open(path: str) -> Db needs { C } fails { Failed } {
     }
     let _ = C.busy_timeout(db, 5000)
     db
+}
+
+/// One in which nothing is saved: see engines/private.c.
+pub fn private(path: str) -> Db needs { C } fails { Failed } {
+    match C.open_private(zero_ended(path).view_of()) {
+        .Some(db) => db
+        .None => fail Failed { message: "can't open $path" }
+    }
 }
 
 pub fn Db.close(db: Db) needs { C } { let _ = C.close(db) }

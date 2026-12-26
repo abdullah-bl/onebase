@@ -90,6 +90,9 @@ export class HostPostgres extends PostgresDriver {
   stop(which: (context: unknown) => boolean, err: Error) {
     this.inner.sql.stop(which, err);
   }
+  resume() {
+    this.inner.sql.resume();
+  }
   committing(which: (context: unknown) => boolean) {
     return this.inner.sql.committing(which);
   }

@@ -404,7 +404,7 @@ class Mutation implements Write {
   declare readonly name: string;
   declare readonly context: unknown[];
   declare readonly tx: Tx;
-  declare readonly ctxDb: Own;
+  declare ctxDb: Own;
   declare readonly turns: Turns;
   /** Says that one of its own writes is over. */
   declare readonly over: () => void;
@@ -418,6 +418,8 @@ class Mutation implements Write {
   declare private reads: Gate | null;
   declare private value: unknown;
   declare private readonly at: number;
+  /** For which code's tables ctxDb is. */
+  declare private code: number;
   declare private readonly start: number;
   declare private later: (() => Promise<void> | void)[] | null;
   declare private signedOut: string[] | null;
@@ -438,9 +440,13 @@ class Mutation implements Write {
       turns.next();
     };
     this.context = enter(scope, [], known.frame);
-    const db = (this.ctxDb = database(commonOwn, known));
+    this.open();
+  }
+  private open() {
+    const db = (this.ctxDb = database(commonOwn, this.known));
     db.writes = this.writes;
     db.call = this;
+    this.code = generation;
   }
   get kind() { return "mutation" as const; }
   /** Whether a call of the function has to wait, or is refused, as in Turns. */
@@ -472,6 +478,8 @@ class Mutation implements Write {
     runtime.stats.writes++;
     runtime.stats.writeWaitMs += native.now() - this.start;
     host.running.add(this);
+    if (generation !== runtime.codeGeneration) readCode();
+    if (this.code !== generation) this.open(); // there was a deploy meanwhile: the function is the old one, as in onebase, the tables are the new
     const ctx = native.copy(writerCtx, this);
     ctx.db = native.copy(writerDb, this);
     const failed = (err: unknown) => this.undo(err);
@@ -510,7 +518,12 @@ class Mutation implements Write {
     } catch (err) {
       return this.undo(err);
     }
-    if (runtime.precheck) for (const w of this.writes) runtime.precheck.touched.add(w.id); // a deploy looks at these again
+    const { precheck } = runtime;
+    if (precheck) {
+      // A deploy looks at these again, or at everything if they're too many: as in transact().
+      if (precheck.touched.size + this.writes.length > 100_000) precheck.overflowed = true;
+      else for (const { id } of this.writes) precheck.touched.add(id);
+    }
     this.leave();
     host.driver.keep(this);
   }

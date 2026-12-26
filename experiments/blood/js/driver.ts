@@ -117,8 +117,8 @@ export interface Write {
   /** What AsyncLocalStorage holds for it. */
   readonly context: unknown;
   readonly tx: Tx;
-  /** It's onebase's own, and may take as long as it needs: a new index reads every document. */
-  readonly patient?: boolean;
+  /** A deploy's: it may take as long as it needs, as a new index reads every document, and holds up those after it. */
+  readonly deploys?: boolean;
   run(): void;
   /** What it wrote is on the disk. */
   saved(): void;
@@ -132,8 +132,7 @@ export type Host = {
   opened(): void;
   /** Whether whoever began the write runs only onebase's code once it's answered, so it needn't get a turn of its own. */
   isPlain(context: unknown): boolean;
-  /** Whether what a write does may take long. */
-  isPatient(context: unknown): boolean;
+  isDeploy(context: unknown): boolean;
   /** Vectors that may have changed, after the commit, and indexes that are others now. */
   vectors(changed: [index: string, id: string][], made: string[]): void;
   search(index: string, select: string, dimensions: number, vector: Float32Array, limit: number, tag: string | null): Promise<{ _id: string; _score: number }[]>;
@@ -159,8 +158,10 @@ export class HostDriver implements Driver {
   /** Vector indexes made in the open transaction. */
   private made: string[] = [];
   private readonly vectorIndexes = new Map<string, { table: string; index: VectorIndexDef }>();
-  /** How long the turn could still go on when a patient write began. */
+  /** How long the turn could still go on when a deploy's write began. */
   private left = 0;
+  /** A deploy has changed the indexes, and its code isn't in place yet. The old code doesn't know them: nothing writes until resume(). */
+  private held = false;
 
   constructor(readonly path_: string, private readonly host: Host, private readonly readOnly: boolean) {
     path = path_;
@@ -203,7 +204,7 @@ export class HostDriver implements Driver {
       const w: Write = {
         context: native.context(),
         tx: new Tx(0),
-        patient: this.host.isPatient(native.context()),
+        deploys: this.host.isDeploy(native.context()),
         run: () => void fn(w.tx).then((result) => ((value = result), this.keep(w)), (err) => this.undo(w, err)),
         saved: () => this.answer(w, () => resolve(value)),
         failed: reject,
@@ -213,20 +214,26 @@ export class HostDriver implements Driver {
   }
 
   add(w: Write) {
-    if (this.running) this.queue.push(w);
+    if (this.running || (this.held && !w.deploys)) this.queue.push(w);
     else this.start(w);
   }
 
   private next() {
-    const w = this.queue.shift();
+    const w = this.held ? undefined : this.queue.shift();
     if (w) return this.start(w);
     if (this.wanted) this.host.opened();
     this.wanted = false;
   }
 
+  resume() {
+    if (!this.held) return;
+    this.held = false;
+    if (!this.running) this.next();
+  }
+
   private start(w: Write) {
     this.running = w;
-    if (w.patient) this.left = native.patience(0);
+    if (w.deploys) this.left = native.patience(0);
     const before = native.context(w.context);
     try {
       if (!this.open) {
@@ -244,7 +251,7 @@ export class HostDriver implements Driver {
 
   /** The next one gets no more time than it would have. */
   private over(w: Write) {
-    if (w.patient) native.patience(this.left);
+    if (w.deploys) native.patience(this.left);
   }
 
   keep(w: Write) {
@@ -258,6 +265,7 @@ export class HostDriver implements Driver {
     if (!this.group.length) this.host.opened();
     this.group.push(w);
     this.over(w);
+    if (w.deploys) this.held = true;
     this.running = null;
     this.next();
   }

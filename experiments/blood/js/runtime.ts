@@ -228,7 +228,7 @@ function stopped(why: number) {
   const over = why === 2 ? `ran for more than ${formatMs(options.ms)}` : `needed more than ${options.mb} MB of memory`;
   if (!ready) return emit({ broken: `The deployed code ${over} while it was loading.`, plain: true });
   const deploy = deploying.within(turn);
-  if (deploy) return stopDeploy(deploy, new OnebaseError(`The deploy ${over}, the limit for one call.`));
+  if (deploy && !deploy.over) return stopDeploy(deploy, new OnebaseError(`The deploy ${over}, the limit for one call.`));
   const scope = scopes.within(turn);
   const mine = [...running].filter((r) => r.scope === scope);
   const name = mine.at(-1)?.name ?? scope?.name ?? "A background task";
@@ -317,7 +317,7 @@ async function boot(deployment: string | null, pushed?: Uint8Array) {
   driver = postgres && !options.reader ? new HostPostgres(options.path) : new HostDriver(options.path, {
     opened: () => emit({ opened: true }),
     isPlain,
-    isPatient: (context) => !!deploying.within(context),
+    isDeploy,
     vectors: (changed, made) => {
       if (made.length) emit({ made });
       if (changed.length) emit({ vectors: changed });
@@ -334,6 +334,7 @@ async function boot(deployment: string | null, pushed?: Uint8Array) {
     void (runtime as any).syncDeployment(); // another server may have deployed meanwhile
   };
   hooks.isPlain = isPlain;
+  hooks.isDeploy = isDeploy;
   const dir = postgres ? `${(env.ONEBASE_DATA || "./onebase_data").replace(/\/$/, "")}/` : options.path.replace(/[^/]*$/, "") || "./";
   if (postgres && !options.reader) native.file(dir, 2);
   if (options.reader && deployment) {
@@ -387,9 +388,23 @@ const off = (value = "") => ["0", "false", "no", "off"].includes(value.toLowerCa
 
 // ---------- Deploys ----------
 
-/** The deploy, rollback or change of variables that's under way, and how to end it from outside. */
-type Deploy = { reject(err: Error): void; again: boolean };
+/**
+ * A deploy, rollback or change of variables, and how to end it from outside. Timers it has started, as for crons, still have
+ * this when it's long over. `placed`: its code is what runs now.
+ */
+type Deploy = { reject(err: Error): void; again: boolean; placed: boolean; over: boolean };
 const deploying = new AsyncLocalStorage<Deploy>();
+/** Whether something belongs to a deploy whose code isn't in place yet. */
+const isDeploy = (context: unknown) => {
+  const deploy = deploying.within(context);
+  return !!deploy && !deploy.placed && !deploy.over;
+};
+/** Whoever waits to write may go on, in a turn that belongs to nobody. */
+function letWrite() {
+  const before = native.context(undefined);
+  later(() => driver.resume());
+  native.context(before);
+}
 /** The number of the engine that has loaded the code before this one did. Queries go on in it once the code is in place. */
 let tried = 0;
 /** How many deploys are over, one way or another. */
@@ -434,13 +449,15 @@ function watchDeploys() {
   const run = deploys.run.bind(deploys);
   let again = false;
   deploys.run = (fn: () => Promise<unknown>) => {
-    const store = { again, reject: (_: Error) => {} };
+    const store: Deploy = { again, reject: () => {}, placed: false, over: false };
     return run(() =>
       new Promise((resolve, reject) => {
         store.reject = reject;
         deploying.run(store, fn).then(resolve, reject);
       }).finally(() => {
         over++;
+        store.over = true;
+        letWrite();
         (runtime as any).precheck = null;
         if (tried) emit({ unused: tried });
         tried = 0;
@@ -457,7 +474,10 @@ function watchDeploys() {
   const setCode = (runtime as any).setCode.bind(runtime);
   (runtime as any).setCode = (...with_: unknown[]) => {
     setCode(...with_);
+    const deploy = deploying.getStore();
+    if (deploy) deploy.placed = true;
     if (ready) emit(whatRuns());
+    letWrite();
   };
   const activate = (runtime as any).activate.bind(runtime);
   (runtime as any).activate = (stored: deployments.StoredDeployment, how: { dryRun: boolean }) => {

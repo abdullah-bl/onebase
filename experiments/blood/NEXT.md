@@ -2,7 +2,8 @@
 
 Steps 1 to 5 are done as far as an experiment goes: a real onebase app runs on it. What each left open comes before step 6.
 
-1. **Run users' TypeScript.** Done, in QuickJS. onebase's own code runs in there. [What it costs](README.md#what-running-typescript-costs): sending messages is 1.7 times as fast as onebase on one core and twice as fast on five, and reads are faster too.
+1. **Run users' TypeScript.** Done, in QuickJS. onebase's own code runs in there. [What it costs](README.md#what-running-typescript-costs): sending messages is 1.85 times as fast as onebase on one core and 2.25 times on two, and reads are faster too.
+   - *Open:* mutations that only change a document are 1.2 times as fast on two cores and no faster on one. Most of their time is onebase's own JavaScript, running in QuickJS.
    - *Open:* `js/fast.ts` repeats 69 functions of onebase. In the real next version, onebase's own code should take the short way, so that there's one of each.
    - *Open:* `engines/quickjs.patch` needs QuickJS's own test suite (test262) run on it, or its parts offered to the project.
    - *Open:* functions that compute a lot are six to seven times slower. An app like that is better off with today's onebase.

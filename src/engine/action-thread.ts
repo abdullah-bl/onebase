@@ -11,6 +11,7 @@ import { isRegisteredFunction, type RegisteredFunction, type UserIdentity } from
 import { encodeRefs, fromWire, toWire, type CodeSource, type FromThread, type ToThread, type WireFilter } from "./action-wire";
 import { indexCode, lookupRoute, type IndexedCode, type MountCode } from "./code";
 import { OnebaseError } from "./database";
+import { postableBlob } from "./files";
 import { currentFunction } from "./guard";
 import type { HttpRouter } from "../server";
 import { serveQueries } from "./query-thread";
@@ -120,7 +121,10 @@ export function serveActions(embedded?: () => ProjectCode | Promise<ProjectCode>
       : {
           // Passwords and sessions live with the database, on the main thread.
           auth: { getUserIdentity: async () => identity, ...Object.fromEntries(["setPassword", "verifyPassword", "endSessions", "sendEmailChangeCode", "changeEmail"].map((k) => [k, call("auth", k)])) },
-          storage: Object.fromEntries(["getUrl", "getMetadata", "generateUploadUrl", "confirmUpload", "delete", "store", "get"].map((k) => [k, call("storage", k)])),
+          storage: {
+            ...Object.fromEntries(["getUrl", "getMetadata", "generateUploadUrl", "confirmUpload", "delete", "get"].map((k) => [k, call("storage", k)])),
+            store: async (blob: unknown) => request(id, ["storage", "store"], [blob instanceof Blob ? await postableBlob(blob) : blob]),
+          },
           scheduler,
           runQuery,
           runMutation,

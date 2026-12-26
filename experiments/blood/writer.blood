@@ -41,6 +41,9 @@ pub struct Writer {
 const TASKS: u64 = 64
 /// It saves at least after this many messages. All that isn't saved yet is in the engine's memory.
 const GROUP: u64 = 256
+/// ...and after this many if the event loop has nothing to do: it can answer these while the next ones run. Saving
+/// costs about as much as half a small write.
+const FEW: u64 = 16
 /// How long to wait, in ms, before trying again to save.
 const AGAIN_MS: i64 = 10
 /// News is held back this long at most while there's more to do.
@@ -71,7 +74,7 @@ pub fn work(js: onebase.engine.Engine, limits: onebase.engine.Limits, messages: 
                 .Stop => running = false
             }
             since += 1
-            if since >= GROUP && w.opened {
+            if w.opened && (since >= GROUP || (since >= FEW && onebase.engine.Js.loop_idle() == 1)) {
                 let _ = w.save(orders)
                 w.tell(out)
                 onebase.engine.Js.tend_wal()

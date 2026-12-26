@@ -32,6 +32,10 @@ pub shareable extern service Js {
     fn loop_fd() -> i32 = "ob_loop_fd";
     fn wake_loop() = "ob_loop_wake";
     fn woken() = "ob_loop_woken";
+    /// Says that the event loop is about to wait, or no longer does.
+    fn loop_rests(waits: i32) = "ob_loop_rests";
+    /// 1: it waits, and has a core of its own to go on with as soon as there's something for it.
+    fn loop_idle() -> i32 = "ob_loop_idle";
     /// Sleeps until something for the first engine has finished, `wake_writer` is called or `ms` have gone by; below 0, without end.
     fn writer_rest(ms: i64) = "ob_writer_rest";
     fn wake_writer() = "ob_writer_wake";

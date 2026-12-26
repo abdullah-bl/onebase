@@ -168,6 +168,9 @@ pub fn Writer.step(mut w: Writer, message: str, body: [u8], lines: onebase.app.L
                 number: number_of(about, "rehearse"), version: number_of(about, "version"), deployment: if id.is_empty() { .None } else { .Some(id) },
                 text: std.bytes.Bytes.into_str_lossy(onebase.app.copied(said.value(event))), at: std.sys.Clock.now()
             })
+        } else if about.starts_with("{\"act\"") {
+            let id = onebase.app.text_of(about, "deployment")
+            let _ = lines.acts.try_send(onebase.acting.Asked { number: number_of(about, "act"), deployment: if id.is_empty() { .None } else { .Some(id) } })
         } else if about.starts_with("{\"logs\"") {
             onebase.app.log(onebase.app.copied(said.value(event)), lines)
         } else if about.starts_with("{\"unused\"") {

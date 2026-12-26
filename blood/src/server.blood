@@ -6,9 +6,8 @@ namespace onebase.server
 const LISTENER: u64 = 0xffff_fffe
 const WAKE: u64 = 0xffff_fffd
 const MAX_HEAD: u64 = 16_384
-/// For calls. What the app's own HTTP routes and file uploads take is up to them, below MAX_UPLOAD.
+/// For calls. Larger bodies go to the script as they arrive, and how large they may be is for onebase's own code to say.
 const MAX_BODY: u64 = 1_048_576
-const MAX_UPLOAD: u64 = 67_108_864
 /// A client this far behind is disconnected.
 const MAX_UNSENT: u64 = 16_777_216
 /// How much of an answer in parts has to arrive before the engine hears of it: less than WINDOW in runtime.ts.
@@ -58,11 +57,12 @@ const SHED_NS: u64 = 1_000_000_000
 const TRIM_BELOW: i32 = 20
 /// Queries that lately gave results of more than this many bytes run after the others.
 const LARGE: u64 = 262_144
-/// Requests of more than MAX_BODY may take one part in this many of the memory.
+/// An app's own routes may want bodies of more than MAX_BODY whole. So together they may take one part in this many of the memory...
 const LARGE_SHARE: u64 = 6
-/// A large body whose length isn't known gets its share in steps of this many bytes.
+/// ...where each counts for this much at most. If its length isn't known, it gets that in steps.
+const COUNTS: u64 = 67_108_864
 const GROWS: u64 = 4_194_304
-/// How much of a file that's being uploaded may be on its way to the script before the client has to wait: at most, at least, and all of
+/// How much of a body that goes to the script as it arrives may be on its way to the script before the client has to wait: at most, at least, and all of
 /// them together one part in so many of the memory.
 const WINDOW: u64 = 524_288
 const SMALL_WINDOW: u64 = 65_536
@@ -112,16 +112,17 @@ priv struct Sub {
 @derive(Copy, Eq)
 priv enum Next { Size, Data, End, Trailer }
 
-/// A body that comes in chunks. The request without them is made in the connection's `partial`: see `next_chunk`. Or it's a file that's
-/// uploaded, in chunks or not: what has arrived of it is in `partial` only until the end of the round, and then goes to the script.
+/// A call's body that comes in chunks. The request without them is made in the connection's `partial`: see `next_chunk`. Or one that goes
+/// to the script as it arrives, in chunks or not: what's there of it is in `partial` only until the end of the round.
 @derive(Copy)
 priv struct Body {
     /// How long the request's head is.
     head: u64
-    /// How large the body may be.
-    room: u64
     next: Next = .Size
-    upload: bool = false
+    streams: bool = false
+    /// It's for one of the app's own routes, and this much of it has arrived.
+    routed: bool = false
+    got: u64 = 0
     /// It isn't in chunks: `left` is all that's still to come.
     plain: bool = false
     /// All of it has arrived, but the script hasn't been told yet.
@@ -310,9 +311,9 @@ priv struct Server {
     bodies_free: Vec<u32> = []
     files: Vec<Sending> = []
     files_free: Vec<u32> = []
-    /// Connections whose upload has something for the script, and how many uploads there are.
+    /// Connections whose body has something for the script, and how many bodies go there as they arrive.
     arrived: Vec<u64> = []
-    uploads: u64 = 0
+    streaming: u64 = 0
     /// Connections with something to send or to close this round.
     active: Vec<u64>
     /// Connections that may have another request waiting, now that the last one is answered.
@@ -962,10 +963,9 @@ priv fn next_request(mut s: Server, slot: u64) -> bool {
         return false
     }
     let length = whole ?? std.num.parse_u64(header(head, "content-length") ?? "0") ?? std.u64.MAX
-    // How large a file may be is for onebase's own code to say.
-    if length > (if upload { std.u64.MAX - MAX_HEAD } else if plain { MAX_BODY } else { MAX_UPLOAD }) {
+    if length > (if plain { MAX_BODY } else { std.u64.MAX - MAX_HEAD }) {
         // What follows can't be told apart from the next request.
-        hang_up(mut s, slot, "413 Payload Too Large", "The body must be at most ${if plain { "1" } else { "64" }} MB.")
+        hang_up(mut s, slot, "413 Payload Too Large", "The body must be at most 1 MB.")
         return false
     }
     if whole is .Some(_) {
@@ -987,19 +987,29 @@ priv fn next_request(mut s: Server, slot: u64) -> bool {
         }
         s.conns[slot].counted = true
     }
-    if chunked || (upload && length > MAX_BODY) {
+    if chunked || length > MAX_BODY {
+        if !plain && !upload && !chunked {
+            // One is always let in.
+            let share = std.num.min(length, COUNTS)
+            if s.held > 0 && s.held + share > s.limit / LARGE_SHARE {
+                no_room(mut s, slot, end + length, ROOM)
+                return true
+            }
+            s.conns[slot].holds = share
+            s.held += share
+        }
         if s.conns[slot].rx.len() == end && header(head, "expect") is .Some(_) {
             s.conns[slot].tx.push_str("HTTP/1.1 100 Continue\r\n\r\n")
             s.active.push(slot)
         }
-        let body = Body { head: end, room: if plain { MAX_BODY } else { MAX_UPLOAD }, upload, plain: !chunked, next: if chunked { .Size } else { .Data }, left: if chunked { 0 } else { length } }
-        if upload {
+        let body = Body { head: end, streams: !plain, routed: !plain && !upload, plain: !chunked, next: if chunked { .Size } else { .Data }, left: if chunked { 0 } else { length } }
+        if !plain {
             let host = header(head, "host") ?? "localhost"
             let request = ",\"arrives\":1${request_message(parts[0], "http://$host$target", onebase.limit.address(s.conns[slot].ip), head)}"
             s.conns[slot].counted = false
             s.conns[slot].old = parts[2] == "HTTP/1.0"
             s.jobs.push(Job { slot, what: .Request, request: move request, body: std.bytes.Bytes.new() })
-            s.uploads += 1
+            s.streaming += 1
         } else {
             s.conns[slot].partial = onebase.app.copied(s.conns[slot].rx.view_of()[0..end])
         }
@@ -1013,22 +1023,12 @@ priv fn next_request(mut s: Server, slot: u64) -> bool {
         }
         return true
     }
-    if length > MAX_BODY && s.conns[slot].holds == 0 {
-        // Large ones together may take a part of the memory. One is always let in.
-        if s.held > 0 && s.held + length > s.limit / LARGE_SHARE {
-            no_room(mut s, slot, end + length, ROOM)
-            return true
-        }
-        s.conns[slot].holds = length
-        s.held += length
-    }
     if s.conns[slot].rx.len() < end + length {
         // curl asks before it sends a large body.
         if s.conns[slot].rx.len() == end && header(head, "expect") is .Some(_) {
             s.conns[slot].tx.push_str("HTTP/1.1 100 Continue\r\n\r\n")
             s.active.push(slot)
         }
-        if length > MAX_BODY { s.conns[slot].rx.reserve(end + length - s.conns[slot].rx.len()) }
         return false
     }
     s.conns[slot].counted = false
@@ -1037,15 +1037,6 @@ priv fn next_request(mut s: Server, slot: u64) -> bool {
         let request = request_message(parts[0], "http://$host$target", onebase.limit.address(s.conns[slot].ip), head)
         s.conns[slot].busy = true
         s.conns[slot].old = parts[2] == "HTTP/1.0"
-        if length > MAX_BODY {
-            // Handed over as it is. What came after it is kept.
-            let after = onebase.app.copied(s.conns[slot].rx.view_of()[end + length..])
-            let body = std.mem.replace(mut s.conns[slot].rx, move after)
-            body.truncate(end + length)
-            body.consume(end)
-            s.jobs.push(Job { slot, what: .Request, request: move request, body: move body })
-            return true
-        }
         s.jobs.push(Job { slot, what: .Request, request: move request, body: onebase.app.copied(s.conns[slot].rx.view_of()[end..end + length]) })
     } else if get {
         let functions = s.app.count()
@@ -1071,6 +1062,11 @@ priv fn next_request(mut s: Server, slot: u64) -> bool {
 /// Refuses a request that isn't all here, and doesn't wait for the rest.
 priv fn hang_up(mut s: Server, slot: u64, status: str, message: str) {
     s.conns[slot].rx.clear()
+    if s.conns[slot].parts {
+        // It's in the middle of an answer already, which has to look cut off.
+        drop_conn(mut s, slot)
+        return
+    }
     s.conns[slot].partial = std.bytes.Bytes.new()
     drop_chunks(mut s, slot)
     refuse(mut s, slot, "$status\r\nConnection: close", message)
@@ -1080,26 +1076,26 @@ priv fn hang_up(mut s: Server, slot: u64, status: str, message: str) {
 priv fn drop_chunks(mut s: Server, slot: u64) {
     if s.conns[slot].chunks > 0 {
         let body = s.conns[slot].chunks - 1
-        if s.bodies[body.to_u64()].upload { s.uploads -= 1 }
+        if s.bodies[body.to_u64()].streams { s.streaming -= 1 }
         s.bodies_free.push(body)
     }
     s.conns[slot].chunks = 0
     s.conns[slot].deaf = false
 }
 
-/// How much of an upload the script may have to take, with so many of them.
+/// How much of a body the script may have to take, with so many of them.
 priv fn window(s: Server) -> u64 {
-    std.num.max(SMALL_WINDOW, std.num.min(WINDOW, s.limit / WINDOWS_SHARE / (s.uploads + 1)))
+    std.num.max(SMALL_WINDOW, std.num.min(WINDOW, s.limit / WINDOWS_SHARE / (s.streaming + 1)))
 }
 
-/// Gives the script what has arrived of the files that are being uploaded.
+/// Gives the script what has arrived of the bodies it gets bit by bit.
 priv fn hand_over(mut s: Server, lines: onebase.app.Lines) -> bool {
     let handed = false
     for slot in std.mem.take(mut s.arrived) {
         if s.conns[slot].phase is .Free || s.conns[slot].chunks == 0 { continue }
         let at = (s.conns[slot].chunks - 1).to_u64()
         let bytes = std.mem.replace(mut s.conns[slot].partial, std.bytes.Bytes.new())
-        if !s.bodies[at].upload || s.bodies[at].unwanted || s.conns[slot].asked == 0 { continue }
+        if !s.bodies[at].streams || s.bodies[at].unwanted || s.conns[slot].asked == 0 { continue }
         let last = if s.bodies[at].over { ",\"last\":1" } else { "" }
         s.bodies[at].over = false
         s.bodies[at].given += bytes.len()
@@ -1114,7 +1110,7 @@ priv fn hand_over(mut s: Server, lines: onebase.app.Lines) -> bool {
     handed
 }
 
-/// The script has taken some of an upload.
+/// The script has taken some of a body.
 priv fn taken(mut s: Server, slot: u64, bytes: u64) {
     if s.conns[slot].chunks == 0 { return }
     let at = (s.conns[slot].chunks - 1).to_u64()
@@ -1128,7 +1124,7 @@ priv fn hears(mut s: Server, slot: u64) {
     s.active.push(slot)
 }
 
-/// All of an upload has arrived. The next request waits for the answer.
+/// All of a body has arrived. The next request waits for the answer.
 priv fn all_here(mut s: Server, slot: u64) {
     let at = (s.conns[slot].chunks - 1).to_u64()
     if s.bodies[at].unwanted {
@@ -1142,7 +1138,7 @@ priv fn all_here(mut s: Server, slot: u64) {
 }
 
 /// Its answer is here. If the rest of it isn't, that's thrown away: the client doesn't look for an answer before it has sent everything.
-priv fn upload_answered(mut s: Server, slot: u64) {
+priv fn body_answered(mut s: Server, slot: u64) {
     if s.conns[slot].busy {
         drop_chunks(mut s, slot)
         return
@@ -1187,7 +1183,19 @@ priv fn next_chunk(mut s: Server, slot: u64) -> bool {
     if s.bodies[body].next is .Data {
         let n = std.num.min(s.bodies[body].left, s.conns[slot].rx.len())
         if n == 0 { return false }
-        if s.bodies[body].upload {
+        if s.bodies[body].streams {
+            s.bodies[body].got += n
+            let made = s.bodies[body].got
+            if s.bodies[body].routed && !s.bodies[body].unwanted && made > MAX_BODY && made > s.conns[slot].holds && s.conns[slot].holds < COUNTS {
+                let share = std.num.min(made + GROWS, COUNTS)
+                let more = share - s.conns[slot].holds
+                if s.held > s.conns[slot].holds && s.held + more > s.limit / LARGE_SHARE {
+                    hang_up(mut s, slot, "503 Service Unavailable\r\nRetry-After: 2", ROOM)
+                    return false
+                }
+                s.conns[slot].holds = share
+                s.held += more
+            }
             let rx = std.mem.take(mut s.conns[slot].rx)
             if !s.bodies[body].unwanted {
                 if s.conns[slot].partial.len() == 0 { s.arrived.push(slot) }
@@ -1200,19 +1208,6 @@ priv fn next_chunk(mut s: Server, slot: u64) -> bool {
                 if s.bodies[body].plain { all_here(mut s, slot) } else { s.bodies[body].next = .End }
             }
             return true
-        }
-        let made = s.conns[slot].partial.len() - s.bodies[body].head + n
-        if made > MAX_BODY && made > s.conns[slot].holds {
-            // As for a large request with its length, but how large isn't known, so its share grows with it.
-            let share = std.num.min(made + GROWS, MAX_UPLOAD)
-            let more = share - s.conns[slot].holds
-            if s.held > s.conns[slot].holds && s.held + more > s.limit / LARGE_SHARE {
-                hang_up(mut s, slot, "503 Service Unavailable\r\nRetry-After: 2", ROOM)
-                return false
-            }
-            s.conns[slot].holds = share
-            s.held += more
-            s.conns[slot].partial.reserve(share - (made - n))
         }
         let rx = std.mem.take(mut s.conns[slot].rx)
         s.conns[slot].partial.push_bytes(rx.view_of()[0..n])
@@ -1243,8 +1238,8 @@ priv fn next_chunk(mut s: Server, slot: u64) -> bool {
                 hang_up(mut s, slot, "400 Bad Request", bad)
                 return false
             }
-            if !s.bodies[body].upload && s.conns[slot].partial.len() - s.bodies[body].head + n > s.bodies[body].room {
-                hang_up(mut s, slot, "413 Payload Too Large", "The body must be at most ${s.bodies[body].room >> 20} MB.")
+            if !s.bodies[body].streams && s.conns[slot].partial.len() - s.bodies[body].head + n > MAX_BODY {
+                hang_up(mut s, slot, "413 Payload Too Large", "The body must be at most 1 MB.")
                 return false
             }
             s.bodies[body].left = n
@@ -1267,7 +1262,7 @@ priv fn next_chunk(mut s: Server, slot: u64) -> bool {
                 }
                 return true
             }
-            if s.bodies[body].upload {
+            if s.bodies[body].streams {
                 all_here(mut s, slot)
                 return true
             }
@@ -1652,7 +1647,7 @@ priv fn finish_done(mut s: Server, move done: Vec<onebase.writer.Done>, mut answ
                 }
                 .Request => {
                     s.conns[slot].asked = 0
-                    if s.conns[slot].chunks > 0 { upload_answered(mut s, slot) }
+                    if s.conns[slot].chunks > 0 { body_answered(mut s, slot) }
                     if s.conns[slot].parts {
                         // Cut off, if it failed on the way.
                         s.conns[slot].closing = s.conns[slot].old || onebase.app.has(d.about, "failed")

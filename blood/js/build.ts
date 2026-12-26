@@ -36,6 +36,7 @@ const FASTER: Record<string, [from: string, to: string][]> = {
     [`function tableTag(table: string): string {\n`, `const tags = new Map<string, string>();\nfunction tableTag(table: string): string {\n  const known = tags.get(table);\n  if (known) return known;\n`],
     [`  return tag;\n`, `  if (tags.size < 10_000) tags.set(table, tag);\n  return tag;\n`],
   ],
+  // Not every action goes to another engine: see workers.ts.
   // run() in async_hooks.ts takes one round of the queue of jobs more than Bun's. What runs side by side in an app would notice.
   "engine/runtime.ts": [
     [
@@ -54,6 +55,32 @@ const FASTER: Record<string, [from: string, to: string][]> = {
       native.context(before);
     }
 `,
+    ],
+    [`    const pool = this.actionPool;\n    return this.calls.track(name, "http",`, `    const pool = (this as any).poolFor(handler) as ActionPool | null;\n    return this.calls.track(name, "http",`],
+    [`const call = { identity: this.identityFor(mount, identity),`, `const call = { fn: handler, gone: request.signal, identity: this.identityFor(mount, identity),`],
+    [`    const pool = this.actionPool;\n    return this.calls.track(name, "action",`, `    const pool = (this as any).poolFor(fn) as ActionPool | null;\n    return this.calls.track(name, "action",`],
+    [`const call = { name, args: checked,`, `const call = { fn, name, args: checked,`],
+  ],
+  // Its threads are engines here.
+  "engine/action-pool.ts": [[`import { availableParallelism } from "node:os";\n`, `import { availableParallelism } from "node:os";\nimport { bodyOf, Worker } from ${JSON.stringify(here("workers.ts"))};\n`],
+    // A body that comes bit by bit goes on like that.
+    [`? await request.arrayBuffer() : null;`, `? await bodyOf(request) : null;`],
+  ],
+  // An answer that's all there goes in one message. Otherwise its parts would come one by one, and its length wouldn't be known.
+  "engine/action-thread.ts": [
+    // An action goes on with what AsyncLocalStorage held when it asked: see async_hooks.ts.
+    [`      job.pending.set(seq, { resolve, reject });\n`, `      job.pending.set(seq, { resolve: here(resolve), reject: here(reject) });\n`],
+    [`import { serveQueries } from "./query-thread";\n`, `import { serveQueries } from "./query-thread";\nimport { here } from ${JSON.stringify(here("tasks.ts"))};\n`],
+    [`headers: m.headers, body: m.body });\n`, `headers: m.headers, body: m.body, signal: (m as any).gone });\n`],
+    // runtime.ts looks after errors that nobody handled.
+    [`  surviveStrayErrors((message) => console.error(message));\n`, ``],
+    [
+      `      job.body = response.body?.getReader();\n`,
+      `      if ((response as any).whole !== undefined) {
+        end(m.job);
+        return post({ t: "done", job: m.job, ok: true, value: response });
+      }
+      job.body = response.body?.getReader();\n`,
     ],
   ],
   // For fast.ts.
@@ -223,13 +250,13 @@ const result = await Bun.build({
         build.onResolve({ filter: /^app$/ }, () => ({ path: "app", namespace: "entry" }));
         build.onLoad({ filter: /.*/, namespace: "entry" }, () => ({ contents: entry, loader: "ts" }));
         build.onResolve({ filter: /^onebase(\/.*)?$/ }, ({ path }) => ({ path: Bun.resolveSync(join(src, path === "onebase" ? "server" : path.slice(8)), src) }));
-        build.onResolve({ filter: /^(node:.*|bun:sqlite|buffer|util|path|path\/posix|fs|os|crypto|worker_threads|async_hooks)$/ }, ({ path }) => {
+        build.onResolve({ filter: /^(node:.*|bun:sqlite|bun|buffer|util|path|path\/posix|fs|os|crypto|worker_threads|async_hooks)$/ }, ({ path }) => {
           const name = path.replace(/^node:/, "");
-          const file = path === "bun:sqlite" ? here("node/none.ts") : NODE[name];
+          const file = path === "bun:sqlite" || path === "bun" ? here("node/none.ts") : NODE[name];
           if (!file) throw new Error(`The app uses ${path}, which isn't in this server.`);
           return { path: file };
         });
-        build.onLoad({ filter: /src\/(values|ids|engine\/sync|engine\/calllog|engine\/deployments|engine\/runtime|engine\/database)\.ts$/ }, async ({ path }) => {
+        build.onLoad({ filter: /src\/(values|ids|engine\/sync|engine\/calllog|engine\/deployments|engine\/action-pool|engine\/action-thread|engine\/runtime|engine\/database)\.ts$/ }, async ({ path }) => {
           let contents = await Bun.file(path).text();
           const file = Object.keys(FASTER).find((f) => path.endsWith(`src/${f}`))!;
           for (const [from, to] of FASTER[file]!) {

@@ -1,0 +1,52 @@
+/// Actions and the app's own HTTP routes run in engines of their own, each with a thread, as onebase has threads for them: one
+/// that computes for long holds up neither writes nor queries. What they ask of `ctx` goes to the first engine and back, straight
+/// from one engine to the other: see workers.ts, and post() in engines/quickjs.c. Here they only start and end.
+namespace onebase.acting
+
+pub struct Asked {
+    /// Where the first engine listens for it.
+    pub number: u64
+    pub deployment: Option<str>
+}
+
+/// Ends when nothing is asked any more: how often to look, in ms.
+const LOOK_MS: i64 = 1000
+
+/// Runs one engine after another, each until it's told to stop.
+pub fn work(asked: std.sync.Channel<Asked>, path: str, plan: onebase.app.Plan)
+    needs { onebase.engine.Js, onebase.sqlite.C, std.sys.Clock, std.tasks.Tasks }
+{
+    let bell = onebase.engine.Js.bell()
+    while true {
+        let next = match (try asked.recv()) {
+            .Ok(a) => a
+            .Err(_) => return
+        }
+        match onebase.trial.start(path, plan, plan.limits.memory, next.deployment, b"", bell, .Acts(next.number)) {
+            .Ready(js) => {
+                run(js, bell, plan.limits.ms, asked)
+                onebase.engine.Js.end(js)
+                onebase.engine.Js.say_done(next.number.to_i64(), 1, "", 0)
+            }
+            .Broken(why) => {
+                let text = onebase.app.text_of(why, "broken")
+                onebase.engine.Js.say_done(next.number.to_i64(), 0, text, text.len())
+            }
+        }
+    }
+}
+
+priv fn run(js: onebase.engine.Engine, bell: i32, ms: u64, asked: std.sync.Channel<Asked>) needs { onebase.engine.Js } {
+    while !asked.is_closed() {
+        let due = onebase.engine.Js.due(js)
+        if due != 0 {
+            onebase.engine.Js.rest(bell, if due < 0 || due > LOOK_MS { LOOK_MS } else { due })
+            continue
+        }
+        let said = js.step("{\"wake\":1}", b"", ms)
+        if said.ended is .Lost { return }
+        while said.next() is .Some(event) {
+            if event.about.starts_with("{\"over\"") { return }
+        }
+    }
+}

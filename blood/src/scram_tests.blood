@@ -1,0 +1,53 @@
+namespace onebase.scram
+
+const NONCE: str = "rOprNGfwEbeRWgbNEkqO"
+const FIRST: str = "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096"
+const LAST: str = "v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4="
+
+test "the example in RFC 7677" {
+    let (c, first) = begin("user", NONCE, .No)?
+    assert first == "n,,n=user,r=rOprNGfwEbeRWgbNEkqO" && !c.bound
+    assert c.answer("pencil", FIRST)? == "c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$$k0,p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ="
+    c.check(LAST)?
+    // It counts once.
+    assert (try c.check(LAST)) is .Err(_)
+}
+
+test "what's said about encryption is repeated under the signature" {
+    let (none, first) = start(NONCE, .NotOffered)?
+    assert first == "y,,n=,r=rOprNGfwEbeRWgbNEkqO" && !none.bound
+    let said = none.answer("pencil", FIRST)?
+    assert said.starts_with("c=eSws,r=rOprNGfwEbeRWgbNEkqO%")
+    let hash: Vec<u8> = [1, 2, 3]
+    let (tied, tied_first) = start(NONCE, .To(hash))?
+    assert tied_first == "p=tls-server-end-point,,n=,r=rOprNGfwEbeRWgbNEkqO" && tied.bound
+    let expected = std.bytes.of_str("p=tls-server-end-point,,")
+    expected.push_bytes(b"\x01\x02\x03")
+    assert tied.answer("pencil", FIRST)?.starts_with("c=${std.enc.base64_str(expected.view_of(), .Standard)},r=")
+    // Another certificate is another signature, for the server too.
+    let other_hash: Vec<u8> = [1, 2, 4]
+    let (other, _) = start(NONCE, .To(other_hash))?
+    let _ = other.answer("pencil", FIRST)?
+    assert !std.bytes.eq(tied.expected, other.expected)
+}
+
+test "a server that says anything else isn't believed" {
+    for message in [
+        "", "r=", "r=$NONCE", "r=${NONCE}x,s=QQ==", "s=QQ==,r=${NONCE}x,i=4096", "r=$NONCE,s=QQ==,i=4096", "r=x$NONCE,s=QQ==,i=4096", "r=${NONCE}é,s=QQ==,i=4096", "r=${NONCE}x,s=Q,i=4096", "r=${NONCE}x,s====,i=4096",
+        "r=${NONCE}x,s=QQ==,i=0", "r=${NONCE}x,s=QQ==,i=-1", "r=${NONCE}x,s=QQ==,i=04096", "r=${NONCE}x,s=QQ==,i=1000001", "r=${NONCE}x,s=QQ==,i=99999999999999999999", "r=${NONCE}x,s=QQ==,i=4096x",
+        "m=x,r=${NONCE}x,s=QQ==,i=4096", "r=${NONCE}x,s=QQ==,i=4096,m=x", "r=${NONCE}x,s=QQ==,i=4096,i=1", "r=${NONCE}x,s=QQ==,i=4096,r=y", "r=${NONCE}x,s=QQ==,i=4096,", "x=y,r=${NONCE}x,s=QQ==,i=4096", "r=${NONCE}x,s=QQ==,i=4096,x",
+    ] {
+        let (c, _) = start(NONCE, .No)?
+        assert (try c.answer("pencil", message)) is .Err(_)
+        assert (try c.check(LAST)) is .Err(_)
+    }
+    let (extended, _) = start(NONCE, .No)?
+    assert (try extended.answer("pencil", "r=${NONCE}x,s=QQ==,i=1,x=y")) is .Ok(_)
+    assert (try extended.answer("pencil", "r=${NONCE}x,s=QQ==,i=1")) is .Err(_)
+    for message in ["", "v=", "e=other-error", "v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G5=", "v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95A==", "v=AAAA", "x=y,$LAST", "$LAST,e=x", "$LAST,$LAST", "$LAST,m=x", "v=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="] {
+        let (c, _) = begin("user", NONCE, .No)?
+        let _ = c.answer("pencil", FIRST)?
+        assert (try c.check(message)) is .Err(_)
+    }
+    for nonce in ["", "a,b", "a b", "é"] { assert (try start(nonce, .No)) is .Err(_) }
+}

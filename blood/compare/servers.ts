@@ -8,6 +8,8 @@ export type Server = { name: string; url: string; pid: number; data: string; sto
 export type Which = "onebase" | "blood" | "rust";
 /** The app's bundle (see blood/js/build.ts), for a Blood server that runs it. One with the functions ported by hand takes none. */
 const APP = process.env.BLOOD_APP;
+/** `COMPARE_HOST`: the address they listen on. It has to include 127.0.0.1. */
+const HOST = process.env.COMPARE_HOST ?? "127.0.0.1";
 const binaryOf = (which: Which) => process.env[`${which.toUpperCase()}_SERVER`];
 
 /** The servers to compare: those whose executable is given in `ONEBASE_SERVER`, `BLOOD_SERVER` or `RUST_SERVER`. */
@@ -23,8 +25,8 @@ export async function start(which: Which, port: number, data = mkdtempSync(join(
   const database = databaseOf(which);
   const args =
     which === "onebase"
-      ? ["serve", "--host", "127.0.0.1", "--port", String(port), "--data", data, "--dir", join(import.meta.dir, app), ...(database ? ["--db", database] : [])]
-      : [...(which === "blood" && bundle ? [bundle] : []), String(port), database ?? join(data, "db.sqlite")];
+      ? ["serve", "--host", HOST, "--port", String(port), "--data", data, "--dir", join(import.meta.dir, app), ...(database ? ["--db", database] : [])]
+      : [...(which === "blood" && bundle ? [bundle] : []), String(port), database ?? join(data, "db.sqlite"), HOST];
   const url = `http://127.0.0.1:${port}`;
   // A server left over from another run would answer in place of the new one.
   if (await fetch(url).then(() => true, () => false)) throw new Error(`Something already listens on port ${port}.`);

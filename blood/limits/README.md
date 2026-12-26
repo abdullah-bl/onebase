@@ -87,7 +87,7 @@ On December 26, with the first engine on its own thread, answers sent in small r
 
 (*****) At 120,000 it stayed up and turned about 19,500 away, but later disconnected all the others too. That's [fixed](#120000-live-subscribers).
 
-- **At 80,000 busy connections it ran out of memory,** after answering 279,187 requests.
+- **At 80,000 busy connections it ran out of memory,** after answering 279,187 requests. That's [fixed](#more-busy-connections-than-fit).
 - **60,000 connections worked on a fresh server.** Straight after a run with 40,000, 96% were turned away.
 - **Vector searches,** 200 clients at once: 1,963 a second on two cores. Other clients' reads took up to 4 ms in 99 of 100 cases.
 - **An endless query,** called by 8 clients at once on one core: other clients' reads took up to 5.7 ms in 99 of 100 cases. They used to wait 5 to 25 seconds.
@@ -103,6 +103,22 @@ Watching the container's memory while it happened showed three faults. The first
 - **The emergency brake made it worse.** Above 92% the server disconnects some clients every 0.1 seconds. That frees nothing right away, so it went on until none were left. Now it waits for those that are leaving, and a second between two rounds.
 
 The same test now, on 512 MB: 83,846 were let in, the others were told that there's no room. None was disconnected, all of them got the newest message, and the server was fine after they had left together.
+
+### More busy connections than fit
+
+A connection that waits for an answer takes about 8 KB: 4 KB in the kernel and 0.4 KB in the server for being there, and 4 KB for its request until the server reads that. When 80,000 send at the same moment, that's more than 512 MB, and measuring memory comes too late: the connections are in already, and the requests arrive within a few tenths of a second.
+
+So the server now counts. It takes in as many connections as there's room for if all of them send at once, about 51,000 on 512 MB. Up to 512 more may ask one thing. `/api/health` is answered, so that whoever watches the server doesn't take it for dead, and everything else gets a 503 with `Retry-After`. Whoever comes after those is told the same. If somebody was turned away, connections that nobody has used for 5 seconds are closed.
+
+Two cores and 512 MB, 6 seconds of requests, one run each and two for the last:
+
+| Connections | Answered | Told to try again | Cut off or not let in | Memory without files, at most |
+|---|---|---|---|---|
+| 60,000 | 739,413 | 30,951 | 9,602 | 436 MB |
+| 80,000 | 402,110 | 381,045 | 8,596 | 449 MB |
+| 120,000 | 1,011,079 and 937,502 | 89,585 and 8,313 | 38,989 and 27,403 | 447 and 412 MB |
+
+About 1,200 confirmed messages were looked for after each run, and all were there. The numbers of answers say little about speed: they depend on how many of the clients happen to send at the same time. At 50,000 every request is usually answered, but it's close: in one run of three, 5% were told to try again.
 
 ## Read these with care
 

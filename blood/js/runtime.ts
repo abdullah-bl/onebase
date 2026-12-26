@@ -12,6 +12,7 @@ import * as deployments from "../../src/engine/deployments";
 import { EnvVars } from "../../src/engine/env-vars";
 import { LocalBlobs, parseS3Url, S3Blobs, type BlobBackend } from "../../src/engine/files";
 import { currentFunction } from "../../src/engine/guard";
+import { CALL_LIMIT_ENV } from "../../src/engine/limits";
 import { serve as serveHttp } from "../../src/engine/http";
 import { TokenRejected } from "../../src/engine/jwt";
 import { formatMs, Runtime, type ProjectCode } from "../../src/engine/runtime";
@@ -70,6 +71,16 @@ let short = false;
 let options: Options;
 /** This engine is for rehearsal.blood: it only tries mutations. */
 let rehearses = false;
+
+/** As in cli.ts: a number (`mb`: of megabytes), or off (0). Unset: the default. */
+function callLimit(name: string, mb: boolean): number | undefined {
+  const value = startupEnv[name]?.trim();
+  if (!value) return undefined;
+  if (["0", "off", "none"].includes(value.toLowerCase())) return 0;
+  const n = Number(value.replace(/_/g, ""));
+  if (!Number.isFinite(n) || n <= 0 || (!mb && !Number.isInteger(n))) throw new Error(`${name}=${value} isn't understood: use ${mb ? "a number of megabytes, e.g. 16" : "a whole number, e.g. 100000"}, or off.`);
+  return mb ? Math.round(n * 2 ** 20) : n;
+}
 
 // ---------- Calls under way, and their limits ----------
 
@@ -485,6 +496,7 @@ async function boot(deployment: string | null, pushed?: Uint8Array) {
   const envVars = new EnvVars(() => (first ? ((first = false), startupEnv) : env));
   runtime = new Runtime({
     driver, ...code, blobs, envVars, siteUrl: options.site, loadCode: off(startupEnv.ONEBASE_DEPLOY) ? null : loadCode, actionWorkers: 0, queryWorkers: 0, timeLimits: { queryMs: 0, mutationMs: 0 },
+    callLimits: Object.fromEntries(Object.entries(CALL_LIMIT_ENV).map(([limit, name]) => [limit, callLimit(name, /_MB$/.test(name))])),
     log: rehearses ? { info() {}, warn() {}, error() {} } : { info: (m) => native.log(m, false), warn: (m) => native.log(`warn ${m}`, true), error: (m) => native.log(`error ${m}`, true) },
   });
   (runtime as any).withinLimit = withinLimit;

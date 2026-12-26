@@ -9,6 +9,7 @@ int ob_pg_open(int64_t id);
 int ob_pg_borrow(int64_t id, int most);
 void ob_pg_give(int64_t owner, int conn);
 void ob_pg_renew(void);
+void ob_pg_share(int64_t owner, int of);
 void ob_pg_leave(int64_t owner);
 int ob_pg_query(int64_t id, int conn, const char *sql, int kept, int seconds, int count, const char **values);
 void ob_pg_forget(int conn, const char *sql);

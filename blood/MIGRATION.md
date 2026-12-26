@@ -13,9 +13,11 @@ Steps 1 to 5 work: a real onebase app runs on [the new server](README.md). What 
 3. **Do the rest of what onebase's engine does.** Done: scheduler, accounts, components, HTTP routes, variables, `fetch`, timers, checking documents when the schema changes, and `onebase deploy`. Comparisons with onebase decided when each was done, not its own test suite, which starts onebase from inside Bun.
    - The dashboard's logs and counts have queries too.
 4. **Fix what the draft did badly.** Done: vector search on its own thread, its index loaded in the background and changed in place, and work turned away when memory runs low.
-   - *Open:* 80,000 busy connections on 512 MB still end the server.
+   - 80,000 and 120,000 busy connections on 512 MB [no longer end the server](limits/README.md#more-busy-connections-than-fit). It answers those there's room for and tells the others to try again.
    - Of 120,000 live subscribers on 512 MB, it now takes in 84,000 and keeps them. It used to take in too many, and [lost them all](limits/README.md#120000-live-subscribers).
-   - *Open:* searching slows down writes, since both use the first engine.
+   - Searching hardly slows down writes any more: in the first engine they go before actions.
+   - Requests can come [in chunks](compare/http.ts), without a `Content-Length`, and over IPv6.
+   - `ONEBASE_MAX_READS`, `ONEBASE_MAX_WRITES`, `ONEBASE_MAX_WRITE_MB` and `ONEBASE_MAX_DOCUMENT_MB` work as in onebase. Errors told people to raise them before, but nothing read them.
 5. **Storage.** Done: files in S3-compatible storage, and Postgres. MySQL and libSQL stay with the current version.
    - Reads from Postgres use every core. When they're all different they're [about three times as fast](README.md#postgres) as in onebase on two cores and twice on one.
    - *Open:* `libpq` is still needed for encrypted connections, so there are two clients to look after. With OpenSSL under the one in Blood it could go.

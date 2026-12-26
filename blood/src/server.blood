@@ -33,6 +33,20 @@ const HEADROOM: u64 = 67_108_864
 /// New sockets are turned away this far below that. With the same limit for both, those that are connected would fill the memory up
 /// to it, and then the server had no room to do anything for them. When very many leave at once that takes some too.
 const SOCKETS_BELOW: i32 = 10
+/// What a connection may take, almost all of it in the system: one that sends requests, when they all do at once, and a socket, which
+/// mostly listens. And what the server itself takes. Requests that wait to be read can't be refused any more, so connections
+/// that wouldn't fit then are turned away when they come.
+const SENDING: u64 = 8192
+const LISTENING: u64 = 4608
+const ITSELF: u64 = 33_554_432
+/// So many more are let in until they've asked for something, for those that want to know how the server is. They have this long
+/// to ask. The rest is told at once, so many in a round.
+const EXTRAS: u64 = 512
+const EXTRA_NS: u64 = 2_000_000_000
+const TOLD: u64 = 1024
+const NO_PLACE: str = "The server has no room for more connections right now."
+/// Then those that haven't sent anything for this long have to make room.
+const UNUSED_NS: u64 = 5_000_000_000
 /// This far below it, clients that don't read what they're sent are disconnected, and results nobody watches forgotten.
 const LET_GO_BELOW: i32 = 10
 /// Past this, in percent, the clients themselves are too many: one in SHED of them is disconnected each time.
@@ -46,6 +60,8 @@ const TRIM_BELOW: i32 = 20
 const LARGE: u64 = 262_144
 /// Requests of more than MAX_BODY may take one part in this many of the memory.
 const LARGE_SHARE: u64 = 6
+/// A large body whose length isn't known gets its share in steps of this many bytes.
+const GROWS: u64 = 4_194_304
 /// How much one read from a socket may bring.
 const READ: u64 = 65_536
 /// Sockets looked at in one round: std.sys.Poll doesn't tell of more.
@@ -66,6 +82,8 @@ const PATIENCE_NS: u64 = 10_000_000_000
 const RETRY_NS: u64 = 5_000_000_000
 /// If an engine for a Postgres database's queries hasn't looked for messages for so long, others get the queries it was sent.
 const STUCK_NS: u64 = 20_000_000
+/// How long queries wait for the first of these engines to start. After that they go to the one that writes.
+const START_NS: u64 = 1_000_000_000
 /// How long somebody may wait for a live query that's running again, before they get what there is.
 const SETTLE_NS: u64 = 2_000_000_000
 /// So many writes are noted for the queries under way before it's looked at which are too old to matter.
@@ -80,6 +98,24 @@ priv struct Sub {
     /// The client hasn't been sent the newest result yet. If it's behind, that waits until it has
     /// caught up, and it gets only the newest one then.
     changed: bool = false
+}
+
+/// What comes next of a body in chunks.
+@derive(Copy, Eq)
+priv enum Next { Size, Data, End, Trailer }
+
+/// A body that comes in chunks. The request without them is made in the connection's `partial`: see `next_chunk`.
+@derive(Copy)
+priv struct Body {
+    /// How long the request's head is.
+    head: u64
+    /// How large the body may be.
+    room: u64
+    next: Next = .Size
+    /// How much of this chunk is still to come.
+    left: u64 = 0
+    /// How long it all was, once it's there. The request can be read as any other from then on.
+    whole: Option<u64> = .None
 }
 
 /// An idle connection keeps no buffers: with thousands of them, that's most of the memory.
@@ -122,11 +158,18 @@ priv struct Conn {
     parts: bool = false
     unsaid: u64 = 0
     old: bool = false
+    /// A request's body is arriving in chunks: its place in `Server.bodies` plus one, or 0. Few need this, and there may be very many
+    /// connections.
+    chunks: u32 = 0
     /// Its address, and for a socket what its calls count for.
-    ip: u32 = 0
+    ip: std.sys.Ipv6Addr = std.sys.Ipv6Addr.UNSPECIFIED
     client: str = ""
     /// The request that's arriving has been counted.
     counted: bool = false
+    /// There was no room for it when it came: see EXTRAS.
+    extra: bool = false
+    /// It has left, and was a socket.
+    listens: bool = false
 }
 
 priv fn conn(phase: Phase, now: u64, number: u64) -> Conn {
@@ -230,6 +273,9 @@ priv struct Server {
     buffer: std.bytes.Bytes
     jobs: Vec<Job>
     pending: std.SecureMap<u64, Pending>
+    /// Bodies that come in chunks, and which places here are free.
+    bodies: Vec<Body> = []
+    bodies_free: Vec<u32> = []
     /// Connections with something to send or to close this round.
     active: Vec<u64>
     /// Connections that may have another request waiting, now that the last one is answered.
@@ -241,6 +287,13 @@ priv struct Server {
     /// Rounds since the last ones were closed.
     unclosed: u64 = 0
     accepted: u64
+    /// How many connections send requests, how many are sockets, and how many were let in without room for them.
+    sending: u64 = 0
+    listening: u64 = 0
+    extras: u64 = 0
+    /// Somebody was turned away since unused connections were last closed, and when that was.
+    turned: bool = false
+    thinned_ns: u64 = 0
     /// How full memory is, in percent; below 0 if nothing limits it. And the answers made since that was found out.
     memory: i32 = -1
     made: u64 = 0
@@ -292,6 +345,27 @@ priv fn note_made(mut s: Server, bytes: u64) needs { onebase.engine.Js } {
 }
 
 priv fn full(s: Server) -> bool { s.memory >= s.refuse_above }
+
+/// Whether there's no room for another connection.
+priv fn crowded(s: Server) -> bool {
+    s.memory >= 0 && s.sending * SENDING + s.listening * LISTENING + ITSELF > s.limit / 100 * s.refuse_above.to_u64()
+}
+
+/// Closes connections that nobody uses, if others want in.
+priv fn make_way(mut s: Server, now: u64) {
+    if s.extras > 0 {
+        for slot in 0..s.conns.len() {
+            if s.conns[slot].extra && s.conns[slot].phase is .Http && !s.conns[slot].busy && now - s.conns[slot].seen_ns > EXTRA_NS { drop_conn(mut s, slot) }
+        }
+    }
+    if !s.turned || now - s.thinned_ns < SHED_NS { return }
+    s.turned = false
+    s.thinned_ns = now
+    for slot in 0..s.conns.len() {
+        if !(s.conns[slot].phase is .Http) || s.conns[slot].busy || s.conns[slot].dead || now - s.conns[slot].seen_ns < UNUSED_NS { continue }
+        if s.conns[slot].rx.len() == 0 && s.conns[slot].tx.len() == 0 && s.conns[slot].skip == 0 { drop_conn(mut s, slot) }
+    }
+}
 
 /// In percent of `limit` bytes.
 priv fn refuse_above(limit: u64) -> i32 {
@@ -355,7 +429,7 @@ pub fn serve(address: std.sys.SocketAddr, move app: onebase.app.App, ready: str,
         pending: std.SecureMap.new()?, active: [], resumed: [], leaving: [], gone: [], accepted: 0, limit, refuse_above: refuse_above(limit), waiting: [], held_back: [], retry: [], joining: [],
         slow: [], known: std.SecureMap.new()?, known_first: [], slow_paths: std.SecureMap.new()?, large_paths: std.SecureMap.new()?, written: std.SecureMap.new()?,
     }
-    let listener = std.sys.Net.listen(address, std.sys.ListenOptions { backlog: 1024 })?
+    let listener = std.sys.Net.listen(address, std.sys.ListenOptions { backlog: 4096 })?
     defer std.sys.Net.close_quiet(move listener)
     std.sys.Net.set_nonblocking(listener, true)?
     let poller = std.sys.Poll.open()?
@@ -387,6 +461,7 @@ pub fn serve(address: std.sys.SocketAddr, move app: onebase.app.App, ready: str,
         if now - gauged > GAUGE_NS {
             gauged = now
             guard_memory(mut s, now)
+            make_way(mut s, now)
         }
         if !s.refused.is_empty() { let_in(mut s, now) }
         let resumed = std.mem.take(mut s.resumed)
@@ -460,14 +535,37 @@ pub fn serve(address: std.sys.SocketAddr, move app: onebase.app.App, ready: str,
 priv fn accept(mut s: Server, mut fds: Vec<Option<std.os.Fd>>, mut poller: std.sys.Poller, listener: std.os.Fd, now: u64)
     needs { std.sys.Net, std.sys.Poll, onebase.engine.Js }
 {
+    let told: u64 = 0
     for _ in 0..1024 {
+        let extra = crowded(s)
+        if extra && s.extras >= EXTRAS {
+            s.turned = true
+            if told == TOLD { return }
+            told += 1
+            let fd = match (try std.sys.Net.accept_nonblocking(listener)) {
+                .Ok(fd) => move fd
+                .Err(_) => return
+            }
+            // If its request is here already, it's read first: otherwise the system throws the answer away.
+            s.buffer.clear()
+            let _ = try std.sys.Net.recv_upto(fd, mut s.buffer, READ)
+            s.buffer.clear()
+            s.buffer.push_str("HTTP/1.1 503 Service Unavailable\r\nRetry-After: 2\r\nConnection: close\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: ${NO_PLACE.len() + 36}\r\n\r\n{\"status\":\"error\",\"errorMessage\":\"$NO_PLACE\"}")
+            let _ = try std.sys.Net.send_from(fd, s.buffer, 0)
+            s.buffer.clear()
+            std.sys.Net.close_quiet(move fd)
+            continue
+        }
         let fd = match (try std.sys.Net.accept_nonblocking(listener)) {
             .Ok(fd) => move fd
             .Err(_) => return
         }
         s.accepted += 1
         let fresh = conn(.Http, now, s.accepted)
-        fresh.ip = onebase.engine.Js.peer(fd.borrow().raw_fd())
+        fresh.ip = std.sys.Ipv6Addr { hi: onebase.engine.Js.peer(fd.borrow().raw_fd()), lo: onebase.engine.Js.peer_low() }
+        fresh.extra = extra
+        s.sending += 1
+        if extra { s.extras += 1 }
         let slot = match (try s.free.pop()) {
             .Ok(at) => {
                 let old = std.mem.replace<Option<std.os.Fd>>(mut fds[at], .Some(move fd))
@@ -492,6 +590,11 @@ priv fn accept(mut s: Server, mut fds: Vec<Option<std.os.Fd>>, mut poller: std.s
 /// matters: until its goodbye has been read, the system keeps 4 KB for each, which is more than for a client that's connected.
 priv fn leave(mut s: Server, fds: Vec<Option<std.os.Fd>>, mut poller: std.sys.Poller, slot: u64) needs { std.sys.Poll } {
     if fds[slot] is .Some(fd) { let _ = try std.sys.Poll.deregister_fd(mut poller, fd.borrow()) }
+    s.conns[slot].listens = s.conns[slot].phase is .Open
+    if s.conns[slot].extra {
+        s.conns[slot].extra = false
+        s.extras -= 1
+    }
     // Nothing looks at it any more, and nobody gets its place before it's closed.
     s.conns[slot].phase = .Free
     s.leaving.push(slot)
@@ -520,6 +623,9 @@ priv fn close_some(mut s: Server, mut fds: Vec<Option<std.os.Fd>>) needs { std.s
     s.gone = move gone
     for slot in slots {
         s.held -= s.conns[slot].holds
+        drop_chunks(mut s, slot)
+        // Only now is its memory free for others.
+        if s.conns[slot].listens { s.listening -= 1 } else { s.sending -= 1 }
         if s.conns[slot].asked > 0 { s.notes.push("{\"gone\":${s.conns[slot].asked}}") }
         let old = std.mem.replace<Option<std.os.Fd>>(mut fds[slot], .None)
         if move old is .Some(fd) { std.sys.Net.close_quiet(move fd) }
@@ -590,7 +696,7 @@ priv fn take_requests(mut s: Server, slot: u64) {
             s.conns[slot].skip -= n
             if s.conns[slot].skip > 0 { return }
         }
-        more = if s.conns[slot].phase is .Http { next_request(mut s, slot) } else { next_frame(mut s, slot) }
+        more = if s.conns[slot].chunks > 0 && s.bodies[(s.conns[slot].chunks - 1).to_u64()].whole is .None { next_chunk(mut s, slot) } else if s.conns[slot].phase is .Http { next_request(mut s, slot) } else { next_frame(mut s, slot) }
     }
 }
 
@@ -690,7 +796,7 @@ priv fn turn_away(mut s: Server, slot: u64, length: u64, status: str, message: s
 
 /// Whose request this is: what the calls of everyone on their network are counted under.
 priv fn client_of(s: Server, slot: u64, head: [u8]) -> str {
-    let peer = onebase.limit.address(s.conns[slot].ip)
+    let peer = onebase.limit.network(onebase.limit.address(s.conns[slot].ip))
     if s.doors.hops == 0 { return peer }
     let fly = if s.doors.fly { (header(head, "fly-client-ip") ?? "").trim().clone() } else { "" }
     if !fly.is_empty() { return onebase.limit.network(fly) }
@@ -761,9 +867,22 @@ priv fn next_request(mut s: Server, slot: u64) -> bool {
     let target = parts[1].clone()
     let head = s.conns[slot].rx.view_of()[line_end + 2..end]
 
+    if s.conns[slot].extra {
+        if !crowded(s) {
+            s.conns[slot].extra = false
+            s.extras -= 1
+        } else {
+            s.conns[slot].closing = true
+            if !(get && target == "/api/health") {
+                s.turned = true
+                refuse(mut s, slot, "503 Service Unavailable\r\nRetry-After: 2\r\nConnection: close", NO_PLACE)
+                return false
+            }
+        }
+    }
     if get && target == "/api/sync" {
         if s.memory >= s.refuse_above - SOCKETS_BELOW {
-            no_room(mut s, slot, end, "The server has no room for more connections right now.")
+            no_room(mut s, slot, end, NO_PLACE)
             return true
         }
         let key = header(head, "sec-websocket-key") ?? ""
@@ -776,6 +895,8 @@ priv fn next_request(mut s: Server, slot: u64) -> bool {
         }
         s.conns[slot].tx.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\n\r\n")
         s.conns[slot].phase = .Open
+        s.sending -= 1
+        s.listening += 1
         s.active.push(slot)
         return true
     }
@@ -783,27 +904,54 @@ priv fn next_request(mut s: Server, slot: u64) -> bool {
     let call = !get && parts[0] == "POST" && (target == "/api/query" || target == "/api/mutation" || target == "/api/action" || target == "/api/run")
     // Who that is, is for onebase's own code to find out.
     let plain = (call && header(head, "authorization") is .None) || (get && target == "/api/health")
-    let length = std.num.parse_u64(header(head, "content-length") ?? "0") ?? std.u64.MAX
-    if length > (if plain { MAX_BODY } else { MAX_UPLOAD }) || header(head, "transfer-encoding") is .Some(_) {
-        // What follows can't be told apart from the next request.
-        s.conns[slot].rx.clear()
-        refuse(mut s, slot, "413 Payload Too Large", "The body must be at most ${if plain { "1" } else { "64" }} MB, sent with Content-Length.")
-        s.conns[slot].closing = true
+    let whole: Option<u64> = if s.conns[slot].chunks > 0 { s.bodies[(s.conns[slot].chunks - 1).to_u64()].whole } else { .None }
+    let chunked = whole is .None && header(head, "transfer-encoding") is .Some(_)
+    // With a length too, a proxy in front might take another part of this for the next request.
+    if chunked && ((header(head, "transfer-encoding") ?? "").lower() != "chunked" || header(head, "content-length") is .Some(_) || parts[2] == "HTTP/1.0") {
+        hang_up(mut s, slot, "400 Bad Request", "The body must be sent with Content-Length, or in chunks.")
         return false
     }
+    let length = whole ?? std.num.parse_u64(header(head, "content-length") ?? "0") ?? std.u64.MAX
+    if length > (if plain { MAX_BODY } else { MAX_UPLOAD }) {
+        // What follows can't be told apart from the next request.
+        hang_up(mut s, slot, "413 Payload Too Large", "The body must be at most ${if plain { "1" } else { "64" }} MB.")
+        return false
+    }
+    if whole is .Some(_) {
+        s.bodies_free.push(s.conns[slot].chunks - 1)
+        s.conns[slot].chunks = 0
+    }
     if full(s) && target != "/api/health" {
-        no_room(mut s, slot, end + length, ROOM)
-        return true
+        if chunked { hang_up(mut s, slot, "503 Service Unavailable\r\nRetry-After: 2", ROOM) } else { no_room(mut s, slot, end + length, ROOM) }
+        return !chunked
     }
     if limits(s) && !s.conns[slot].counted && counts(parts[0], target) {
         let client = client_of(s, slot, head)
         let wait = count(mut s, client)
         if wait > 0 {
             let message = s.limiter.why(wait)
-            turn_away(mut s, slot, end + length, "429 Too Many Requests\r\nRetry-After: ${onebase.limit.seconds(wait)}", message)
-            return true
+            let status = "429 Too Many Requests\r\nRetry-After: ${onebase.limit.seconds(wait)}"
+            if chunked { hang_up(mut s, slot, status, message) } else { turn_away(mut s, slot, end + length, status, message) }
+            return !chunked
         }
         s.conns[slot].counted = true
+    }
+    if chunked {
+        if s.conns[slot].rx.len() == end && header(head, "expect") is .Some(_) {
+            s.conns[slot].tx.push_str("HTTP/1.1 100 Continue\r\n\r\n")
+            s.active.push(slot)
+        }
+        s.conns[slot].partial = onebase.app.copied(s.conns[slot].rx.view_of()[0..end])
+        s.conns[slot].rx.consume(end)
+        let body = Body { head: end, room: if plain { MAX_BODY } else { MAX_UPLOAD } }
+        if (try s.bodies_free.pop()) is .Ok(at) {
+            s.bodies[at.to_u64()] = body
+            s.conns[slot].chunks = at + 1
+        } else {
+            s.bodies.push(body)
+            s.conns[slot].chunks = s.bodies.len().to_u32()
+        }
+        return true
     }
     if length > MAX_BODY && s.conns[slot].holds == 0 {
         // Large ones together may take a part of the memory. One is always let in.
@@ -858,6 +1006,117 @@ priv fn next_request(mut s: Server, slot: u64) -> bool {
     }
     s.conns[slot].rx.consume(end + length)
     true
+}
+
+/// Refuses a request that isn't all here, and doesn't wait for the rest.
+priv fn hang_up(mut s: Server, slot: u64, status: str, message: str) {
+    s.conns[slot].rx.clear()
+    s.conns[slot].partial = std.bytes.Bytes.new()
+    drop_chunks(mut s, slot)
+    refuse(mut s, slot, "$status\r\nConnection: close", message)
+    s.conns[slot].closing = true
+}
+
+priv fn drop_chunks(mut s: Server, slot: u64) {
+    if s.conns[slot].chunks > 0 { s.bodies_free.push(s.conns[slot].chunks - 1) }
+    s.conns[slot].chunks = 0
+}
+
+/// Takes the next piece of a body that comes in chunks. When it's all there, the request goes back to where it would be if it had come
+/// with its length. Returns whether there may be more to look at.
+priv fn next_chunk(mut s: Server, slot: u64) -> bool {
+    let bad = "The body's chunks can't be read."
+    let body = (s.conns[slot].chunks - 1).to_u64()
+    if s.bodies[body].next is .Data {
+        let n = std.num.min(s.bodies[body].left, s.conns[slot].rx.len())
+        if n == 0 { return false }
+        let made = s.conns[slot].partial.len() - s.bodies[body].head + n
+        if made > MAX_BODY && made > s.conns[slot].holds {
+            // As for a large request with its length, but how large isn't known, so its share grows with it.
+            let share = std.num.min(made + GROWS, MAX_UPLOAD)
+            let more = share - s.conns[slot].holds
+            if s.held > s.conns[slot].holds && s.held + more > s.limit / LARGE_SHARE {
+                hang_up(mut s, slot, "503 Service Unavailable\r\nRetry-After: 2", ROOM)
+                return false
+            }
+            s.conns[slot].holds = share
+            s.held += more
+            s.conns[slot].partial.reserve(share - (made - n))
+        }
+        let rx = std.mem.take(mut s.conns[slot].rx)
+        s.conns[slot].partial.push_bytes(rx.view_of()[0..n])
+        rx.consume(n)
+        s.conns[slot].rx = move rx
+        s.bodies[body].left -= n
+        if s.bodies[body].left == 0 { s.bodies[body].next = .End }
+        return true
+    }
+    // Everything else is a line.
+    let at: u64 = 0
+    let there = s.conns[slot].rx.len()
+    while at < there && s.conns[slot].rx.view_of()[at] != '\n' { at += 1 }
+    if at >= there {
+        if there > (if s.bodies[body].next is .Trailer { MAX_HEAD } else { 256 }) { hang_up(mut s, slot, "400 Bad Request", bad) }
+        return false
+    }
+    if at == 0 || s.conns[slot].rx.view_of()[at - 1] != '\r' {
+        hang_up(mut s, slot, "400 Bad Request", bad)
+        return false
+    }
+    let empty = at == 1
+    let size = if s.bodies[body].next is .Size { chunk_size(s.conns[slot].rx.view_of()[0..at - 1]) } else { Option.Some(0u64) }
+    s.conns[slot].rx.consume(at + 1)
+    match s.bodies[body].next {
+        .Size => {
+            let .Some(n) = size else {
+                hang_up(mut s, slot, "400 Bad Request", bad)
+                return false
+            }
+            if s.conns[slot].partial.len() - s.bodies[body].head + n > s.bodies[body].room {
+                hang_up(mut s, slot, "413 Payload Too Large", "The body must be at most ${s.bodies[body].room >> 20} MB.")
+                return false
+            }
+            s.bodies[body].left = n
+            s.bodies[body].next = if n == 0 { .Trailer } else { .Data }
+        }
+        .End => {
+            if !empty {
+                hang_up(mut s, slot, "400 Bad Request", bad)
+                return false
+            }
+            s.bodies[body].next = .Size
+        }
+        _ => {
+            if !empty {
+                // Nobody asked for what's after the body, but there's an end to it.
+                s.bodies[body].left += at
+                if s.bodies[body].left > MAX_HEAD {
+                    hang_up(mut s, slot, "400 Bad Request", bad)
+                    return false
+                }
+                return true
+            }
+            s.bodies[body].whole = .Some(s.conns[slot].partial.len() - s.bodies[body].head)
+            let whole = std.mem.replace(mut s.conns[slot].partial, std.bytes.Bytes.new())
+            whole.push_bytes(s.conns[slot].rx.view_of())
+            s.conns[slot].rx = move whole
+        }
+    }
+    true
+}
+
+/// The number at the start of a chunk, in base 16. What may follow a semicolon doesn't matter.
+priv fn chunk_size(line: [u8]) -> Option<u64> {
+    let n: u64 = 0
+    let digits: u64 = 0
+    for i in 0..line.len() {
+        let c = lower(line[i])
+        let value = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if digits > 0 && (c == ';' || c == ' ' || c == '\t') { break } else { return .None }
+        digits += 1
+        if digits > 8 { return .None }
+        n = n * 16 + value.to_u64()
+    }
+    if digits == 0 { .None } else { .Some(n) }
 }
 
 /// The start of the message for a request that onebase's own code answers: `,"method":…}`.
@@ -1132,7 +1391,8 @@ priv fn round(mut s: Server, lines: onebase.app.Lines) needs { std.sys.Clock, on
         s.hub.queries[q].wanted = 0
         s.hub.let_go(q)
     }
-    if s.app.remote is .Some(most) { run_remote(mut s, most, lines) }
+    // One connection is kept for writes: see may_have in postgres.c.
+    if s.app.remote is .Some(most) { run_remote(mut s, most - 1, lines) }
 }
 
 /// How long the old functions took, and what they were, says nothing about the new ones.
@@ -1195,9 +1455,10 @@ priv fn begin(mut s: Server, move j: Job, lines: onebase.app.Lines) needs { oneb
     let body = std.mem.take(mut j.body)
     let number = s.conns[j.slot].number
     if j.what is .Request { s.conns[j.slot].asked = id }
+    let patient = j.what is .Action
     s.pending.insert(id, Pending { slot: j.slot, number, job: move j })
     let _ = onebase.engine.Js.calls(1)
-    let _ = lines.to_writer.try_send(onebase.writer.Message.Step { text: std.bytes.Bytes.into_str_lossy(move out), body: move body })
+    let _ = lines.to_writer.try_send(onebase.writer.Message.Step { text: std.bytes.Bytes.into_str_lossy(move out), body: move body, patient })
 }
 
 /// Takes what the first engine has finished. Calls are answered at the end of the round, with the updates they led to.
@@ -1680,7 +1941,8 @@ priv fn is_starting(s: Server, lines: onebase.app.Lines) -> bool {
 /// Where a query goes.
 priv enum Place { First, Reader(u64), Nowhere }
 
-/// The engine that has the fewest queries. If there's none yet, it's the first engine; if all are stuck, the query has to wait.
+/// The engine that has the fewest queries. If all are stuck or the first is still starting, the query has to wait. If none can
+/// start, it's the first engine: there, one that never ends would hold up all writes.
 /// `wanted`: how many queries there are; for each there may be an engine.
 priv fn reader_for(mut s: Server, wanted: u64, lines: onebase.app.Lines) -> Place needs { onebase.engine.Js } {
     let best: Option<u64> = .None
@@ -1702,7 +1964,13 @@ priv fn reader_for(mut s: Server, wanted: u64, lines: onebase.app.Lines) -> Plac
     }
     match best {
         .Some(at) => .Reader(at)
-        .None => if stuck { .Nowhere } else { .First }
+        .None => {
+            for r in s.readers {
+                if r.told is .Some(_) && !r.ready && s.now - r.took_ns < START_NS { stuck = true }
+            }
+            if stuck { s.readers_wait = true }
+            if stuck { .Nowhere } else { .First }
+        }
     }
 }
 

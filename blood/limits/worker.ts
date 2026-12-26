@@ -61,7 +61,9 @@ class Client {
 
   async connect(): Promise<boolean> {
     try {
-      const socket: any = await Bun.connect({
+      // A server that's too busy to take it lets the system try again and again, for minutes.
+      let late = false;
+      const connecting = Bun.connect({
         hostname: HOST,
         port,
         socket: {
@@ -70,6 +72,11 @@ class Client {
           error: (s: any) => void (s === this.socket && ((this.socket = null), this.finish("cut-off"))),
         },
       });
+      const socket: any = await Promise.race([connecting, sleep(15_000).then(() => void (late = true))]);
+      if (!socket) {
+        void connecting.then((s: any) => late && s.terminate?.(), () => {});
+        return false;
+      }
       this.socket = socket;
       this.left = -1;
       this.head = "";

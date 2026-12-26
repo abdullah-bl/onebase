@@ -16,6 +16,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <endian.h>
+#include <netinet/in.h>
 #include <sys/eventfd.h>
 #include <sys/random.h>
 #include <time.h>
@@ -185,11 +187,21 @@ uint64_t ob_resident_mb(void) {
     return (uint64_t)resident * (uint64_t)sysconf(_SC_PAGESIZE) >> 20;
 }
 
-/* The IPv4 address at the other end of a connection; 0 if it's gone already. */
-uint32_t ob_peer(int fd) {
-    struct sockaddr_in a;
+/* The address at the other end of a connection, as an IPv6 one: its first half, and then the second. An IPv4 one is
+   ::ffff:1.2.3.4, as the system has it for a socket that takes both. 0 if it's gone already. */
+static _Thread_local uint64_t peer_low;
+uint64_t ob_peer_low(void) { return peer_low; }
+uint64_t ob_peer(int fd) {
+    struct sockaddr_storage a;
     socklen_t n = sizeof a;
-    return getpeername(fd, (struct sockaddr *)&a, &n) || a.sin_family != AF_INET ? 0 : ntohl(a.sin_addr.s_addr);
+    uint64_t half[2];
+    peer_low = 0xffffull << 32;
+    if (getpeername(fd, (struct sockaddr *)&a, &n)) return 0;
+    if (a.ss_family == AF_INET) peer_low |= ntohl(((struct sockaddr_in *)&a)->sin_addr.s_addr);
+    if (a.ss_family != AF_INET6) return 0;
+    memcpy(half, &((struct sockaddr_in6 *)&a)->sin6_addr, 16);
+    peer_low = be64toh(half[1]);
+    return be64toh(half[0]);
 }
 
 uint64_t ob_cores(void) {

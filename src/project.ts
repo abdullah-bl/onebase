@@ -20,7 +20,7 @@ import * as workQueue from "./components/work-queue";
 import * as workflow from "./components/workflow";
 import type { AuthConfig } from "./engine/jwt";
 import { OnebaseError } from "./engine/database";
-import { rememberModule } from "./engine/deployments";
+import { forgetModule, rememberModule } from "./engine/deployments";
 import type { Modules, ProjectCode } from "./engine/runtime";
 import type { SchemaDefinition } from "./schema";
 import * as server from "./server";
@@ -222,13 +222,13 @@ export async function loadProject(dirInput: string, onError?: (err: ProjectLoadE
 }
 
 let bundleDir: string | null = null;
+let bundleLoads = 0;
 
 /**
- * Server side: loads a bundle from bundleProject. Each deployment is a new file, so a new module.
- * Loads through require() where possible: unlike import(), its module cache can be emptied (see
- * releaseModules), so a replaced deployment's code can actually be freed. Bundles that need
- * top-level await can't be required and fall back to import(), which keeps them for the process's
- * lifetime.
+ * Server side: loads a bundle from bundleProject. Each load is a new file, so a new module: loading
+ * a deployment again runs its top level again, even if the last time failed or never finished.
+ * Loads through require(), or import() for a bundle whose top level waits for something, which
+ * can't be required. Bun caches both until the module is forgotten (see releaseModules).
  */
 export async function importBundle(source: string, id: string): Promise<ProjectCode> {
   registerVirtualModules();
@@ -240,16 +240,22 @@ export async function importBundle(source: string, id: string): Promise<ProjectC
     );
   }
   bundleDir ??= mkdtempSync(join(tmpdir(), "onebase-deploys-"));
-  const file = join(bundleDir, `${id}.js`);
+  const file = join(bundleDir, `${++bundleLoads}-${id}.js`);
   writeFileSync(file, source);
+  rememberModule(id, require.resolve(file));
   let loaded: { default?: any };
   try {
-    loaded = require(file) as { default?: any };
-    rememberModule(id, require.resolve(file));
-  } catch {
-    loaded = (await import(file)) as { default?: any };
+    try {
+      loaded = require(file) as { default?: any };
+    } catch {
+      loaded = (await import(file)) as { default?: any };
+    }
+  } catch (err) {
+    forgetModule(id);
+    throw err;
+  } finally {
+    rmSync(file, { force: true }); // the code lives in the database; a rollback rewrites it
   }
-  rmSync(file, { force: true }); // the code lives in the database; a rollback rewrites it
   const project = loaded.default;
   if (!project || typeof project !== "object" || typeof project.modules !== "object") {
     throw new OnebaseError("This isn't a onebase deploy bundle. Push code with onebase deploy.");

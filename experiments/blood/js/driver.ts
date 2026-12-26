@@ -263,7 +263,8 @@ export class HostDriver implements Driver {
     }
   }
 
-  write<T>(fn: (tx: Exec) => Promise<T>): Promise<T> {
+  /** `committed`: a deploy puts its code in place with it. Those that wait to write go on after that, see `held`. */
+  write<T>(fn: (tx: Exec) => Promise<T>, committed?: (result: T) => void): Promise<T> {
     if (this.readOnly) return Promise.reject(new Error("This engine only answers queries."));
     return new Promise<T>((resolve, reject) => {
       let value: T;
@@ -272,7 +273,15 @@ export class HostDriver implements Driver {
         tx: new Tx(0),
         deploys: this.host.isDeploy(native.context()),
         run: () => void fn(w.tx).then((result) => ((value = result), this.keep(w)), (err) => this.undo(w, err)),
-        saved: () => this.answer(w, () => resolve(value)),
+        saved: () =>
+          this.answer(w, () => {
+            try {
+              committed?.(value);
+            } catch (err) {
+              return reject(err); // it stays saved
+            }
+            resolve(value);
+          }),
         failed: reject,
       };
       this.add(w);

@@ -353,7 +353,7 @@ async function boot(deployment: string | null, pushed?: Uint8Array) {
     log: { info: (m) => native.log(m, false), warn: (m) => native.log(`warn ${m}`, true), error: (m) => native.log(`error ${m}`, true) },
   });
   (runtime as any).withinLimit = withinLimit;
-  if (driver instanceof HostDriver) setUp({ runtime, driver, scopes, running, done, failed, wrote, readKeys });
+  if (driver instanceof HostDriver) setUp({ runtime, driver, scopes, running, done, failed, wrote, readKeys, whole });
   if (options.reader) {
     if (postgres) return; // it's only to see whether the code loads
     const key = await driver.read((tx) => tx.get(`SELECT value FROM _meta WHERE "key" = 'handles'`));
@@ -564,6 +564,14 @@ async function sendParts(scope: Scope, answer: { gone: AbortController; sent: nu
 
 const endsSession = (err: unknown) => (err instanceof AuthError || err instanceof TokenRejected) && err.status === 401;
 
+/** A mutation, run by onebase's own code. */
+function whole(id: number, name: string, args: unknown, who: Identity, source: any) {
+  const scope = begin(id, name, "mutation");
+  const result = runtime.runMutation(name, args, { identity: who, source, settle: "none" });
+  limitWait(scope, "mutation", result);
+  result.then((value) => done(scope, value), (err) => failed(scope, err));
+}
+
 function step(m: Message, body?: Uint8Array<ArrayBuffer>) {
   if ("query" in m) {
     // null, from /api/run: whatever it is. It gets here only if it isn't a mutation or an action.
@@ -585,11 +593,9 @@ function step(m: Message, body?: Uint8Array<ArrayBuffer>) {
     }
   } else if ("call" in m) {
     if (m.kind === "mutation" && driver instanceof HostDriver && mutate(m.call, m, m.from)) return;
+    if (m.kind === "mutation") return whole(m.id, m.call, m.args, m.who, m.from);
     const scope = begin(m.id, m.call, m.kind);
-    const how = { identity: m.who, source: m.from, settle: "none" as const };
-    const result = m.kind === "mutation" ? runtime.runMutation(m.call, m.args, how) : runtime.runAction(m.call, m.args, how);
-    if (m.kind === "mutation") limitWait(scope, "mutation", result);
-    result.then((value) => done(scope, value), (err) => failed(scope, err));
+    runtime.runAction(m.call, m.args, { identity: m.who, source: m.from, settle: "none" }).then((value) => done(scope, value), (err) => failed(scope, err));
   } else if ("commit" in m) {
     beginTurn();
     driver.commit();

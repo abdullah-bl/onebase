@@ -252,6 +252,35 @@ test("a replaced deployment's module is freed; a rollback reloads it from the da
   client.close();
 });
 
+test("a replaced deployment's module is freed when it has a top-level await too", async () => {
+  const awaits = project("awaits", { "schema.ts": SCHEMA("v.string()"), "notes.ts": `await Bun.sleep(1); // so require() can't load it\n${NOTES_V1}` });
+  await push(awaits);
+  const b = await push(awaits);
+  const cached = Object.keys(require.cache).filter((k) => k.includes("onebase-deploys-"));
+  expect(cached).toHaveLength(1);
+  expect(cached[0]!.endsWith(`${b.id}.js`)).toBe(true);
+
+  // In a process of its own: `bun test` itself holds on to every module loaded with import().
+  const script = `
+    import { releaseModules } from ${JSON.stringify(join(import.meta.dir, "../src/engine/deployments.ts"))};
+    import { importBundle } from ${JSON.stringify(join(import.meta.dir, "../src/project.ts"))};
+    let freed = 0;
+    const registry = new FinalizationRegistry(() => freed++);
+    const load = async (id) => {
+      const code = await importBundle("await Bun.sleep(1); const list = () => 1; export default { modules: { notes: { list } } };", id);
+      registry.register(code.modules.notes.list, null);
+      releaseModules(id);
+    };
+    for (let i = 0; i < 8; i++) await load("d" + i);
+    for (let i = 0; i < 100 && freed < 6; i++) { Bun.gc(true); await Bun.sleep(10); }
+    console.log(freed >= 6 ? "freed" : "only " + freed + " of 8 freed");
+  `;
+  const file = join(root, "freed.ts");
+  writeFileSync(file, script);
+  const child = Bun.spawn([process.execPath, file], { stdout: "pipe", stderr: "inherit" });
+  expect((await new Response(child.stdout).text()).trim()).toBe("freed");
+});
+
 test("a bundle whose top level never finishes is refused, and later deploys still work", async () => {
   const hang = project("hang", {
     "notes.ts": `import { query } from "onebase/server";\nawait new Promise(() => {});\nexport const list = query({ args: {}, handler: () => "never" });`,

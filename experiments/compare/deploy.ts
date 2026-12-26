@@ -1,8 +1,8 @@
 // `onebase deploy` to a running server: the same pushes to both, by onebase's own CLI and as it sends them, and what each server
-// then answers; then pushes while many clients read, write and watch. bun compare/deploy.ts [answers] [load] [memory] [shared],
+// then answers; then pushes while many clients read, write and watch. bun compare/deploy.ts [answers] [load] [waiting] [memory] [shared],
 // with BLOOD_APP a bundle of compare/deploy/one. ONEBASE_SERVER is also the CLI. `shared` needs COMPARE_DB (an empty Postgres
 // database, without WHICH): there, two servers use the same one.
-import { cpSync, readFileSync, rmSync } from "node:fs";
+import { cpSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { Database } from "bun:sqlite";
 import { bundleProject } from "../../src/deploy";
@@ -272,12 +272,13 @@ if (wants("answers")) {
 
 // ---------- Deploys while many clients read, write and watch ----------
 
+/** Which deploy an answer came from. */
+const numberIn = (value: unknown) => Number(/^v(\d+);/.exec(String(value))?.[1] ?? NaN);
 /** onebase takes seconds for each under this load. */
 const DEPLOYS = { onebase: 6, blood: 30, rust: 0 };
 async function load(s: Server) {
   const deploys = DEPLOYS[s.name as Which];
   const stamped = (n: number) => (n % 2 ? two : one).replace(/STAMP-(one|two)/, `v${n};`);
-  const numberIn = (value: unknown) => Number(/^v(\d+);/.exec(String(value))?.[1] ?? NaN);
   await deployed(s, stamped(1));
   /** The deploy that was last confirmed, and the newest code anyone had an answer from. */
   let confirmed = 1, seen = 1, on = true, calls = 0, writes = 0, longest = 0;
@@ -428,6 +429,75 @@ if (wants("memory")) for (const which of SERVERS) {
     if (which === "blood") await hostile(s);
     await memory(s);
   })().finally(() => s.stop());
+}
+
+// ---------- Mutations that wait behind a deploy ----------
+
+/** `plain` has a function that the others don't, `indexed` a search index, and `counted` a component that follows the table. */
+const KINDS_OF_APP = ["plain", "indexed", "counted"] as const;
+async function waitingApp(kind: (typeof KINDS_OF_APP)[number]) {
+  const dir = join(work, kind);
+  mkdirSync(dir, { recursive: true });
+  const v = `import { v } from "onebase/values";`;
+  await Bun.write(join(dir, "schema.ts"), `import { defineSchema, defineTable } from "onebase/server";\n${v}\nexport default defineSchema({ notes: defineTable({ text: v.string() })${kind === "indexed" ? `.searchIndex("search_text", { searchField: "text" })` : ""} });`);
+  const adds = `mutation({ args: { text: v.string() }, handler: async (ctx: any, { text }: any) => { await ctx.db.insert("notes", { text }); return VERSION; } })`;
+  await Bun.write(join(dir, "notes.ts"), `import { mutation, query } from "onebase/server";\n${v}
+const VERSION = "STAMP-one";
+export const add = ${adds};
+${kind === "plain" ? `export const only = ${adds};` : ""}
+export const texts = query({ args: {}, handler: async (ctx: any) => (await ctx.db.query("notes").collect()).map((d: any) => d.text) });
+${kind === "counted" ? `export const total = query({ args: {}, handler: async (ctx: any) => await ctx.components.counts.count({}) });` : ""}`);
+  if (kind === "counted") await Bun.write(join(dir, "components.ts"), `import { defineComponents } from "onebase/components";\nimport { aggregate } from "onebase/components/aggregate";\nexport default defineComponents({ counts: aggregate({ table: "notes", sortKey: (d: any) => d._creationTime }) });`);
+  return (await bundleProject(dir)).code;
+}
+async function waiting(s: Server) {
+  const apps: string[] = [];
+  for (const kind of KINDS_OF_APP) apps.push(await waitingApp(kind)); // not side by side: bundleProject() mixes them up
+  const deploys = s.name === "onebase" ? 8 : 17; // the last one is `counted`
+  const many = process.env.COMPARE_DB ? 12 : 40; // the component has to count them all in the end, which takes long with Postgres
+  let confirmed = 0, on = true, refused = 0;
+  const deploy = async (n: number) => (await deployed(s, apps[n % 3]!.replace("STAMP-one", `v${n};`)), (confirmed = n));
+  await deploy(0);
+  const wrong: string[] = [], saved: string[] = [];
+  const clients = await Promise.all(Array.from({ length: 3 }, () => connect(s)));
+  const loops = clients.map(async (client, i) => {
+    for (let n = 0; on; n++) {
+      await Promise.all(Array.from({ length: many }, async (_, k) => {
+        const [text, name, since] = [`${i}-${n}-${k}`, k % 4 ? "add" : "only", confirmed];
+        const value = await client.call("mutation", `notes:${name}`, { text });
+        if (numberIn(value) >= since) saved.push(text);
+        else if (name === "only" && /not found/i.test(value?.error)) refused++;
+        else wrong.push(`${name} after v${since}: ${JSON.stringify(value)}`);
+      }));
+    }
+  });
+  let unindexed = 0;
+  for (let n = 1; n <= deploys; n++) {
+    await Bun.sleep(60);
+    await deploy(n);
+    if (n % 3 !== 1 || process.env.COMPARE_DB) continue;
+    const db = new Database(join(s.data, "db.sqlite"), { readonly: true });
+    unindexed += (db.query(`SELECT count(*) AS n FROM documents WHERE tbl = 'notes' AND id NOT IN (SELECT s.doc_id FROM _search_ids s JOIN sx_notes__search_text t ON t.rowid = s.rid)`).get() as any).n;
+    db.close();
+  }
+  on = false;
+  await Promise.all(loops);
+  const texts = (await run(s, "notes:texts")) as string[];
+  const total = await until(() => run(s, "notes:total"), (n) => n === texts.length, 60_000); // it has to catch up first
+  const there = new Set(texts);
+  const lost = saved.filter((t) => !there.has(t));
+  console.log(`     ${s.name}: ${deploys} deploys, ${saved.length} mutations confirmed, ${refused} refused because their function was gone`);
+  say(!wrong.length, `${s.name}: mutations that failed, or ran old code after a deploy: ${wrong.length}${wrong.length ? ` (${wrong.slice(0, 3).join("; ")})` : ""}`);
+  say(!lost.length && there.size === saved.length && texts.length === saved.length, `${s.name}: confirmed and missing: ${lost.length}, there but not confirmed: ${texts.length - saved.length + lost.length}`);
+  say(!unindexed, `${s.name}: not in the search index that a deploy had just made: ${unindexed}`);
+  say(total === texts.length, `${s.name}: counted by the component: ${JSON.stringify(total)} of ${texts.length}`);
+}
+if (wants("waiting")) {
+  for (const [i, which] of SERVERS.entries()) {
+    const s = await start(which, PORT + 8 + i, undefined, "deploy/one");
+    await waiting(s);
+    await s.stop();
+  }
 }
 
 // ---------- Two servers with one Postgres database ----------

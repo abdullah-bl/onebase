@@ -18,7 +18,7 @@ import type { RegisteredFunction, UserIdentity } from "../../../src/server";
 import type { AsyncLocalStorage } from "./async_hooks";
 import { DELETE, INSERT, READER, Tx, UPDATE, type HostDriver, type Write } from "./driver";
 import { native } from "./native";
-import { beginTurn, clearTimeout, type setTimeout } from "./tasks";
+import { beginTurn, clearTimeout, later, type setTimeout } from "./tasks";
 
 // build.ts exports these.
 const { capture, reasonOf, bucketOf, FN_SLOT_MS, SLOW_MS } = calllog as any;
@@ -40,6 +40,8 @@ export type Host = {
   failed(scope: Scope, err: unknown, about?: object): void;
   wrote(writes: Written[]): void;
   readKeys(reads: ReadSet): string[];
+  /** Has onebase's own code run a mutation. */
+  whole(id: number, name: string, args: unknown, who: Identity, source: string): void;
 };
 let host: Host;
 let runtime: any;
@@ -521,6 +523,9 @@ function count(log: any, k: Known, record: { at: number; ms: number; [more: stri
   if (log.count < log.max) log.count++;
 }
 
+/** Why a mutation that waited behind a deploy ends here: with the new code it's one for onebase's own code, for example because tables have hooks now. */
+const MOVED = new Error("moved");
+
 /** A mutation: what onebase calls TxState, what the driver runs, and what the time limit stops. */
 class Mutation implements Write {
   declare readonly name: string;
@@ -548,7 +553,7 @@ class Mutation implements Write {
   declare private signedOut: string[] | null;
   declare private cursors: Map<string, number> | null;
 
-  constructor(private readonly known: Known, readonly scope: Scope, readonly who: Identity, private readonly args: unknown, private readonly source: string) {
+  constructor(private known: Known, readonly scope: Scope, readonly who: Identity, private readonly args: unknown, private readonly source: string) {
     this.at = now();
     this.start = native.now();
     this.name = known.name;
@@ -605,7 +610,7 @@ class Mutation implements Write {
     runtime.stats.writeWaitMs += native.now() - this.start;
     host.running.add(this);
     if (generation !== runtime.codeGeneration) readCode();
-    if (this.code !== generation) this.again(); // there was a deploy meanwhile: the function is the old one, as in onebase, the tables are the new
+    if (this.code !== generation && !this.moves()) return;
     const ctx = native.copy(writerCtx, this);
     ctx.db = native.copy(writerDb, this);
     const failed = (err: unknown) => this.undo(err);
@@ -615,6 +620,24 @@ class Mutation implements Write {
       // Not here: undo() starts the next one, and a long queue of these would go ever deeper.
       Promise.reject(err).catch(failed);
     }
+  }
+
+  /** A deploy went first while this waited: the new code runs, on the new tables. false: it doesn't run here. */
+  private moves(): boolean {
+    const known = find(this.name, "mutation");
+    if (known) {
+      this.known = known;
+      this.again();
+      return true;
+    }
+    try {
+      runtime.resolve(this.name, "mutation", false);
+    } catch (err) {
+      this.undo(err); // the new code doesn't have it
+      return false;
+    }
+    host.driver.undo(this, MOVED);
+    return false;
   }
 
   private undo(err: unknown) {
@@ -692,6 +715,10 @@ class Mutation implements Write {
   }
   failed(err: unknown) {
     this.leave();
+    if (err === MOVED) {
+      runtime.calls.active--;
+      return later(() => host.whole(this.scope.id, this.name, this.args, this.who, this.source));
+    }
     this.record(false, err instanceof Error ? err.message : String(err), reasonOf(err, this.name, this.source));
     host.failed(this.scope, err);
   }

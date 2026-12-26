@@ -36,6 +36,7 @@ typedef struct {
     sqlite3_stmt *s;
     int columns;
     int id, ct, doc;  /* which column is which, or -1 */
+    int commits;
     JSShape *shape;   /* of a row */
 } Statement;
 
@@ -852,6 +853,12 @@ static JSValue sql_failed(ObEngine *e, sqlite3 *db) {
         JS_SetPropertyStr(e->ctx, err, "code", JS_NewString(e->ctx, "SQLITE_FULL"));
         JS_Throw(e->ctx, err);
     }
+    if (db == e->db && sqlite3_get_autocommit(db)) {
+        /* Not only the statement: there's no transaction now. */
+        JSValue err = JS_GetException(e->ctx);
+        JS_SetPropertyStr(e->ctx, err, "undone", JS_TRUE);
+        JS_Throw(e->ctx, err);
+    }
     return JS_EXCEPTION;
 }
 
@@ -868,6 +875,7 @@ static int statement_start(ObEngine *e, sqlite3 *db, Statement *st, JSValueConst
     const char *text = JS_ToCStringLen(ctx, &n, sql);
     if (!text) return -1;
     int bad = sqlite3_prepare_v3(db, text, (int)n, SQLITE_PREPARE_PERSISTENT, &st->s, NULL);
+    st->commits = n == 6 && !memcmp(text, "COMMIT", 6);
     JS_FreeCString(ctx, text);
     if (bad) {
         sql_failed(e, db);
@@ -1053,6 +1061,7 @@ static JSValue native_sql(JSContext *ctx, JSValueConst this_val, int argc, JSVal
     if (statement_bind(e, st, argv[3])) goto end;
     /* A write that's interrupted would undo the whole transaction, with other calls' writes in it. */
     if (e->deadline && sqlite3_stmt_readonly(st->s)) sqlite3_progress_handler(db, 10000, statement_late, e);
+    if (st->commits) ob_wal_gather(1);
     while ((got = sqlite3_step(st->s)) == SQLITE_ROW) {
         if (kind == 0) continue;
         JSValue row = statement_row(e, st, e->used > mark ? e->stack[e->used - 1] : JS_UNDEFINED);
@@ -1063,6 +1072,7 @@ static JSValue native_sql(JSContext *ctx, JSValueConst this_val, int argc, JSVal
             break;
         }
     }
+    if (st->commits) ob_wal_gather(0);
     if (got != SQLITE_DONE) {
         sql_failed(e, db);
         goto end;

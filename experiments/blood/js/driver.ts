@@ -1,6 +1,11 @@
 // onebase's database driver, over the SQLite that's compiled into the server. As in onebase, writes run one
-// after another in savepoints of a transaction they share, and are answered once that is saved. Reads
-// use a second connection, which sees only what has been.
+// after another in a transaction they share, and are answered once that is saved. Reads use a second
+// connection, which sees only what has been.
+//
+// In onebase each has a savepoint, so that one that fails undoes only itself. For that SQLite copies every page a
+// write changes, and few ever need it. So here what the transaction has done is noted instead (`redo`). If one fails
+// after it has written, all of it is rolled back and the statements before it run again. They're the same ones
+// on the same data, so they do the same. After that there are savepoints for a while, in case more fail.
 
 import { diskRoom, describeFullDisk, StorageFullError } from "../../../src/engine/disk";
 import { getPath } from "../../../src/engine/database";
@@ -40,6 +45,7 @@ function perform(kind: number, sql: string, params: unknown[]): any {
     return native.sql(kind, number, known ? null : sql, params);
   } catch (err) {
     map.delete(sql); // it may have failed to prepare, and then the number stands for nothing
+    if (kind < READER && (err as { undone?: boolean }).undone) gone = err;
     throw (err as { code?: string }).code === "SQLITE_FULL" ? new StorageFullError(describeFullDisk(path)) : err;
   }
 }
@@ -49,7 +55,18 @@ let path = "";
 const FILL = "FILL ";
 let fill: (tx: Tx, index: string) => Promise<{ changes: number }>;
 
+/** What the open transaction has done: a kind, a statement and its parameters, one after another. null: its writes have savepoints. */
+let redo: unknown[] | null = null;
+/** How much more may be noted: characters, and 1000 for each statement. Once it's used up nothing more is noted, and the writes after the running one get savepoints. */
+let room = 0;
+const ROOM = 4_000_000;
+/** So many writes have savepoints after one that failed. */
+const CAREFUL = 1000;
+/** Why there's no transaction any more: SQLite gave up on all of it, as when the disk is full. */
+let gone: unknown = null;
+
 const ENDED = new Error("This transaction has ended.");
+const INTERRUPTED = "This write was undone because another one next to it failed. Try again.";
 
 export class Tx implements Exec {
   /** Why what comes now is refused: the call this belongs to has ended, or went over a limit. */
@@ -66,7 +83,19 @@ export class Tx implements Exec {
   /** Right away. */
   send(kind: number, sql: string, params: unknown[]) {
     if (this.dead) throw this.refusal();
-    return perform(kind | this.on, sql, params);
+    if (this.on) return perform(kind | READER, sql, params);
+    if (gone) throw gone;
+    const result = perform(kind, sql, params);
+    // Undoing the running write takes only what was noted before it, so it doesn't matter if its own don't fit.
+    if (redo && room > 0 && (kind === RUN || !sql.startsWith("SELECT"))) {
+      redo.push(kind, sql, params);
+      room -= 1000;
+      for (let i = 0; i < params.length; i++) {
+        const value = params[i] as string | Uint8Array | number | null;
+        if (typeof value === "string" || value instanceof Uint8Array) room -= value.length;
+      }
+    }
+    return result;
   }
   private refusal() {
     return this.dead === ENDED ? alreadyFinished() : this.dead!;
@@ -82,7 +111,7 @@ export class Tx implements Exec {
     if (sql.startsWith("SAVEPOINT")) points.push(name);
     const place = points.indexOf(name);
     points.length = sql.startsWith("RELEASE") ? place : place + 1;
-    return perform(RUN, `${sql.slice(0, at)}s${place}`, NOTHING);
+    return this.send(RUN, `${sql.slice(0, at)}s${place}`, NOTHING);
   }
   all(sql: string, params: unknown[] = []): Promise<Row[]> {
     try {
@@ -119,6 +148,8 @@ export interface Write {
   readonly tx: Tx;
   /** A deploy's: it may take as long as it needs, as a new index reads every document, and holds up those after it. */
   readonly deploys?: boolean;
+  /** It's one of the app's mutations, which only write documents: what it does can be done again. */
+  readonly light?: boolean;
   run(): void;
   /** What it wrote is on the disk. */
   saved(): void;
@@ -152,6 +183,11 @@ export class HostDriver implements Driver {
   /** Writes in the open transaction, answered once it's saved. */
   private group: Write[] = [];
   private open = false;
+  /** Where in `redo` the running write begins; -1, it has a savepoint. */
+  private mark = -1;
+  private careful = 0;
+  /** The transaction doesn't have all it should: again() didn't get to its end. */
+  private partial = false;
   /** Asked to commit while a write was waiting for something. */
   private wanted = false;
   private changed: [string, string][] = [];
@@ -236,11 +272,24 @@ export class HostDriver implements Driver {
     if (w.deploys) this.left = native.patience(0);
     const before = native.context(w.context);
     try {
+      if (this.partial) this.lose(new Error(INTERRUPTED));
       if (!this.open) {
+        gone = redo = null;
         perform(RUN, "BEGIN IMMEDIATE", NOTHING);
         this.open = true;
+        if (!this.careful) {
+          redo = [];
+          room = ROOM;
+        }
       }
-      perform(RUN, "SAVEPOINT one", NOTHING);
+      if (this.careful) this.careful--;
+      if (redo && w.light && room > 0) {
+        this.mark = redo.length;
+      } else {
+        this.mark = -1;
+        redo = null;
+        perform(RUN, "SAVEPOINT one", NOTHING);
+      }
       w.run();
     } catch (err) {
       this.undo(w, err);
@@ -257,7 +306,8 @@ export class HostDriver implements Driver {
   keep(w: Write) {
     if (this.running !== w) return;
     try {
-      perform(RUN, "RELEASE one", NOTHING);
+      if (gone) throw gone;
+      if (this.mark < 0) perform(RUN, "RELEASE one", NOTHING);
     } catch (err) {
       return this.undo(w, err);
     }
@@ -277,8 +327,13 @@ export class HostDriver implements Driver {
     this.running = null;
     if (this.open) {
       try {
-        perform(RUN, "ROLLBACK TO one", NOTHING);
-        perform(RUN, "RELEASE one", NOTHING);
+        if (gone) throw gone;
+        if (this.mark >= 0) {
+          if (redo!.length > this.mark) this.again(redo!, this.mark);
+        } else {
+          perform(RUN, "ROLLBACK TO one", NOTHING);
+          perform(RUN, "RELEASE one", NOTHING);
+        }
       } catch {
         this.lose(err); // SQLite gave up on all of it, as when the disk is full
       }
@@ -287,9 +342,25 @@ export class HostDriver implements Driver {
     this.next();
   }
 
+  /** Undoes what the open transaction did after the first `n` entries of `all`. */
+  private again(all: unknown[], n: number) {
+    const version = () => perform(GET, "PRAGMA data_version", NOTHING)[0].data_version;
+    this.partial = true; // until all of it is there: a limit may stop this anywhere
+    this.careful = CAREFUL;
+    redo = null;
+    const before = version();
+    perform(RUN, "ROLLBACK", NOTHING);
+    perform(RUN, "BEGIN IMMEDIATE", NOTHING);
+    // Between the two, another program could have written to the file. What was read then may be wrong now.
+    if (version() !== before) throw new Error(INTERRUPTED);
+    for (let i = 0; i < n; i += 3) perform(all[i] as number, all[i + 1] as string, all[i + 2] as unknown[]);
+    this.partial = false;
+  }
+
   /** Nothing in the open transaction was saved. */
   private lose(err: unknown) {
-    this.open = false;
+    this.open = this.partial = false;
+    gone = redo = null;
     try {
       perform(RUN, "ROLLBACK", []);
     } catch {}
@@ -315,11 +386,13 @@ export class HostDriver implements Driver {
     if (!this.open) return;
     if (this.running) return void (this.wanted = true);
     try {
+      if (this.partial) throw new Error(INTERRUPTED);
       perform(RUN, "COMMIT", []);
     } catch (err) {
       return this.lose(err);
     }
     this.open = false;
+    redo = null;
     if (this.changed.length || this.made.length) this.host.vectors(this.changed.splice(0), this.made.splice(0));
     for (const w of this.group.splice(0)) w.saved();
   }

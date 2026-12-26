@@ -16,7 +16,7 @@ pub struct Done {
     pub value: std.bytes.Bytes
 }
 
-/// What has come of a few lines.to_writer. All that belongs together is in one.
+/// What has come of a few messages. All that belongs together is in one.
 pub struct News {
     pub done: Vec<Done>
     /// What has been written and saved, as keys. A write changes what a query found if they share one.
@@ -41,8 +41,11 @@ pub struct Writer {
 
 /// How many timers, network answers and so on it takes on before looking for messages again.
 const TASKS: u64 = 64
-/// It saves at least after this many lines.to_writer. All that isn't saved yet is in the engine's memory.
+/// It saves at least after this many messages. All that isn't saved yet is in the engine's memory.
 const GROUP: u64 = 256
+/// ...and after this many if the event loop has nothing to do: it can answer these while the next ones run. Saving
+/// costs about as much as half a small write.
+const FEW: u64 = 16
 /// How long to wait, in ms, before trying again to save.
 const AGAIN_MS: i64 = 10
 /// News is held back this long at most while there's more to do.
@@ -73,7 +76,7 @@ pub fn work(js: onebase.engine.Engine, limits: onebase.engine.Limits, lines: one
                 .Stop => running = false
             }
             since += 1
-            if since >= GROUP && w.opened {
+            if w.opened && (since >= GROUP || (since >= FEW && onebase.engine.Js.loop_idle() == 1)) {
                 let _ = w.save(lines)
                 w.tell(lines.from_writer)
                 onebase.engine.Js.tend_wal()

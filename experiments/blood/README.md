@@ -34,13 +34,13 @@ Requests per second, December 26, 2026, the same machine and the median of three
 | Send a message | 26,368 | **53,957** | 21,380 | **37,371** |
 | Update 500 live clients, median | not tested | not tested | 4.2 ms | **2.5 ms** |
 
-These were measured before results were [kept for every kind of read](#what-the-cache-does). On two cores, with it:
+These were measured before results were [kept for every kind of read](#what-the-cache-does) and before the last four changes to [writes](#how-writes-got-faster). On two cores, with both:
 
 | | onebase, 2 cores | **Blood, 2 cores** |
 |---|---|---|
 | Read 50 messages that nobody asked for before | 19,387 | **30,765** |
 | Read 50 messages, everyone the same | 19,387 | **148,255** |
-| Send a message | 24,937 | **45,333** |
+| Send a message | 25,184 | **56,684** |
 
 - **QuickJS has no compiler,** so whatever runs in JavaScript takes longer than in onebase. A function that only computes takes six to seven times as long.
 - **Most calls run little of an app's code.** What cost the most was onebase's own code around it, so that's what was cut.
@@ -55,6 +55,28 @@ A message sent took 70 µs in the first engine: 43 µs of JavaScript, 22 µs of 
 - **A short way for ordinary calls** (`js/fast.ts`). onebase takes a call through a dozen functions that wait for each other, and makes everything the function might use. This does the same in one go and makes things when they're asked for. Anything unusual still goes through onebase's code. Since it repeats 69 functions of onebase, the build stops if one of them changes.
 - **No waiting for the disk.** SQLite moves what was written from its log into the database now and then, which takes several milliseconds. That's now done on a thread of its own (`engines/services.c`). The log takes up to 64 MB for it, and a start after a crash up to half a second.
 - **A quicker QuickJS** (`engines/quickjs.patch`). Waiting for a promise, making objects and functions, and reading properties cost less. It takes 10 to 20% off every call. At about 800 changed lines in an engine that isn't memory-safe, it's also the riskiest of the three.
+
+Four more changes, all for SQLite, brought sending from 44,902 to 56,684 a second on two cores and from 36,573 to 44,075 on one:
+
+- **Less to clean up** (`js/fast.ts`). What a mutation leaves behind no longer refers to itself in circles, so it goes away at once and the garbage collector has little to do. That's about 1.5 µs less for each message.
+- **No savepoints until one is needed** (`js/driver.ts`). With a savepoint, SQLite copies every page a write changes. Now what the open transaction did is noted. If a mutation fails after writing, the transaction is rolled back and the ones before it are repeated, and the next 1,000 have savepoints again. It helps most where much is written: four documents with their indexes take about a fifth less. An app whose mutations often fail after writing gains nothing from it.
+- **Fewer writes to the disk** (`engines/services.c`). The pages of a commit go to SQLite's log in pieces of 128 KB instead of two writes for each page, and are copied to the database less often.
+- **Answers while others still run** (`writer.blood`). If the event loop has nothing to do and a core of its own, what's finished is saved after 16 mutations instead of 256, so both threads work at once. As before, nobody gets an answer before the commit.
+
+With [deploys](#deploys) in the server too, it was 54,828 a second on two cores and 42,838 on one, next to 24,632 and 23,953 for onebase: 2.2 and 1.8 times as many.
+
+How much that is depends on the mutation. Per second, 120 clients, the median of three rounds:
+
+| | onebase, 2 cores | **Blood, 2 cores** | onebase, 1 core | **Blood, 1 core** |
+|---|---|---|---|---|
+| Send a message | 25,184 | **56,684** | 23,783 | **44,075** |
+| Insert, two indexes | 20,533 | **45,264** | 18,706 | **36,873** |
+| Four inserts | 6,545 | **14,265** | 6,420 | **11,096** |
+| Find one by an index, change it, note it | 9,697 | **15,511** | 9,391 | **13,639** |
+| Read one, change it | 35,415 | **44,928** | 34,288 | **35,790** |
+| Change one field | 44,517 | **52,971** | 41,249 | **39,556** |
+
+Small changes gain least. There's little for SQLite to do in them, and onebase's compiled JavaScript is quicker than QuickJS. A single client that changes one field after another gets about 17,600 a second on one core, where onebase does 21,900. What's left of a message on one core is about 22 µs of processor time: 8.5 in JavaScript, 5 in SQLite and its files, 5.5 for receiving and sending, and 1 each for the rest of the event loop, for copying to the database and for everything else.
 
 ### How reads got faster
 
@@ -127,7 +149,7 @@ A push goes through these steps:
 2. **The first engine loads it too,** checks the documents and saves the deploy in one transaction. Nobody else writes from then until its code is in place, or a write by the old code would be missing from a new index.
 3. **The event loop swaps its engines** before it passes on any answer from the new code, or says that the deploy is done. Results that were kept are forgotten and live queries run again. A slow query that began with the old code starts over.
 
-What was pushed imports onebase and Node's modules from the server (`js/deploy.ts`), so the server's own bundle has all of them now. That made it about 120 KB larger, an idle server 2 MB larger, and reads about 4% slower than in the tables above.
+What was pushed imports onebase and Node's modules from the server (`js/deploy.ts`), so the server's own bundle has all of them now. That made it about 120 KB larger, an idle server 2 MB larger, and reads that aren't kept up to 4% slower than in the tables above.
 
 What differs from onebase:
 
@@ -166,6 +188,7 @@ Each of these makes the same calls to onebase and to this server and compares ev
 - [`compare/platform.ts`](../compare/platform.ts), 91 answers: scheduler, crons, HTTP routes, variables, `fetch`, timers, components, accounts over HTTP and sockets, files, `kill -9`, and a new schema.
 - [`compare/files.ts`](../compare/files.ts), 347 answers: files in S3-compatible storage, here SeaweedFS, also when it's down, silent or cut off halfway. 41 signed links are the same as those of Bun's own client. AWS and R2 themselves weren't tested.
 - [`compare/check.ts`](../compare/check.ts), 61 checks: the protocol, concurrent writes, `kill -9` during writes, a database passed from onebase to this server and back, and vector search against a plain comparison of every vector. No answered write was lost, also not in 200 more kills while the log was being moved. A power cut wasn't tested.
+- [`compare/undo.ts`](../compare/undo.ts): 20,000 mutations, of which a quarter fail in one of nine ways, most after they have written, next to others in the same transaction. Then `kill -9`. Everything answered was there and nothing of the others. It was also run with a disk that refuses some writes or does half of them, and with 38 deploys meanwhile (`DEPLOYS=1`).
 - [`compare/doors.ts`](../compare/doors.ts), 59 answers: calls over the limit on every route, addresses made up by the client, live queries that have to wait, and the dashboard's files.
 - [`compare/streams.ts`](../compare/streams.ts), 13 checks: parts that arrive as they're made, answers that break off, clients that leave or don't read, 200 MB, and the dashboard's live events.
 - [`compare/deploy.ts`](../compare/deploy.ts), 185 answers: pushes by onebase's CLI, 20 that are refused, rollbacks, restarts, variables, and a database passed on to the other server and back. Then 30 deploys while 30 clients read, write and watch, about 900,000 calls each time. No answer came from old code after a deploy was confirmed, and no confirmed write or index entry was lost. After 110 deploys memory was where it was after 10.
@@ -216,6 +239,9 @@ for a in platform platform-next platform-wrong; do bun js/build.ts ../compare/$a
 bun js/build.ts ../compare/deploy/one deploy.js && BLOOD_APP=$PWD/deploy.js bun ../compare/deploy.ts
 BLOOD_APP=$PWD/platform.js BLOOD_APP_NEXT=$PWD/platform-next.js BLOOD_APP_WRONG=$PWD/platform-wrong.js bun ../compare/platform.ts
 SECONDS=1.2 SERVER_CPUS=5-9 LOAD_CPUS=15-19 bun ../compare/bench.ts
+bun js/build.ts ../compare/kinds kinds.js && export BLOOD_APP=$PWD/kinds.js
+bun ../compare/undo.ts
+LOAD_CPUS=15-19 taskset -c 5-6 bun ../compare/kinds.ts     # other kinds of mutation
 ```
 
 Choose CPU numbers that suit your machine, or leave them out.

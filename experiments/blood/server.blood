@@ -331,10 +331,12 @@ pub fn serve(address: std.sys.SocketAddr, move app: onebase.app.App, ready: str,
     while running {
         events.clear()
         let rest = if s.notes.is_empty() && s.jobs.is_empty() && s.resumed.is_empty() { if s.waiting.is_empty() && s.held_back.is_empty() && s.joining.is_empty() && s.refused.is_empty() { 1_000_000_000 } else { GAUGE_NS } } else { 0 }
+        onebase.engine.Js.loop_rests(1)
         if (try std.sys.Poll.wait(mut poller, mut events, .Some(rest))) is .Err(e) {
             std.sys.Stdio.eprintln("Polling failed: ${e.kind}")
             running = false
         }
+        onebase.engine.Js.loop_rests(0)
         let now = std.sys.Clock.now()
         s.now = now
         if now - gauged > GAUGE_NS {

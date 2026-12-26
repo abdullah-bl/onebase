@@ -355,7 +355,10 @@ function template<C extends { made: Record<string, unknown> | null }>(plain: obj
   return Object.defineProperty(object, of, { value: null, writable: true });
 }
 
-const bound = (name: string) => (call: { ctxDb: any }) => call.ctxDb[name].bind(call.ctxDb);
+const bound = (name: string) => (call: { ctxDb: any; again?: () => any }) => {
+  const db = call.ctxDb ?? call.again!();
+  return db[name].bind(db);
+};
 const refusals = readerView(DatabaseImpl.prototype) as any;
 const readerDb = template<Query>(refusals, { get: bound("get"), query: bound("query"), normalizeId: bound("normalizeId"), insert: null, patch: null, replace: null, delete: null });
 const writerDb = template<Mutation>({}, Object.fromEntries(["get", "query", "normalizeId", "insert", "patch", "replace", "delete"].map((name) => [name, bound(name)])));
@@ -404,7 +407,8 @@ class Mutation implements Write {
   declare readonly name: string;
   declare readonly context: unknown[];
   declare readonly tx: Tx;
-  declare ctxDb: Own;
+  /** null once it's over: see leave(). */
+  declare ctxDb: Own | null;
   declare readonly turns: Turns;
   /** Says that one of its own writes is over. */
   declare readonly over: () => void;
@@ -440,15 +444,18 @@ class Mutation implements Write {
       turns.next();
     };
     this.context = enter(scope, [], known.frame);
-    this.open();
+    this.again();
   }
-  private open() {
+  /** Makes its ctx.db: again, if the app still uses it when the mutation is over, and is then told so. */
+  again(): Own {
     const db = (this.ctxDb = database(commonOwn, this.known));
     db.writes = this.writes;
     db.call = this;
     this.code = generation;
+    return db;
   }
   get kind() { return "mutation" as const; }
+  get light() { return true; }
   /** Whether a call of the function has to wait, or is refused, as in Turns. */
   waits(): boolean {
     const turns = this.turns as any;
@@ -459,7 +466,7 @@ class Mutation implements Write {
     if (!this.inner) {
       const db = (this.inner = Object.create(common));
       db.tx = this.tx;
-      db.budget = this.ctxDb.budget;
+      db.budget = (this.ctxDb ?? this.again()).budget;
       db.writes = this.writes;
       db.call = this;
     }
@@ -479,7 +486,7 @@ class Mutation implements Write {
     runtime.stats.writeWaitMs += native.now() - this.start;
     host.running.add(this);
     if (generation !== runtime.codeGeneration) readCode();
-    if (this.code !== generation) this.open(); // there was a deploy meanwhile: the function is the old one, as in onebase, the tables are the new
+    if (this.code !== generation) this.again(); // there was a deploy meanwhile: the function is the old one, as in onebase, the tables are the new
     const ctx = native.copy(writerCtx, this);
     ctx.db = native.copy(writerDb, this);
     const failed = (err: unknown) => this.undo(err);
@@ -514,7 +521,7 @@ class Mutation implements Write {
     if (host.driver.running !== this) return;
     try {
       if (this.lost) throw this.lost.error;
-      this.ctxDb.budget!.check(); // a limit error the function caught still undoes it
+      this.ctxDb!.budget!.check(); // a limit error the function caught still undoes it
     } catch (err) {
       return this.undo(err);
     }
@@ -536,6 +543,8 @@ class Mutation implements Write {
   private leave() {
     host.running.delete(this);
     if (this.timer) clearTimeout(this.timer);
+    // These point back here. Without them its memory is free as soon as it's answered, and nobody has to look for garbage.
+    this.ctxDb = this.made = this.all = this.inner = this.reads = null;
   }
 
   saved() {

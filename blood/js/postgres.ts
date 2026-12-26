@@ -2,15 +2,19 @@
 // notifications, over the connections that engines/postgres.c looks after. Each answer comes in a turn of its own.
 
 import { native } from "./native";
-import { enqueue, here, later, setTimeout, whenFinished } from "./tasks";
+import { enqueue, setTimeout, whenFinished } from "./tasks";
 import { Writes } from "./writes";
 
 const OPEN = 0;
 const QUERY = 1;
 const NOTIFIED = 2;
 const CLOSE = 3;
-/** Statements each connection keeps prepared. Any others are planned each time. */
-const MAX_STATEMENTS = 500;
+const BORROW = 4;
+const GIVE = 5;
+const RENEW = 6;
+const FORGET = 7;
+/** What finished() says of an answer that is rows. */
+const ROWS = 2;
 const RETRY_MS = 1000;
 /** Among Postgres's own codes: it didn't answer in time. */
 export const LATE = "LATE";
@@ -47,11 +51,18 @@ export const hooks = {
 };
 
 /** Asks for something, and waits for the answer. */
-function ask(send: (id: number) => void): Promise<string> {
+function ask<T = string>(send: (id: number) => void): Promise<T> {
   return new Promise((resolve, reject) => {
     const id = enqueue((fine, text) => {
       hooks.waiting(-1);
-      if (fine) return resolve(text);
+      if (fine === ROWS) {
+        try {
+          return resolve(native.rows() as T);
+        } catch (err) {
+          return reject(err);
+        }
+      }
+      if (fine) return resolve(text as T);
       const { message, code, detail, lost, spoiled } = JSON.parse(text);
       reject(new PostgresError(message, code, detail, lost, spoiled));
     });
@@ -85,33 +96,33 @@ export class Connection {
   closed = false;
   /** Why nothing that was done in the open transaction can be saved. */
   broken: PostgresError | null = null;
-  private readonly statements = new Map<string, number>();
   /** Statements that nobody has heard of whether they were prepared. */
   private unproven: string[] = [];
 
   async open() {
-    await ask((id) => (this.number = native.postgres(id, OPEN, 0)));
+    try {
+      await ask((id) => (this.number = native.postgres(id, OPEN, 0)));
+    } catch (err) {
+      this.close();
+      throw err;
+    }
     return this;
   }
 
+  /** Returns whether the statement is prepared from now on, if this works. */
   private send(id: number, sql: string, params: unknown[], seconds: number) {
-    let name = params.length ? (this.statements.get(sql) ?? -1) : -1;
-    const fresh = name < 0;
-    if (params.length && fresh && this.statements.size < MAX_STATEMENTS) this.statements.set(sql, (name = this.statements.size));
-    native.postgres(id, QUERY, this.number, sql, name, fresh, params.map(parameter), seconds);
-    return fresh ? name : -1;
+    return native.postgres(id, QUERY, this.number, sql, params.map(parameter), seconds) === 1;
   }
 
   /** Several may be under way: they're done in this order. */
   async query(sql: string, params: unknown[] = [], seconds = hooks.seconds()): Promise<Rows> {
-    let made = -1;
+    let fresh = false;
     this.asked++;
     try {
-      const { count, rows } = JSON.parse(await ask((id) => (made = this.send(id, sql, params, seconds))));
-      return Object.assign(rows, { count });
+      return await ask<Rows>((id) => (fresh = this.send(id, sql, params, seconds)));
     } catch (err) {
       const e = err as PostgresError;
-      if (made >= 0) this.forget(sql); // it may not have been prepared
+      if (fresh) this.forget(sql); // it may not have been prepared
       if (e.lost || e.spoiled || isConflict(e)) this.broken ??= e;
       if (e.lost) this.close();
       throw err;
@@ -122,14 +133,11 @@ export class Connection {
 
   /** Doesn't wait for the answer. If it fails, so does everything that's asked after it, until a ROLLBACK. */
   tell(sql: string, params: unknown[] = [], seconds = hooks.seconds()) {
-    if (!this.closed && this.send(0, sql, params, seconds) >= 0) this.unproven.push(sql);
+    if (!this.closed && this.send(0, sql, params, seconds)) this.unproven.push(sql);
   }
-  /** The numbers stay as they are, so another statement gets a new one. */
+  /** The database may not know it, so the next time it's prepared under another name. */
   private forget(sql: string) {
-    const name = this.statements.get(sql);
-    if (name === undefined) return;
-    this.statements.delete(sql);
-    this.statements.set(`\0${name}`, name);
+    if (!this.closed) native.postgres(0, FORGET, this.number, sql);
   }
 
   /** Undoes the open transaction. */
@@ -145,7 +153,7 @@ export class Connection {
   }
 
   close() {
-    if (!this.closed) native.postgres(0, CLOSE, this.number);
+    if (!this.closed && this.number) native.postgres(0, CLOSE, this.number);
     this.closed = true;
   }
   /** Ends the transaction, and whatever still runs in it. */
@@ -231,9 +239,6 @@ export const isStale = (on: Connection, err: unknown) => on.used && (err as Post
 
 export class Pool {
   private readonly max: number;
-  private count = 0;
-  private free: Connection[] = [];
-  private readonly wanting: (() => void)[] = [];
   private readonly open = new Map<Transaction, unknown>(); // and what AsyncLocalStorage held
   private readonly writes = new Writes(this);
   private closed = false;
@@ -242,42 +247,31 @@ export class Pool {
     this.max = options.max ?? 10;
   }
 
+  /** The engines share the connections: engines/postgres.c says whose turn it is. */
   async take(): Promise<Connection> {
-    while (!this.free.length && this.count >= this.max) {
-      hooks.waiting(1);
-      await new Promise<void>((resolve) => this.wanting.push(here(resolve)));
-      hooks.waiting(-1);
+    const number = native.postgres(0, BORROW, this.max) || Number(await ask((id) => native.postgres(id, BORROW, this.max)));
+    const c = new Connection();
+    if (number > 0) {
+      c.number = number;
+      c.used = true;
+      return c;
     }
-    return this.free.pop() ?? this.connect();
-  }
-
-  private async connect() {
-    this.count++;
     try {
-      return await new Connection().open();
+      return await c.open();
     } catch (err) {
-      this.count--;
-      this.next();
+      this.give(c);
       throw err;
     }
   }
 
   give(c: Connection) {
     c.used = true;
-    if (c.closed) this.count--;
-    else this.free.push(c);
-    this.next();
-  }
-
-  private next() {
-    const go = this.wanting.shift();
-    if (go) later(go);
+    native.postgres(0, GIVE, c.closed ? 0 : c.number);
   }
 
   /** One that nobody used is gone, so the others may be too. */
   renew() {
-    this.count -= this.free.length;
-    for (const c of this.free.splice(0)) c.close();
+    native.postgres(0, RENEW, 0);
   }
 
   /** Runs `fn` in a transaction of its own. `reads`: it changes nothing, so nobody has to wait for its end. */
@@ -362,6 +356,6 @@ export class Pool {
 
   async close() {
     this.closed = true;
-    for (const c of this.free.splice(0)) c.close();
+    this.renew();
   }
 }

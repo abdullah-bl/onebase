@@ -16,7 +16,7 @@ Steps 1 to 5 work: a real onebase app runs on [the new server](README.md). What 
    - *Open:* 80,000 busy connections on 512 MB still end the server. At 120,000 live subscribers it stays up but disconnects them all, and why hasn't been found out.
    - *Open:* searching slows down writes, since both use the first engine.
 5. **Storage.** Done: files in S3-compatible storage, and Postgres. MySQL and libSQL stay with the current version.
-   - *Open:* Postgres uses only one engine. Reads that are all different are only 1.2 times as fast as in onebase when the database is on the same machine.
+   - Reads from Postgres use every core. When they're all different they're [about three times as fast](README.md#postgres) as in onebase on two cores and twice on one.
    - *Open:* `libpq` is still needed for encrypted connections, so there are two clients to look after. With OpenSSL under the one in Blood it could go.
    - *Open:* files are held in memory whole while they pass through.
 6. **Move over.** SQLite files already work in both directions, so an app can switch, and switch back.

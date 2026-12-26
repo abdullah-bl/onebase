@@ -17,8 +17,9 @@ pub shareable extern service Js {
     fn free(e: Engine) = "ob_js_free";
     /// Frees one that only answers queries, and closes its connection.
     fn end(e: Engine) = "ob_js_end";
-    /// Whether what the code fetches comes to it: for one that only answers queries, just while it starts.
-    fn waits(e: Engine, waits: i32) = "ob_js_waits";
+    /// What the code of an engine that only answers queries asks for from outside comes to it from now on, and rings `bell`, if
+    /// that's above 0. Below 0: no longer.
+    fn waits(e: Engine, bell: i32) = "ob_js_waits";
     fn load(e: Engine, @ptr script: [u8], len: u64) -> i32 = "ob_js_load";
     fn ready(e: Engine) -> i32 = "ob_js_ready";
     fn step(e: Engine, @ptr text: [u8], len: u64, @ptr body: [u8], body_len: u64, ms: u64) -> i32 = "ob_js_step";
@@ -40,9 +41,12 @@ pub shareable extern service Js {
     fn loop_rests(waits: i32) = "ob_loop_rests";
     /// 1: it waits, and has a core of its own to go on with as soon as there's something for it.
     fn loop_idle() -> i32 = "ob_loop_idle";
-    /// Sleeps until something for the first engine has finished, `wake_writer` is called or `ms` have gone by; below 0, without end.
-    fn writer_rest(ms: i64) = "ob_writer_rest";
-    fn wake_writer() = "ob_writer_wake";
+    /// What a thread with an engine waits on. It's rung when something has finished for the engine, or by whoever has sent a message.
+    fn bell() -> i32 = "ob_bell";
+    fn first_bell() -> i32 = "ob_first_bell";
+    fn ring(bell: i32) = "ob_ring";
+    /// Sleeps until it's rung or `ms` have gone by; below 0, without end.
+    fn rest(bell: i32, ms: i64) = "ob_rest";
     /// Between two transactions of the first engine: starts a checkpoint, or finishes one, if it's time.
     fn tend_wal() = "ob_wal_tend";
     fn say_done(id: i64, fine: i32, @ptr text: [u8], len: u64) = "ob_done_say";

@@ -17,18 +17,24 @@ const LEAST_MEMORY: u64 = 33_554_432
 
 /// Connections to a Postgres server: see PostgresDriver in onebase's driver.ts.
 const POOL: u64 = 10
+/// The most engines that answer its queries (OB_READERS in services.h), and how much memory there should be for each engine.
+const READERS: u64 = 8
+const ROOMY: u64 = 67_108_864
 /// How many MB of results to keep for whoever asks once, as in onebase, but no more than this part of the memory there is.
 const CACHE_MB: u64 = 64
 const CACHE_SHARE: u64 = 8
 
 /// A small server allows less: calls in every engine at once mustn't bring it down. There's one engine that writes, two for
-/// slow queries, and on the event loop one for each core.
-priv fn limits(cores: u64) -> onebase.engine.Limits needs { onebase.engine.Js } {
-    let all = onebase.engine.Js.memory_limit() / 4 * 3
-    let loop_takes = cores * QUICK_MEMORY
-    let share = if all > loop_takes { (all - loop_takes) / 3 } else { 0 }
+/// slow queries, and on the event loop one for each core; or with Postgres, one that writes and `readers`.
+priv fn limits(cores: u64, readers: u64) -> onebase.engine.Limits needs { onebase.engine.Js } {
+    let all = most_memory()
+    let loop_takes = if readers == 0 { cores * QUICK_MEMORY } else { 0 }
+    let share = if all > loop_takes { (all - loop_takes) / (if readers == 0 { 3 } else { readers + 1 }) } else { 0 }
     onebase.engine.Limits { ms: MS, memory: std.num.max(LEAST_MEMORY, std.num.min(MOST_MEMORY, share)) }
 }
+
+/// What all calls together may take.
+priv fn most_memory() -> u64 needs { onebase.engine.Js } { onebase.engine.Js.memory_limit() / 4 * 3 }
 
 pub fn main() -> u8 {
     provide { std.sys.Host } {
@@ -63,14 +69,17 @@ pub fn main() -> u8 {
             let failed: Option<str> = try {
                 let remote = onebase.store.is_postgres(path)
                 let pool = std.num.parse_u64((try std.os.env("ONEBASE_DB_POOL")).ok() ?? "") ?? POOL
-                let limits = limits(if remote { 0 } else { cores() })
+                // Each has a core, and enough memory for a call that needs more than most.
+                // There are two at least, so that an endless query doesn't hold up all others.
+                let readers = if remote { std.num.min(std.num.max(2, std.num.min(cores(), READERS)), std.num.max(2, most_memory() / ROOMY) - 1) } else { 0 }
+                let limits = limits(cores(), readers)
                 let plan = onebase.app.Plan {
                     script: std.sys.Fs.read_text(args[0])?, limits, quick: std.num.min(QUICK_MEMORY, limits.memory),
                     boot: boot_message(path, site, args.get(4) ?? "", hops, false, limits), boot_reader: boot_message(path, site, "", hops, true, limits),
                 }
                 let megabytes = std.num.parse_u64((try std.os.env("ONEBASE_QUERY_CACHE_MB")).ok() ?? "") ?? CACHE_MB
                 let cache = std.num.min(megabytes << 20, onebase.engine.Js.memory_limit() / CACHE_SHARE)
-                run(std.sys.SocketAddr.v4(address, port.to_u16()), path, direct, plan, cache, move doors, if remote { .Some(std.num.max(2, pool)) } else { .None }, "Listening on port $port")?
+                run(std.sys.SocketAddr.v4(address, port.to_u16()), path, direct, plan, cache, move doors, if remote { .Some(std.num.max(2, pool)) } else { .None }, readers, "Listening on port $port")?
                 .Some("The server stopped.")
             } catch {
                 std.sys.IoError { path, kind } => .Some("Can't be opened: $path ($kind)")
@@ -88,11 +97,11 @@ pub fn main() -> u8 {
 priv fn env(name: str) -> str needs { std.sys.Env } { ((try std.os.env(name)).ok() ?? "").trim().clone() }
 
 /// Runs the server, and next to it the tasks for what would hold it up.
-priv fn run(address: std.sys.SocketAddr, path: str, direct: Option<pg.Config>, plan: onebase.app.Plan, cache: u64, move doors: onebase.server.Doors, remote: Option<u64>, ready: str)
+priv fn run(address: std.sys.SocketAddr, path: str, direct: Option<pg.Config>, plan: onebase.app.Plan, cache: u64, move doors: onebase.server.Doors, remote: Option<u64>, readers: u64, ready: str)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, onebase.engine.Js, onebase.sqlite.C }
     fails { std.sys.IoError, onebase.engine.Thrown, onebase.sqlite.Failed }
 {
-    let lines = onebase.app.Lines.new()
+    let lines = onebase.app.Lines.new(readers)
     defer onebase.app.Lines.release(move lines)
     onebase.engine.Js.give_back()
     let _ = onebase.engine.Js.loop_fd()
@@ -115,17 +124,25 @@ priv fn run(address: std.sys.SocketAddr, path: str, direct: Option<pg.Config>, p
         let (app, js) = onebase.app.load(path, plan, cores(), remote, lines)?
         let limits = plan.limits
         let writing = fork { onebase.writer.work(js, limits, lines) }
+        let bells: Vec<i32> = []
+        for _ in 0..readers { bells.push(onebase.engine.Js.bell()) }
+        let reading = fork { if readers > 0 { let _ = std.tasks.run_workers(readers, { at => onebase.reader.work(at, bells[at], path, plan, lines) }) } }
         let one = fork { onebase.slow.work(lines.slow, lines.from_slow, path, plan) }
         let two = fork { onebase.slow.work(lines.slow, lines.from_slow, path, plan) }
         defer {
             lines.slow.close()
             let _ = lines.to_writer.try_send(onebase.writer.Message.Stop)
-            onebase.engine.Js.wake_writer()
+            onebase.engine.Js.ring(onebase.engine.Js.first_bell())
+            for at in 0..readers {
+                let _ = lines.to_readers[at].try_send(onebase.reader.Message.Stop)
+                onebase.engine.Js.ring(bells[at])
+            }
+            std.tasks.Task.join_ok(move reading)
             std.tasks.Task.join_ok(move writing)
             std.tasks.Task.join_ok(move one)
             std.tasks.Task.join_ok(move two)
         }
-        onebase.server.serve(address, move app, ready, cache, move doors, lines)?
+        onebase.server.serve(address, move app, ready, cache, move doors, bells, lines)?
     }
 }
 

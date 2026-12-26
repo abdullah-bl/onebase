@@ -1,7 +1,7 @@
 // What's particular to Postgres: many clients writing one document, two servers on one database, functions over
 // their limits, reading what was just written, and a database that goes away or stops answering. COMPARE_DB as in servers.ts, with empty databases, and BLOOD_APP a
 // bundle of compare/postgres. PG_CONTAINER: the Docker container to restart; without it, that part is left out.
-import { $ } from "bun";
+import { $, SQL } from "bun";
 import { OnebaseClient } from "../../src/client/index";
 import { start, type Server, type Which } from "./servers";
 
@@ -51,6 +51,39 @@ const calls: [string, unknown?][] = [...values.map((x): [string, unknown] => ["p
 for (const [name, args] of calls) {
   const [want, got] = await Promise.all(both.map((s) => call(s, name, args)));
   say(Bun.deepEquals(want, got), name, JSON.stringify(args ?? {}).slice(0, 50), Bun.deepEquals(want, got) ? "is the same" : `${JSON.stringify(want).slice(0, 200)} ${JSON.stringify(got).slice(0, 200)}`);
+}
+// Made-up documents: what comes back has to be the same text, with the names in the same order.
+{
+  const any = (n: number) => Math.floor(Math.random() * n);
+  const letters = ["a", '"', "\\", "/", "\n", "\t", " ", ", ", ": ", "{", "}", "[", "]", "é", "🩸", "\u2028", "\u007f", "\b", "\ud83d", "0", "\u0001"];
+  const numbers = [0, -0, 1, 0.1, 1.5, 1e21, 1e20, 123456789012345680000, 1e-6, 1e-7, -2.5e-9, 2 ** 53, -(2 ** 53) + 1, 5e-324, 1.7976931348623157e308, 0.30000000000000004, 1e15, 1e16, 1e17, 1782983091234.0127, 0.000001234, -0.00000123];
+  const names = ["a", "b", "zz", "id", "ct", "doc", "a b", "é", "k,:", "constructor", "toJSON", "length", "7", "10", "1a", "007", "-1"];
+  const text = () => Array.from({ length: any(12) }, () => letters[any(letters.length)]).join("");
+  const number = () => (any(3) ? numbers[any(numbers.length)]! : (Math.random() - 0.5) * 10 ** (any(40) - 20));
+  const value = (depth: number): unknown => {
+    const kind = any(depth > 3 ? 5 : 7);
+    if (kind === 5) return Array.from({ length: any(4) }, () => value(depth + 1));
+    if (kind === 6) return Object.fromEntries(Array.from({ length: any(5) }, () => [names[any(names.length)], value(depth + 1)]));
+    return kind === 0 ? null : kind === 1 ? any(2) === 0 : kind === 2 ? number() : text();
+  };
+  const answer = async (s: Server, name: string, args: unknown) => (await (await fetch(`${s.url}/api/run`, { method: "POST", body: JSON.stringify({ path: `hard:${name}`, args }) })).text()).replace(/"_creationTime"[:,][\d.]+/g, "TIME").replace(/"[a-z0-9]{20}"/g, '"ID"');
+  let same = 0;
+  const differ: string[] = [];
+  await Promise.all(
+    Array.from({ length: 16 }, async (_, client) => {
+      for (let i = 0; i < 50; i++) {
+        const group = `${client} ${i}`;
+        const docs = Array.from({ length: 1 + any(4) }, () => ({ group, x: value(0), ...(any(2) ? { n: number() } : {}) }));
+        await Promise.all(both.map((s) => call(s, "keep", { docs })));
+        for (const how of ["as they are", "changed", "sorted", "one"]) {
+          const [want, got] = await Promise.all(both.map((s) => answer(s, "kept", { group, how })));
+          if (want === got && want!.includes("success")) same++;
+          else differ.push(`${how}: ${want!.slice(0, 300)} ${got!.slice(0, 300)}`);
+        }
+      }
+    }),
+  );
+  say(!differ.length, `${same} answers with made-up documents are the same text, ${differ.length} differ`, ...differ.slice(0, 2));
 }
 for (const name of ["waits", "spinInQuery", "spinAfterWrite", "hangs"]) {
   const a = await call(blood, name);
@@ -102,6 +135,67 @@ for (const name of ["waits", "spinInQuery", "spinAfterWrite", "hangs"]) {
     lost += counts.filter((n) => n !== 1).length;
   }
   say(confirmed > 0 && !lost, `killed three times while 100 clients write: ${confirmed} confirmed, ${lost} of them lost`);
+}
+
+// ---------- Queries have engines of their own ----------
+
+/** How long `n` calls take, 20 at a time: the longest, in ms, and how many failed. */
+async function longest(s: Server, n: number, make: (i: number) => [string, unknown]) {
+  let ms = 0;
+  let failed = 0;
+  let next = 0;
+  await Promise.all(
+    Array.from({ length: 20 }, async () => {
+      while (next < n) {
+        const at = performance.now();
+        const a = await call(s, ...make(next++));
+        ms = Math.max(ms, performance.now() - at);
+        if ("error" in a) failed++;
+      }
+    }),
+  );
+  return { ms, failed };
+}
+{
+  await longest(blood, 200, (i) => ["count", { name: `warm ${i}` }]); // so that the engines are there
+  for (const spins of [1, 12]) {
+    const spinning = Array.from({ length: spins }, () => call(blood, "spinInQuery"));
+    await Bun.sleep(100);
+    const writes = await longest(blood, 200, () => ["bump", { name: "beside" }]);
+    // With an endless one in every engine, other queries wait for the first of them to end.
+    const reads = spins === 1 ? await longest(blood, 500, (i) => ["count", { name: `n${i}` }]) : { ms: 0, failed: 0 };
+    say(!writes.failed && !reads.failed && writes.ms < 1000 && reads.ms < 1000, `beside ${spins} endless queries: 200 writes, the longest ${writes.ms.toFixed(0)} ms; 500 reads, the longest ${reads.ms.toFixed(0)} ms`);
+    const ended = await Promise.all(spinning);
+    say(ended.every((a) => "error" in a) && "value" in (await call(blood, "count", { name: "a" })), `they end with ${JSON.stringify([...new Set(ended.map((a) => JSON.stringify(a)))])}`);
+  }
+}
+{
+  // The most connections there may be, whatever the engines do.
+  const sql = new SQL(process.env.COMPARE_DB!.replace("WHICH", "blood"), { max: 1 });
+  const connections = async () => Number((await sql`SELECT count(*) AS n FROM pg_stat_activity WHERE datname = current_database() AND backend_type = 'client backend'`)[0].n);
+  const before = await connections();
+  process.env.ONEBASE_DB_POOL = "4";
+  const s = await start("blood", port + 7);
+  delete process.env.ONEBASE_DB_POOL;
+  let most = 0;
+  let on = true;
+  const watching = (async () => {
+    while (on) most = Math.max(most, (await connections()) - before);
+  })();
+  const load = await Promise.all([longest(s, 4000, (i) => ["count", { name: `n${i}` }]), longest(s, 1000, (i) => ["bump", { name: `pool ${i % 50}` }])]);
+  on = false;
+  await watching;
+  const stopping = performance.now();
+  const busy = Array.from({ length: 50 }, (_, i) => call(s, i % 10 ? "count" : "spinInQuery", i % 10 ? { name: "a" } : {}));
+  await Bun.sleep(50);
+  await s.stop();
+  const stopped = performance.now() - stopping;
+  await Promise.all(busy);
+  await Bun.sleep(300);
+  const left = (await connections()) - before;
+  // One more listens for what other servers write, and one is there for a moment when an engine starts.
+  say(most <= 6 && load.every((x) => !x.failed) && !left, `ONEBASE_DB_POOL=4: ${most} connections at most under load, ${left} left behind; it stopped in ${stopped.toFixed(0)} ms while it was busy`);
+  await sql.end();
 }
 
 // ---------- Whoever writes sees it ----------

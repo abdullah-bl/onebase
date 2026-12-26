@@ -3,7 +3,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* Something that has finished. `status`: the HTTP status, or 1 for yes and 0 for no; -1, it failed, and `body` says why. */
+/* Something that has finished. `status`: the HTTP status, or 1 for yes and 0 for no; -1, it failed, and `body` says why;
+   2, `head` has rows from a Postgres database, as they're written down in postgres.c. */
 typedef struct ObDone {
     struct ObDone *next;
     int64_t id;
@@ -23,19 +24,24 @@ void ob_loop_wake(void);
 void ob_loop_woken(void);
 void ob_loop_rests(int waits);
 int ob_loop_idle(void);
-void ob_writer_wake(void);
-void ob_writer_rest(int64_t ms);
+
+int ob_bell(void);
+void ob_ring(int bell);
+void ob_rest(int bell, int64_t ms);
+int ob_first_bell(void);
 
 struct sqlite3;
 void ob_wal_watch(struct sqlite3 *db);
 void ob_wal_tend(void);
 void ob_wal_gather(int on);
 
-int ob_wake_fd(void);
-/* The first engine's own ids are below 1 << OB_OWN. Another one that starts adds a number it has from ob_own() above that, so
-   that the answers go to whoever asked. 0: too many are starting. After ob_disown() nothing more comes for it. */
+/* The first engine's own ids are below 1 << OB_OWN. Another one adds a number it has from ob_own() above that, so that the
+   answers go to whoever asked, and ring its bell. 0: there are too many. After ob_disown() nothing more comes for it. */
 #define OB_OWN 40
-int64_t ob_own(void);
+#define OB_OWNERS 64
+/* So many engines may answer queries for a Postgres database: see reader.blood. */
+#define OB_READERS 8
+int64_t ob_own(int bell);
 void ob_disown(int64_t owner);
 int ob_done_waiting(int64_t owner);
 ObDone *ob_done(int64_t owner);

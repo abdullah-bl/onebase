@@ -100,8 +100,9 @@ const entry = [
   `import ${JSON.stringify(here("shims.ts"))};`, // first: the app's own files may use what it adds
   `import { serve } from ${JSON.stringify(here("runtime.ts"))};`,
   `import { clientBundle } from ${JSON.stringify(join(src, "client/bundle.generated.ts"))};`,
+  `import { dashboardAssets } from ${JSON.stringify(join(src, "dashboard/bundle.generated.ts"))};`,
   ...imports,
-  `serve({ ${fields} }, clientBundle);`,
+  `serve({ ${fields} }, clientBundle, dashboardAssets);`,
 ].join("\n");
 
 /**
@@ -133,7 +134,7 @@ const REPEATED: Record<string, Record<string, string>> = {
     checkStorable: "696e8355", prepareValue: "eef4b286", loadRaw: "d1562f90", tableFirst: "bca44c5d", get: "b629fb2e", insert: "9cced50f", prepareInsert: "5cc8568a", store: "72e43a1b", withTx: "c1f96de9", existing: "c4997d67", writeDoc: "c04456fb", patch: "8a104deb", replace: "b3c18ab5", delete: "ebcf1e1e", readerView: "81f6be83", writerView: "c5dae3f5", cleanDocument: "594edcb8", "DatabaseImpl.constructor": "db7c0ad4", withScope: "259db359", checkTable: "704f74aa", validateDoc: "dcab571e", requireId: "43f36800", syncSearch: "3e2bbfc0", syncVectors: "44383c25",
   },
   "engine/driver.ts": {
-    savepoint: "f1ba3605", whileOpen: "ad450fba", "PostgresDriver.read": "788c0e3", "PostgresDriver.write": "6132228e", "SqliteDriver.exec": "636d5be5", "SqliteDriver.write": "603ac846",
+    retrying: "a48f4710", savepoint: "f1ba3605", whileOpen: "ad450fba", "PostgresDriver.read": "788c0e3", "PostgresDriver.write": "6132228e", "SqliteDriver.exec": "636d5be5", "SqliteDriver.write": "603ac846",
   },
   "engine/guard.ts": {
     surviveStrayErrors: "240234a1",

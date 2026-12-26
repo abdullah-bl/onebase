@@ -3,6 +3,8 @@
    memory nor the dependency. Requests share one thread; a password gets one of its own. */
 #define _GNU_SOURCE
 #include "services.h"
+#include <arpa/inet.h>
+#include <sys/socket.h>
 #include <dlfcn.h>
 #include <malloc.h>
 #include <poll.h>
@@ -149,6 +151,22 @@ int ob_memory_used(int trim_above) {
 }
 
 /* How many cores the server may run on. */
+uint64_t ob_resident_mb(void) {
+    unsigned long all = 0, resident = 0;
+    FILE *f = fopen("/proc/self/statm", "r");
+    if (!f) return 0;
+    if (fscanf(f, "%lu %lu", &all, &resident) != 2) resident = 0;
+    fclose(f);
+    return (uint64_t)resident * (uint64_t)sysconf(_SC_PAGESIZE) >> 20;
+}
+
+/* The IPv4 address at the other end of a connection; 0 if it's gone already. */
+uint32_t ob_peer(int fd) {
+    struct sockaddr_in a;
+    socklen_t n = sizeof a;
+    return getpeername(fd, (struct sockaddr *)&a, &n) || a.sin_family != AF_INET ? 0 : ntohl(a.sin_addr.s_addr);
+}
+
 uint64_t ob_cores(void) {
     cpu_set_t cores;
     return sched_getaffinity(0, sizeof cores, &cores) ? 1 : (uint64_t)CPU_COUNT(&cores);

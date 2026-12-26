@@ -2,8 +2,8 @@
 
 import { postgresDialect, type Dialect } from "../../../src/engine/dialect";
 import { OnebaseError } from "../../../src/engine/database";
-import { PostgresDriver, type Exec, type Row } from "../../../src/engine/driver";
-import { hooks, LATE, PostgresError, type Pool, type Transaction } from "./postgres";
+import { PostgresDriver, whileOpen, type Exec, type Row } from "../../../src/engine/driver";
+import { LATE, PostgresError, type Pool, type Transaction } from "./postgres";
 
 /** The database can't be reached, or doesn't answer. The log says why; a client is told what that means for it. */
 export class Unreachable extends OnebaseError {}
@@ -24,7 +24,7 @@ class Tx implements Exec {
   all: Exec["all"];
   get: Exec["get"];
   run: Exec["run"];
-  constructor({ all, get, run }: Exec, private readonly on: Transaction) {
+  constructor({ all, get, run }: Exec, readonly on: Transaction) {
     this.all = all;
     this.get = get;
     this.run = run;
@@ -34,40 +34,46 @@ class Tx implements Exec {
   }
 }
 
+/** Changes whose answer onebase doesn't look at. If one fails, the mutation runs again, and waits for each: see writes.ts. */
+const UNSEEN = /^(INSERT INTO documents|UPDATE documents|DELETE FROM documents|INSERT INTO _scheduled|SAVEPOINT|RELEASE|ROLLBACK TO) /;
+
 const wholeDoc = (row: Row) => ({ _id: row.id, _creationTime: Number(row.ct), ...postgresDialect.parseDoc(row.doc) });
 
 export class HostPostgres extends PostgresDriver {
   /** With the two that build.ts makes database.ts call. */
   override readonly dialect = { ...postgresDialect, wholeDoc, wholeDocs: (rows: Row[]) => rows.map(wholeDoc) } as Dialect;
 
-  constructor(url: string) {
-    super(url);
-    const inner = this as unknown as { exec(tx: Transaction): Exec };
-    const exec = inner.exec.bind(this);
-    inner.exec = (tx) => ((this.latest = tx), exec(tx));
-  }
-  /** The transaction whose function is about to be called: onebase makes its Exec right before. */
-  private latest!: Transaction;
-  private readonly stoppable = <T>(fn: (tx: Exec) => Promise<T>) => (tx: Exec) => fn(new Tx(tx, this.latest));
+  /** Writes that wait for each other are saved together: see writes.ts. */
+  readonly pipelined = true;
 
-  private get pool() {
-    return (this as unknown as { sql: Pool }).sql;
+  private get inner() {
+    return this as unknown as { sql: Pool; exec(tx: Pick<Transaction, "unsafe">): Exec };
+  }
+  private readonly within = <T>(fn: (tx: Exec) => Promise<T>) => (tx: Transaction) => {
+    const asks = this.inner.exec(tx);
+    const run: Exec["run"] = (sql, params) => (UNSEEN.test(sql) ? this.tells(tx).run(sql, params) : asks.run(sql, params));
+    return whileOpen(tx.careful ? asks : { ...asks, run }, (exec) => fn(new Tx(exec, tx)));
+  };
+  /** Without waiting for the answer. */
+  private tells(tx: Transaction): Exec {
+    return this.inner.exec({ unsafe: async (sql, params = []) => (tx.tell(sql, params), Object.assign([], { count: 1 })) });
   }
 
   override read<T>(fn: (tx: Exec) => Promise<T>): Promise<T> {
-    return super.read(this.stoppable(fn)).catch((err) => {
+    return this.inner.sql.begin(this.within(fn), true).catch((err) => {
       throw err instanceof PostgresError && err.lost ? unreachable(err.message, err.errno === LATE, null) : err;
     });
   }
   override write<T>(fn: (tx: Exec) => Promise<T>): Promise<T> {
-    return super.write(this.stoppable(fn)).then(
-      (value) => (hooks.saved(), value),
-      (err) => {
-        if (!(err instanceof PostgresError && err.lost)) throw err;
-        if (err.unsure) this.doubt();
-        throw unreachable(err.message, err.errno === LATE, err);
-      },
-    );
+    return this.inner.sql.write(this.within(fn)).catch((err) => {
+      if (!(err instanceof PostgresError && err.lost)) throw err;
+      if (err.unsure) this.doubt();
+      throw unreachable(err.message, err.errno === LATE, err);
+    });
+  }
+  /** Nobody waits for the answer: if it fails, so does saving. */
+  override publish(tx: Exec, message: string) {
+    return super.publish(this.tells((tx as Tx).on), message);
   }
 
   /** onebase knows its own commits, and ignores what the database says of them. Not of one that nobody knows has happened. */
@@ -82,10 +88,10 @@ export class HostPostgres extends PostgresDriver {
   /** Each transaction is committed by itself. */
   commit() {}
   stop(which: (context: unknown) => boolean, err: Error) {
-    this.pool.stop(which, err);
+    this.inner.sql.stop(which, err);
   }
   committing(which: (context: unknown) => boolean) {
-    return this.pool.committing(which);
+    return this.inner.sql.committing(which);
   }
   /** Postgres does it when it makes the index. */
   async fillVectors(_created: string[]) {}

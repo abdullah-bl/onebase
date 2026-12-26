@@ -25,7 +25,9 @@ pub shareable extern service Js {
     fn give_back() = "ob_give_back";
     fn memory_limit() -> u64 = "ob_memory_limit";
     fn memory_used(trim_above: i32) -> i32 = "ob_memory_used";
+    fn resident_mb() -> u64 = "ob_resident_mb";
     fn cores() -> u64 = "ob_cores";
+    fn peer(fd: i32) -> u32 = "ob_peer";
     /// Readable when `wake_loop` has been called, until `woken` is.
     fn loop_fd() -> i32 = "ob_loop_fd";
     fn wake_loop() = "ob_loop_wake";

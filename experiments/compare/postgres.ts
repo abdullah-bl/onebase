@@ -47,7 +47,7 @@ const both = [await start("onebase", port, undefined, "postgres"), await start("
 const blood = both[1];
 for (const s of both) await bump([s], "a", 40, 20);
 const values = [null, 0, -0.5, 1e300, 1e-7, 2 ** 53 + 2, 123456789012345680000, "", "it's \"q\" \\ \u2028 é 🩸 $1 ?", [1, [2, { a: null }]], { b: 1, a: { c: [] } }, true, false, "\ud83d", "x".repeat(300_000)];
-const calls: [string, unknown?][] = [...values.map((x): [string, unknown] => ["put", { x }]), ["many", { n: 25 }], ["parallel"], ["failsInParallel"], ["caught"], ["count", { name: "caught" }], ["count", { name: "par" }]];
+const calls: [string, unknown?][] = [...values.map((x): [string, unknown] => ["put", { x }]), ["many", { n: 25 }], ["parallel"], ["failsInParallel"], ["caught"], ["count", { name: "caught" }], ["zero", { name: "zero" }], ["count", { name: "zero" }], ["caughtNested", { name: "nested" }], ["count", { name: "nested" }], ["count", { name: "par" }]];
 for (const [name, args] of calls) {
   const [want, got] = await Promise.all(both.map((s) => call(s, name, args)));
   say(Bun.deepEquals(want, got), name, JSON.stringify(args ?? {}).slice(0, 50), Bun.deepEquals(want, got) ? "is the same" : `${JSON.stringify(want).slice(0, 200)} ${JSON.stringify(got).slice(0, 200)}`);
@@ -65,6 +65,43 @@ for (const name of ["waits", "spinInQuery", "spinAfterWrite", "hangs"]) {
   const more = Array.from({ length: 5 }, () => call(blood, "bump", { name: "queued" }));
   const all = await Promise.all([...good, ...more]);
   say(all.every((a) => "value" in a) && "error" in (await spin) && (await countOf(blood, "queued")) === 10, "only the write that goes over its limit fails, not those before and after it");
+}
+
+// Writes that wait for each other are saved together. Those that fail mustn't take others with them, nor be told anything else than alone.
+{
+  const alone = { zero: await call(blood, "zero", { name: "crowd" }), nested: await call(blood, "caughtNested", { name: "crowd" }) };
+  const kinds = Array.from({ length: 400 }, (_, i) => (i % 9 === 4 ? "zero" : i % 11 === 5 ? "caughtNested" : i === 200 ? "spinAfterWrite" : "bump"));
+  const answers = await Promise.all(kinds.map((kind) => call(blood, kind, kind === "spinAfterWrite" ? {} : { name: "crowd" })));
+  const wrong = answers.filter((a, i) => (kinds[i] === "zero" ? !Bun.deepEquals(a, alone.zero) : kinds[i] === "caughtNested" ? !Bun.deepEquals(a, alone.nested) : kinds[i] === "bump" ? !("value" in a) : !("error" in a)));
+  const good = kinds.filter((k) => k === "bump" || k === "caughtNested").length + 1;
+  const values = new Set(answers.flatMap((a, i) => (kinds[i] === "bump" && "value" in a ? [a.value] : [])));
+  const count = await countOf(blood, "crowd");
+  say(!wrong.length && count === good && values.size === kinds.filter((k) => k === "bump").length, `400 writes at once, ${400 - good + 1} of them bad: ${wrong.length} wrong answers, ${count} of ${good} saved`, JSON.stringify(wrong.slice(0, 2)));
+}
+
+// The server is killed while it writes, three times. What it confirmed has to be there.
+{
+  let confirmed = 0;
+  let lost = 0;
+  for (let round = 0; round < 3; round++) {
+    const s = await start("blood", port + 4 + round);
+    const saved: string[] = [];
+    let on = true;
+    const writers = Array.from({ length: 100 }, async (_, i) => {
+      for (let k = 0; on; k++) {
+        const name = `kill ${round} ${i} ${k}`;
+        if ("value" in (await call(s, "bump", { name }))) saved.push(name);
+      }
+    });
+    await Bun.sleep(300 + 150 * round);
+    await s.crash();
+    on = false;
+    await Promise.all(writers);
+    const counts = await Promise.all(saved.map((name) => countOf(blood, name)));
+    confirmed += saved.length;
+    lost += counts.filter((n) => n !== 1).length;
+  }
+  say(confirmed > 0 && !lost, `killed three times while 100 clients write: ${confirmed} confirmed, ${lost} of them lost`);
 }
 
 // ---------- Whoever writes sees it ----------

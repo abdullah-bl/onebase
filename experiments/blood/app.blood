@@ -247,6 +247,7 @@ pub fn another(path: str, plan: Plan, memory: u64) -> Option<onebase.engine.Engi
 
 pub fn App.count(a: App) -> u64 { a.functions.len() }
 pub fn App.is_mutation(a: App, path: str) -> bool { a.functions.get_view(path) is .Some(Kind.Mutation) }
+pub fn App.is_query(a: App, path: str) -> bool { a.functions.get_view(path) is .Some(Kind.Query) }
 pub fn App.is_action(a: App, path: str) -> bool { a.functions.get_view(path) is .Some(Kind.Action) }
 
 priv fn App.read_functions(mut a: App, about: str) {

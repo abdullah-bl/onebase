@@ -142,6 +142,9 @@ function randomUUID() {
 }
 
 const started = native.now();
+/** The whole server's memory, in bytes: the Blood half says. */
+export const memory = { rss: 0, heapUsed: 0 };
+
 const { WebFile, EventTarget, Event, AbortController, AbortSignal, ...rest } = web;
 Object.assign(globalThis, {
   ...rest,
@@ -150,7 +153,7 @@ Object.assign(globalThis, {
   Bun,
   crypto: { getRandomValues, randomUUID, subtle },
   performance: { now: () => native.now() - started, timeOrigin: Date.now() },
-  process: { env, platform: "linux", argv: [], pid: 0, stdout: { write: (text: string) => native.log(text.replace(/\n$/, ""), false) }, memoryUsage: () => ({ rss: 0, heapUsed: 0 }) },
+  process: { env, platform: "linux", argv: [], pid: 0, stdout: { write: (text: string) => native.log(text.replace(/\n$/, ""), false) }, memoryUsage: () => memory },
   console: { log: line(false), info: line(false), debug: line(false), warn: line(true), error: line(true), trace: line(true) },
   fetch,
   setTimeout,

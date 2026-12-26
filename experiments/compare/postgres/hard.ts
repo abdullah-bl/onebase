@@ -40,6 +40,17 @@ export const caught = mutation({
   },
 });
 
+/** The same in a nested mutation, which is undone by itself. What it says has to be what the database said. */
+export const caughtNested = mutation({
+  args: { name: v.string() },
+  handler: async (ctx: any, { name }: any) => {
+    const said = await ctx.runMutation(hard.zero, { name }).then(() => "saved", (err: Error) => err.message);
+    await ctx.runMutation(hard.bump, { name });
+    return said;
+  },
+});
+export const zero = mutation({ args: { name: v.string() }, handler: async (ctx: any, { name }: any) => { await ctx.db.insert("counts", { name, n: 100 }); await ctx.db.insert("any", { x: "a\0b" }); } });
+
 // Over the limits: nothing of these is kept.
 export const spinInQuery = query({ args: {}, handler: async (ctx: any) => { await find(ctx, "a"); for (;;); } });
 export const spinAfterWrite = mutation({ args: {}, handler: async (ctx: any) => { await ctx.db.insert("counts", { name: "spinAfterWrite", n: 1 }); for (;;); } });

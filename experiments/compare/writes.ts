@@ -22,6 +22,14 @@ const SEED = Number(process.env.SEED ?? 1);
 /** Also endless loops, which onebase stops in its own way: to compare two versions of the Blood server, the older as ONEBASE_SERVER. */
 const { LOOPS } = process.env;
 
+/** Rounds of 1000 and more stand for the network, and a step that doesn't wait for it any more says so. The order of steps side by side depends on it too. */
+function apart(name: string, x: unknown): unknown {
+  if (!process.env.COMPARE_DB) return x;
+  if (name.startsWith("rounds:")) return JSON.parse(JSON.stringify(x), (_, v) => (Array.isArray(v) && typeof v[0] === "string" && v.length === 2 ? [v[0], Array.isArray(v[1]) ? v[1][1] : null] : v));
+  if (name.startsWith("side by side")) return JSON.parse(JSON.stringify(x), (key, v) => (key === "value" && Array.isArray(v) ? v.map((e) => JSON.stringify(e)).sort() : v));
+  return x;
+}
+
 /** Ids become the place where they first appear in an answer, whatever was asked before. How an engine words its own errors isn't compared. */
 function normal(x: unknown) {
   if (x === undefined) return null;
@@ -196,7 +204,7 @@ const answers = await Promise.all(
   SERVERS.map(async (which, i) => {
     const s = await start(which, Number(process.env.COMPARE_PORT ?? 3960) + i, undefined, "writes");
     try {
-      return await run(s);
+      return (await run(s)).map(({ name, answer }) => ({ name, answer: apart(name, answer) }));
     } finally {
       await s.stop();
     }

@@ -2,9 +2,9 @@
 // Blood half passes messages in and reads what's emitted. One engine runs everything that writes; the
 // others hold the same app and only answer queries.
 
-import { startupEnv, env, FileBlob, served } from "./shims"; // first: it sets up what the rest expects
+import { startupEnv, env, memory, FileBlob, served } from "./shims"; // first: it sets up what the rest expects
 import type { FunctionType } from "../../../src/api";
-import { createAdmin, loadAdminKey } from "../../../src/engine/admin";
+import { createAdmin, loadAdminKey, type DashboardAssets } from "../../../src/engine/admin";
 import { AuthError } from "../../../src/engine/auth";
 import { getPath, OnebaseError, type ReadSet, type Write } from "../../../src/engine/database";
 import { EnvVars } from "../../../src/engine/env-vars";
@@ -30,7 +30,7 @@ import { Request, Response } from "./web";
 
 type Identity = UserIdentity | null;
 /** `ms` and `mb`: the limits on one turn. */
-type Options = { path: string; site: string; public: string; reader: boolean; ms: number; mb: number };
+type Options = { path: string; site: string; public: string; hops: number; reader: boolean; ms: number; mb: number };
 
 type Message =
   | { boot: Options }
@@ -38,6 +38,9 @@ type Message =
   | { id: number; call: string; kind: "mutation" | "action"; args: unknown; who: Identity; from: "client" | "http" }
   | { id: number; token: string }
   | { id: number; method: string; url: string; ip: string; headers: [string, string][] }
+  | { more: number; bytes: number }
+  | { gone: number }
+  | { here: number; subscriptions: number; mb: number }
   | { commit: 1 }
   | { wake: 1 };
 
@@ -302,11 +305,13 @@ let code: ProjectCode;
 /** The function each scheduled job runs in: see `runJob` below. */
 type Job = { fn: string };
 
+const isPlain = (context: unknown) => scopes.within(context)?.kind === "mutation";
+
 async function boot() {
   const postgres = /^postgres(ql)?:/.test(options.path);
   driver = postgres ? new HostPostgres(options.path) : new HostDriver(options.path, {
     opened: () => emit({ opened: true }),
-    isPlain: (context) => scopes.within(context)?.kind === "mutation",
+    isPlain,
     vectors: (changed) => emit({ vectors: changed }),
     search: (index, select, dimensions, vector, limit, tag) =>
       new Promise((resolve, reject) => {
@@ -316,6 +321,7 @@ async function boot() {
     tableOf: (index) => Object.keys(runtime.catalog!.tables).find((t) => ((runtime.catalog!.tables[t] as any).vectorIndexes ?? []).includes(index))!,
   }, options.reader);
   hooks.resumed = changedAnywhere;
+  hooks.isPlain = isPlain;
   const dir = postgres ? `${(env.ONEBASE_DATA || "./onebase_data").replace(/\/$/, "")}/` : options.path.replace(/[^/]*$/, "") || "./";
   if (postgres) native.file(dir, 2);
   const blobs = options.reader ? ({} as BlobBackend) : env.ONEBASE_FILES ? new S3Blobs(parseS3Url(env.ONEBASE_FILES)) : new LocalBlobs(join(dir, "files"));
@@ -345,43 +351,26 @@ async function boot() {
   const runJob = scheduler.runJob.bind(scheduler);
   scheduler.runJob = (job: Job) => scopes.run({ id: 0, name: job.fn, kind: "other", over: true }, () => runJob(job));
 
-  const admin = loadAdminKey(dir, { dev: false });
+  const admin = off(startupEnv.ONEBASE_DASHBOARD) ? null : loadAdminKey(dir, { dev: false });
   serveHttp({
     runtime,
     memoryUse: null, // the Blood half looks after that
     clientBundle: clientBundle(),
     assets: options.public ? assets(options.public) : null,
-    admin: admin ? (createAdmin({ runtime, key: admin.key, assets: { js: "", css: "" }, version: VERSION }) as any) : null,
+    trustProxy: options.hops,
+    adminHost: startupEnv.ONEBASE_ADMIN_HOST,
+    admin: admin ? (createAdmin({ runtime, key: admin.key, assets: dashboard, version: VERSION }) as any) : null,
   });
-  if (postgres) {
-    queueByCall();
-    setInterval(losePatience, PATIENCE_CHECK_MS);
-  }
+  if (postgres) setInterval(losePatience, PATIENCE_CHECK_MS);
   await runtime.startScheduler();
-}
-
-/**
- * Writes wait for each other in onebase's queue, and there each would run as part of the call before it, which settled the
- * promise it waits for. This gives every one a turn of its own, as the call it belongs to.
- */
-function queueByCall() {
-  const queue = (runtime as any).mutations;
-  const run = queue.run.bind(queue);
-  queue.run = (fn: () => Promise<unknown>) => {
-    const go = here((resolve: (value: unknown) => void, reject: (err: unknown) => void) => {
-      try {
-        hooks.check();
-      } catch (err) {
-        return reject(err);
-      }
-      fn().then(resolve, reject);
-    });
-    return run(() => new Promise((resolve, reject) => later(() => go(resolve, reject))));
-  };
 }
 
 const functionTypes = () => Object.fromEntries([...runtime.functions].map(([name, fn]) => [name, fn.type]));
 
+const off = (value = "") => ["0", "false", "no", "off"].includes(value.toLowerCase());
+
+/** The dashboard's files, from build.ts. */
+let dashboard: DashboardAssets;
 /** build.ts puts the browser's client in the bundle, for /_onebase/client.js. */
 let client = "";
 const clientBundle = () => client;
@@ -405,6 +394,45 @@ function partOf(bytes: Uint8Array, header: string | null) {
   const end = from && to ? Math.min(Number(to) + 1, bytes.length) : bytes.length;
   if (start >= end) return null;
   return { bytes: bytes.subarray(start, end), range: `bytes ${start}-${end - 1}/${bytes.length}` };
+}
+
+// ---------- Answers in parts ----------
+
+/** The requests being answered, for when their client leaves. */
+const answering = new Map<number, { gone: AbortController; sent: number; go?: () => void }>();
+/** This much may be on its way to a client before the next part waits. The Blood half says what has arrived. */
+const WINDOW = 262_144;
+/** A part that's larger goes in several. */
+const PART = 65_536;
+
+/** Sends what a stream gives as it comes. Whoever reads it finds out from the connection's end if it breaks off. */
+async function sendParts(scope: Scope, answer: { gone: AbortController; sent: number; go?: () => void }, about: object, body: ReadableStream<Uint8Array | string>) {
+  const reader = body.getReader();
+  const leave = () => {
+    if (scope.over) return;
+    scope.over = true;
+    emit({ id: scope.id, part: "end" });
+    reader.cancel(answer.gone.signal.reason).catch(() => {});
+    answer.go?.();
+  };
+  if (answer.gone.signal.aborted) return leave();
+  answer.gone.signal.addEventListener("abort", leave);
+  emit({ id: scope.id, part: "head", ...about });
+  while (true) {
+    const { done: last, value } = await reader.read();
+    if (scope.over) return;
+    if (last) break;
+    const bytes = typeof value === "string" ? Buffer.from(value) : new Uint8Array((value as any).buffer ?? value, (value as any).byteOffset ?? 0, (value as any).byteLength);
+    for (let at = 0; at < bytes.length; at += PART) {
+      while (answer.sent >= WINDOW && !scope.over) await new Promise<void>((resolve) => (answer.go = resolve));
+      if (scope.over) return;
+      const part = bytes.slice(at, at + PART);
+      answer.sent += part.length;
+      emit({ id: scope.id, part: "more" }, part);
+    }
+  }
+  scope.over = true;
+  emit({ id: scope.id, part: "end" });
 }
 
 // ---------- One turn ----------
@@ -453,17 +481,36 @@ function step(m: Message, body?: Uint8Array<ArrayBuffer>) {
     );
   } else if ("method" in m) {
     const scope = begin(m.id, `HTTP ${m.method} ${m.url}`, "other");
+    const answer = { gone: new AbortController(), sent: 0 };
+    answering.set(m.id, answer);
     const respond = async () => {
-      const req = new Request(m.url, { method: m.method, headers: m.headers, body: body ?? null });
+      const req = new Request(m.url, { method: m.method, headers: m.headers, body: body ?? null, signal: answer.gone.signal as any });
       const server = { requestIP: () => ({ address: m.ip }), timeout() {}, upgrade: () => false };
       const res = (await served.fetch(req, server))!;
       const headers = [...res.headers.lines()];
+      if ((res as any).streams) {
+        const about = { status: res.status, headers };
+        if (req.method !== "HEAD" && res.status !== 204 && res.status !== 304) return sendParts(scope, answer, about, res.body as any);
+        res.body!.cancel().catch(() => {});
+        return done(scope, new Uint8Array(0), about);
+      }
       const file = req.method === "GET" && res.status === 200 && res.file instanceof FileBlob ? res.file : null;
       const bytes = await res.bytes();
       const part = file && partOf(bytes, req.headers.get("range"));
-      return part ? { status: 206, headers: [...headers, ["content-range", part.range]], bytes: part.bytes } : { status: res.status, headers, bytes };
+      if (part) done(scope, part.bytes, { status: 206, headers: [...headers, ["content-range", part.range]] });
+      else done(scope, bytes, { status: res.status, headers });
     };
-    respond().then(({ bytes, ...about }) => done(scope, bytes, about), (err) => failed(scope, err));
+    respond().catch((err) => failed(scope, err)).finally(() => answering.delete(m.id));
+  } else if ("more" in m) {
+    const answer = answering.get(m.more);
+    if (answer) (answer.sent -= m.bytes), answer.go?.();
+  } else if ("here" in m) {
+    runtime.stats.connections = m.here;
+    runtime.stats.subscriptions = () => m.subscriptions;
+    memory.rss = m.mb * 2 ** 20;
+  } else if ("gone" in m) {
+    beginTurn();
+    answering.get(m.gone)?.gone.abort();
   } else {
     const scope = begin(0, "startup", "other");
     options = m.boot;
@@ -475,10 +522,11 @@ function step(m: Message, body?: Uint8Array<ArrayBuffer>) {
 }
 
 /** Called by the bundle's entry file. */
-export function serve(app: Omit<ProjectCode, "auth" | "crons"> & { authConfig: ProjectCode["auth"]; crons: { jobs: ProjectCode["crons"] } | null }, browserClient: string) {
+export function serve(app: Omit<ProjectCode, "auth" | "crons"> & { authConfig: ProjectCode["auth"]; crons: { jobs: ProjectCode["crons"] } | null }, browserClient: string, adminPage: DashboardAssets) {
   const { authConfig, crons, ...rest } = app;
   code = { ...rest, auth: authConfig, crons: crons?.jobs ?? [] };
   client = browserClient;
+  dashboard = adminPage;
   Object.assign(globalThis, { step, idle, stopped });
 }
 

@@ -369,7 +369,6 @@ export class ReadableStream<T = Uint8Array> {
   }
 
   private async next(): Promise<{ done: boolean; value: T | undefined }> {
-    await this.started;
     if (this.queue.length) return { done: false, value: this.queue.shift() };
     if (this.state === "failed") throw this.error;
     if (this.state === "closed") return { done: true, value: undefined };
@@ -381,6 +380,7 @@ export class ReadableStream<T = Uint8Array> {
     if (this.pulling || !this.source.pull) return;
     this.pulling = true;
     try {
+      await this.started; // what it gives meanwhile can be read already
       while (this.waiting.length && this.state === "open") {
         const before = this.waiting.length;
         await this.source.pull(this.controller);
@@ -676,6 +676,8 @@ class Body {
   }
   /** The file it is, if nobody has read it. */
   get file(): Blob | null { return this.held instanceof Blob ? this.held : null; }
+  /** Whether what's in it may come bit by bit. */
+  get streams(): boolean { return this.held instanceof ReadableStream; }
   get body(): ReadableStream<Uint8Array> | null {
     const held = this.held;
     if (held === null || held instanceof ReadableStream) return held;

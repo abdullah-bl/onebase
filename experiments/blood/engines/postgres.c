@@ -29,7 +29,7 @@ typedef struct PGcancel PGcancel;
 typedef struct PGnotify { char *relname; int be_pid; char *extra; struct PGnotify *next; } PGnotify;
 enum { CONNECTION_OK = 0, CONNECTION_BAD = 1 };
 enum { PGRES_POLLING_FAILED = 0, PGRES_POLLING_READING = 1, PGRES_POLLING_WRITING = 2, PGRES_POLLING_OK = 3 };
-enum { PGRES_EMPTY_QUERY = 0, PGRES_COMMAND_OK = 1, PGRES_TUPLES_OK = 2 };
+enum { PGRES_EMPTY_QUERY = 0, PGRES_COMMAND_OK = 1, PGRES_TUPLES_OK = 2, PGRES_PIPELINE_SYNC = 10, PGRES_PIPELINE_ABORTED = 11 };
 
 static struct {
     PGconn *(*connectStartParams)(const char *const *, const char *const *, int);
@@ -38,7 +38,6 @@ static struct {
     char *(*errorMessage)(PGconn *);
     void (*finish)(PGconn *);
     int (*setnonblocking)(PGconn *, int), (*flush)(PGconn *), (*consumeInput)(PGconn *), (*isBusy)(PGconn *);
-    int (*sendQuery)(PGconn *, const char *);
     int (*sendPrepare)(PGconn *, const char *, const char *, int, const unsigned *);
     int (*sendQueryPrepared)(PGconn *, const char *, int, const char *const *, const int *, const int *, int);
     int (*sendQueryParams)(PGconn *, const char *, int, const unsigned *, const char *const *, const int *, const int *, int);
@@ -56,6 +55,8 @@ static struct {
     void (*freeCancel)(PGcancel *);
     int (*cancel)(PGcancel *, char *, int);
     void *(*setNoticeProcessor)(PGconn *, void (*)(void *, const char *), void *);
+    char *(*cmdStatus)(PGresult *);
+    int (*enterPipelineMode)(PGconn *), (*pipelineSync)(PGconn *);
 } pq;
 static const char *missing; /* why there is no libpq */
 static char *url;
@@ -63,9 +64,10 @@ static char *url;
 static void load(void) {
     static const char *const names[] = {
         "connectStartParams", "connectdbParams", "connectPoll", "status", "socket", "errorMessage", "finish", "setnonblocking", "flush",
-        "consumeInput", "isBusy", "sendQuery", "sendPrepare", "sendQueryPrepared", "sendQueryParams", "getResult", "exec", "resultStatus",
+        "consumeInput", "isBusy", "sendPrepare", "sendQueryPrepared", "sendQueryParams", "getResult", "exec", "resultStatus",
         "resultErrorMessage", "resultErrorField", "cmdTuples", "ntuples", "nfields", "fname", "getvalue", "ftype", "getisnull", "getlength",
         "clear", "notifies", "freemem", "getCancel", "freeCancel", "cancel", "setNoticeProcessor",
+        "cmdStatus", "enterPipelineMode", "pipelineSync",
     };
     _Static_assert(sizeof pq == sizeof names, "one name for each function");
     void *lib = dlopen("libpq.so.5", RTLD_NOW);
@@ -76,7 +78,7 @@ static void load(void) {
     for (size_t i = 0; i < sizeof names / sizeof *names; i++) {
         char name[40];
         snprintf(name, sizeof name, "PQ%s", names[i]);
-        if (!(((void **)&pq)[i] = dlsym(lib, name))) missing = "This libpq.so.5 is too old.";
+        if (!(((void **)&pq)[i] = dlsym(lib, name))) missing = "This libpq.so.5 is too old: Postgres needs the one of version 14 or later.";
     }
 }
 
@@ -187,18 +189,19 @@ typedef struct Order {
     int64_t id;
     int conn, name, fresh, count, seconds;
     char *sql, **values;
-} Order;
+} Order; /* a query without an id: nobody waits for its answer */
 
 typedef struct Conn {
     struct Conn *next;
     int number, polling;  /* polling: what PQconnectPoll waits for, or 0 once connected */
     PGconn *pg;
-    time_t until;         /* when connecting, or the query, has taken too long; 0 for never */
-    int64_t id, notified; /* who waits for an answer, and for a notification */
-    Order *order;         /* the query under way */
-    int preparing, unsent;
-    Text text;            /* its answer */
+    time_t until;         /* when connecting, or the first query, has taken too long; 0 for never */
+    int64_t id, notified; /* who waits for the connection, and for a notification */
+    Order *first, *last;  /* the queries that were sent and haven't been answered, oldest first */
+    int unsent;
+    Text text;            /* the first one's answer */
     int fine;
+    Text spoiled;         /* what went wrong with a query nobody waited for: everything after it fails, until ROLLBACK */
 } Conn;
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
@@ -219,7 +222,7 @@ static void *cancel(void *of) {
 }
 
 static void end(Conn *c) {
-    if (c->order && c->pg) {
+    if (c->first && c->pg) {
         /* It would go on in the database. Telling it to stop takes a connection, so another thread does that. */
         PGcancel *how = pq.getCancel(c->pg);
         pthread_t t;
@@ -227,8 +230,21 @@ static void end(Conn *c) {
     }
     if (c->pg) pq.finish(c->pg);
     c->pg = NULL;
-    free_order(c->order), c->order = NULL;
+    for (Order *o; (o = c->first);) c->first = o->next, free_order(o);
+    c->last = NULL;
     free(c->text.at), c->text = (Text){0};
+    free(c->spoiled.at), c->spoiled = (Text){0};
+}
+
+/* Tells everyone who waits for this connection. */
+static void fail_all(Conn *c, const char *message, const char *code) {
+    for (Order *o = c->first; o; o = o->next) {
+        Text t = {0};
+        add_failure(&t, message, code, NULL, 1);
+        answer(&o->id, 0, &t);
+    }
+    fail(&c->id, message, 1);
+    fail(&c->notified, message, 1);
 }
 
 /* The connection is gone. */
@@ -236,59 +252,79 @@ static void lose(Conn *c, const char *why) {
     char message[600];
     if (!why || !*why) why = "it was closed";
     snprintf(message, sizeof message, "%s: %.*s", c->polling ? "Can't connect to the database" : "Lost the connection to the database", (int)strcspn(why, "\n"), why);
-    free_order(c->order), c->order = NULL; /* nothing to cancel */
-    fail(&c->id, message, 1);
-    fail(&c->notified, message, 1);
+    fail_all(c, message, NULL);
+    for (Order *o; (o = c->first);) c->first = o->next, free_order(o); /* nothing to cancel */
     end(c);
 }
 
 /* It doesn't answer. If it's only busy with this, it's told to stop. */
 static void give_up(Conn *c) {
-    Text t = {0};
-    add_failure(&t, "The database didn't answer in time", "LATE", NULL, 1);
-    answer(&c->id, 0, &t);
-    fail(&c->notified, "Lost the connection to the database: it didn't answer in time", 1);
+    fail_all(c, "The database didn't answer in time", "LATE");
     end(c);
 }
 
-static void send_next(Conn *c) {
-    Order *o = c->order;
+static void begin_first(Conn *c) {
+    c->fine = 1;
+    c->text.len = 0;
+    c->until = c->first && c->first->seconds ? time(NULL) + c->first->seconds : 0;
+}
+
+/* Sends a query, without waiting for those before it. Each is followed by a sync, so that one that fails doesn't take the
+   next ones with it, other than by what that means for the transaction. */
+static void send_query(Conn *c, Order *o) {
     char name[20];
     snprintf(name, sizeof name, "s%d", o->name);
-    int sent;
-    c->preparing = o->fresh && o->name >= 0;
-    if (c->preparing) sent = pq.sendPrepare(c->pg, name, o->sql, 0, NULL);
-    else if (o->name >= 0) sent = pq.sendQueryPrepared(c->pg, name, o->count, (const char *const *)o->values, NULL, NULL, 0);
-    else if (o->count) sent = pq.sendQueryParams(c->pg, o->sql, o->count, NULL, (const char *const *)o->values, NULL, NULL, 0);
-    else sent = pq.sendQuery(c->pg, o->sql);
-    if (!sent) return lose(c, pq.errorMessage(c->pg));
-    c->fine = 1;
+    int sent = 1;
+    if (o->fresh && o->name >= 0) sent = pq.sendPrepare(c->pg, name, o->sql, 0, NULL);
+    if (sent && o->name >= 0) sent = pq.sendQueryPrepared(c->pg, name, o->count, (const char *const *)o->values, NULL, NULL, 0);
+    else if (sent) sent = pq.sendQueryParams(c->pg, o->sql, o->count, NULL, (const char *const *)o->values, NULL, NULL, 0);
+    o->next = NULL;
+    if (c->last) c->last->next = o;
+    else c->first = o;
+    c->last = o;
+    if (c->first == o) begin_first(c);
+    if (!sent || !pq.pipelineSync(c->pg)) return lose(c, pq.errorMessage(c->pg));
     c->unsent = pq.flush(c->pg) == 1;
+}
+
+/* The first query has been answered. */
+static void finish_first(Conn *c) {
+    Order *o = c->first;
+    if (!strcmp(o->sql, "ROLLBACK")) c->spoiled.len = 0;
+    if (c->spoiled.len) {
+        c->fine = 0;
+        c->text.len = 0;
+        add(&c->text, c->spoiled.at, c->spoiled.len);
+    } else if (!o->id && !c->fine) {
+        add(&c->spoiled, c->text.at, c->text.len - 1); /* without the brace at its end */
+        add_text(&c->spoiled, ",\"spoiled\":true}");
+    }
+    answer(&o->id, c->fine, &c->text);
+    if (!(c->first = o->next)) c->last = NULL;
+    free_order(o);
+    begin_first(c);
 }
 
 /* Takes what has arrived. */
 static void receive(Conn *c) {
     if (!pq.consumeInput(c->pg)) return lose(c, pq.errorMessage(c->pg));
-    while (c->order && !pq.isBusy(c->pg)) {
+    while (c->first && !pq.isBusy(c->pg)) {
         PGresult *r = pq.getResult(c->pg);
         if (r) {
-            /* Of several statements, the last one's result, or what went wrong. */
-            if (c->fine) {
+            int status = pq.resultStatus(r);
+            if (status == PGRES_PIPELINE_SYNC) finish_first(c);
+            else if (status != PGRES_PIPELINE_ABORTED && c->fine) {
+                /* Of a statement that's prepared first, the second result, or what went wrong. */
                 c->text.len = 0;
                 c->fine = add_result(&c->text, r);
+                if (c->fine && !strcmp(c->first->sql, "COMMIT") && !strcmp(pq.cmdStatus(r), "ROLLBACK")) {
+                    c->fine = c->text.len = 0;
+                    add_failure(&c->text, "The transaction had failed, so nothing was saved", "25P02", NULL, 0);
+                }
             }
             pq.clear(r);
-            if (pq.status(c->pg) == CONNECTION_BAD) return lose(c, pq.errorMessage(c->pg));
-            continue;
         }
-        if (c->preparing && c->fine) {
-            c->order->fresh = 0;
-            send_next(c);
-            if (!c->pg) return;
-            continue;
-        }
-        free_order(c->order), c->order = NULL;
-        answer(&c->id, c->fine, &c->text);
+        if (pq.status(c->pg) == CONNECTION_BAD) return lose(c, pq.errorMessage(c->pg));
     }
     if (c->notified) {
         PGnotify *n = pq.notifies(c->pg);
@@ -309,7 +345,8 @@ static void go_on_connecting(Conn *c) {
     }
     if (c->polling != PGRES_POLLING_OK) return;
     c->polling = 0;
-    pq.setnonblocking(c->pg, 1);
+    c->until = 0;
+    if (pq.setnonblocking(c->pg, 1) || !pq.enterPipelineMode(c->pg)) return lose(c, pq.errorMessage(c->pg));
     Text t = {0};
     answer(&c->id, 1, &t);
 }
@@ -327,8 +364,7 @@ static void follow(Order *o, Conn **all) {
     } else if (o->what == CLOSE) {
         if (c) {
             *at = c->next;
-            fail(&c->id, "Closed the connection to the database", 1);
-            fail(&c->notified, "Closed the connection to the database", 1);
+            fail_all(c, "Closed the connection to the database", NULL);
             end(c);
             free(c);
         }
@@ -338,11 +374,7 @@ static void follow(Order *o, Conn **all) {
         c->notified = o->id;
         receive(c); /* it may be here already */
     } else {
-        c->id = o->id;
-        c->order = o;
-        c->until = o->seconds ? time(NULL) + o->seconds : 0;
-        send_next(c);
-        return;
+        return send_query(c, o);
     }
     free_order(o);
 }
@@ -368,7 +400,7 @@ static void *connections_thread(void *unused) {
         int limited = 0;
         for (Conn *c = all; c; c = c->next, n++) {
             int writes = c->polling ? c->polling == PGRES_POLLING_WRITING : c->unsent;
-            limited |= c->polling || (c->order && c->until);
+            limited |= c->polling || (c->first && c->until);
             fds[n] = (struct pollfd){.fd = c->pg ? pq.socket(c->pg) : -1, .events = (writes ? POLLOUT : 0) | (c->polling && writes ? 0 : POLLIN)};
         }
         if (poll(fds, n, limited ? 1000 : -1) < 0 && errno != EINTR) abort();
@@ -381,7 +413,7 @@ static void *connections_thread(void *unused) {
             } else if (fds[n].revents) {
                 if (c->unsent) c->unsent = pq.flush(c->pg) == 1;
                 receive(c);
-            } else if (c->order && c->until && time(NULL) > c->until) {
+            } else if (c->first && c->until && time(NULL) > c->until) {
                 give_up(c);
             }
         }
@@ -426,7 +458,8 @@ int ob_pg_open(int64_t id) {
 }
 
 /* `name`: the number to keep the statement under, -1 for not at all. `fresh`: the database hasn't seen it on this connection.
-   After `seconds` without an answer the connection is given up, unless that's 0. One query at a time for each connection. */
+   After `seconds` without an answer the connection is given up, unless that's 0. Queries on one connection run in order, and
+   needn't wait for each other's answers. Without an `id` nobody hears of it, but if it fails, so does everything after it. */
 void ob_pg_query(int64_t id, int conn, const char *sql, int name, int fresh, int seconds, int count, const char **values) {
     Order o = {.what = QUERY, .id = id, .conn = conn, .name = name, .fresh = fresh, .seconds = seconds, .count = count, .sql = strdup(sql), .values = calloc(count + 1, sizeof(char *))};
     if (!o.sql || !o.values) abort();

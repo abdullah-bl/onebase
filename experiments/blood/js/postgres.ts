@@ -3,6 +3,7 @@
 
 import { native } from "./native";
 import { enqueue, here, later, setTimeout, whenFinished } from "./tasks";
+import { Writes } from "./writes";
 
 const OPEN = 0;
 const QUERY = 1;
@@ -22,7 +23,8 @@ export class PostgresError extends Error {
   code = "ERR_POSTGRES_SERVER_ERROR";
   /** It was committing when this happened: nobody knows whether it did. */
   unsure = false;
-  constructor(message: string, readonly errno: string | undefined, readonly detail: string | undefined, readonly lost: boolean) {
+  /** `spoiled`: what failed is something before this that nobody waited for. */
+  constructor(message: string, readonly errno: string | undefined, readonly detail: string | undefined, readonly lost: boolean, readonly spoiled = false) {
     super(message);
     if (lost) this.code = "ERR_POSTGRES_CONNECTION_CLOSED";
   }
@@ -37,6 +39,8 @@ export const hooks = {
   check(): void {},
   /** What was being done has been saved. */
   saved(): void {},
+  /** Whether whoever began a write runs only onebase's code once it's answered, so it needn't get a turn of its own. */
+  isPlain: (_context: unknown): boolean => false,
   /** Notifications are coming in again, and some may have been missed. */
   resumed(): void {},
 };
@@ -47,8 +51,8 @@ function ask(send: (id: number) => void): Promise<string> {
     const id = enqueue((fine, text) => {
       hooks.waiting(-1);
       if (fine) return resolve(text);
-      const { message, code, detail, lost } = JSON.parse(text);
-      reject(new PostgresError(message, code, detail, lost));
+      const { message, code, detail, lost, spoiled } = JSON.parse(text);
+      reject(new PostgresError(message, code, detail, lost, spoiled));
     });
     try {
       send(id);
@@ -69,99 +73,175 @@ function parameter(value: unknown): string | null {
   return typeof value === "object" ? JSON.stringify(value) : String(value);
 }
 
-class Connection {
+/** Another server touched the same rows: the transaction has to be done again. */
+export const isConflict = (err: unknown) => (err as PostgresError)?.errno === "40001" || (err as PostgresError)?.errno === "40P01";
+
+export class Connection {
   number = 0;
-  /** Asked something that hasn't been answered. */
-  busy = false;
+  /** How many questions haven't been answered. */
+  asked = 0;
   used = false;
   closed = false;
+  /** Why nothing that was done in the open transaction can be saved. */
+  broken: PostgresError | null = null;
   private readonly statements = new Map<string, number>();
+  /** Statements that nobody has heard of whether they were prepared. */
+  private unproven: string[] = [];
 
   async open() {
     await ask((id) => (this.number = native.postgres(id, OPEN, 0)));
     return this;
   }
 
-  async query(sql: string, params: unknown[] = []): Promise<Rows> {
-    if (this.busy) throw new Error("One query at a time in a transaction.");
+  private send(id: number, sql: string, params: unknown[], seconds: number) {
     let name = params.length ? (this.statements.get(sql) ?? -1) : -1;
     const fresh = name < 0;
     if (params.length && fresh && this.statements.size < MAX_STATEMENTS) this.statements.set(sql, (name = this.statements.size));
-    this.busy = true;
+    native.postgres(id, QUERY, this.number, sql, name, fresh, params.map(parameter), seconds);
+    return fresh ? name : -1;
+  }
+
+  /** Several may be under way: they're done in this order. */
+  async query(sql: string, params: unknown[] = [], seconds = hooks.seconds()): Promise<Rows> {
+    let made = -1;
+    this.asked++;
     try {
-      const { count, rows } = JSON.parse(await ask((id) => native.postgres(id, QUERY, this.number, sql, name, fresh, params.map(parameter), hooks.seconds())));
+      const { count, rows } = JSON.parse(await ask((id) => (made = this.send(id, sql, params, seconds))));
       return Object.assign(rows, { count });
     } catch (err) {
-      // It may not have been prepared. The numbers stay as they are, so another gets a new one.
-      if (fresh && name >= 0) this.statements.delete(sql), this.statements.set(`\0${name}`, name);
-      if ((err as PostgresError).lost) this.close();
+      const e = err as PostgresError;
+      if (made >= 0) this.forget(sql); // it may not have been prepared
+      if (e.lost || e.spoiled || isConflict(e)) this.broken ??= e;
+      if (e.lost) this.close();
       throw err;
     } finally {
-      this.busy = false;
+      this.asked--;
     }
+  }
+
+  /** Doesn't wait for the answer. If it fails, so does everything that's asked after it, until a ROLLBACK. */
+  tell(sql: string, params: unknown[] = [], seconds = hooks.seconds()) {
+    if (!this.closed && this.send(0, sql, params, seconds) >= 0) this.unproven.push(sql);
+  }
+  /** The numbers stay as they are, so another statement gets a new one. */
+  private forget(sql: string) {
+    const name = this.statements.get(sql);
+    if (name === undefined) return;
+    this.statements.delete(sql);
+    this.statements.set(`\0${name}`, name);
+  }
+
+  /** Undoes the open transaction. */
+  undo() {
+    for (const sql of this.unproven) this.forget(sql);
+    this.unproven = [];
+    this.tell("ROLLBACK");
+    this.broken = null;
+  }
+  /** It was committed, so everything in it worked. */
+  proven() {
+    this.unproven = [];
   }
 
   close() {
     if (!this.closed) native.postgres(0, CLOSE, this.number);
     this.closed = true;
   }
+  /** Ends the transaction, and whatever still runs in it. */
+  abandon() {
+    this.broken ??= new PostgresError("The transaction was given up", undefined, undefined, false);
+    this.close();
+  }
 }
 
-/** What a transaction's function gets. The queries of one run one after another, as in Bun. */
+const ENDED = "This transaction has ended.";
+
+/** What a transaction's function gets. Its queries run in the order they were asked, as in Bun, but needn't wait for each other's answers. */
 export class Transaction {
   /** Why nothing more may be done in it. */
   dead: Error | null = null;
-  begun = false;
-  committing = false;
-  /** Set when it's ended from outside: its function may never end. */
-  stopped: Error | null = null;
+  /** Ends it from outside: its function may never do so. */
   stop: (err: Error) => void = () => {};
+  private readonly stopping = new Promise<never>((_, reject) => {
+    this.stop = (err) => {
+      if (this.dead) return;
+      this.dead = err;
+      reject(err);
+    };
+  });
   /** What went wrong last, if nothing has worked since: Postgres would answer COMMIT by undoing it all. */
-  failed: unknown = null;
+  private failed: unknown = null;
   private last: Promise<unknown> = Promise.resolve();
-  constructor(public on: Connection, private readonly renew: () => Promise<Connection>) {}
+  /**
+   * `first`: what has to come before the first query. It's asked again if the connection turns out to be gone. `careful`: wait for
+   * every answer, also one that says no more than that it worked.
+   */
+  constructor(public on: Connection, private readonly first: ((again: boolean) => void | Promise<void>) | null, readonly careful = true) {
+    this.stopping.catch(() => {});
+  }
+  private begun: Promise<Rows> | null = null;
 
   unsafe(sql: string, params: unknown[] = []): Promise<Rows> {
-    const mine = this.last.then(() => this.send(sql, params));
-    this.last = mine.then(() => void (this.failed = null), (err) => void (this.failed = err));
+    const mine = !this.first || this.begun ? this.next(sql, params) : (this.begun = this.start(sql, params));
+    const before = this.last;
+    this.last = mine.then(() => before.then(() => void (this.failed = null)), (err) => before.then(() => void (this.failed = err)));
     return mine;
   }
-
-  /** Waits for everything it was asked. */
-  async settled() {
-    for (let seen; seen !== this.last; ) await (seen = this.last);
+  /** Without waiting for the answer: see Connection.tell(). */
+  tell(sql: string, params: unknown[]) {
+    if (this.dead) throw this.dead;
+    this.on.tell(sql, params);
+    if (sql.startsWith("ROLLBACK TO")) this.last = this.last.then(() => void (this.failed = null));
   }
 
-  private async send(sql: string, params: unknown[]): Promise<Rows> {
+  private async next(sql: string, params: unknown[]): Promise<Rows> {
+    if (this.first) await this.begun!.catch(() => {}); // until then the connection may be another
     if (this.dead) throw this.dead;
-    if (this.begun) return this.on.query(sql, params);
-    this.begun = true;
-    // BEGIN goes along with the first statement, which saves waiting for it.
-    const first = () => (params.length ? this.on.query("BEGIN").then(() => this.on.query(sql, params)) : this.on.query(`BEGIN;${sql}`));
+    return this.on.query(sql, params);
+  }
+  private async start(sql: string, params: unknown[]): Promise<Rows> {
+    if (this.dead) throw this.dead;
+    void this.first!(false);
     try {
-      return await first();
+      return await this.on.query(sql, params);
     } catch (err) {
-      // It was closed while nobody used it, as when the database started again. Nothing has been done yet.
-      if (!(err as PostgresError).lost || (err as PostgresError).errno === LATE || !this.on.used || this.dead) throw err;
-      this.on = await this.renew();
-      return first();
+      if (!isStale(this.on, err) || this.dead) throw err;
+      await this.first!(true);
+      return this.on.query(sql, params);
+    }
+  }
+
+  /** Calls the transaction's function, and waits for everything that it asked. */
+  async run<T>(fn: (tx: Transaction) => Promise<T>): Promise<T> {
+    try {
+      // Called in a job of its own: if it's stopped before its first `await`, this is waiting by then.
+      const value = await Promise.race([Promise.resolve().then(() => fn(this)), this.stopping]);
+      for (let seen; seen !== this.last; ) await Promise.race([(seen = this.last), this.stopping]); // it may not have waited itself
+      if (this.dead ?? this.failed) throw this.dead ?? this.failed;
+      return value;
+    } finally {
+      this.dead ??= new Error(ENDED);
     }
   }
 }
 
+/** The connection was closed while nobody used it, as when the database started again. Nothing has been done over it yet. */
+export const isStale = (on: Connection, err: unknown) => on.used && (err as PostgresError).lost && (err as PostgresError).errno !== LATE;
+
 export class Pool {
   private readonly max: number;
   private count = 0;
-  private readonly free: Connection[] = [];
+  private free: Connection[] = [];
   private readonly wanting: (() => void)[] = [];
   private readonly open = new Map<Transaction, unknown>(); // and what AsyncLocalStorage held
+  private readonly writes = new Writes(this);
   private closed = false;
 
   constructor(_url: string, options: { max?: number } = {}) {
     this.max = options.max ?? 10;
   }
 
-  private async take(): Promise<Connection> {
+  async take(): Promise<Connection> {
     while (!this.free.length && this.count >= this.max) {
       hooks.waiting(1);
       await new Promise<void>((resolve) => this.wanting.push(here(resolve)));
@@ -181,7 +261,7 @@ export class Pool {
     }
   }
 
-  private give(c: Connection) {
+  give(c: Connection) {
     c.used = true;
     if (c.closed) this.count--;
     else this.free.push(c);
@@ -193,7 +273,14 @@ export class Pool {
     if (go) later(go);
   }
 
-  async begin<T>(fn: (tx: Transaction) => Promise<T>): Promise<T> {
+  /** One that nobody used is gone, so the others may be too. */
+  renew() {
+    this.count -= this.free.length;
+    for (const c of this.free.splice(0)) c.close();
+  }
+
+  /** Runs `fn` in a transaction of its own. `reads`: it changes nothing, so nobody has to wait for its end. */
+  async begin<T>(fn: (tx: Transaction) => Promise<T>, reads = false): Promise<T> {
     if (this.closed) throw new Error("The database is closed.");
     const on = await this.take();
     try {
@@ -202,30 +289,22 @@ export class Pool {
       this.give(on);
       throw err;
     }
-    const tx = new Transaction(on, () => new Connection().open());
-    const stopped = new Promise<never>((_, reject) => {
-      tx.stop = (err) => {
-        tx.dead ??= tx.stopped = err;
-        reject(err);
-      };
+    let begun = false;
+    const tx = new Transaction(on, async (again) => {
+      if (again) tx.on = await new Connection().open();
+      begun = true;
+      tx.on.tell(reads ? "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY" : "BEGIN");
     });
     this.open.set(tx, native.context());
     try {
-      const value = await Promise.race([fn(tx), stopped]);
-      await tx.settled(); // the function may not have waited for all it asked
-      if (tx.dead ?? tx.failed) throw tx.dead ?? tx.failed;
-      tx.dead = new Error("This transaction has ended.");
-      tx.committing = true;
-      if (tx.begun) await tx.on.query("COMMIT").catch((err) => {
-        err.unsure = err.lost;
-        throw err;
-      });
+      const value = await tx.run(fn);
+      if (begun && reads) tx.on.tell("COMMIT");
+      else if (begun) await tx.on.query("COMMIT");
+      tx.on.proven();
       return value;
     } catch (err) {
-      tx.dead ??= new Error("This transaction has ended.");
-      if (tx.on.busy && err === tx.stopped) tx.on.close(); // that ends what is still running there
-      await tx.settled();
-      if (tx.begun && !tx.on.closed) await tx.on.query("ROLLBACK").catch(() => tx.on.close());
+      if (tx.on.asked) tx.on.close(); // that ends what is still running there
+      else if (begun) tx.on.undo();
       throw err;
     } finally {
       this.open.delete(tx);
@@ -233,12 +312,18 @@ export class Pool {
     }
   }
 
+  /** Runs `fn` in a transaction that others may share: see writes.ts. */
+  write<T>(fn: (tx: Transaction) => Promise<T>): Promise<T> {
+    return this.closed ? Promise.reject(new Error("The database is closed.")) : this.writes.add(fn);
+  }
+
   /** Whether a call has asked for something to be saved, and doesn't know yet if it was. */
-  committing = (which: (context: unknown) => boolean) => [...this.open].some(([tx, context]) => tx.committing && which(context));
+  committing = (which: (context: unknown) => boolean) => this.writes.saves(which);
 
   /** Ends the transactions of a call that went over a limit. */
   stop(which: (context: unknown) => boolean, err: Error) {
     for (const [tx, context] of this.open) if (which(context)) tx.stop(err);
+    this.writes.stop(which, err);
   }
 
   /** Calls `fn` with what's sent to a channel. Its connection is made again whenever it's lost. */

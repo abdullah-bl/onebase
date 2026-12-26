@@ -1,0 +1,44 @@
+namespace onebase.limit
+
+test "limits are read and described as in onebase" {
+    let described = [("100/10s", "100 per 10s"), ("600/m", "600 per minute"), ("5000/h", "5000 per hour"), ("3/120s", "3 per 2m"), (" 1/s ", "1 per second")]
+    for (text, says) in described {
+        assert parse(text) is .Some(_)
+        if parse(text) is .Some(rate) { assert rate.describe() == says }
+    }
+    for wrong in ["", "100", "0/s", "5/d", "5/", "-5/s", "5/0s", "5/s/s", "x/s"] { assert parse(wrong) is .None }
+}
+
+test "calls come back little by little, for each client alone" {
+    provide { std.sys.Host } {
+        let l = Limiter.new(Rate { most: 2, ms: 1000 })?
+        let ms: u64 = 1_000_000
+        assert l.take("a", 5000 * ms) == 0
+        assert l.take("a", 5000 * ms) == 0
+        assert l.take("a", 5000 * ms) >= 500
+        assert l.take("b", 5000 * ms) == 0
+        assert l.take("a", 5499 * ms) > 0
+        assert l.take("a", 5501 * ms) == 0
+        assert l.take("a", 5502 * ms) > 0
+        assert l.take("a", 60_000 * ms) == 0
+        assert l.take("a", 60_000 * ms) == 0
+        assert l.take("a", 60_000 * ms) > 0
+    }
+}
+
+test "the client is the address the nearest trusted proxy saw" {
+    assert forwarded("6.6.6.6, 1.2.3.4", 1) == .Some("1.2.3.4")
+    assert forwarded("6.6.6.6, 1.2.3.4, 10.0.0.1", 2) == .Some("1.2.3.4")
+    assert forwarded("1.2.3.4", 3) == .Some("1.2.3.4")
+    assert forwarded(" , ", 1) is .None
+}
+
+test "networks are those of onebase" {
+    let same = [
+        ("1.2.3.4", "1.2.3.4"), ("::ffff:1.2.3.4", "1.2.3.4"), ("0:0:0:0:0:ffff:1.2.3.4", "1.2.3.4"), ("::1.2.3.4", "1.2.3.4"),
+        ("2001:db8:0:1::5", "2001:db8:0:1::/64"), ("[2001:DB8:0:1:9:8:7:6]:443", "2001:db8:0:1::/64"), ("fe80::1%eth0", "fe80:0:0:0::/64"),
+        ("::1", "0:0:0:0::/64"), ("64:ff9b::1.2.3.4", "64:ff9b:0:0::/64"), ("unknown", "unknown"), ("1:2:3", "1:2:3"), ("x::y", "x::y"), ("1::2::3", "1::2::3"),
+        ("2001:0db8:0001:0002::", "2001:db8:1:2::/64"),
+    ]
+    for (from, to) in same { assert network(from) == to }
+}

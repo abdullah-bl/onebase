@@ -33,6 +33,14 @@ Requests per second, December 26, 2026, the same machine and the median of three
 | Send a message | 26,368 | **53,957** | 21,380 | **37,371** |
 | Update 500 live clients, median | not tested | not tested | 4.2 ms | **2.5 ms** |
 
+These were measured before results were [kept for every kind of read](#what-the-cache-does). On two cores, with it:
+
+| | onebase, 2 cores | **Blood, 2 cores** |
+|---|---|---|
+| Read 50 messages that nobody asked for before | 19,387 | **30,765** |
+| Read 50 messages, everyone the same | 19,387 | **148,255** |
+| Send a message | 24,937 | **45,333** |
+
 - **QuickJS has no compiler,** so whatever runs in JavaScript takes longer than in onebase. A function that only computes takes six to seven times as long.
 - **Most calls run little of an app's code.** What cost the most was onebase's own code around it, so that's what was cut.
 - **Reads use several cores,** where onebase answers simple queries on one: 2.5 times the reads for 2.7 times the processor time. Writes happen one after another, so they need the first engine to be quick.
@@ -43,7 +51,7 @@ Requests per second, December 26, 2026, the same machine and the median of three
 
 A message sent took 70 µs in the first engine: 43 µs of JavaScript, 22 µs of waiting for the disk and 4 µs in SQLite. Three changes brought it to about 20:
 
-- **A short way for ordinary calls** (`js/fast.ts`). onebase takes a call through a dozen functions that wait for each other, and makes everything the function might use. This does the same in one go and makes things when they're asked for. Anything unusual still goes through onebase's code. Since it repeats 68 functions of onebase, the build stops if one of them changes.
+- **A short way for ordinary calls** (`js/fast.ts`). onebase takes a call through a dozen functions that wait for each other, and makes everything the function might use. This does the same in one go and makes things when they're asked for. Anything unusual still goes through onebase's code. Since it repeats 69 functions of onebase, the build stops if one of them changes.
 - **No waiting for the disk.** SQLite moves what was written from its log into the database now and then, which takes several milliseconds. That's now done on a thread of its own (`engines/services.c`). The log takes up to 64 MB for it, and a start after a crash up to half a second.
 - **A quicker QuickJS** (`engines/quickjs.patch`). Waiting for a promise, making objects and functions, and reading properties cost less. It takes 10 to 20% off every call. At about 800 changed lines in an engine that isn't memory-safe, it's also the riskiest of the three.
 
@@ -54,6 +62,16 @@ On one core, a read of 50 messages went from 5,408 a second to 18,883:
 - Rows go from SQLite straight into JavaScript objects, and the answer from objects into text, both in C. That was half the time.
 - The compiler is shown an app running first and arranges the engine and SQLite for it (`engines/build.sh`). That took 10 to 20% off every call.
 - The short way and the quicker engine help here too.
+
+### What the cache does
+
+With SQLite, a query's result is kept and given to whoever asks for the same next, until a write changes something the query read. onebase does that for `/api/query` and live queries only. Here it's for `/api/run` and calls over a socket too, from the second time something is asked for.
+
+- **It pays when people read the same things.** With one write to 19 reads of one list, two cores served about 95,000 reads a second next to 5,000 writes. onebase managed about 16,000 and 850, from a cold start.
+- **It does nothing for reads that are all different.** On one core those are about as fast as in onebase.
+- **What it keeps** is up to `ONEBASE_QUERY_CACHE_MB`, 64 MB as in onebase, but at most an eighth of the memory. What wasn't asked for lately goes first.
+- **What it doesn't share:** results that depend on who asks, on the time or on a random number, and errors.
+- **With Postgres** nothing is kept for later, because other servers may write to the same database.
 
 ### JavaScriptCore
 
@@ -71,24 +89,38 @@ The index loads in the background, and a changed document changes only its own v
 
 onebase's own Postgres driver runs in QuickJS, over the system's `libpq` (`engines/postgres.c`). Every query goes to the first engine and its answer comes back in a later round, so the event loop never waits for the database. Vector search needs pgvector, as in onebase. Several servers can share a database, onebase and Blood together too.
 
-A rough comparison, 40 clients on two shared cores:
+Requests per second on two cores, with Postgres on the same machine, and with 1 ms added to the way there and back:
 
-| Per second | onebase | **Blood** |
-|---|---|---|
-| Read 50 messages, everyone the same | 2,984–3,199 | **10,699–11,005** |
-| Read 50 messages, everyone others | 3,581–3,779 | **3,942–3,987** |
-| Send a message, measured later | 292–335 | **215–270** |
+| | onebase | **Blood** | onebase, 1 ms away | **Blood, 1 ms away** |
+|---|---|---|---|---|
+| Send a message, 1 client | 284–349 | **375–396** | 60 | **211** |
+| Send a message, 40 clients | 383–399 | **5,400–5,479** | 63 | **3,319** |
+| Send a message, 200 clients | 360–400 | **7,115–7,387** | 63 | **6,753** |
+| Read 50 messages, everyone the same | 10,162–10,380 | **27,216–27,567** | 953 | **9,927** |
+| Read 50 messages, everyone others | 16,343–16,555 | **18,934–19,197** | 959 | **3,474** |
 
-Identical reads that arrive together run once, which is what the first row shows. The faster writes above are for SQLite only: here the time goes into waiting for the database, one write after another.
+Sending took a transaction each, and each waited about 3 ms for the disk, one after another. Two changes:
+
+- **Writes that arrive together are saved together** (`js/writes.ts`). Each has a savepoint of its own, so one that fails undoes only itself, and nobody gets an answer before all of it is saved. If anything goes wrong with the group, each runs again alone. That's why a single client gains little.
+- **Statements don't wait for each other** (`engines/postgres.c`, `js/postgres.ts`). What only changes something is sent without waiting for the answer, and a read takes one trip to the database, not three. This needs `libpq` 14 or newer.
+
+Identical reads that arrive together run once.
 
 - **If the database stops answering,** health checks and live results that are already there go on. Everything else gets an error after 30 seconds at most. When it isn't known whether a write was saved, the error says so.
 - **Only one engine works,** so a function that computes for long holds up every other call for up to 5 seconds.
 - **Not tested:** TLS, connection poolers and long runs.
 
+## Who may call, and how often
+
+`ONEBASE_RATE_LIMIT`, `ONEBASE_TRUST_PROXY`, `ONEBASE_DASHBOARD` and `ONEBASE_ADMIN_HOST` mean the same as in onebase. The app sees a client's real address, or behind a proxy the one the proxy gives. The dashboard is at `/_admin`.
+
+An HTTP route may answer with a stream. Its parts are sent as they're made, and the app waits while a client is slow to read them. When a client leaves, the request's `signal` says so.
+
 ## What's missing
 
-- **`onebase deploy`:** the app is a bundle given at the start. The dashboard's page isn't included, but its API is.
-- **HTTP:** answers aren't streamed, a request needs a `Content-Length`, and the app sees every client's address as 127.0.0.1. There's no limit on how often a client may call functions.
+- **`onebase deploy`:** the app is a bundle given at the start.
+- **HTTP:** a request needs a `Content-Length`. It listens on IPv4 only.
+- **The dashboard** doesn't have queries in its logs and call counts, only mutations, actions, jobs and HTTP requests. It doesn't say when a newer onebase is out.
 - **Uploads** are held in memory whole: up to 64 MB, or 30 to 40 MB on a server with 512 MB.
 - **An endless mutation** holds up all other writes for the 5 seconds it gets. Reads go on.
 - **Overload:** with 512 MB, 80,000 connections that all send requests still end the server. See [what broke it](../limits/README.md#blood-running-typescript).
@@ -112,7 +144,10 @@ Each of these makes the same calls to onebase and to this server and compares ev
 - [`compare/platform.ts`](../compare/platform.ts), 91 answers: scheduler, crons, HTTP routes, variables, `fetch`, timers, components, accounts over HTTP and sockets, files, `kill -9`, and a new schema.
 - [`compare/files.ts`](../compare/files.ts), 347 answers: files in S3-compatible storage, here SeaweedFS, also when it's down, silent or cut off halfway. 41 signed links are the same as those of Bun's own client. AWS and R2 themselves weren't tested.
 - [`compare/check.ts`](../compare/check.ts), 61 checks: the protocol, concurrent writes, `kill -9` during writes, a database passed from onebase to this server and back, and vector search against a plain comparison of every vector. No answered write was lost, also not in 200 more kills while the log was being moved. A power cut wasn't tested.
-- [`compare/postgres.ts`](../compare/postgres.ts): 40 clients writing one document, two servers on one database, and a database that restarts or freezes. The first two comparisons were also run on Postgres, with the same result.
+- [`compare/doors.ts`](../compare/doors.ts), 59 answers: calls over the limit on every route, addresses made up by the client, live queries that have to wait, and the dashboard's files.
+- [`compare/streams.ts`](../compare/streams.ts), 13 checks: parts that arrive as they're made, answers that break off, clients that leave or don't read, 200 MB, and the dashboard's live events.
+- [`compare/cache.ts`](../compare/cache.ts): results older than a confirmed write, shared random numbers, somebody else's answer, and memory. None were found, and memory stayed level for 600,000 calls.
+- [`compare/postgres.ts`](../compare/postgres.ts), 51 checks: 40 clients writing one document, two servers on one database, 400 writes at once of which some fail, `kill -9` during writes, and a database that restarts or freezes. No answered write was lost. The first three comparisons were also run on Postgres, with the same result; of `writes.ts` that's 993 answers.
 - [`limits/stress.ts`](../limits/stress.ts): endless and greedy functions, large uploads, clients that never read, and searching while vectors change.
 - The `chat`, `jobs` and `notes-auth` examples run on it as they are. `chat` was used in a browser, the other two over HTTP.
 

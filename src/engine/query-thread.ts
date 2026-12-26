@@ -16,7 +16,7 @@ import { buildCatalog, TableScope, type Catalog } from "./catalog";
 import { checkArgs, checkReturn, indexCode, lookupFunction, type IndexedCode, type MountCode } from "./code";
 import { DatabaseImpl, OnebaseError, readerView, type ReadSet } from "./database";
 import { sqliteDialect } from "./dialect";
-import { openSqliteReader, type Exec, type Row } from "./driver";
+import { openSqliteReader, whileOpen, type Exec, type Row } from "./driver";
 import { fileMetadata } from "./files";
 import { currentFunction, installGuards } from "./guard";
 import { hookState, readProgress } from "./hooks";
@@ -66,7 +66,7 @@ export async function serveQueries(init: Init, load: (source: Init["source"]) =>
     return post({ t: "failed", error: err instanceof Error ? err.message : String(err) });
   }
 
-  const tx: Exec = {
+  const reader: Exec = {
     all: async (sql, params = []) => sqlite.query(sql).all(...(params as any[])) as Row[],
     get: async (sql, params = []) => (sqlite.query(sql).get(...(params as any[])) as Row | null) ?? null,
     run: async () => {
@@ -75,7 +75,7 @@ export async function serveQueries(init: Init, load: (source: Init["source"]) =>
   };
 
   /** One query run: everything its ctx needs to report back. */
-  type Run = { readSet: ReadSet; mainThread: string | null };
+  type Run = { tx: Exec; readSet: ReadSet; mainThread: string | null };
 
   const needsMainThread = (run: Run, what: string): never => {
     run.mainThread = what;
@@ -162,11 +162,11 @@ export async function serveQueries(init: Init, load: (source: Init["source"]) =>
   };
 
   /** A component's ctx.hooks.status(), from its hook declarations (the main thread checked them when it loaded the code). */
-  const hookStatus = (mount: Mount) => async (table?: string) => {
+  const hookStatus = (run: Run, mount: Mount) => async (table?: string) => {
     const hooks = (mount.definition.hooks?.(mount.config) ?? []) as { table: string; fingerprint?: string }[];
     const hook = table === undefined ? hooks[0] : hooks.find((h) => h.table === table);
     if (!hook) throw new OnebaseError(`Component "${mount.name}" has no table hook${table === undefined ? "" : ` on "${table}"`}.`);
-    const state = hookState(await readProgress(tx, `hook:${mount.name}:${hook.table}`), hook.fingerprint ?? "");
+    const state = hookState(await readProgress(run.tx, `hook:${mount.name}:${hook.table}`), hook.fingerprint ?? "");
     return { table: hook.table, state, ready: state === "ready" };
   };
 
@@ -180,11 +180,11 @@ export async function serveQueries(init: Init, load: (source: Init["source"]) =>
     };
     const scoped = readerView(db.withScope(mount?.scope ?? TableScope.app));
     if (mount) {
-      return { db: scoped, auth: authFor(id, run.readSet), config: mount.config, component: { mount: mount.name }, hooks: { status: hookStatus(mount) }, runQuery };
+      return { db: scoped, auth: authFor(id, run.readSet), config: mount.config, component: { mount: mount.name }, hooks: { status: hookStatus(run, mount) }, runQuery };
     }
     const metadata = (fileId: string) => {
       run.readSet.ids.add(fileId);
-      return fileMetadata(tx, fileId);
+      return fileMetadata(run.tx, fileId);
     };
     const storage = {
       getUrl: async (fileId: string) => ((await metadata(fileId)) ? `${init.siteUrl}/api/storage/${fileId}` : null),
@@ -194,7 +194,7 @@ export async function serveQueries(init: Init, load: (source: Init["source"]) =>
   };
 
   const execute = async (job: Job) => {
-    const run: Run = { readSet: { ids: new Set(), ranges: [] }, mainThread: null };
+    const run: Run = { tx: reader, readSet: { ids: new Set(), ranges: [] }, mainThread: null };
     const output: LogLine[] = [];
     sqlite.run("BEGIN");
     try {
@@ -202,17 +202,20 @@ export async function serveQueries(init: Init, load: (source: Init["source"]) =>
       if (!fn || fn.type !== "query") throw new OnebaseError(`"${job.name}" isn't a query in this worker's copy of the code.`);
       const mount = code.componentFunctions.get(job.name)?.mount ?? null;
       const budget = new CallBudget(job.name, "query", init.callLimits);
-      const db = new DatabaseImpl({
-        tx,
-        dialect: sqliteDialect,
-        catalog: code.catalog,
-        nextCreationTime: () => {
-          throw new OnebaseError("Queries are read-only.");
-        },
-        readSet: run.readSet,
-        budget,
+      const value = await whileOpen(reader, (tx) => {
+        run.tx = tx;
+        const db = new DatabaseImpl({
+          tx,
+          dialect: sqliteDialect,
+          catalog: code.catalog,
+          nextCreationTime: () => {
+            throw new OnebaseError("Queries are read-only.");
+          },
+          readSet: run.readSet,
+          budget,
+        });
+        return lines.run(output, () => invoke(run, job.name, fn, queryCtx(run, db, job.identity, mount), job.args));
       });
-      const value = await lines.run(output, () => invoke(run, job.name, fn, queryCtx(run, db, job.identity, mount), job.args));
       budget.check(); // a limit error the function caught still fails the query
       if (run.mainThread) throw new MainThreadOnly(run.mainThread);
       post({ t: "done", job: job.job, ok: true, json: valueJson(value), readSet: run.readSet, lines: output });

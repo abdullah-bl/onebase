@@ -6,7 +6,7 @@ import { mkdirSync, statSync } from "node:fs";
 import { dirname } from "node:path";
 import { describeFullDisk, diskRoom, StorageFullError } from "./disk";
 import { mysqlDialect, newId, postgresDialect, sqliteDialect, vector32, vectorDistanceCos, type Dialect } from "./dialect";
-import { unguardedFetch } from "./guard";
+import { alreadyFinished, unguardedFetch } from "./guard";
 import { VectorCache, withVectorCache } from "./vectors";
 
 export type Row = Record<string, any>;
@@ -78,8 +78,29 @@ export class Semaphore {
   }
 }
 
-/** Runs `fn` in a savepoint: its writes are undone if it throws. Works on every driver. */
-export async function savepoint<T>(tx: Exec, fn: () => Promise<T>): Promise<T> {
+/**
+ * Runs `fn` with a `tx` that refuses every statement once `fn` is done. A call nobody awaited can
+ * come that late, and would run outside of any transaction, or in somebody else's.
+ */
+export async function whileOpen<T>(tx: Exec, fn: (tx: Exec) => Promise<T>): Promise<T> {
+  let open = true;
+  try {
+    return await fn({
+      all: (sql, params) => (open ? tx.all(sql, params) : Promise.reject(alreadyFinished())),
+      get: (sql, params) => (open ? tx.get(sql, params) : Promise.reject(alreadyFinished())),
+      run: (sql, params) => (open ? tx.run(sql, params) : Promise.reject(alreadyFinished())),
+    });
+  } finally {
+    open = false;
+  }
+}
+
+/**
+ * Runs `fn` in a savepoint: its writes are undone if it throws. Works on every driver. Savepoints
+ * are a stack, so two of them must never overlap (see turns.ts). `lost` is called if the writes
+ * couldn't be undone, because the database has ended the transaction: it mustn't commit then.
+ */
+export async function savepoint<T>(tx: Exec, fn: () => Promise<T>, lost: (err: unknown) => void): Promise<T> {
   const name = `sp_${newId()}`;
   await tx.run(`SAVEPOINT ${name}`);
   try {
@@ -87,8 +108,12 @@ export async function savepoint<T>(tx: Exec, fn: () => Promise<T>): Promise<T> {
     await tx.run(`RELEASE SAVEPOINT ${name}`);
     return result;
   } catch (err) {
-    await tx.run(`ROLLBACK TO SAVEPOINT ${name}`);
-    await tx.run(`RELEASE SAVEPOINT ${name}`);
+    try {
+      await tx.run(`ROLLBACK TO SAVEPOINT ${name}`);
+      await tx.run(`RELEASE SAVEPOINT ${name}`);
+    } catch {
+      lost(err);
+    }
     throw err;
   }
 }
@@ -447,13 +472,13 @@ export class SqliteDriver implements Driver {
     if (this.reader === this.writer) {
       return this.writes.run(() => {
         this.commitGroup();
-        return fn(this.exec(this.writer));
+        return whileOpen(this.exec(this.writer), fn);
       });
     }
     return this.reads.run(async () => {
       this.reader.run("BEGIN");
       try {
-        return await fn(this.exec(this.reader));
+        return await whileOpen(this.exec(this.reader), fn);
       } finally {
         this.reader.run("COMMIT");
       }
@@ -480,7 +505,7 @@ export class SqliteDriver implements Driver {
       let result: T;
       const own: { lost?: unknown } = {};
       try {
-        result = await fn(this.exec(this.writer, own));
+        result = await whileOpen(this.exec(this.writer, own), fn);
         if (own.lost) throw own.lost;
         this.writer.run("RELEASE onebase_write");
       } catch (caught) {
@@ -634,7 +659,7 @@ export class PostgresDriver implements Driver {
   read<T>(fn: (tx: Exec) => Promise<T>): Promise<T> {
     return this.sql.begin(async (tx: any) => {
       await tx.unsafe("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY");
-      return fn(this.exec(tx));
+      return whileOpen(this.exec(tx), fn);
     }) as Promise<T>;
   }
 
@@ -644,7 +669,7 @@ export class PostgresDriver implements Driver {
       () =>
         this.sql.begin(async (tx: any) => {
           await tx.unsafe("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE");
-          return fn(this.exec(tx));
+          return whileOpen(this.exec(tx), fn);
         }) as Promise<T>,
       (err: any) => err?.errno === "40001" || err?.errno === "40P01",
     );
@@ -766,7 +791,7 @@ export class LibsqlDriver implements Driver {
   private async transaction<T>(mode: "read" | "write", fn: (tx: Exec) => Promise<T>): Promise<T> {
     const tx = await this.client.transaction(mode);
     try {
-      const result = await fn(this.exec(tx));
+      const result = await whileOpen(this.exec(tx), fn);
       await tx.commit();
       return result;
     } catch (err) {
@@ -821,9 +846,11 @@ function onDuplicateKey(sql: string): string {
   );
 }
 
+const MYSQL_DEADLOCK = 1213;
+
 /** Deadlocks and lock wait timeouts: MySQL rolled the transaction back (or can be retried). */
 function mysqlRetryable(err: any): boolean {
-  return err?.errno === 1213 || err?.errno === 1205;
+  return err?.errno === MYSQL_DEADLOCK || err?.errno === 1205;
 }
 
 /**
@@ -851,8 +878,21 @@ export class MysqlDriver implements Driver {
     return `mysql://${u.host}${u.pathname}`;
   }
 
-  private exec(conn: any): Exec {
-    const run = async (sql: string, params: unknown[] = []) => conn.unsafe(onDuplicateKey(sql), params);
+  /**
+   * `own`: one transaction's own state. A deadlock makes MySQL undo the whole transaction, and a
+   * handler that caught it would go on writing outside of any. So from then on everything it tries
+   * fails with that same error.
+   */
+  private exec(conn: any, own: { lost?: unknown } = {}): Exec {
+    const run = async (sql: string, params: unknown[] = []) => {
+      if (own.lost) throw own.lost;
+      try {
+        return await conn.unsafe(onDuplicateKey(sql), params);
+      } catch (err) {
+        if ((err as any)?.errno === MYSQL_DEADLOCK) own.lost = err;
+        throw err;
+      }
+    };
     return {
       all: async (sql, params) => [...(await run(sql, params))],
       get: async (sql, params) => (await run(sql, params))[0] ?? null,
@@ -866,7 +906,9 @@ export class MysqlDriver implements Driver {
       await conn.unsafe(`SET SESSION sql_mode = '${MYSQL_MODE}', SESSION time_zone = '+00:00', SESSION transaction_isolation = '${isolation}'`);
       await conn.unsafe(start);
       try {
-        const result = await fn(this.exec(conn));
+        const own: { lost?: unknown } = {};
+        const result = await whileOpen(this.exec(conn, own), fn);
+        if (own.lost) throw own.lost;
         await conn.unsafe("COMMIT");
         return result;
       } catch (err) {

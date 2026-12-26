@@ -126,6 +126,21 @@ export class Tx implements Exec {
       room -= 1000 + size;
     }
   }
+  /** native.rewrite(), noted like put(). undefined: it has to be done step by step. */
+  rewrite(how: 1 | 2, table: number, id: string, before: object, value: unknown, validator: unknown, budget: object): string | undefined {
+    if (this.on_) return undefined;
+    let text: string | undefined;
+    try {
+      text = native.rewrite(how, table, id, before, value, validator, budget);
+    } catch (err) {
+      throw failure(err, RUN);
+    }
+    if (text !== undefined && redo && room > 0) {
+      redo.push(RUN, PUTS[UPDATE], [text, id]);
+      room -= 1000 + text.length;
+    }
+    return text;
+  }
   /** Which connection a statement would go to now, 0 or READER. -1: neither, it's refused. */
   get on_() {
     return this.dead || (!this.on && gone) ? -1 : this.on;
@@ -171,6 +186,16 @@ export class Tx implements Exec {
   }
 }
 
+/**
+ * How long a write may compute while others wait, in ms. Then it's undone, and goes on when it's known that it ends: see
+ * `rehearse` in runtime.ts.
+ */
+export const HURRY_MS = 100;
+/** Why such a write is undone. */
+export const PUT_OFF = Object.assign(new Error("put off"), { putOff: true });
+/** Why one is undone that was only tried. */
+const TRIED = new Error("tried");
+
 /** Something that writes. It says how it went with keep() or undo(). */
 export interface Write {
   /** What AsyncLocalStorage holds for it. */
@@ -180,6 +205,8 @@ export interface Write {
   readonly deploys?: boolean;
   /** It's one of the app's mutations, which only write documents: what it does can be done again. */
   readonly light?: boolean;
+  /** It can run again later. */
+  readonly canWait?: boolean;
   run(): void;
   /** What it wrote is on the disk. */
   saved(): void;
@@ -194,6 +221,8 @@ export type Host = {
   /** Whether whoever began the write runs only onebase's code once it's answered, so it needn't get a turn of its own. */
   isPlain(context: unknown): boolean;
   isDeploy(context: unknown): boolean;
+  /** Whether what it writes can be undone and done later: it's a client's mutation. */
+  canWait(context: unknown): boolean;
   /** Vectors that may have changed, after the commit, and indexes that are others now. */
   vectors(changed: [index: string, id: string][], made: string[]): void;
   search(index: string, select: string, dimensions: number, vector: Float32Array, limit: number, tag: string | null): Promise<{ _id: string; _score: number }[]>;
@@ -229,7 +258,11 @@ export class HostDriver implements Driver {
   /** A deploy has changed the indexes, and its code isn't in place yet. The old code doesn't know them: nothing writes until resume(). */
   private held = false;
 
-  constructor(readonly path_: string, private readonly host: Host, private readonly readOnly: boolean) {
+  /** The next write in the queue starts in a turn of its own, soon. */
+  private due = false;
+
+  /** `readOnly`: it only answers queries. `rehearses`: it writes, but nothing is kept. */
+  constructor(readonly path_: string, private readonly host: Host, private readonly readOnly: boolean, private readonly rehearses = false) {
     path = path_;
     fill = (tx, name) => this.fill(tx, name);
     this.dialect = this.makeDialect();
@@ -272,6 +305,7 @@ export class HostDriver implements Driver {
         context: native.context(),
         tx: new Tx(0),
         deploys: this.host.isDeploy(native.context()),
+        canWait: this.host.canWait(native.context()),
         run: () => void fn(w.tx).then((result) => ((value = result), this.keep(w)), (err) => this.undo(w, err)),
         saved: () =>
           this.answer(w, () => {
@@ -289,13 +323,25 @@ export class HostDriver implements Driver {
   }
 
   add(w: Write) {
-    if (this.running || (this.held && !w.deploys)) this.queue.push(w);
+    if (this.running || this.due || (this.held && !w.deploys)) this.queue.push(w);
     else this.start(w);
   }
 
+  /** In a turn of its own: if that goes over a limit, only what it does is lost, and not what the one before still had to do. */
   private next() {
-    const w = this.held ? undefined : this.queue.shift();
-    if (w) return this.start(w);
+    if (this.due) return;
+    if (this.queue.length && !this.held) {
+      this.due = true;
+      const before = native.context(this.queue[0]!.context);
+      later(() => {
+        this.due = false;
+        if (this.running) return;
+        const w = this.held ? undefined : this.queue.shift();
+        if (w) this.start(w);
+        else this.next();
+      });
+      native.context(before);
+    }
     if (this.wanted) this.host.opened();
     this.wanted = false;
   }
@@ -322,6 +368,7 @@ export class HostDriver implements Driver {
         }
       }
       if (this.careful) this.careful--;
+      native.hurry(w.canWait ? HURRY_MS : 0, this.group.length > 0);
       if (redo && w.light && room > 0) {
         this.mark = redo.length;
       } else {
@@ -344,6 +391,8 @@ export class HostDriver implements Driver {
 
   keep(w: Write) {
     if (this.running !== w) return;
+    if (this.rehearses) return this.undo(w, TRIED);
+    native.hurry(0, false);
     try {
       if (gone) throw gone;
       if (this.mark < 0) perform(RUN, "RELEASE one", NOTHING);
@@ -361,6 +410,7 @@ export class HostDriver implements Driver {
 
   undo(w: Write, err: unknown) {
     if (this.running !== w) return;
+    native.hurry(0, false);
     w.tx.end();
     this.over(w);
     this.running = null;
@@ -418,6 +468,14 @@ export class HostDriver implements Driver {
   /** Ends a write whose function will never finish. */
   stop(which: (context: unknown) => boolean, err: Error) {
     if (this.running && which(this.running.context)) this.undo(this.running, err);
+  }
+
+  /** Ends a rehearsal, whatever it still does. */
+  drop() {
+    this.queue.length = 0;
+    if (this.running) this.undo(this.running, TRIED);
+    this.lose(TRIED);
+    this.careful = 0;
   }
 
   /** Saves what has been written, and answers those who wrote it. */

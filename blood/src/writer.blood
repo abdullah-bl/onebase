@@ -75,7 +75,10 @@ pub fn work(js: onebase.engine.Engine, limits: onebase.engine.Limits, lines: one
         let since: u64 = 0
         Vec.drain_with<Message>(move all) { move message =>
             match move message {
-                .Step { text, body } => { let _ = w.step(text, body.view_of(), lines) }
+                .Step { text, body } => {
+                    if text.starts_with("{\"id\":") { let _ = onebase.engine.Js.calls(-1) }
+                    let _ = w.step(text, body.view_of(), lines)
+                }
                 .Stop => running = false
             }
             since += 1
@@ -106,7 +109,7 @@ pub fn Writer.tell(mut w: Writer, out: std.sync.Channel<News>) needs { onebase.e
 }
 
 /// Has the engine take a message, and notes what comes of it.
-pub fn Writer.step(mut w: Writer, message: str, body: [u8], lines: onebase.app.Lines) -> onebase.engine.Ended needs { onebase.engine.Js, std.sys.Stdio } {
+pub fn Writer.step(mut w: Writer, message: str, body: [u8], lines: onebase.app.Lines) -> onebase.engine.Ended needs { onebase.engine.Js, std.sys.Clock, std.sys.Stdio } {
     let said = w.js.step(message, body, w.limits.ms)
     if said.ended is .Threw || said.ended is .Lost { std.sys.Stdio.eprintln("The engine failed: ${w.js.thrown()}") }
     let calls = message.starts_with("{\"id\":")
@@ -131,6 +134,14 @@ pub fn Writer.step(mut w: Writer, message: str, body: [u8], lines: onebase.app.L
             let _ = lines.orders.try_send(onebase.background.Order.Made { tables: onebase.app.texts_of(about, "made") })
         } else if about.starts_with("{\"try\"") {
             let _ = lines.trials.try_send(onebase.trial.Order.Try { number: number_of(about, "try"), deployment: onebase.app.text_of(about, "deployment"), code: onebase.app.copied(said.value(event)) })
+        } else if about.starts_with("{\"rehearse\"") {
+            let id = onebase.app.text_of(about, "deployment")
+            let _ = lines.rehearsals.try_send(onebase.rehearsal.Asked {
+                number: number_of(about, "rehearse"), version: number_of(about, "version"), deployment: if id.is_empty() { .None } else { .Some(id) },
+                text: std.bytes.Bytes.into_str_lossy(onebase.app.copied(said.value(event))), at: std.sys.Clock.now()
+            })
+        } else if about.starts_with("{\"logs\"") {
+            onebase.app.log(onebase.app.copied(said.value(event)), lines)
         } else if about.starts_with("{\"unused\"") {
             w.news.unused.push(number_of(about, "unused"))
         } else if about.starts_with("{\"broken\"") {
@@ -142,7 +153,7 @@ pub fn Writer.step(mut w: Writer, message: str, body: [u8], lines: onebase.app.L
     }
     // Over a limit in its first turn, a call is over. The script can't always say so: it may not have got as far as to
     // know of the call, if what was sent with it is too large. Another answer after this one is ignored.
-    if calls && !answered && !(said.ended is .Well || said.ended is .Threw) {
+    if calls && !answered && !(said.ended is .Well || said.ended is .Threw || said.ended is .PutOff) {
         let why = if said.ended is .Late { "ran for more than ${w.limits.ms / 1000}s" } else { "needed more than ${w.limits.memory >> 20} MB of memory" }
         std.sys.Stdio.eprintln("error: A call $why, the limit for one call.")
         w.news.done.push(Done { id, about: "{\"id\":$id,\"failed\":\"This $why, the limit for one call.\"}", value: std.bytes.Bytes.new() })
@@ -152,7 +163,7 @@ pub fn Writer.step(mut w: Writer, message: str, body: [u8], lines: onebase.app.L
 
 /// Commits. Returns whether it could: not if the engine's memory is full. Then it has to be tried again, or everything
 /// that waits for it would stay there for good, and the memory full.
-priv fn Writer.save(mut w: Writer, lines: onebase.app.Lines) -> bool needs { onebase.engine.Js, std.sys.Stdio } {
+priv fn Writer.save(mut w: Writer, lines: onebase.app.Lines) -> bool needs { onebase.engine.Js, std.sys.Clock, std.sys.Stdio } {
     w.opened = false
     let ended = w.step("{\"commit\":1}", b"", lines)
     if !(ended is .Well || ended is .Threw) { w.opened = true }
@@ -161,7 +172,7 @@ priv fn Writer.save(mut w: Writer, lines: onebase.app.Lines) -> bool needs { one
 
 /// Saves what has been written, and does what the engine has to do on its own: timers, answers from the
 /// network. At most `most` such things. Returns how many it did.
-pub fn Writer.work(mut w: Writer, most: u64, lines: onebase.app.Lines) -> u64 needs { onebase.engine.Js, std.sys.Stdio } {
+pub fn Writer.work(mut w: Writer, most: u64, lines: onebase.app.Lines) -> u64 needs { onebase.engine.Js, std.sys.Clock, std.sys.Stdio } {
     let n: u64 = 0
     while n < most || w.opened {
         if w.opened {

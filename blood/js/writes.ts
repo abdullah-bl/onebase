@@ -186,6 +186,13 @@ export class Writes {
     native.context(before);
   }
 
+  /** Whether what runs now is one of them. */
+  runs = (which: (context: unknown) => boolean) => !!this.running && which(this.running.write.context);
+  /** Whether others can't go on, or aren't saved, until what runs now is over. */
+  get others() {
+    return this.queue.length > 0 || this.done.length > 0;
+  }
+
   /** Whether one of them is being saved. */
   saves = (which: (context: unknown) => boolean) => this.saving && this.done.some((w) => which(w.context));
 

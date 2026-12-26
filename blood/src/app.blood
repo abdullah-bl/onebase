@@ -49,6 +49,7 @@ pub struct Lines {
     pub from_slow: std.sync.Channel<onebase.slow.Found>
     pub trials: std.sync.Channel<onebase.trial.Order>
     pub tried: std.sync.Channel<onebase.trial.Tried>
+    pub rehearsals: std.sync.Channel<onebase.rehearsal.Asked>
     /// For the engines that answer queries for a Postgres database, one for each.
     pub to_readers: Vec<std.sync.Channel<onebase.reader.Message>>
 }
@@ -62,11 +63,12 @@ pub fn Lines.new(readers: u64) -> Lines {
         orders: std.sync.Channel.unbounded<onebase.background.Order>(), engines: std.sync.Channel.unbounded<Option<onebase.engine.Engine>>(),
         slow: std.sync.Channel.unbounded<onebase.slow.Asked>(), from_slow: std.sync.Channel.unbounded<onebase.slow.Found>(),
         trials: std.sync.Channel.unbounded<onebase.trial.Order>(), tried: std.sync.Channel.unbounded<onebase.trial.Tried>(),
+        rehearsals: std.sync.Channel.unbounded<onebase.rehearsal.Asked>(),
     }
 }
 
 pub fn Lines.release(move l: Lines) {
-    let Lines { to_writer, from_writer, orders, engines, slow, from_slow, trials, tried, to_readers } = move l
+    let Lines { to_writer, from_writer, orders, engines, slow, from_slow, trials, tried, rehearsals, to_readers } = move l
     std.sync.Channel.release(move to_writer)
     std.sync.Channel.release(move from_writer)
     std.sync.Channel.release(move orders)
@@ -75,6 +77,7 @@ pub fn Lines.release(move l: Lines) {
     std.sync.Channel.release(move from_slow)
     std.sync.Channel.release(move trials)
     std.sync.Channel.release(move tried)
+    std.sync.Channel.release(move rehearsals)
     Vec.drain_with<std.sync.Channel<onebase.reader.Message>>(move to_readers) { move one => std.sync.Channel.release(move one) }
 }
 
@@ -90,8 +93,11 @@ pub struct Answer {
     pub lost: bool = false
 }
 
-/// A query to run. `kind`: what the caller takes it for, `args` and `who` is calling: as JSON.
-pub struct Ask { pub path: str, pub kind: str, pub args: str, pub who: str }
+/// A query to run. `kind`: what the caller takes it for, `args` and `who` is calling: as JSON. `from`: how it came, for the logs.
+pub struct Ask { pub path: str, pub kind: str, pub args: str, pub who: str, pub from: From = .Subscription }
+
+@derive(Copy)
+pub enum From { Client, Http, Subscription }
 
 pub const OK_START: str = "\"ok\":true,\"value\":"
 pub const ERROR_START: str = "\"ok\":false,\"error\":"
@@ -248,6 +254,7 @@ pub fn App.renew(mut a: App, about: str, lines: Lines) needs { onebase.engine.Js
     a.learn_functions(about)
     if a.remote is .Some(_) { return }
     if a.engine_for(about, lines) is .Some(fresh) {
+        a.tell_log(lines)
         for e in a.engines { let _ = lines.trials.try_send(onebase.trial.Order.End(e)) }
         a.engines.clear()
         a.engines.push(fresh)
@@ -265,7 +272,7 @@ pub fn App.number(mut a: App) -> u64 {
 pub fn another(path: str, plan: Plan, memory: u64, deployment: Option<str>) -> Option<onebase.engine.Engine>
     needs { onebase.engine.Js, onebase.sqlite.C, std.sys.Clock, std.tasks.Tasks }
 {
-    match onebase.trial.start(path, plan, memory, deployment, b"", 0) {
+    match onebase.trial.start(path, plan, memory, deployment, b"", 0, false) {
         .Ready(e) => .Some(e)
         .Broken(_) => .None
     }
@@ -295,7 +302,8 @@ priv fn App.read_functions(mut a: App, about: str) {
 
 // ---------- Queries ----------
 
-pub fn query_message(id: u64, ask: Ask) -> str {
+/// `last`: it isn't run again if it takes too long.
+pub fn query_message(id: u64, ask: Ask, last: bool) -> str {
     let out = std.bytes.Bytes.with_capacity(ask.path.len() + ask.args.len() + ask.who.len() + 80)
     out.push_str("{\"id\":")
     out.push_u64(id)
@@ -307,13 +315,19 @@ pub fn query_message(id: u64, ask: Ask) -> str {
     out.push_str(ask.who)
     out.push_str(",\"args\":")
     out.push_str(ask.args)
+    match ask.from {
+        .Client => {}
+        .Http => out.push_str(",\"from\":\"http\"")
+        .Subscription => out.push_str(",\"from\":\"subscription\"")
+    }
+    if last { out.push_str(",\"last\":1") }
     out.push_byte('}')
     std.bytes.Bytes.into_str_lossy(move out)
 }
 
 /// A query never waits for anything: it's over when the turn is.
-pub fn run(js: onebase.engine.Engine, id: u64, ask: Ask, ms: u64) -> Answer needs { onebase.engine.Js } {
-    let said = js.step(query_message(id, ask), b"", ms)
+pub fn run(js: onebase.engine.Engine, id: u64, ask: Ask, ms: u64, last: bool) -> Answer needs { onebase.engine.Js } {
+    let said = js.step(query_message(id, ask, last), b"", ms)
     while said.next() is .Some(event) {
         if event.about.starts_with("{\"id\":") { return Answer { tail: tail_of(event.about, said.value(event)), reads: texts_of(event.about, "reads"), late: said.ended is .Late || said.ended is .Full } }
     }
@@ -327,7 +341,25 @@ const QUICK_MS: u64 = 50
 /// Runs one query, in the event loop's own engine.
 pub fn App.run_one(mut a: App, ask: Ask) -> Answer needs { onebase.engine.Js } {
     a.calls += 1
-    run(a.engines[0], a.calls, ask, QUICK_MS)
+    run(a.engines[0], a.calls, ask, QUICK_MS, false)
+}
+
+/// How many queries have been given to these engines.
+pub fn App.ran(a: App) -> u64 { if a.remote is .Some(_) { 0 } else { a.calls } }
+
+/// Passes on what queries these engines have run, for the call log: see log.ts.
+pub fn App.tell_log(a: App, lines: Lines) needs { onebase.engine.Js } {
+    for js in a.engines { tell_log(js, lines) }
+}
+pub fn tell_log(js: onebase.engine.Engine, lines: Lines) needs { onebase.engine.Js } {
+    let said = js.step("{\"log\":1}", b"", 1000)
+    while said.next() is .Some(event) {
+        if event.about.starts_with("{\"logs\"") { log(copied(said.value(event)), lines) }
+    }
+}
+pub fn log(move notes: std.bytes.Bytes, lines: Lines) needs { onebase.engine.Js } {
+    let _ = lines.to_writer.try_send(onebase.writer.Message.Step { text: "{\"log\":1}", body: move notes })
+    onebase.engine.Js.ring(onebase.engine.Js.first_bell())
 }
 
 /// Takes in an engine that has been started meanwhile.
@@ -373,7 +405,7 @@ pub fn App.run_all(mut a: App, asks: [Ask], lines: Lines) -> Vec<Answer>
         let made: u64 = 0
         for i in 0..asks.len() {
             if made > MAX_MADE { break }
-            out.push(run(a.engines[0], first + i, asks[i], QUICK_MS))
+            out.push(run(a.engines[0], first + i, asks[i], QUICK_MS, false))
             made += weight(out[i])
         }
         return move out
@@ -388,7 +420,7 @@ pub fn App.run_all(mut a: App, asks: [Ask], lines: Lines) -> Vec<Answer>
         while std.sync.Atomic.load(made, .Relaxed) <= MAX_MADE {
             let at = std.sync.Atomic.fetch_add(next, 1, .Relaxed)
             if at >= asks.len() { break }
-            let answer = run(all[lane], first + at, asks[at], QUICK_MS)
+            let answer = run(all[lane], first + at, asks[at], QUICK_MS, false)
             let _ = std.sync.Atomic.fetch_add(made, weight(answer), .Relaxed)
             mine.push((at, move answer))
         }

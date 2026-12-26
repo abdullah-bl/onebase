@@ -1,0 +1,89 @@
+/// Mutations that computed for so long that others had to wait. Writes run one after another, so such a one is undone and runs
+/// here first, in an engine and on a thread of its own: only to see whether it ever ends. If it does, the first engine runs it for
+/// real. If not, it has held up the others for a moment instead of for the whole time limit. See `rehearse` in runtime.ts.
+///
+/// With SQLite it writes into a private copy of the pages it changes (engines/private.c). With Postgres it has a transaction
+/// that is undone.
+namespace onebase.rehearsal
+
+pub struct Asked {
+    /// What the first engine calls it, and waits for.
+    pub number: u64
+    /// The message for the script.
+    pub text: str
+    /// Which code and variables it should see: another number, another engine.
+    pub version: u64
+    pub deployment: Option<str>
+    /// When it was asked.
+    pub at: u64
+}
+
+/// How long one may wait for its turn. Many calls of a mutation that's only sometimes slow get theirs in time. With many that
+/// never end, whoever comes later hears so, instead of waiting for all of them.
+const QUEUE_NS: u64 = 10_000_000_000
+
+/// How long it may take in all. That's more than the time limit: another thread may have the core, or the database be busy.
+const PATIENCE_NS: u64 = 20_000_000_000
+
+/// Runs what's asked until there's no more. The engine is started for the first one. `remote`: the database is a Postgres server.
+pub fn work(asked: std.sync.Channel<Asked>, path: str, plan: onebase.app.Plan, remote: bool)
+    needs { onebase.engine.Js, onebase.sqlite.C, std.sys.Clock, std.tasks.Tasks }
+{
+    let engine: Option<onebase.engine.Engine> = .None
+    let version: u64 = 0
+    let bell = if remote { onebase.engine.Js.bell() } else { 0 }
+    while true {
+        let next = match (try asked.recv()) {
+            .Ok(a) => a
+            .Err(_) => break
+        }
+        if std.sys.Clock.now() - next.at > QUEUE_NS {
+            let full = "{\"over\":\"Too many slow mutations are waiting. Try again in a moment.\"}"
+            onebase.engine.Js.say_done(next.number.to_i64(), 1, full, full.len())
+            continue
+        }
+        if version != next.version {
+            if engine is .Some(old) { onebase.engine.Js.end(old) }
+            engine = .None
+            version = next.version
+        }
+        if engine is .None {
+            if onebase.trial.start(path, plan, plan.limits.memory, next.deployment, b"", bell, true) is .Ready(e) {
+                onebase.engine.Js.own_time(e)
+                engine = .Some(e)
+            }
+        }
+        let said = if engine is .Some(js) { rehearse(js, next.text, plan.limits.ms, bell) } else { "{}" }
+        onebase.engine.Js.say_done(next.number.to_i64(), 1, said, said.len())
+    }
+    if engine is .Some(e) { onebase.engine.Js.end(e) }
+}
+
+/// Returns what the first engine is told: `over`, what it would have told the caller, if it doesn't end; `ms`, how long it took.
+/// If something else comes in the way, nothing is known, and it runs for real.
+priv fn rehearse(js: onebase.engine.Engine, text: str, ms: u64, bell: i32) -> str needs { onebase.engine.Js, std.sys.Clock } {
+    if bell == 0 && onebase.engine.Js.snapshot(js, 1) != 0 {
+        let _ = onebase.engine.Js.snapshot(js, 0)
+        return "{}"
+    }
+    let from = std.sys.Clock.now()
+    let began = onebase.engine.Js.time(js)
+    let out: Option<str> = .None
+    let said = js.step(text, b"", ms)
+    while out is .None {
+        while said.next() is .Some(event) {
+            if event.about.starts_with("{\"rehearsed\"") { out = .Some(event.about.clone()) }
+        }
+        let due = onebase.engine.Js.due(js)
+        // With SQLite it doesn't wait for anything here.
+        if out is .Some(_) || (due != 0 && bell == 0) || std.sys.Clock.now() - from > PATIENCE_NS { break }
+        if due != 0 { onebase.engine.Js.rest(bell, if due < 0 { 1000 } else { std.num.min(due, 1000) }) }
+        said = js.step("{\"wake\":1}", b"", ms)
+    }
+    let took = onebase.engine.Js.time(js) - began
+    // Whatever is left of it ends now, and nothing it did stays.
+    let _ = js.step("{\"drop\":1}", b"", ms)
+    if bell == 0 { let _ = onebase.engine.Js.snapshot(js, 0) }
+    let about = out ?? "{}"
+    if onebase.app.has(about, "over") { about } else { "{\"ms\":$took}" }
+}

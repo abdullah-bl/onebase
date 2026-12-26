@@ -30,8 +30,24 @@ Given a `postgres://` URL instead of a file, it keeps the data [in Postgres](#po
 - **With Postgres,** queries have engines of their own instead (`reader.blood`), each on a thread: [one per core](#postgres).
 - **Vector search** (`background.blood`) has a thread of its own.
 - **Pushed code** (`trial.blood`) loads on a thread of its own first: see [Deploys](#deploys).
+- **Slow mutations** (`rehearsal.blood`) are tried in one of two more engines: see [Mutations that take long](#mutations-that-take-long).
 
 A call may run for 5 seconds without a pause and use 256 MB, less on a small server. After that it gets an error that names the function, and nothing it wrote is saved.
+
+### Mutations that take long
+
+Mutations run one after another, so an endless one would hold up every other write until its 5 seconds are over. Instead:
+
+1. A client's mutation that has computed for 100 ms while others wait is stopped and undone, and the others go on.
+2. It runs in an engine on another thread, on a copy of the data that it alone sees and that isn't saved (`engines/private.c`; with Postgres, a transaction that's rolled back).
+3. If it ends there, it runs again where all mutations do, and is saved. If it goes over a limit, the client gets that error, and nobody had to wait for it.
+
+The server remembers which functions needed this and tries them first from then on, also when an action, a job or an HTTP route calls them. Next to endless mutations, other writes took up to 116 ms the first time and up to 75 ms after that.
+
+- **A mutation that takes long and does end** still holds up other writes while it's saved, for as long as it computes. So does an action or HTTP route that computes, for up to 5 seconds.
+- **The app's code runs twice** then. So what it prints with `console.log` can be in the server's output more than once.
+- **With Postgres,** the rows it wrote stay locked until its try is rolled back.
+- They wait up to 10 seconds to be tried, 1,024 at most. After that, clients are told to try again.
 
 ## What running TypeScript costs
 
@@ -88,6 +104,12 @@ Then what every write does was [moved to Blood](#whats-in-blood-and-what-isnt). 
 | Change one field | 45,695 | **71,031** | 44,076 | **51,454** |
 
 Small changes gain least, and won't be twice as fast as in onebase on one core. onebase takes 23 µs for one, this server 19. Without any of onebase's JavaScript it would still be about 12.6: 5 for the network, 3.8 in SQLite, 2.8 in the engine's C functions and 1 for the app's own function.
+
+Since then, checking a changed document, counting it and writing it is one step from JavaScript instead of five (`native.rewrite`). On two cores that made changing one field about 6% faster, 66,300 a second instead of 62,700, and reading a document and changing it about 3%. What's left is spread over about 25 small functions, none of which takes more than a few percent.
+
+Measured again that evening, changing one field was at 65,600 to 68,600 on two cores and about 45,000 on one. onebase only reached 21,600 to 27,900 on either, about half of what the table says, and was slower for an empty query too. Why isn't known, so the table keeps its more careful numbers.
+
+Writing without a memory-mapped file was tried too. It made changes another 7 to 9% faster in a small database, but with 350,000 documents both changing and adding them took 5 to 10% longer, so it stayed.
 
 ### How reads got faster
 
@@ -187,7 +209,7 @@ The one in Blood does plain connections that sign in with SCRAM-SHA-256, Postgre
 Blood's cryptography is unaudited. Here it only does the sign-in, HMAC and SHA-256, and the server has to prove that it knows the password too. It never encrypts anything. As with `libpq`, without `sslmode=require` somebody on the network could claim that the server has no encryption, so use it (or better `verify-full`) for a database elsewhere.
 
 - **If the database stops answering,** health checks and live results that are already there go on. Everything else gets an error after 30 seconds at most. When it isn't known whether a write was saved, the error says so.
-- **Writes have one engine,** so a mutation or action that computes for long holds up other writes for up to 5 seconds.
+- **Writes have one engine:** see [Mutations that take long](#mutations-that-take-long).
 - **Not tested:** a hosted database, connection poolers and long runs. Encryption was only tried with a certificate made for it.
 
 ## Who may call, and how often
@@ -221,9 +243,9 @@ To start with nothing and push the app later, make the bundle from an empty fold
 ## What's missing
 
 - **HTTP:** a request needs a `Content-Length`. It listens on IPv4 only.
-- **The dashboard** doesn't have queries in its logs and call counts, only mutations, actions, jobs and HTTP requests. It doesn't say when a newer onebase is out.
+- **The dashboard** doesn't say when a newer onebase is out. Queries appear in its logs up to a quarter of a second late, and when there are very many, only the first 250 of each quarter of a second from each engine. The counts have them all.
 - **Uploads** are held in memory whole: up to 64 MB, or 30 to 40 MB on a server with 512 MB.
-- **An endless mutation** holds up all other writes for the 5 seconds it gets. Reads go on.
+- **An action or HTTP route that computes without a pause** holds up all writes for up to the 5 seconds it gets. Reads go on.
 - **Overload:** with 512 MB, 80,000 connections that all send requests still end the server. See [what broke it](limits/README.md#blood-running-typescript).
 - **Live queries** run again a little more often than in onebase. Clients don't notice: an answer that didn't change isn't sent.
 - MySQL and libSQL.
@@ -242,6 +264,8 @@ Each of these makes the same calls to onebase and to this server and compares ev
 
 - [`compare/features.ts`](compare/features.ts), 214 answers: indexes, ranges, filters, text search, pages, nested calls, wrong arguments.
 - [`compare/writes.ts`](compare/writes.ts), 1,957 answers: odd values, every form of query right and wrong, 60 live queries while documents change, the call log and its counts, what an app can do with `ctx`, how many steps each call takes, and hundreds of made-up mutations that write side by side, also after they have returned or failed. 6,000 more of those didn't differ either. On Postgres the made-up ones are left out: what comes back first depends on the network, and there onebase differs from itself just as often.
+- [`compare/calls.ts`](compare/calls.ts), 19 answers: queries in the dashboard's logs and counts, over HTTP and sockets, live, from the cache, and failing in every way.
+- [`compare/endless.ts`](compare/endless.ts): endless mutations next to other writes, called by clients, actions, jobs and other mutations. No confirmed write was lost, and nothing of a mutation that was only tried was saved.
 - [`compare/platform.ts`](compare/platform.ts), 91 answers: scheduler, crons, HTTP routes, variables, `fetch`, timers, components, accounts over HTTP and sockets, files, `kill -9`, and a new schema.
 - [`compare/files.ts`](compare/files.ts), 347 answers: files in S3-compatible storage, here SeaweedFS, also when it's down, silent or cut off halfway. 41 signed links are the same as those of Bun's own client. AWS and R2 themselves weren't tested.
 - [`compare/check.ts`](compare/check.ts), 61 checks: the protocol, concurrent writes, `kill -9` during writes, a database passed from onebase to this server and back, and vector search against a plain comparison of every vector. No answered write was lost, also not in 200 more kills while the log was being moved. A power cut wasn't tested.

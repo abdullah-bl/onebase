@@ -44,6 +44,8 @@ pub struct Query {
     priv weight: u64 = 0
     /// How many answers with it are still to come this round, if that's being counted.
     pub wanted: u64 = 0
+    /// Whoever it ran for hasn't been answered yet. The log has it already.
+    priv new: bool = false
 }
 
 pub struct Hub {
@@ -97,10 +99,13 @@ pub fn Hub.worth(mut h: Hub, path: str, args: str) -> bool {
 /// Whether nobody may get the same result of this function as somebody else.
 pub fn Hub.is_impure(h: Hub, path: str) -> bool { h.impure.contains_str(path) }
 
-/// Notes that somebody who asked once has this result.
-pub fn Hub.hand_out(mut h: Hub, q: u64) {
+/// Notes that somebody who asked once has this result. Returns whether it was there before they asked.
+pub fn Hub.hand_out(mut h: Hub, q: u64) -> bool {
+    let known = !h.queries[q].new
+    h.queries[q].new = false
     h.queries[q].hit = true
     if h.queries[q].reads.contains(IMPURE) { h.queries[q].ran = 0 }
+    known
 }
 
 /// Where the answer to a call is, if it needn't run for that.
@@ -122,12 +127,13 @@ pub fn Hub.learn(mut h: Hub, a: onebase.app.Ask, move answer: onebase.app.Answer
         h.refile(q, answer.reads)
         h.queries[q].tail = answer.tail
         h.queries[q].ran = h.round
+        h.queries[q].new = !(a.from is .Subscription)
         h.weigh(q)
         return q
     }
     h.make_room(LOOK_AT)
     if h.personal.len() > MAX_PERSONAL { h.personal.clear() }
-    let fresh = Query { ask: a.clone(), key: key.clone(), reads: [], tail: answer.tail, watchers: [], used: true, ran: h.round }
+    let fresh = Query { ask: a.clone(), key: key.clone(), reads: [], tail: answer.tail, watchers: [], used: true, ran: h.round, new: !(a.from is .Subscription) }
     let q = match (try h.free.pop()) {
         .Ok(at) => {
             h.queries[at] = move fresh
@@ -199,7 +205,31 @@ pub fn Hub.unwatch(mut h: Hub, q: u64, slot: u64, id: str) {
     }
 }
 
-pub fn Hub.call_of(h: Hub, q: u64) -> onebase.app.Ask { h.queries[q].ask.clone() }
+/// Those that `gone` has have all left, by their slots, and watched `queries`. When many leave at once, one at a time takes too long: each query's
+/// watchers would be gone through for every one of them.
+pub fn Hub.unwatch_all(mut h: Hub, queries: Vec<u64>, gone: Vec<bool>) {
+    for q in queries {
+        // It may have been here already: a query can be in the list twice.
+        if h.queries[q].watchers.is_empty() { continue }
+        // Not retain(), which puts every one that stays in its place again.
+        let i = h.queries[q].watchers.len()
+        while i > 0 {
+            i -= 1
+            if gone[h.queries[q].watchers[i].slot] { let _ = try h.queries[q].watchers.swap_remove(i) }
+        }
+        if h.queries[q].watchers.is_empty() {
+            h.watched -= 1
+            h.forget(q)
+        }
+    }
+}
+
+/// The call to run again for whoever watches it.
+pub fn Hub.call_of(h: Hub, q: u64) -> onebase.app.Ask {
+    let a = h.queries[q].ask.clone()
+    a.from = .Subscription
+    a
+}
 
 priv fn Hub.forget(mut h: Hub, q: u64) {
     h.unfile(q)

@@ -37,6 +37,8 @@ export type Native = {
   moduleOver(name: string): { default?: unknown } | undefined;
   /** What runs now may go on for this many ms from now, or with 0 without end. Returns how long it could have before. */
   patience(ms: number): number;
+  /** What runs now is stopped after this many ms if anybody waits for the engine, and stopped() is told 5. With 0 it isn't. `others`: somebody does wait. */
+  hurry(ms: number, others: boolean): void;
   /** ctx.db.query() of a table by its number: see engines/hot.c. */
   query(db: object, table: number): unknown;
   /** The app's tables, as JSON, and what those queries need from fast.ts. false: the engine can't take queries of them. */
@@ -56,6 +58,8 @@ export type Native = {
   row(on: number, id: string): any;
   /** Inserts, updates or deletes a document: see PUTS in driver.ts. */
   put(which: 1 | 2 | 3, params: unknown[]): void;
+  /** change(), spend() and the UPDATE in one. undefined: nothing has happened, and these have to say why. */
+  rewrite(how: 1 | 2, table: number, id: string, before: object, value: unknown, validator: unknown, budget: object): string | undefined;
   /** Rejects a promise of the engine's with an error, after some rounds. */
   settle(rounds: number, promise: Promise<unknown>, err: unknown): void;
   random<T extends ArrayBufferView>(into: T): T;

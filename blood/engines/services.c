@@ -95,6 +95,8 @@ int ob_loop_idle(void) {
     if (!cores) cores = ob_cores();
     return cores > 1 && atomic_load_explicit(&loop_waits, memory_order_relaxed);
 }
+static atomic_int calls;
+int ob_calls(int n) { return atomic_fetch_add_explicit(&calls, n, memory_order_relaxed) + n; }
 void ob_loop_woken(void) { slept(loop_wake); }
 
 void ob_done_free(ObDone *d) { free(d->head), free(d->body), free(d); }

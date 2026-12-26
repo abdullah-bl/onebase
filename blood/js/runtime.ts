@@ -6,6 +6,7 @@ import { startupEnv, env, memory, FileBlob, served } from "./shims"; // first: i
 import type { FunctionType } from "../../src/api";
 import { createAdmin, loadAdminKey, type DashboardAssets } from "../../src/engine/admin";
 import { AuthError } from "../../src/engine/auth";
+import * as calllog from "../../src/engine/calllog";
 import { getPath, OnebaseError, type ReadSet, type Write } from "../../src/engine/database";
 import * as deployments from "../../src/engine/deployments";
 import { EnvVars } from "../../src/engine/env-vars";
@@ -18,15 +19,19 @@ import type { UserIdentity } from "../../src/server";
 import { VERSION } from "../../src/version";
 import { AsyncLocalStorage } from "./async_hooks";
 import { checkImports, load } from "./deploy";
-import { HostDriver, type Tx } from "./driver";
+import { HostDriver, HURRY_MS, PUT_OFF, type Tx } from "./driver";
 import { HostPostgres, Unreachable, unreachable } from "./driver-postgres";
-import { Change, keyValue, mutate, query, setUp } from "./fast";
+import { Change, keyValue, mutate, query, setUp, type Again } from "./fast";
+import * as notes from "./log";
 import { native } from "./native";
 import { basename, extname, join } from "./node/path";
 import { format } from "./node/util";
 import { hooks } from "./postgres";
-import { beginTurn, clearTimeout, enqueue, here, later, runNext, sayWhen, setInterval, setTimeout, turn, whenFinished } from "./tasks";
+import { beginTurn, clearTimeout, enqueue, here, later, resumes, runNext, sayWhen, setInterval, setTimeout, turn, whenFinished } from "./tasks";
 import { Request, Response } from "./web";
+
+/** build.ts exports these. */
+const { capture, reasonOf } = calllog as any;
 
 // ---------- Messages ----------
 
@@ -35,10 +40,18 @@ type Identity = UserIdentity | null;
 /** `long`: no call takes the way of fast.ts. For engines/train.c. */
 type Options = { path: string; site: string; public: string; hops: number; reader: boolean; ms: number; mb: number; long?: boolean };
 
+/** A mutation that is only tried, in an engine of its own: see `rehearse`. `inside`: the app or its scheduler called it, not a client. */
+type Rehearsal = { rehearse: string; args: unknown; who: Identity; inside: boolean };
+
 type Message =
   /** `deployment`: for a reader, the one whose code it runs. That's in the database, or comes along if it isn't yet. `mb`: all the memory it has. */
-  | { boot: Options; deployment?: string | null; mb?: number }
-  | { id: number; query: string; as: FunctionType | null; args: unknown; who: Identity }
+  | { boot: Options; deployment?: string | null; mb?: number; rehearses?: boolean }
+  | Rehearsal
+  | { drop: 1 }
+  /** `from`: "client" if it isn't there. `last`: nobody runs it again if it takes too long. */
+  | { id: number; query: string; as: FunctionType | null; args: unknown; who: Identity; from?: "http" | "subscription"; last?: 1 }
+  /** To hear what queries it has run, or with a body, what others have: see log.ts. */
+  | { log: 1 }
   | { id: number; call: string; kind: "mutation" | "action"; args: unknown; who: Identity; from: "client" | "http" }
   | { id: number; token: string }
   | { id: number; method: string; url: string; ip: string; headers: [string, string][] }
@@ -55,11 +68,14 @@ let driver: HostDriver | HostPostgres;
 /** Whether calls may take the way of fast.ts, which needs SQLite. */
 let short = false;
 let options: Options;
+/** This engine is for rehearsal.blood: it only tries mutations. */
+let rehearses = false;
 
 // ---------- Calls under way, and their limits ----------
 
 /** Something a client waits for. `expired`: why it no longer does. `saved`: a Postgres database has what it wrote. */
-type Scope = { id: number; name: string; kind: FunctionType | "other"; over: boolean; expired?: Error; saved?: boolean };
+/** `again`: a mutation that can be put off, and what it takes to run it again. */
+type Scope = { id: number; name: string; kind: FunctionType | "other"; over: boolean; expired?: Error; saved?: boolean; again?: Again; unlogged?: boolean };
 const scopes = new AsyncLocalStorage<Scope>();
 
 function begin(id: number, name: string, kind: Scope["kind"]): Scope {
@@ -71,6 +87,7 @@ function begin(id: number, name: string, kind: Scope["kind"]): Scope {
 
 function done(scope: Scope, value: unknown, about: object = {}) {
   if (scope.over) return;
+  if (rehearses) return rehearsed(scope);
   try {
     emit({ id: scope.id, ...about }, value);
     scope.over = true;
@@ -80,8 +97,11 @@ function done(scope: Scope, value: unknown, about: object = {}) {
 }
 function failed(scope: Scope, err: unknown, about: object = {}) {
   if (scope.over) return;
+  // onebase's own errors, as for writing too much. Others may have to do with this engine.
+  if (rehearses) return rehearsed(scope, (err as Error)?.constructor === OnebaseError ? (err as Error).message : undefined);
   scope.over = true;
-  runtime.logFailure(scope.name, err);
+  // Not one that runs again in another engine: see `stopped`.
+  if (!scope.unlogged) runtime.logFailure(scope.name, err);
   const { message, data } = runtime.toClientError(err, scope.name);
   emit({ id: scope.id, ...about, failed: message, data });
 }
@@ -228,6 +248,7 @@ function idle(): boolean {
 
 /** This turn went over a limit, and what it still had to do is gone. `why`: 2, its time was up; 3, it wanted too much memory. */
 function stopped(why: number) {
+  if (why === 5) return stoppedForOthers();
   const over = why === 2 ? `ran for more than ${formatMs(options.ms)}` : `needed more than ${options.mb} MB of memory`;
   if (!ready) return emit({ broken: `The deployed code ${over} while it was loading.`, plain: true });
   const deploy = deploying.within(turn);
@@ -236,7 +257,11 @@ function stopped(why: number) {
   const mine = [...running].filter((r) => r.scope === scope);
   const name = mine.at(-1)?.name ?? scope?.name ?? "A background task";
   const err = new OnebaseError(`${name} ${over}, the limit for one call.`);
+  if (rehearses) return rehearsed(scope, err.message);
+  // On the event loop's engines a query gets little time, and then runs again in another.
+  if (scope?.kind === "query" && !final && driver instanceof HostDriver) scope.unlogged = true;
   for (const r of mine) {
+    if (r.kind === "mutation") slow.add(r.name);
     running.delete(r);
     if (r.timer) clearTimeout(r.timer);
     r.end(err);
@@ -244,6 +269,100 @@ function stopped(why: number) {
   driver.stop((context) => scopes.within(context) === scope, err);
   // Not left to the function's promise: if it was stopped before its first `await`, nobody is listening to that yet.
   if (scope) failed(scope, err);
+}
+
+// ---------- Mutations that others would have to wait for ----------
+
+/**
+ * Those that computed for more than HURRY_MS while others waited, or went over a limit, by their names. Writes run one after
+ * another, so before one of these runs it's tried in another engine, on a thread of its own: see rehearsal.blood. If it doesn't
+ * end there, it never gets to hold up anybody here.
+ */
+const slow = new Set<string>();
+/** The code and variables that run now have this number. */
+let version = 0;
+let rehearsals = 0;
+/** So many may wait for that at most. How long, is in rehearsal.blood. */
+const MOST_REHEARSALS = 1024;
+
+/** Fails if the mutation doesn't end within its limits. */
+function rehearse(name: string, args: unknown, who: Identity, inside: boolean): Promise<void> {
+  if (rehearsals >= MOST_REHEARSALS) return Promise.reject(new OnebaseError("Too many slow mutations are waiting. Try again in a moment."));
+  rehearsals++;
+  return new Promise((resolve, reject) => {
+    const n = enqueue((_, said) => {
+      rehearsals--;
+      const { over, lines, ms } = JSON.parse(said);
+      if (over) return reject(Object.assign(new OnebaseError(over), { lines }));
+      if (ms < HURRY_MS / 2) slow.delete(name);
+      resolve();
+    });
+    const m: Rehearsal = { rehearse: name, args, who, inside };
+    emit({ rehearse: n, version, deployment: runtime.deployment?.id ?? null }, native.encode(JSON.stringify(m)));
+  });
+}
+
+/** Runs a client's mutation after a rehearsal. */
+function runLater(call: Again) {
+  const { id, name, args, who, source } = call;
+  const at = Date.now(), start = native.now();
+  const scope = begin(id, name, "mutation");
+  rehearse(name, args, who, false).then(
+    () => (short && mutate(name, call, source, false)) || whole(id, name, args, who, source, false),
+    (err) => {
+      const log = runtime.calls as any;
+      log.add({ id: log.nextId++, at, name, type: "mutation", source, ms: native.now() - start, ok: false, error: err.message, reason: reasonOf(err, name, source), lines: err.lines ?? [] }, false);
+      failed(scope, err);
+    },
+  );
+}
+
+/** This turn was stopped for those that wait, and what it still had to do is gone. */
+function stoppedForOthers() {
+  const write = driver instanceof HostDriver ? driver.running : null;
+  // One of fast.ts's says so itself.
+  if (write?.light) return (driver as HostDriver).undo(write, PUT_OFF);
+  const scope = scopes.within(write ? write.context : turn);
+  if (!scope?.again) return;
+  scope.over = true;
+  for (const r of running) {
+    if (r.scope !== scope) continue;
+    running.delete(r);
+    if (r.timer) clearTimeout(r.timer);
+    r.end(PUT_OFF);
+  }
+  driver.stop((context) => scopes.within(context) === scope, PUT_OFF);
+  putOff(scope.again);
+}
+function putOff(call: Again) {
+  slow.add(call.name);
+  runLater(call);
+}
+
+/** Those that the app or its scheduler calls can't be put off once they run: what else the turn had to do would be gone. */
+function rehearseInside() {
+  const run = runtime.runMutation.bind(runtime);
+  runtime.runMutation = async (ref, args, opts = {}) => {
+    if (slow.size && !scopes.getStore()?.again) {
+      let name = "";
+      try {
+        name = runtime.resolve(ref, "mutation", opts.allowInternal ?? false, (runtime as any).callerOf(opts)).name;
+      } catch {} // it says so itself
+      if (slow.has(name)) await rehearse(name, args, opts.identity ?? null, true);
+    }
+    return run(ref, args, opts);
+  };
+}
+
+/** In the engine that tries it: it's over. `why`: it went over a limit, and would again. */
+function rehearsed(scope: Scope | undefined, why?: string) {
+  if (scope) scope.over = true;
+  emit({ rehearsed: 1, over: why, lines: why && (capture.within(turn) ?? []) });
+}
+function tryOut({ rehearse: name, args, who, inside }: Rehearsal) {
+  if (!inside && short && mutate(name, { id: 0, args, who }, "client", false)) return;
+  const scope = begin(0, name, "mutation");
+  runtime.runMutation(name, args, { identity: who, allowInternal: inside, settle: "none" }).then(() => done(scope, null), (err) => failed(scope, err));
 }
 
 // ---------- What was read and written, as keys the Blood half can match ----------
@@ -282,7 +401,7 @@ function wrote(writes: Write[]) {
 }
 let ready = false;
 /** Any result may be another now: every live query runs again. */
-const changedAnywhere = () => void (ready && emit({ functions: functionTypes(), deployment: runtime.deployment?.id ?? null, same: true }));
+const changedAnywhere = () => void (ready && ++version && emit({ functions: functionTypes(), deployment: runtime.deployment?.id ?? null, same: true }));
 
 /** Each on a line. */
 function writeKeys(writes: Write[]): string {
@@ -324,6 +443,7 @@ async function boot(deployment: string | null, pushed?: Uint8Array) {
     opened: () => emit({ opened: true }),
     isPlain,
     isDeploy,
+    canWait: (context) => !!scopes.within(context)?.again,
     vectors: (changed, made) => {
       if (made.length) emit({ made });
       if (changed.length) emit({ vectors: changed });
@@ -334,7 +454,18 @@ async function boot(deployment: string | null, pushed?: Uint8Array) {
         emit({ search: id, index, select, dimensions, limit, tag }, vector);
       }),
     tableOf: (index) => Object.keys(runtime.catalog!.tables).find((t) => ((runtime.catalog!.tables[t] as any).vectorIndexes ?? []).includes(index))!,
-  }, options.reader);
+  }, options.reader && !rehearses, rehearses);
+  if (driver instanceof HostPostgres) {
+    notes.notes.first = () => void (rehearses || setTimeout(tellNotes, LOG_MS));
+    const database = driver;
+    database.rehearses = rehearses;
+    // A mutation goes on in many turns here. Until it's being saved, each of them may be too long.
+    resumes.call = (context) => {
+      const scope = scopes.within(context);
+      const may = !!scope?.again && !scope.over && database.writing((c) => scopes.within(c) === scope);
+      native.hurry(may ? HURRY_MS : 0, may && database.others);
+    };
+  }
   hooks.resumed = () => {
     changedAnywhere();
     void (runtime as any).syncDeployment(); // another server may have deployed meanwhile
@@ -354,10 +485,10 @@ async function boot(deployment: string | null, pushed?: Uint8Array) {
   const envVars = new EnvVars(() => (first ? ((first = false), startupEnv) : env));
   runtime = new Runtime({
     driver, ...code, blobs, envVars, siteUrl: options.site, loadCode: off(startupEnv.ONEBASE_DEPLOY) ? null : loadCode, actionWorkers: 0, queryWorkers: 0, timeLimits: { queryMs: 0, mutationMs: 0 },
-    log: { info: (m) => native.log(m, false), warn: (m) => native.log(`warn ${m}`, true), error: (m) => native.log(`error ${m}`, true) },
+    log: rehearses ? { info() {}, warn() {}, error() {} } : { info: (m) => native.log(m, false), warn: (m) => native.log(`warn ${m}`, true), error: (m) => native.log(`error ${m}`, true) },
   });
   (runtime as any).withinLimit = withinLimit;
-  if (driver instanceof HostDriver) setUp({ runtime, driver, scopes, running, done, failed, wrote, readKeys, whole });
+  if (driver instanceof HostDriver) setUp({ runtime, driver, scopes, running, done, failed, wrote, readKeys, whole, putOff });
   short = driver instanceof HostDriver && !options.long;
   if (options.reader) {
     if (postgres && pushed) return;
@@ -368,6 +499,7 @@ async function boot(deployment: string | null, pushed?: Uint8Array) {
   }
 
   watchDeploys();
+  rehearseInside();
   await runtime.init();
   // Another server may say only which tables it wrote to.
   runtime.onCommit(Object.assign(async ({ writes }: { writes?: Write[] }) => (writes ? wrote(writes) : changedAnywhere()), { idle: () => true }));
@@ -484,6 +616,8 @@ function watchDeploys() {
     setCode(...with_);
     const deploy = deploying.getStore();
     if (deploy) deploy.placed = true;
+    slow.clear();
+    version++;
     if (ready) emit(whatRuns());
     letWrite();
   };
@@ -571,23 +705,39 @@ async function sendParts(scope: Scope, answer: { gone: AbortController; sent: nu
 const endsSession = (err: unknown) => (err instanceof AuthError || err instanceof TokenRejected) && err.status === 401;
 
 /** A mutation, run by onebase's own code. */
-function whole(id: number, name: string, args: unknown, who: Identity, source: any) {
+function whole(id: number, name: string, args: unknown, who: Identity, source: any, canWait = true) {
   const scope = begin(id, name, "mutation");
+  if (canWait) scope.again = { id, name, args, who, source };
   const result = runtime.runMutation(name, args, { identity: who, source, settle: "none" });
   limitWait(scope, "mutation", result);
   result.then((value) => done(scope, value), (err) => failed(scope, err));
 }
 
+/** The query that runs now won't run again: see `last` in Message. */
+let final = false;
+
+/** With a Postgres database, engines tell of the queries they've run by themselves, this often. */
+const LOG_MS = 250;
+function tellNotes() {
+  const all = notes.take();
+  if (!all) return;
+  if (options.reader) emit({ logs: 1 }, native.encode(JSON.stringify(all)));
+  else notes.merge(runtime.calls, all);
+}
+
 function step(m: Message, body?: Uint8Array<ArrayBuffer>) {
   if ("query" in m) {
+    final = !!m.last;
     // null, from /api/run: whatever it is. It gets here only if it isn't a mutation or an action.
     if ((m.as === "query" || m.as === null) && short && query(m.query, m)) return;
     const scope = begin(m.id, m.query, "query");
     const readSet: ReadSet = { ids: new Set(), ranges: [] };
     try {
       const { name, fn, mount } = runtime.resolve(m.query, m.as, false);
-      // Without a record in the call log, which only the first engine has.
-      const result = (runtime as any).queryHere(name, fn, mount, m.args, { identity: m.who, readSet });
+      const start = native.now(), lines: any[] = [];
+      const result: Promise<{ value: unknown }> = capture.run(lines, () => (runtime as any).queryHere(name, fn, mount, m.args, { identity: m.who, readSet }));
+      const noted = (bad: boolean, err?: unknown) => void (scope.unlogged || notes.note(name, m.from ?? "client", start, lines, fn.expectedMs, bad, err));
+      result.then(() => noted(false), (err) => noted(true, err));
       limitWait(scope, "query", result);
       result.then(
         ({ value }: { value: unknown }) => done(scope, value, { reads: readKeys(readSet) }),
@@ -598,10 +748,21 @@ function step(m: Message, body?: Uint8Array<ArrayBuffer>) {
       failed(scope, err, { reads: [] });
     }
   } else if ("call" in m) {
+    if (m.kind === "mutation" && slow.size && slow.has(m.call)) return runLater({ id: m.id, name: m.call, args: m.args, who: m.who, source: m.from });
     if (m.kind === "mutation" && short && mutate(m.call, m, m.from)) return;
     if (m.kind === "mutation") return whole(m.id, m.call, m.args, m.who, m.from);
     const scope = begin(m.id, m.call, m.kind);
     runtime.runAction(m.call, m.args, { identity: m.who, source: m.from }).then((value) => done(scope, value), (err) => failed(scope, err));
+  } else if ("rehearse" in m) {
+    tryOut(m);
+  } else if ("drop" in m) {
+    beginTurn(undefined);
+    running.clear();
+    driver.drop();
+  } else if ("log" in m) {
+    const told = body && JSON.parse(native.decode(body));
+    if (told) notes.merge(runtime.calls, "known" in told ? notes.fromKnown(told) : told);
+    else tellNotes();
   } else if ("commit" in m) {
     beginTurn();
     driver.commit();
@@ -652,6 +813,7 @@ function step(m: Message, body?: Uint8Array<ArrayBuffer>) {
   } else {
     const scope = begin(0, "startup", "other");
     options = { ...m.boot, mb: m.mb ?? m.boot.mb };
+    rehearses = !!m.rehearses;
     boot(m.deployment ?? null, body).then(
       () => ((ready = true), emit({ ready: VERSION, ...whatRuns() })),
       (err) => ((scope.over = true), emit({ broken: err instanceof Error ? err.message : String(err), plain: err instanceof OnebaseError })),

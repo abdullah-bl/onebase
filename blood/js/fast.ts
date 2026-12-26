@@ -16,7 +16,8 @@ import { CallBudget } from "../../src/engine/limits";
 import { Turns } from "../../src/engine/turns";
 import type { RegisteredFunction, UserIdentity } from "../../src/server";
 import type { AsyncLocalStorage } from "./async_hooks";
-import { DELETE, INSERT, READER, Tx, UPDATE, type HostDriver, type Write } from "./driver";
+import { DELETE, INSERT, PUT_OFF, READER, Tx, UPDATE, type HostDriver, type Write } from "./driver";
+import { note } from "./log";
 import { native } from "./native";
 import { beginTurn, clearTimeout, later, type setTimeout } from "./tasks";
 
@@ -26,9 +27,11 @@ const { wellFormed } = database_ as any;
 /** The clocks without onebase's guard, which only looks at what queries do. */
 const now = Date.now;
 
-type Scope = { id: number; name: string; kind: "query" | "mutation"; over: boolean };
+type Scope = { id: number; name: string; kind: "query" | "mutation"; over: boolean; unlogged?: boolean };
 type Identity = UserIdentity | null;
-export type Call = { id: number; args: unknown; who: Identity };
+export type Call = { id: number; args: unknown; who: Identity; from?: any };
+/** All that it takes to run a client's mutation once more. */
+export type Again = Call & { name: string; source: string };
 
 /** What runtime.ts has for calls. */
 export type Host = {
@@ -42,6 +45,8 @@ export type Host = {
   readKeys(reads: ReadSet): string[];
   /** Has onebase's own code run a mutation. */
   whole(id: number, name: string, args: unknown, who: Identity, source: string): void;
+  /** Runs one that others had to wait for once more, when it's known that it ends. */
+  putOff(call: Again): void;
 };
 let host: Host;
 let runtime: any;
@@ -364,13 +369,35 @@ class Own extends Local {
     return this.call.waits() ? this.call.whole().db.get(...args) : super.get(...args);
   }
   override patch(...args: unknown[]): Promise<void> {
-    return this.now((over) => this.change(PATCH, args, over)) ?? this.call.whole().db.patch(...args);
+    return this.quick(PATCH, args) ?? this.now((over) => this.change(PATCH, args, over)) ?? this.call.whole().db.patch(...args);
   }
   override replace(...args: unknown[]): Promise<void> {
-    return this.now((over) => this.change(REPLACE, args, over)) ?? this.call.whole().db.replace(...args);
+    return this.quick(REPLACE, args) ?? this.now((over) => this.change(REPLACE, args, over)) ?? this.call.whole().db.replace(...args);
   }
   override delete(...args: unknown[]): Promise<void> {
     return this.now((over) => this.remove(args, over)) ?? this.call.whole().db.delete(...args);
+  }
+  /** change(), if everything is as usual: in fewer steps, but as many rounds. null: change() has to look at it. */
+  private quick(how: 1 | 2, args: unknown[]): Promise<void> | null {
+    const { call } = this;
+    const three = args.length > 2;
+    const id = args[three ? 1 : 0], value = args[three ? 2 : 1];
+    if (typeof id !== "string" || !id || call.waits() || call.tx.on_ || !native.plain(value)) return null;
+    const row = native.row(0, id) as { tbl: string; ct: number; doc: Doc } | null | undefined;
+    const table = row && tables.get(row.tbl);
+    if (!table || !table.simple || (three && args[0] !== row.tbl)) return null;
+    (call.turns as any).writing++;
+    return native.after(5, () => {
+      const { doc } = row;
+      let text = call.tx.rewrite(how, table.number, id, doc, value, table.validator, this.budget!);
+      if (text !== undefined) keys = native.written();
+      else {
+        text = this.prepare(how, table, id, doc, value);
+        this.spend(table, text);
+        this.direct.put(UPDATE, [text, id], text.length);
+      }
+      (this as any).writes.push(new Change(table.name, id, doc, row.ct, text, keys));
+    }, 7, call.over);
   }
   private now(write: (over: () => void) => Promise<void> | null): Promise<void> | null {
     const { call } = this;
@@ -553,7 +580,8 @@ class Mutation implements Write {
   declare private signedOut: string[] | null;
   declare private cursors: Map<string, number> | null;
 
-  constructor(private known: Known, readonly scope: Scope, readonly who: Identity, private readonly args: unknown, private readonly source: string) {
+  /** `canWait`: see Write in driver.ts. */
+  constructor(private known: Known, readonly scope: Scope, readonly who: Identity, private readonly args: unknown, private readonly source: string, readonly canWait: boolean) {
     this.at = now();
     this.start = native.now();
     this.name = known.name;
@@ -715,6 +743,10 @@ class Mutation implements Write {
   }
   failed(err: unknown) {
     this.leave();
+    if (err === PUT_OFF) {
+      runtime.calls.active--;
+      return host.putOff({ id: this.scope.id, name: this.name, args: this.args, who: this.who, source: this.source });
+    }
     if (err === MOVED) {
       runtime.calls.active--;
       return later(() => host.whole(this.scope.id, this.name, this.args, this.who, this.source));
@@ -745,8 +777,9 @@ class Query {
   declare readonly reads: ReadSet;
   declare made: Record<string, unknown> | null;
   declare all: any;
+  private readonly start = native.now();
 
-  constructor(private readonly known: Known, readonly scope: Scope, readonly who: Identity) {
+  constructor(private readonly known: Known, readonly scope: Scope, readonly who: Identity, private readonly source: any, readonly lines: any[]) {
     this.name = known.name;
     this.reads = { ids: new Set(), ranges: [], keys: [] } as ReadSet;
     this.tx = new Tx(READER);
@@ -778,6 +811,7 @@ class Query {
       return this.failed(err);
     }
     this.tx.end();
+    note(this.name, this.source, this.start, this.lines, this.known.fn.expectedMs, false);
     host.done(this.scope, value, { reads: host.readKeys(this.reads) });
   }
   end(err: Error) {
@@ -787,6 +821,7 @@ class Query {
   private failed(err: unknown) {
     this.tx.end();
     host.running.delete(this);
+    if (!this.scope.unlogged) note(this.name, this.source, this.start, this.lines, this.known.fn.expectedMs, true, err);
     host.failed(this.scope, err, { reads: host.readKeys(this.reads) });
   }
 }
@@ -801,11 +836,11 @@ export function setUp(by: Host) {
 }
 
 /** Both return false if onebase has to do it. */
-export function mutate(name: string, call: Call, source: string): boolean {
+export function mutate(name: string, call: Call, source: string, canWait = true): boolean {
   const k = find(name, "mutation");
   if (!k) return false;
   runtime.calls.active++;
-  const m = new Mutation(k, { id: call.id, name, kind: "mutation", over: false }, call.who, call.args ?? {}, source);
+  const m = new Mutation(k, { id: call.id, name, kind: "mutation", over: false }, call.who, call.args ?? {}, source, canWait);
   beginTurn(m.context);
   host.driver.add(m);
   return true;
@@ -813,8 +848,8 @@ export function mutate(name: string, call: Call, source: string): boolean {
 export function query(name: string, call: Call): boolean {
   const k = find(name, "query");
   if (!k) return false;
-  const q = new Query(k, { id: call.id, name, kind: "query", over: false }, call.who);
-  beginTurn(enter(q.scope, undefined, { ...k.frame, reads: q.reads }));
+  const q = new Query(k, { id: call.id, name, kind: "query", over: false }, call.who, call.from ?? "client", []);
+  beginTurn(enter(q.scope, q.lines, { ...k.frame, reads: q.reads }));
   q.run(call.args ?? {});
   return true;
 }

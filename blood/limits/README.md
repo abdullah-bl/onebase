@@ -85,7 +85,7 @@ On December 26, with the first engine on its own thread, answers sent in small r
 | Live subscribers | 80,000 → 120,000 | 80,000 (*****) |
 | Reads of 5 MB at once | 75 → 100 | 500, the most tried, with 44 MB of memory |
 
-(*****) At 120,000 it stayed up and turned about 19,500 away, but later disconnected all the others too.
+(*****) At 120,000 it stayed up and turned about 19,500 away, but later disconnected all the others too. That's [fixed](#120000-live-subscribers).
 
 - **At 80,000 busy connections it ran out of memory,** after answering 279,187 requests.
 - **60,000 connections worked on a fresh server.** Straight after a run with 40,000, 96% were turned away.
@@ -93,6 +93,16 @@ On December 26, with the first engine on its own thread, answers sent in small r
 - **An endless query,** called by 8 clients at once on one core: other clients' reads took up to 5.7 ms in 99 of 100 cases. They used to wait 5 to 25 seconds.
 
 Every confirmed message that was looked for was there. [`stress.ts`](stress.ts) has the misuse tests.
+
+### 120,000 live subscribers
+
+Watching the container's memory while it happened showed three faults. The first two were measured. The third follows from the code, and fits what the test saw then; when it was repeated, the server ran out of memory before it came to that.
+
+- **It let in too many.** A connected socket takes about 4.5 KB, most of it in the kernel. New ones were taken until memory was 85% full, and that's also where the server refuses all other work. With 97,000 idle ones it was at 86% and stayed there: it answered nothing, though nothing was going on. Sockets are now turned away 10 points earlier.
+- **Clients that leave together take memory first.** For a client that has gone, the kernel keeps a 4 KB page until the server reads its goodbye. When 60,000 left at once, that was 213 MB within 0.2 seconds, and the server took 3 seconds to work through them. It now reads all the goodbyes first and closes the connections after that: 54 MB.
+- **The emergency brake made it worse.** Above 92% the server disconnects some clients every 0.1 seconds. That frees nothing right away, so it went on until none were left. Now it waits for those that are leaving, and a second between two rounds.
+
+The same test now, on 512 MB: 83,846 were let in, the others were told that there's no room. None was disconnected, all of them got the newest message, and the server was fine after they had left together.
 
 ## Read these with care
 

@@ -2072,6 +2072,7 @@ int ob_js_step(ObEngine *e, const char *text, size_t len, const uint8_t *body, s
     e->deadline = 0;
     /* Left alone, it looks for garbage each time the heap has grown by half, and the heap is small. */
     if (e->rt->malloc_gc_threshold < GARBAGE) e->rt->malloc_gc_threshold = GARBAGE;
+    ob_pg_ring();
     return why;
 }
 

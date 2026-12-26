@@ -57,11 +57,12 @@ static void note_text(const char *s) {
     if (n) add(&asked, s, n);
 }
 
-/* It's rung once for all that's asked before it's heard. */
-static void ring(void) {
+/* Has postgres.blood look at what was asked. That's at the end of a turn, so all of it goes to the database at once. */
+void ob_pg_ring(void) {
     uint64_t one = 1;
-    if (!rung && write(bell, &one, sizeof one) < 0) {}
-    rung = 1;
+    pthread_mutex_lock(&lock);
+    if (asked.len && !rung) rung = write(bell, &one, sizeof one) > 0;
+    pthread_mutex_unlock(&lock);
 }
 
 int ob_pg_bell(void) { return bell; }
@@ -550,7 +551,7 @@ void ob_pg_hand_over(int64_t id, int conn) {
 static int ask_blood(int what, int64_t id, int conn) {
     pthread_mutex_lock(&lock);
     int mine = !by_libpq;
-    if (mine || what == 3) note(what, id, conn), ring();
+    if (mine || what == 3) note(what, id, conn);
     pthread_mutex_unlock(&lock);
     return mine;
 }
@@ -579,7 +580,6 @@ void ob_pg_query(int64_t id, int conn, const char *sql, int name, int fresh, int
         for (int i = 0; i < count; i++) note_text(values[i]);
         uint32_t size = htonl(asked.len - from - 4);
         memcpy(asked.at + from, &size, 4);
-        ring();
     }
     pthread_mutex_unlock(&lock);
     if (mine) return;
@@ -602,8 +602,9 @@ void ob_pg_close(int conn) {
 /* The server stops, and postgres.blood with it. */
 void ob_pg_stop(void) {
     pthread_mutex_lock(&lock);
-    note(4, 0, 0), ring();
+    note(4, 0, 0);
     pthread_mutex_unlock(&lock);
+    ob_pg_ring();
 }
 
 /* Asks one thing and waits for it: only for the start. Returns 1, 0 if it failed, or -1 without a Postgres database. */
@@ -620,6 +621,7 @@ int ob_pg_now(const char *sql, char **out) {
         pthread_mutex_unlock(&lock);
         if (step) ob_pg_query(w.id, conn, sql, -1, 1, 10, 0, NULL);
         else conn = ob_pg_open(w.id);
+        ob_pg_ring();
         pthread_mutex_lock(&lock);
         while (!w.text) pthread_cond_wait(&answered, &lock);
         for (Wait **at = &waits; *at; at = &(*at)->next)

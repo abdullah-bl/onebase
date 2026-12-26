@@ -78,6 +78,8 @@ priv struct Conn {
     text: std.bytes.Bytes
     rows: u64
     fine: bool
+    /// It's complete, or it failed.
+    done: bool
     columns: Vec<Column>
     /// The columns of the statements that are kept, by their number.
     known: Vec<Vec<Column>>
@@ -102,6 +104,8 @@ pub fn direct(url: str) -> Option<pg.Config> needs { onebase.engine.Js } {
     }
     // Other characters have to be normalized first, which `pg` doesn't do.
     for b in std.bytes.of_str(config.password) { if b >= 0x80 { return .None } }
+    // Several servers to choose from.
+    if config.host.contains(",") { return .None }
     if config.sslmode is .Require | .VerifyFull { return .None }
     .Some(config)
 }
@@ -109,7 +113,7 @@ pub fn direct(url: str) -> Option<pg.Config> needs { onebase.engine.Js } {
 priv fn fresh(number: i32, phase: Phase) -> Conn {
     Conn {
         number, phase, token: 0, addresses: [], tx: [], sent: 0, rx: std.bytes.Bytes.new(), want_write: false, until: 0, opening: 0, waiting: 0, news: std.VecDeque.new(),
-        scram: .None, proven: false, welcome: false, pid: 0, secret: 0, asked: [], first: 0, quiet: false, text: std.bytes.Bytes.new(), rows: 0, fine: true, columns: [], known: [], spoiled: std.bytes.Bytes.new(),
+        scram: .None, proven: false, welcome: false, pid: 0, secret: 0, asked: [], first: 0, quiet: false, text: std.bytes.Bytes.new(), rows: 0, fine: true, done: false, columns: [], known: [], spoiled: std.bytes.Bytes.new(),
     }
 }
 
@@ -203,6 +207,7 @@ priv fn columns_of(fields: [pg.FieldDesc]) -> Vec<Column> {
 /// The next one gets its answer now.
 priv fn begin(mut c: Conn, now: u64) {
     c.fine = true
+    c.done = false
     c.rows = 0
     c.text.clear()
     c.until = 0
@@ -491,19 +496,22 @@ priv fn sign_in_with(mut c: Conn, config: pg.Config, move m: pg.BackendMsg) -> S
 /// Takes one message on an open connection. Returns why it can't go on, if so.
 priv fn hear(mut c: Conn, tag: u8, body: [u8], now: u64) -> Option<str> needs { onebase.engine.Js } {
     let busy = c.first < c.asked.len()
+    // Whether the first one still waits for its answer, and not only for the word that the next may come.
+    let open = busy && !c.done
     match tag {
         'D' => {
-            if !busy { return .Some("it sent a row nobody asked for") }
+            if !open { return .Some("it sent a row nobody asked for") }
             let s = c.asked[c.first]
-            if s.id == 0 || !c.fine { return .None }
+            if s.id == 0 { return .None }
             c.text.push_str(if c.rows == 0 { "{\"rows\":[{" } else { "},{" })
             c.rows += 1
             let whole = if s.described || s.name < 0 { push_row(mut c.text, c.columns.view_of(), body) } else { push_row(mut c.text, c.known[s.name.to_u64()].view_of(), body) }
             if !whole { return .Some("it sent a row that can't be understood") }
         }
         'C' | 'I' => {
-            if !busy { return .Some("it answered something nobody asked") }
+            if !open { return .Some("it answered something nobody asked") }
             let s = c.asked[c.first]
+            c.done = true
             // How many rows is at the end of what it says it did.
             let end = if body.len() > 0 { body.len() - 1 } else { 0 }
             if s.kind == .Commit && end == 8 && std.bytes.eq(body[0..8], b"ROLLBACK") {
@@ -525,7 +533,7 @@ priv fn hear(mut c: Conn, tag: u8, body: [u8], now: u64) -> Option<str> needs { 
             if !s.synced { finish(mut c, now) }
         }
         'Z' => {
-            if !busy || !c.asked[c.first].synced { return .Some("it was ready too early") }
+            if !busy || !c.done || !c.asked[c.first].synced { return .Some("it was ready too early") }
             finish(mut c, now)
         }
         'T' => {
@@ -543,6 +551,7 @@ priv fn hear(mut c: Conn, tag: u8, body: [u8], now: u64) -> Option<str> needs { 
             if !busy || e.severity == "FATAL" || e.severity == "PANIC" { return .Some("${e.severity}: ${e.message}") }
             // Everything up to the next sync is skipped.
             c.fine = false
+            c.done = true
             c.text = failure(e.message, e.code, e.detail, false)
             let synced = false
             for i in c.first..c.asked.len() { if c.asked[i].synced { synced = true } }
@@ -550,15 +559,17 @@ priv fn hear(mut c: Conn, tag: u8, body: [u8], now: u64) -> Option<str> needs { 
             while !c.asked[c.first].synced {
                 finish(mut c, now)
                 c.fine = false
+                c.done = true
             }
         }
         'A' => {
             if (try pg.decode_backend(tag, body)) is .Ok(.NotificationResponse { payload, .. }) { c.news.push_back(payload.clone()) }
             tell_news(mut c)
         }
-        'G' | 'H' | 'W' => return .Some("it wants to copy, which isn't supported")
         // That a statement was taken in, settings, notices.
-        _ => {}
+        '1' | '2' | 'S' | 'N' => {}
+        'G' | 'H' | 'W' => return .Some("it wants to copy, which isn't supported")
+        _ => return .Some("it sent something that can't be understood")
     }
     .None
 }

@@ -87,14 +87,63 @@ export const TYPES: Record<string, string> = {
   avif: "image/avif", ico: "image/x-icon", woff: "font/woff", woff2: "font/woff2", wasm: "application/wasm", pdf: "application/pdf", mp4: "video/mp4", mp3: "audio/mpeg", xml: "application/xml", csv: "text/csv", zip: "application/zip",
 };
 
-/** Bun.file(): read when somebody wants what's in it. */
+/** How much of a file is read at once. */
+const PIECE = 262_144;
+/** Bun.file(): read when somebody wants what's in it, or a part of one. */
 export class FileBlob extends web.Blob {
-  constructor(readonly name: string) {
-    super([], { type: TYPES[/\.([^./]+)$/.exec(name)?.[1]?.toLowerCase() ?? ""] ?? "application/octet-stream" });
+  constructor(readonly name: string, type?: string, readonly from = 0, private readonly to = Infinity) {
+    super([], { type: type ?? TYPES[/\.([^./]+)$/.exec(name)?.[1]?.toLowerCase() ?? ""] ?? "application/octet-stream" });
   }
-  override bytesNow() { return native.readFile(this.name); }
-  override get size() { return Math.max(0, native.file(this.name, 0)); }
+  override bytesNow() { return native.readFile(this.name, this.from, Math.min(this.to, Number.MAX_SAFE_INTEGER)); }
+  override async bytes() { return this.bytesNow(); }
+  override async arrayBuffer() { return this.bytesNow().buffer; }
+  override get size() { return Math.max(0, Math.min(this.to, native.file(this.name, 0)) - this.from); }
+  override stream() {
+    let at = this.from;
+    return new web.ReadableStream<Uint8Array>({
+      pull: (c) => {
+        const bytes = native.readFile(this.name, at, Math.min(this.to, at + PIECE));
+        at += bytes.length;
+        if (bytes.length) c.enqueue(bytes);
+        else c.close();
+      },
+    });
+  }
+  override slice(start = 0, end = Infinity, type = "") {
+    const { size } = this;
+    const at = (n: number) => this.from + (n < 0 ? Math.max(0, size + n) : Math.min(n, size));
+    return new FileBlob(this.name, type, at(start), Math.max(at(start), at(end)));
+  }
   async exists() { return native.file(this.name, 0) >= 0; }
+}
+
+/** Written on another thread: the disk may take its time. */
+const append = (path: string, bytes: Uint8Array, first = false) =>
+  new Promise<void>((resolve, reject) => {
+    const id = enqueue((status, code, why) => (status < 0 ? reject(Object.assign(new Error(`${path}: ${native.decode(why)}`), { code })) : resolve()));
+    native.append(id, path, bytes, first);
+  });
+
+/** Writes a file bit by bit. It's there only once all of it is. */
+async function writePieces(path: string, body: web.ReadableStream<Uint8Array | string>) {
+  const reader = body.getReader();
+  let size = 0;
+  try {
+    await append(path, new Uint8Array(0), true);
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const bytes = typeof value === "string" ? native.encode(value) : value!;
+      await append(path, bytes);
+      size += bytes.length;
+    }
+    native.file(path, 5);
+  } catch (err) {
+    native.file(path, 6);
+    void reader.cancel(err).catch(() => {});
+    throw err;
+  }
+  return size;
 }
 
 /** FNV-1a. Bun's is another one: only good for telling things apart. */
@@ -114,10 +163,13 @@ const Bun = {
   SQL: Pool,
   password,
   hash,
-  file: (path: string) => new FileBlob(path),
+  file: (path: string, options?: { type?: string }) => new FileBlob(path, options?.type),
   async write(path: string | FileBlob, data: string | web.Response | web.Blob | Uint8Array) {
-    const bytes = await new web.Response(data instanceof web.Response ? data.body : data).bytes();
-    native.writeFile(typeof path === "string" ? path : path.name, bytes);
+    const name = typeof path === "string" ? path : path.name;
+    const from = data instanceof web.Response ? data : new web.Response(data);
+    if (from.streams || from.file instanceof FileBlob) return writePieces(name, from.body!);
+    const bytes = await from.bytes();
+    native.writeFile(name, bytes);
     return bytes.length;
   },
   sleep: (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)),

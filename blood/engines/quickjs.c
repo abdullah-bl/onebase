@@ -1608,14 +1608,18 @@ NATIVE(write_file) {
     JS_FreeCString(ctx, path);
     return result;
 }
+/* readFile(path, from, to): all of it, or a part. */
 NATIVE(read_file) {
+    double from = 0, to = 9e15;
+    if ((argc > 1 && JS_ToFloat64(ctx, &from, argv[1])) || (argc > 2 && JS_ToFloat64(ctx, &to, argv[2]))) return JS_EXCEPTION;
     const char *path = JS_ToCString(ctx, argv[0]);
     if (!path) return JS_EXCEPTION;
     struct stat st;
     int fd = open(path, O_RDONLY | O_CLOEXEC);
-    char *b = fd >= 0 && !fstat(fd, &st) && S_ISREG(st.st_mode) ? malloc(st.st_size + 1) : NULL;
-    ssize_t n = 0, got = 0;
-    while (b && n < st.st_size && (got = read(fd, b + n, st.st_size - n)) > 0) n += got;
+    int fine = fd >= 0 && !fstat(fd, &st) && S_ISREG(st.st_mode);
+    ssize_t all = fine ? (to < st.st_size ? (ssize_t)to : st.st_size) - (ssize_t)from : 0, n = 0, got = 0;
+    char *b = fine ? malloc((all > 0 ? all : 0) + 1) : NULL;
+    while (b && n < all && (got = pread(fd, b + n, all - n, (off_t)from + n)) > 0) n += got;
     JSValue result = !b || got < 0 ? file_failed(ctx, path) : new_bytes(ctx, b, n);
     free(b);
     if (fd >= 0) close(fd);
@@ -1623,7 +1627,7 @@ NATIVE(read_file) {
     return result;
 }
 /* file(path, what): what 0, its size, or -1 if there's none; 1, removes it; 2, makes a folder and those above it;
-   3, how many bytes the disk has left; 4, and has in all. */
+   3, how many bytes the disk has left; 4, and has in all; 5 and 6: what append() has made of it is all of it, or isn't wanted. */
 NATIVE(file) {
     int what;
     if (JS_ToInt32(ctx, &what, argv[1])) return JS_EXCEPTION;
@@ -1642,6 +1646,10 @@ NATIVE(file) {
         }
         got = mkdir(copy, 0755) && errno != EEXIST ? -1 : 0;
         free(copy);
+    } else if (what > 4) {
+        char tmp[4096];
+        snprintf(tmp, sizeof tmp, "%s.part", path);
+        got = what == 5 ? rename(tmp, path) : unlink(tmp) && errno != ENOENT ? -1 : 0;
     } else got = statvfs(path, &disk) ? -1 : (double)(what == 3 ? disk.f_bavail : disk.f_blocks) * disk.f_frsize;
     JSValue result = got < 0 && what ? file_failed(ctx, path) : JS_NewFloat64(ctx, got);
     JS_FreeCString(ctx, path);
@@ -1702,6 +1710,20 @@ NATIVE(fetch) {
     if (method && url && headers) ob_fetch(id, method, url, headers, body, n, JS_ToBool(ctx, argv[5]));
     JS_FreeCString(ctx, method), JS_FreeCString(ctx, url), JS_FreeCString(ctx, headers);
     return method && url && headers ? JS_UNDEFINED : JS_EXCEPTION;
+}
+/* append(id, path, bytes, first): to what's there of a file that comes in pieces, on another thread. It has its name only once
+   `file(path, 5)` says it's whole. */
+NATIVE(append) {
+    int64_t id;
+    size_t n;
+    char tmp[4096];
+    const uint8_t *b = bytes_of(ctx, argv[2], &n);
+    const char *path = b && !own_id(ctx, &id, argv[0]) ? JS_ToCString(ctx, argv[1]) : NULL;
+    if (!path) return JS_EXCEPTION;
+    snprintf(tmp, sizeof tmp, "%s.part", path);
+    JS_FreeCString(ctx, path);
+    ob_file_append(id, tmp, b, n, JS_ToBool(ctx, argv[3]));
+    return JS_UNDEFINED;
 }
 /* password(id, bytes, hash): checks it, or without a hash makes one. */
 NATIVE(password) {
@@ -1811,6 +1833,25 @@ NATIVE(digest) {
     else why = ob_digest(name, b, n, out, &len);
     JS_FreeCString(ctx, name);
     return why ? refused(ctx, why) : new_bytes(ctx, out, len);
+}
+/* sha256(): a hash to be made bit by bit. sha256(it, bytes) adds some, and sha256(it, null) ends it. */
+NATIVE(sha256) {
+    _Alignas(16) uint8_t state[OB_SHA256] = {0};
+    size_t n;
+    if (argc < 1 || JS_IsUndefined(argv[0])) {
+        ob_sha256_start(state);
+        return new_bytes(ctx, state, sizeof state);
+    }
+    uint8_t *it = (uint8_t *)bytes_of(ctx, argv[0], &n), out[32];
+    if (!it) return JS_EXCEPTION;
+    if (n != sizeof state) return refused(ctx, "That's no hash.");
+    memcpy(state, it, sizeof state);
+    if (argc < 2 || JS_IsNull(argv[1])) return ob_sha256_end(state, out), new_bytes(ctx, out, 32);
+    const uint8_t *b = bytes_of(ctx, argv[1], &n);
+    if (!b) return JS_EXCEPTION;
+    ob_sha256_add(state, b, n);
+    memcpy(it, state, sizeof state);
+    return JS_UNDEFINED;
 }
 NATIVE(hmac) {
     size_t kn, n;
@@ -2386,7 +2427,7 @@ ObEngine *ob_js_new(sqlite3 *db, sqlite3 *reader, uint64_t memory) {
     static const struct { const char *name; JSCFunction *call; int args; } calls[] = {
         {"sql", native_sql, 4}, {"documents", native_documents, 1}, {"emit", native_emit, 2}, {"random", native_random, 1}, {"byteLength", native_byte_length, 1},
         {"context", native_context, 0}, {"wakeAt", native_wake_at, 1}, {"now", native_now, 0}, {"encode", native_encode, 1}, {"decode", native_decode, 1},
-        {"writeFile", native_write_file, 2}, {"readFile", native_read_file, 1}, {"file", native_file, 2}, {"env", native_env, 0}, {"log", native_log, 2},
+        {"writeFile", native_write_file, 2}, {"readFile", native_read_file, 1}, {"append", native_append, 4}, {"sha256", native_sha256, 2}, {"file", native_file, 2}, {"env", native_env, 0}, {"log", native_log, 2},
         {"fetch", native_fetch, 1}, {"password", native_password, 3}, {"finished", native_finished, 0}, {"digest", native_digest, 2}, {"hmac", native_hmac, 2},
         {"verify", native_verify, 5}, {"sign", native_sign, 3}, {"aes", native_aes, 5}, {"postgres", native_postgres, 6}, {"rows", native_rows, 0}, {"postgresNow", native_postgres_now, 1},
         {"id", native_id, 1}, {"fits", native_fits, 3}, {"stored", native_stored, 1}, {"copy", native_copy, 2}, {"soon", native_soon, 5}, {"after", native_after, 4}, {"strays", native_strays, 0},

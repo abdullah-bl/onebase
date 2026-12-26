@@ -57,6 +57,12 @@ void ob_password_hash(int64_t id, const void *password, size_t len);
 void ob_password_verify(int64_t id, const void *password, size_t len, const char *hash);
 
 void ob_sha256(const void *data, size_t len, uint8_t out[32]);
+#define OB_SHA256 128
+/* Adds to a file, or starts it again. When it's done, ob_done() has 1, or -1 with the system's name for what went wrong as `head`. */
+void ob_file_append(int64_t id, const char *path, const void *data, size_t len, int first);
+void ob_sha256_start(void *state);
+void ob_sha256_add(void *state, const void *data, size_t len);
+void ob_sha256_end(void *state, uint8_t out[32]);
 void ob_hmac_sha256(const void *key, size_t key_len, const void *data, size_t len, uint8_t out[32]);
 /* These return NULL when done, or what went wrong. */
 const char *ob_digest(const char *name, const void *data, size_t len, uint8_t out[64], unsigned *out_len);

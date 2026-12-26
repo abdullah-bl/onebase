@@ -68,6 +68,14 @@ pub shareable extern service Js {
     fn postgres_hand_over(id: i64, conn: i32) = "ob_pg_hand_over";
     fn postgres_tune(fd: i32) = "ob_pg_tune";
     fn postgres_stop() = "ob_pg_stop";
+    /// Files on their way to a client. `path` ends in a zero.
+    fn file_open(@ptr path: [u8]) -> i32 = "ob_file_open";
+    fn file_close(fd: i32) = "ob_file_close";
+    /// How much from `at` on can be sent without waiting for the disk. The rest is to be fetched: then the loop is woken, and `file_fetched` tells for whom, or -1.
+    fn file_there(fd: i32, at: i64, most: u64) -> u64 = "ob_file_there";
+    fn file_fetch(id: i64, fd: i32, at: i64, most: u64) = "ob_file_fetch";
+    fn file_fetched() -> i64 = "ob_file_fetched";
+    fn file_send(to: i32, fd: i32, at: i64, most: u64) -> i64 = "ob_file_send";
     fn copy(@ptr mut to: [u8], from: Text, len: u64) -> u64 = "memcpy";
 }
 

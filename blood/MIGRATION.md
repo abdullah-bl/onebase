@@ -21,7 +21,8 @@ Steps 1 to 5 work: a real onebase app runs on [the new server](README.md). What 
 5. **Storage.** Done: files in S3-compatible storage, and Postgres. MySQL and libSQL stay with the current version.
    - Reads from Postgres use every core. When they're all different they're [about three times as fast](README.md#postgres) as in onebase on two cores and twice on one.
    - *Open:* `libpq` is still needed for encrypted connections, so there are two clients to look after. With OpenSSL under the one in Blood it could go.
-   - *Open:* files are held in memory whole while they pass through.
+   - Files [pass through in pieces](README.md#files), however large they are.
+   - *Open:* bodies for an app's own HTTP routes are still kept in memory whole, up to 64 MB.
 6. **Move over.** SQLite files already work in both directions, so an app can switch, and switch back.
 
 Pin Blood to one version and upgrade on purpose: it calls itself early pre-alpha and changes without staying compatible. Its cryptography is unaudited, so HTTPS is left to a proxy in front, and passwords and signatures to libraries people trust.

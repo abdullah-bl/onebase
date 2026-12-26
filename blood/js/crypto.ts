@@ -16,17 +16,23 @@ const digestName = (name: string | { name: string } | undefined) => {
 };
 
 export class CryptoHasher {
+  /** SHA-256 is worked out as it goes: a file may be large. The others keep what they get. */
+  private readonly state: Uint8Array | null;
   private parts: Uint8Array[] = [];
   private readonly name: string;
-  constructor(name: string) { this.name = digestName(name); }
+  constructor(name: string) {
+    this.name = digestName(name);
+    this.state = this.name === "SHA256" ? native.sha256() : null;
+  }
   update(data: Data) {
-    this.parts.push(typeof data === "string" ? native.encode(data) : bytesOf(data).slice());
+    if (this.state) native.sha256(this.state, bytesOf(data));
+    else this.parts.push(typeof data === "string" ? native.encode(data) : bytesOf(data).slice());
     return this;
   }
   digest(): Buffer;
   digest(encoding: "hex" | "base64" | "base64url"): string;
   digest(encoding?: "hex" | "base64" | "base64url") {
-    const out = Buffer.from(native.digest(this.name, joined([new Uint8Array(0), ...this.parts])));
+    const out = Buffer.from(this.state ? native.sha256(this.state, null) : native.digest(this.name, joined([new Uint8Array(0), ...this.parts])));
     return encoding ? out.toString(encoding) : out;
   }
 }

@@ -16,7 +16,7 @@ pub struct Done {
     pub value: std.bytes.Bytes
 }
 
-/// What has come of a few messages. All that belongs together is in one.
+/// What has come of a few lines.to_writer. All that belongs together is in one.
 pub struct News {
     pub done: Vec<Done>
     /// What has been written and saved, as keys. A write changes what a query found if they share one.
@@ -25,6 +25,8 @@ pub struct News {
     pub revoked: Vec<str>
     /// The app's functions, as the engine tells them, when its code or the variables it sees are others now.
     pub functions: Option<str>
+    /// Engines that loaded code for a deploy that has failed.
+    pub unused: Vec<u64>
     /// Why the app can't start.
     pub broken: Option<str>
 }
@@ -39,7 +41,7 @@ pub struct Writer {
 
 /// How many timers, network answers and so on it takes on before looking for messages again.
 const TASKS: u64 = 64
-/// It saves at least after this many messages. All that isn't saved yet is in the engine's memory.
+/// It saves at least after this many lines.to_writer. All that isn't saved yet is in the engine's memory.
 const GROUP: u64 = 256
 /// How long to wait, in ms, before trying again to save.
 const AGAIN_MS: i64 = 10
@@ -50,43 +52,43 @@ pub fn Writer.new(js: onebase.engine.Engine, limits: onebase.engine.Limits) -> W
 
 pub fn Writer.news(mut w: Writer) -> News { std.mem.replace(mut w.news, empty()) }
 
-priv fn empty() -> News { News { done: [], wrote: [], revoked: [], functions: .None, broken: .None } }
+priv fn empty() -> News { News { done: [], wrote: [], revoked: [], functions: .None, unused: [], broken: .None } }
 
-priv fn is_empty(n: News) -> bool { n.done.is_empty() && n.wrote.is_empty() && n.revoked.is_empty() && n.functions is .None && n.broken is .None }
+priv fn is_empty(n: News) -> bool { n.done.is_empty() && n.wrote.is_empty() && n.revoked.is_empty() && n.functions is .None && n.unused.is_empty() && n.broken is .None }
 
-/// Follows messages until it's told to stop. Its news goes to `out`, and the event loop is woken for it.
-pub fn work(js: onebase.engine.Engine, limits: onebase.engine.Limits, messages: std.sync.Channel<Message>, out: std.sync.Channel<News>, orders: std.sync.Channel<onebase.background.Order>)
+/// Follows messages until it's told to stop. The event loop is woken for its news.
+pub fn work(js: onebase.engine.Engine, limits: onebase.engine.Limits, lines: onebase.app.Lines)
     needs { onebase.engine.Js, std.sys.Clock, std.sys.Stdio }
 {
     let w = Writer.new(js, limits)
     let running = true
     while running {
         let all: Vec<Message> = []
-        let _ = messages.drain(mut all)
+        let _ = lines.to_writer.drain(mut all)
         let from = std.sys.Clock.now()
         let since: u64 = 0
         Vec.drain_with<Message>(move all) { move message =>
             match move message {
-                .Step { text, body } => { let _ = w.step(text, body.view_of(), orders) }
+                .Step { text, body } => { let _ = w.step(text, body.view_of(), lines) }
                 .Stop => running = false
             }
             since += 1
             if since >= GROUP && w.opened {
-                let _ = w.save(orders)
-                w.tell(out)
+                let _ = w.save(lines)
+                w.tell(lines.from_writer)
                 onebase.engine.Js.tend_wal()
                 since = 0
             }
             // What's done and isn't part of the open transaction needn't wait for a slow one after it.
             if std.sys.Clock.now() - from > HOLD_NS {
-                w.tell(out)
+                w.tell(lines.from_writer)
                 from = std.sys.Clock.now()
             }
         }
-        let _ = w.work(TASKS, orders)
-        w.tell(out)
+        let _ = w.work(TASKS, lines)
+        w.tell(lines.from_writer)
         onebase.engine.Js.tend_wal()
-        if messages.len() == 0 && running { onebase.engine.Js.writer_rest(if w.opened { AGAIN_MS } else { onebase.engine.Js.due(w.js) }) }
+        if lines.to_writer.len() == 0 && running { onebase.engine.Js.writer_rest(if w.opened { AGAIN_MS } else { onebase.engine.Js.due(w.js) }) }
     }
 }
 
@@ -97,7 +99,7 @@ priv fn Writer.tell(mut w: Writer, out: std.sync.Channel<News>) needs { onebase.
 }
 
 /// Has the engine take a message, and notes what comes of it.
-pub fn Writer.step(mut w: Writer, message: str, body: [u8], orders: std.sync.Channel<onebase.background.Order>) -> onebase.engine.Ended needs { onebase.engine.Js, std.sys.Stdio } {
+pub fn Writer.step(mut w: Writer, message: str, body: [u8], lines: onebase.app.Lines) -> onebase.engine.Ended needs { onebase.engine.Js, std.sys.Stdio } {
     let said = w.js.step(message, body, w.limits.ms)
     if said.ended is .Threw || said.ended is .Lost { std.sys.Stdio.eprintln("The engine failed: ${w.js.thrown()}") }
     let calls = message.starts_with("{\"id\":")
@@ -113,11 +115,17 @@ pub fn Writer.step(mut w: Writer, message: str, body: [u8], orders: std.sync.Cha
         } else if about.starts_with("{\"wrote\"") {
             for key in onebase.app.texts_of(about, "wrote") { w.news.wrote.push(key.clone()) }
         } else if about.starts_with("{\"vectors\"") {
-            changed_vectors(about, orders)
+            changed_vectors(about, lines)
         } else if about.starts_with("{\"search\"") {
-            search(about, said.value(event), orders)
+            search(about, said.value(event), lines)
         } else if about.starts_with("{\"revoked\"") {
             for id in onebase.app.texts_of(about, "revoked") { w.news.revoked.push(id.clone()) }
+        } else if about.starts_with("{\"made\"") {
+            let _ = lines.orders.try_send(onebase.background.Order.Made { tables: onebase.app.texts_of(about, "made") })
+        } else if about.starts_with("{\"try\"") {
+            let _ = lines.trials.try_send(onebase.trial.Order.Try { number: number_of(about, "try"), deployment: onebase.app.text_of(about, "deployment"), code: onebase.app.copied(said.value(event)) })
+        } else if about.starts_with("{\"unused\"") {
+            w.news.unused.push(number_of(about, "unused"))
         } else if about.starts_with("{\"broken\"") {
             w.news.broken = .Some(onebase.app.text_of(about, "broken"))
         } else {
@@ -137,22 +145,22 @@ pub fn Writer.step(mut w: Writer, message: str, body: [u8], orders: std.sync.Cha
 
 /// Commits. Returns whether it could: not if the engine's memory is full. Then it has to be tried again, or everything
 /// that waits for it would stay there for good, and the memory full.
-priv fn Writer.save(mut w: Writer, orders: std.sync.Channel<onebase.background.Order>) -> bool needs { onebase.engine.Js, std.sys.Stdio } {
+priv fn Writer.save(mut w: Writer, lines: onebase.app.Lines) -> bool needs { onebase.engine.Js, std.sys.Stdio } {
     w.opened = false
-    let ended = w.step("{\"commit\":1}", b"", orders)
+    let ended = w.step("{\"commit\":1}", b"", lines)
     if !(ended is .Well || ended is .Threw) { w.opened = true }
     !w.opened
 }
 
 /// Saves what has been written, and does what the engine has to do on its own: timers, answers from the
 /// network. At most `most` such things. Returns how many it did.
-pub fn Writer.work(mut w: Writer, most: u64, orders: std.sync.Channel<onebase.background.Order>) -> u64 needs { onebase.engine.Js, std.sys.Stdio } {
+pub fn Writer.work(mut w: Writer, most: u64, lines: onebase.app.Lines) -> u64 needs { onebase.engine.Js, std.sys.Stdio } {
     let n: u64 = 0
     while n < most || w.opened {
         if w.opened {
-            if !w.save(orders) { return n }
+            if !w.save(lines) { return n }
         } else if onebase.engine.Js.due(w.js) == 0 {
-            let _ = w.step("{\"wake\":1}", b"", orders)
+            let _ = w.step("{\"wake\":1}", b"", lines)
         } else {
             return n
         }
@@ -169,7 +177,7 @@ priv fn number_of(about: str, name: str) -> u64 {
     try { c.field(name)?.as_u64()? } catch { std.json.Bad { .. } => 0 }
 }
 
-priv fn changed_vectors(about: str, orders: std.sync.Channel<onebase.background.Order>) {
+priv fn changed_vectors(about: str, lines: onebase.app.Lines) {
     let _ = try {
         let c = std.json.Cursor.new(about)
         let list = c.field("vectors")?
@@ -179,7 +187,7 @@ priv fn changed_vectors(about: str, orders: std.sync.Channel<onebase.background.
                 let p = pair
                 let table = if p.next_elem()? is .Some(t) { t.as_str()? } else { "" }
                 let id = if p.next_elem()? is .Some(t) { t.as_str()? } else { "" }
-                let _ = orders.try_send(onebase.background.Order.Changed { table, id })
+                let _ = lines.orders.try_send(onebase.background.Order.Changed { table, id })
             } else {
                 more = false
             }
@@ -188,7 +196,7 @@ priv fn changed_vectors(about: str, orders: std.sync.Channel<onebase.background.
     } catch { std.json.Bad { .. } => false }
 }
 
-priv fn search(about: str, vector: [u8], orders: std.sync.Channel<onebase.background.Order>) {
+priv fn search(about: str, vector: [u8], lines: onebase.app.Lines) {
     let floats: Vec<f32> = Vec.with_capacity(vector.len() / 4)
     let at: u64 = 0
     while at + 4 <= vector.len() {
@@ -198,7 +206,7 @@ priv fn search(about: str, vector: [u8], orders: std.sync.Channel<onebase.backgr
     let c = std.json.Cursor.new(about)
     let _ = try {
         let tag = c.field("tag")?
-        let _ = orders.try_send(onebase.background.Order.Search {
+        let _ = lines.orders.try_send(onebase.background.Order.Search {
             id: c.field("search")?.as_i64()?
             table: c.field("index")?.as_str()?
             select: c.field("select")?.as_str()?

@@ -35,18 +35,25 @@ int ob_wake_fd(void) {
     return wake;
 }
 
-int ob_done_waiting(void) {
+/* Whose it is: see OB_OWN in services.h. */
+static ObDone **first_of(int64_t owner) {
+    ObDone **at = &first_done;
+    while (*at && (*at)->id >> OB_OWN != owner) at = &(*at)->next;
+    return at;
+}
+
+int ob_done_waiting(int64_t owner) {
     pthread_mutex_lock(&lock);
-    int waiting = first_done != NULL;
+    int waiting = *first_of(owner) != NULL;
     pthread_mutex_unlock(&lock);
     return waiting;
 }
 
-ObDone *ob_done(void) {
+ObDone *ob_done(int64_t owner) {
     uint64_t n;
     pthread_mutex_lock(&lock);
-    ObDone *d = first_done;
-    if (d && !(first_done = d->next)) last_done = &first_done;
+    ObDone **at = first_of(owner), *d = *at;
+    if (d && !(*at = d->next)) last_done = at;
     if (!first_done && wake >= 0 && read(wake, &n, sizeof n) < 0) {} /* nothing was written: fine */
     pthread_mutex_unlock(&lock);
     return d;
@@ -172,11 +179,11 @@ uint64_t ob_cores(void) {
     return sched_getaffinity(0, sizeof cores, &cores) ? 1 : (uint64_t)CPU_COUNT(&cores);
 }
 
-/* Four tasks mostly wait: the first engine's, the background's and the two for slow queries. Each keeps a thread, so
-   there have to be that many more than there are cores. Blood reads this before main(). */
+/* Five tasks mostly wait: the first engine's, the background's, the one for pushed code and the two for slow queries.
+   Each keeps a thread, so there have to be that many more than there are cores. Blood reads this before main(). */
 __attribute__((constructor)) static void enough_threads(void) {
     char n[24];
-    snprintf(n, sizeof n, "%d", (int)ob_cores() + 4);
+    snprintf(n, sizeof n, "%d", (int)ob_cores() + 5);
     setenv("BLOOD_THREADS", n, 1);
 }
 
@@ -185,6 +192,32 @@ __attribute__((constructor)) static void enough_threads(void) {
    that doesn't last. */
 void ob_give_back(void) { mallopt(M_MMAP_THRESHOLD, 1 << 20); }
 
+/* The engines besides the first that wait for something: only while they start. */
+static int64_t owners[16];
+int64_t ob_own(void) {
+    static int64_t last;
+    int64_t mine = 0;
+    pthread_mutex_lock(&lock);
+    for (size_t i = 0; i < sizeof owners / sizeof *owners && !mine; i++)
+        if (!owners[i]) mine = owners[i] = ++last;
+    pthread_mutex_unlock(&lock);
+    return mine;
+}
+void ob_disown(int64_t owner) {
+    if (!owner) return;
+    pthread_mutex_lock(&lock);
+    for (size_t i = 0; i < sizeof owners / sizeof *owners; i++)
+        if (owners[i] == owner) owners[i] = 0;
+    pthread_mutex_unlock(&lock);
+    for (ObDone *d; (d = ob_done(owner));) ob_done_free(d);
+}
+static int is_owned(int64_t owner) {
+    if (!owner) return 1;
+    for (size_t i = 0; i < sizeof owners / sizeof *owners; i++)
+        if (owners[i] == owner) return 1;
+    return 0;
+}
+
 /* Takes over `head` and `body`. */
 static void finish(int64_t id, int status, char *head, size_t head_len, char *body, size_t body_len) {
     ObDone *d = calloc(1, sizeof *d);
@@ -192,6 +225,10 @@ static void finish(int64_t id, int status, char *head, size_t head_len, char *bo
     *d = (ObDone){.id = id, .status = status, .head = head, .head_len = head_len, .body = body, .body_len = body_len};
     uint64_t one = 1;
     pthread_mutex_lock(&lock);
+    if (!is_owned(id >> OB_OWN)) {
+        pthread_mutex_unlock(&lock);
+        return ob_done_free(d);
+    }
     *last_done = d;
     last_done = &d->next;
     if (wake >= 0 && write(wake, &one, sizeof one) < 0) {} /* it's readable already */

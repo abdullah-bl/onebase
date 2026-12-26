@@ -93,6 +93,4 @@ export class HostPostgres extends PostgresDriver {
   committing(which: (context: unknown) => boolean) {
     return this.inner.sql.committing(which);
   }
-  /** Postgres does it when it makes the index. */
-  async fillVectors(_created: string[]) {}
 }

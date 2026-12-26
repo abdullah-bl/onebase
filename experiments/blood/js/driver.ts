@@ -45,6 +45,10 @@ function perform(kind: number, sql: string, params: unknown[]): any {
 }
 let path = "";
 
+/** Stands for a statement of onebase's that fills a new vector index: see `fill` below. The index's name comes after it. */
+const FILL = "FILL ";
+let fill: (tx: Tx, index: string) => Promise<{ changes: number }>;
+
 const ENDED = new Error("This transaction has ended.");
 
 export class Tx implements Exec {
@@ -95,6 +99,7 @@ export class Tx implements Exec {
     }
   }
   run(sql: string, params: unknown[] = []): Promise<{ changes: number }> {
+    if (sql.startsWith(FILL)) return fill(this, sql.slice(FILL.length));
     try {
       return native.soon(this.rounds, { changes: sql.includes("SAVEPOINT sp_") ? this.point(sql) : this.send(RUN, sql, params) });
     } catch (err) {
@@ -112,6 +117,8 @@ export interface Write {
   /** What AsyncLocalStorage holds for it. */
   readonly context: unknown;
   readonly tx: Tx;
+  /** It's onebase's own, and may take as long as it needs: a new index reads every document. */
+  readonly patient?: boolean;
   run(): void;
   /** What it wrote is on the disk. */
   saved(): void;
@@ -125,8 +132,10 @@ export type Host = {
   opened(): void;
   /** Whether whoever began the write runs only onebase's code once it's answered, so it needn't get a turn of its own. */
   isPlain(context: unknown): boolean;
-  /** Vectors that may have changed, after the commit. */
-  vectors(changed: [index: string, id: string][]): void;
+  /** Whether what a write does may take long. */
+  isPatient(context: unknown): boolean;
+  /** Vectors that may have changed, after the commit, and indexes that are others now. */
+  vectors(changed: [index: string, id: string][], made: string[]): void;
   search(index: string, select: string, dimensions: number, vector: Float32Array, limit: number, tag: string | null): Promise<{ _id: string; _score: number }[]>;
   tableOf(index: VectorIndexDef): string;
 };
@@ -147,11 +156,15 @@ export class HostDriver implements Driver {
   /** Asked to commit while a write was waiting for something. */
   private wanted = false;
   private changed: [string, string][] = [];
-  /** Vector indexes made since the start, for `fillVectors`. */
-  private readonly fresh: { name: string; table: string; index: VectorIndexDef }[] = [];
+  /** Vector indexes made in the open transaction. */
+  private made: string[] = [];
+  private readonly vectorIndexes = new Map<string, { table: string; index: VectorIndexDef }>();
+  /** How long the turn could still go on when a patient write began. */
+  private left = 0;
 
   constructor(readonly path_: string, private readonly host: Host, private readonly readOnly: boolean) {
     path = path_;
+    fill = (tx, name) => this.fill(tx, name);
     this.dialect = this.makeDialect();
   }
 
@@ -166,7 +179,12 @@ export class HostDriver implements Driver {
     return (diskRoom(this.path_)?.room ?? 1) <= 0 ? describeFullDisk(this.path_) : null;
   }
   async optimize() {
-    perform(RUN, "PRAGMA optimize = 0x10002", []);
+    const left = native.patience(0);
+    try {
+      perform(RUN, "PRAGMA optimize = 0x10002", []);
+    } finally {
+      native.patience(left);
+    }
   }
 
   async read<T>(fn: (tx: Exec) => Promise<T>): Promise<T> {
@@ -185,6 +203,7 @@ export class HostDriver implements Driver {
       const w: Write = {
         context: native.context(),
         tx: new Tx(0),
+        patient: this.host.isPatient(native.context()),
         run: () => void fn(w.tx).then((result) => ((value = result), this.keep(w)), (err) => this.undo(w, err)),
         saved: () => this.answer(w, () => resolve(value)),
         failed: reject,
@@ -207,6 +226,7 @@ export class HostDriver implements Driver {
 
   private start(w: Write) {
     this.running = w;
+    if (w.patient) this.left = native.patience(0);
     const before = native.context(w.context);
     try {
       if (!this.open) {
@@ -222,6 +242,11 @@ export class HostDriver implements Driver {
     }
   }
 
+  /** The next one gets no more time than it would have. */
+  private over(w: Write) {
+    if (w.patient) native.patience(this.left);
+  }
+
   keep(w: Write) {
     if (this.running !== w) return;
     try {
@@ -232,6 +257,7 @@ export class HostDriver implements Driver {
     w.tx.end();
     if (!this.group.length) this.host.opened();
     this.group.push(w);
+    this.over(w);
     this.running = null;
     this.next();
   }
@@ -239,6 +265,7 @@ export class HostDriver implements Driver {
   undo(w: Write, err: unknown) {
     if (this.running !== w) return;
     w.tx.end();
+    this.over(w);
     this.running = null;
     if (this.open) {
       try {
@@ -259,6 +286,7 @@ export class HostDriver implements Driver {
       perform(RUN, "ROLLBACK", []);
     } catch {}
     this.changed = [];
+    this.made = [];
     for (const w of this.group.splice(0)) this.answer(w, () => w.failed(err));
   }
 
@@ -284,7 +312,7 @@ export class HostDriver implements Driver {
       return this.lose(err);
     }
     this.open = false;
-    if (this.changed.length) this.host.vectors(this.changed.splice(0));
+    if (this.changed.length || this.made.length) this.host.vectors(this.changed.splice(0), this.made.splice(0));
     for (const w of this.group.splice(0)) w.saved();
   }
 
@@ -300,11 +328,11 @@ export class HostDriver implements Driver {
       /** build.ts puts these two where database.ts adds them itself. The document is still text until somebody looks inside. */
       wholeDoc: (row) => row.doc,
       wholeDocs: native.documents,
-      // onebase fills a new index with an SQL function of its own: here see `fillVectors`.
+      // onebase fills a new index with an SQL function that isn't here.
       vectorIndex: (name, table, index) => {
-        if (!this.fresh.some((f) => f.name === name)) this.fresh.push({ name, table, index });
+        this.vectorIndexes.set(name, { table, index });
         const { def, create } = sqliteDialect.vectorIndex(name, table, index);
-        return { def, create: create.slice(0, 1) };
+        return { def, create: [create[0]!, FILL + name] };
       },
       syncVector: async (tx, docId, entries) => {
         for (const { name, vector } of entries) {
@@ -332,19 +360,21 @@ export class HostDriver implements Driver {
   }
 
   /** Indexes the vectors of documents that were there before the index. */
-  async fillVectors(created: string[]) {
-    for (const { name, table, index } of this.fresh.filter((f) => created.includes(f.name))) {
-      for (let last = ""; ; ) {
-        const rows: Row[] = await this.write((tx) => tx.all(`SELECT id, ct, doc FROM documents WHERE tbl = ? AND id > ? ORDER BY id LIMIT 100`, [table, last]));
-        if (!rows.length) break;
-        await this.write(async (tx) => {
-          for (const { id, doc } of rows) {
-            const vector = getPath(doc, index.vectorField);
-            if (Array.isArray(vector) && vector.length === index.dimensions) await this.dialect.syncVector!(tx, id, [{ name, vector: vector as number[] }]);
-          }
-        });
-        last = rows.at(-1)!.id;
+  private async fill(tx: Tx, name: string) {
+    const { table, index } = this.vectorIndexes.get(name)!;
+    let changes = 0;
+    for (let last = ""; ; ) {
+      const rows = await tx.all(`SELECT id, ct, doc FROM documents WHERE tbl = ? AND id > ? ORDER BY id LIMIT 100`, [table, last]);
+      for (const { id, doc } of rows) {
+        const vector = getPath(doc, index.vectorField);
+        if (!Array.isArray(vector) || vector.length !== index.dimensions) continue;
+        await tx.run(`INSERT INTO "${name}" (doc_id, vec) VALUES (?, ?)`, [id, Float32Array.from(vector as number[])]);
+        changes++;
       }
+      if (rows.length < 100) break;
+      last = rows.at(-1)!.id;
     }
+    this.made.push(name);
+    return { changes };
   }
 }

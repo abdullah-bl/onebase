@@ -31,6 +31,12 @@ export type Native = {
   last(fn: () => void): boolean;
   /** promise.then(ok, failed). false: it isn't a promise. */
   settled(promise: unknown, ok: (value: any) => void, failed: (err: unknown) => void): boolean;
+  /** Runs a module, whose import.meta is `meta`. `modules` returns the exports of what it imports. */
+  module(code: string, name: string, meta: object, modules: (name: string) => object): Promise<unknown>;
+  /** The exports of a module that has run, or undefined. The engine lets go of it. */
+  moduleOver(name: string): { default?: unknown } | undefined;
+  /** What runs now may go on for this many ms from now, or with 0 without end. Returns how long it could have before. */
+  patience(ms: number): number;
   random<T extends ArrayBufferView>(into: T): T;
   byteLength(text: string): number;
   /** What AsyncLocalStorage holds. With a value, sets it and returns the old one. */

@@ -63,6 +63,8 @@ typedef struct {
     JSRuntime *rt;
     JSContext *ctx;
     JSValue step, idle, stopped;
+    JSValue modules;  /* finds what the app's code imports, see `module` */
+    int64_t owner;    /* what's added to its ids, see services.h */
     Text out;         /* what the script has to say to the server */
     const char *thrown;
     int64_t deadline; /* when to stop the running function, in ns, or 0 */
@@ -1377,10 +1379,19 @@ NATIVE(log) {
 
 static JSValue refused(JSContext *ctx, const char *why) { return JS_ThrowPlainError(ctx, "%s", why); }
 
+/* The id something gets outside this engine. Only the first waits for things once it has started. */
+static int own_id(JSContext *ctx, int64_t *id, JSValueConst v) {
+    ObEngine *e = engine_of(ctx);
+    if (JS_ToInt64(ctx, id, v)) return -1;
+    if (e->db == e->reader && !e->owner) return refused(ctx, "This engine only answers queries: nothing can be fetched here."), -1;
+    *id |= e->owner << OB_OWN;
+    return 0;
+}
+
 /* fetch(id, method, url, headers, body, redirects): the answer comes from finished(). fetch(id): gives it up. */
 NATIVE(fetch) {
     int64_t id;
-    if (JS_ToInt64(ctx, &id, argv[0])) return JS_EXCEPTION;
+    if (own_id(ctx, &id, argv[0])) return JS_EXCEPTION;
     if (argc < 6 || JS_IsUndefined(argv[1])) {
         ob_fetch_stop(id);
         return JS_UNDEFINED;
@@ -1398,7 +1409,7 @@ NATIVE(password) {
     int64_t id;
     size_t n;
     const uint8_t *b = bytes_of(ctx, argv[1], &n);
-    if (!b || JS_ToInt64(ctx, &id, argv[0])) return JS_EXCEPTION;
+    if (!b || own_id(ctx, &id, argv[0])) return JS_EXCEPTION;
     if (!JS_IsString(argv[2])) return ob_password_hash(id, b, n), JS_UNDEFINED;
     const char *hash = JS_ToCString(ctx, argv[2]);
     if (!hash) return JS_EXCEPTION;
@@ -1449,9 +1460,9 @@ NATIVE(postgres_now) {
 }
 /* finished(): [id, status, head, body] of something that has ended, or undefined. */
 NATIVE(finished) {
-    ObDone *d = ob_done();
+    ObDone *d = ob_done(engine_of(ctx)->owner);
     if (!d) return JS_UNDEFINED;
-    JSValue parts[4] = {JS_NewInt64(ctx, d->id), js_int32(d->status), JS_NewStringLen(ctx, d->head ? d->head : "", d->head_len), new_bytes(ctx, d->body, d->body_len)};
+    JSValue parts[4] = {JS_NewInt64(ctx, d->id & ((1ll << OB_OWN) - 1)), js_int32(d->status), JS_NewStringLen(ctx, d->head ? d->head : "", d->head_len), new_bytes(ctx, d->body, d->body_len)};
     ob_done_free(d);
     if (JS_IsException(parts[2]) || JS_IsException(parts[3])) {
         JS_FreeValue(ctx, parts[2]), JS_FreeValue(ctx, parts[3]);
@@ -1899,6 +1910,85 @@ NATIVE(settled) {
     return perform_promise_then(ctx, argv[0], none, argv + 1) ? JS_EXCEPTION : JS_TRUE;
 }
 
+/* ---------- Code that was deployed ----------
+
+   It's a module, and comes while the server runs. What it imports are objects the script already has: see js/deploy.ts. */
+
+static char *module_name(JSContext *ctx, const char *base, const char *name, void *opaque) { return js_strdup(ctx, name); }
+
+static int module_fill(JSContext *ctx, JSModuleDef *m) {
+    JSValueConst from = m->private_value;
+    for (int i = 0; i < m->export_entries_count; i++) {
+        JSExportEntry *me = &m->export_entries[i];
+        JSValue v = JS_GetProperty(ctx, from, me->export_name);
+        if (JS_IsException(v)) return -1;
+        set_value(ctx, me->u.local.var_ref->pvalue, v);
+    }
+    return 0;
+}
+
+static JSModuleDef *module_find(JSContext *ctx, const char *name, void *opaque) {
+    ObEngine *e = opaque;
+    JSPropertyEnum *names;
+    uint32_t n;
+    JSValue wanted = JS_NewString(ctx, name);
+    JSValue from = JS_Call(ctx, e->modules, JS_UNDEFINED, 1, vc(&wanted));
+    JS_FreeValue(ctx, wanted);
+    if (JS_IsException(from)) return NULL;
+    JSModuleDef *m = NULL;
+    if (!JS_GetOwnPropertyNames(ctx, &names, &n, from, JS_GPN_STRING_MASK)) {
+        m = JS_NewCModule(ctx, name, module_fill);
+        for (uint32_t i = 0; m && i < n; i++)
+            if (!add_export_entry2(ctx, NULL, m, JS_ATOM_NULL, names[i].atom, JS_EXPORT_TYPE_LOCAL)) js_free_module_def(ctx, m), m = NULL;
+        JS_FreePropertyEnum(ctx, names, n);
+    }
+    if (m) m->private_value = from;
+    else JS_FreeValue(ctx, from);
+    return m;
+}
+
+/* module(code, name, meta, modules): runs a module, and returns the promise for that. `meta`: its import.meta; `modules`: returns
+   the exports of what's imported by a name, or throws. No two may have the same name. */
+NATIVE(module) {
+    ObEngine *e = engine_of(ctx);
+    size_t n;
+    set_value(ctx, &e->modules, js_dup(argv[3]));
+    const char *code = JS_ToCStringLen(ctx, &n, argv[0]), *name = JS_ToCString(ctx, argv[1]);
+    JSValue m = code && name ? JS_Eval(ctx, code, n, name, JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY) : JS_EXCEPTION;
+    JS_FreeCString(ctx, code), JS_FreeCString(ctx, name);
+    if (JS_IsException(m)) return m;
+    set_value(ctx, &((JSModuleDef *)JS_VALUE_GET_PTR(m))->meta_obj, js_dup(argv[2]));
+    return JS_EvalFunction(ctx, m);
+}
+
+/* moduleOver(name): returns the exports of one that has run, or couldn't. QuickJS would keep it for good: this leaves only what
+   import.meta needs. Its functions have the rest, for as long as somebody has them. */
+NATIVE(module_over) {
+    JSAtom name = JS_ValueToAtom(ctx, argv[0]);
+    if (name == JS_ATOM_NULL) return JS_EXCEPTION;
+    JSModuleDef *m = js_find_loaded_module_by_name(ctx, name);
+    if (!m) return JS_FreeAtom(ctx, name), JS_UNDEFINED;
+    JSValue out = m->status == JS_MODULE_STATUS_EVALUATED && !m->eval_has_exception ? JS_GetModuleNamespace(ctx, m) : JS_UNDEFINED, meta = js_dup(m->meta_obj);
+    js_free_module_def(ctx, m);
+    if ((m = js_new_module_def(ctx, name))) {
+        m->meta_obj = meta;
+        m->resolved = true;
+        m->status = JS_MODULE_STATUS_EVALUATED;
+    } else {
+        JS_FreeValue(ctx, meta);
+    }
+    return out;
+}
+
+/* patience(ms): what runs now may go on for so long from now, or with 0 without end. Returns how long it could have before. */
+NATIVE(patience) {
+    ObEngine *e = engine_of(ctx);
+    double ms, before = e->deadline ? fmax(1, (e->deadline - now_ns()) / 1e6) : 0;
+    if (JS_ToFloat64(ctx, &ms, argv[0])) return JS_EXCEPTION;
+    if (!e->late) e->deadline = ms > 0 ? now_ns() + (int64_t)(ms * 1e6) : 0;
+    return JS_NewFloat64(ctx, before);
+}
+
 /* ---------- The calls engine.blood makes ---------- */
 
 /* Stops the script. No `catch` in it can prevent that. */
@@ -1939,7 +2029,8 @@ ObEngine *ob_js_new(sqlite3 *db, sqlite3 *reader, uint64_t memory) {
     if (!(e->ctx = JS_NewContext(e->rt))) abort();
     JSContext *ctx = e->ctx;
     e->db = db, e->reader = reader;
-    e->step = e->idle = e->stopped = e->context = JS_UNDEFINED;
+    e->step = e->idle = e->stopped = e->context = e->modules = JS_UNDEFINED;
+    JS_SetModuleLoaderFunc(e->rt, module_name, module_find, e);
     e->wake_at = INFINITY;
     JS_NewClassID(e->rt, &e->document);
     JS_NewClass(e->rt, e->document, &document_class);
@@ -1956,6 +2047,7 @@ ObEngine *ob_js_new(sqlite3 *db, sqlite3 *reader, uint64_t memory) {
         {"verify", native_verify, 5}, {"sign", native_sign, 3}, {"aes", native_aes, 5}, {"postgres", native_postgres, 8}, {"postgresNow", native_postgres_now, 1},
         {"id", native_id, 1}, {"fits", native_fits, 3}, {"stored", native_stored, 1}, {"copy", native_copy, 2}, {"soon", native_soon, 5}, {"after", native_after, 4}, {"strays", native_strays, 0},
         {"wait", native_wait, 2}, {"last", native_last, 1}, {"settled", native_settled, 3},
+        {"module", native_module, 4}, {"moduleOver", native_module_over, 1}, {"patience", native_patience, 1},
     };
     static const char *const names[NAMES] = {"kind", "isOptional", "tableName", "element", "fields", "values", "members", "value"};
     for (int i = 0; i < NAMES; i++) e->names[i] = JS_NewAtom(ctx, names[i]);
@@ -1987,9 +2079,24 @@ void ob_js_free(ObEngine *e) {
     JS_FreeValue(e->ctx, e->idle);
     JS_FreeValue(e->ctx, e->stopped);
     JS_FreeValue(e->ctx, e->context);
+    JS_FreeValue(e->ctx, e->modules);
+    ob_disown(e->owner);
     JS_FreeContext(e->ctx);
     JS_FreeRuntime(e->rt);
     free(e->stack), free(e->wide), free(e->out.at), free(e->spare.at), free(e->contexts), free(e->strays), free(e);
+}
+
+/* One that only answers queries, with its connection. */
+void ob_js_end(ObEngine *e) {
+    sqlite3 *reader = e->reader;
+    ob_js_free(e);
+    sqlite3_close_v2(reader);
+}
+
+/* Whether what its code asks for from outside comes to it: only until it has started. */
+void ob_js_waits(ObEngine *e, int waits) {
+    ob_disown(e->owner);
+    e->owner = waits ? ob_own() : 0;
 }
 
 static void start_turn(ObEngine *e, uint64_t ms) {
@@ -2093,7 +2200,7 @@ const char *ob_js_thrown(ObEngine *e, size_t *len) {
 
 /* How many ms until the script has something to do on its own: 0, it has already; -1, never. */
 int64_t ob_js_due(ObEngine *e) {
-    if (ob_done_waiting()) return 0;
+    if (ob_done_waiting(e->owner)) return 0;
     if (e->wake_at == INFINITY) return -1;
     double left = e->wake_at - clock_ms(CLOCK_MONOTONIC);
     return left <= 0 ? 0 : left > 1e9 ? 1000000000 : (int64_t)ceil(left);

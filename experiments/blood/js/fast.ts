@@ -510,7 +510,7 @@ class Mutation implements Write {
     } catch (err) {
       return this.undo(err);
     }
-    if (runtime.precheck && this.writes.length) runtime.precheck.overflowed = true; // a deploy then checks every document again
+    if (runtime.precheck) for (const w of this.writes) runtime.precheck.touched.add(w.id); // a deploy looks at these again
     this.leave();
     host.driver.keep(this);
   }

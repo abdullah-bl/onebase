@@ -2,7 +2,7 @@
 // one JavaScript file. bun js/build.ts <functions folder> <output file>
 
 import { join, resolve } from "node:path";
-import { projectEntry } from "../../../src/project";
+import { projectEntry, SERVER_MODULES } from "../../../src/project";
 
 const [dir, out] = process.argv.slice(2);
 if (!dir || !out) {
@@ -66,6 +66,13 @@ const FASTER: Record<string, [from: string, to: string][]> = {
     [`runtime.onCommit((event) => this.invalidate(event));`, `runtime.onCommit(Object.assign((event: CommitEvent) => this.invalidate(event), { idle: () => !this.entries.size && !this.executing.size }));`],
     [`  async invalidate(event: CommitEvent): Promise<void> {\n`, `  async invalidate(event: CommitEvent): Promise<void> {\n    if (!this.entries.size && !this.executing.size) return;\n`],
   ],
+  // What a deployment serves is made before it's saved: afterwards nothing may go wrong any more. See runtime.ts.
+  "engine/deployments.ts": [
+    [
+      `export function toDeployment(stored: StoredDeployment): Deployment {\n`,
+      `export const made = new WeakMap<StoredDeployment, Deployment>();\nexport function toDeployment(stored: StoredDeployment): Deployment {\n  const before = made.get(stored);\n  if (before) return before;\n`,
+    ],
+  ],
   "engine/database.ts": [
     [
       `function checkStorable(value: unknown, path: string, depth = 1): void {\n`,
@@ -95,12 +102,18 @@ function checkStorable(value: unknown, path: string, depth = 1): void {
   ],
 };
 
+/** What code that's deployed later can import: see deploy.ts. */
+const provided = [...SERVER_MODULES, ...Object.keys(NODE)];
+
 const { imports, fields } = await projectEntry(resolve(dir));
 const entry = [
   `import ${JSON.stringify(here("shims.ts"))};`, // first: the app's own files may use what it adds
   `import { serve } from ${JSON.stringify(here("runtime.ts"))};`,
   `import { clientBundle } from ${JSON.stringify(join(src, "client/bundle.generated.ts"))};`,
   `import { dashboardAssets } from ${JSON.stringify(join(src, "dashboard/bundle.generated.ts"))};`,
+  `import { provide } from ${JSON.stringify(here("deploy.ts"))};`,
+  ...provided.map((name, i) => `import * as p${i} from ${JSON.stringify(name)};`),
+  `provide({ ${provided.map((name, i) => `${JSON.stringify(name)}: p${i}`).join(", ")} });`,
   ...imports,
   `serve({ ${fields} }, clientBundle, dashboardAssets);`,
 ].join("\n");
@@ -148,6 +161,10 @@ const REPEATED: Record<string, Record<string, string>> = {
   "engine/turns.ts": {
     Turns: "1ec76e4f",
   },
+  // For deploy.ts and runtime.ts.
+  "project.ts": {
+    unknownOnebaseImports: "748798af", importBundle: "6acf3164",
+  },
 };
 /** The lines of a function, class or constant. `Class.method` is looked for in that class. */
 function linesOf(lines: string[], path: string): string[] | null {
@@ -189,13 +206,13 @@ const result = await Bun.build({
         build.onResolve({ filter: /^app$/ }, () => ({ path: "app", namespace: "entry" }));
         build.onLoad({ filter: /.*/, namespace: "entry" }, () => ({ contents: entry, loader: "ts" }));
         build.onResolve({ filter: /^onebase(\/.*)?$/ }, ({ path }) => ({ path: Bun.resolveSync(join(src, path === "onebase" ? "server" : path.slice(8)), src) }));
-        build.onResolve({ filter: /^(node:.*|bun:sqlite|buffer|util|path|fs|os|crypto|worker_threads|async_hooks)$/ }, ({ path }) => {
+        build.onResolve({ filter: /^(node:.*|bun:sqlite|buffer|util|path|path\/posix|fs|os|crypto|worker_threads|async_hooks)$/ }, ({ path }) => {
           const name = path.replace(/^node:/, "");
           const file = path === "bun:sqlite" ? here("node/none.ts") : NODE[name];
           if (!file) throw new Error(`The app uses ${path}, which isn't in this server.`);
           return { path: file };
         });
-        build.onLoad({ filter: /src\/(values|ids|engine\/sync|engine\/calllog|engine\/runtime|engine\/database)\.ts$/ }, async ({ path }) => {
+        build.onLoad({ filter: /src\/(values|ids|engine\/sync|engine\/calllog|engine\/deployments|engine\/runtime|engine\/database)\.ts$/ }, async ({ path }) => {
           let contents = await Bun.file(path).text();
           const file = Object.keys(FASTER).find((f) => path.endsWith(`src/${f}`))!;
           for (const [from, to] of FASTER[file]!) {

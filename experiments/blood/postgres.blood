@@ -1,0 +1,831 @@
+/// Connections to Postgres, without a C library in between: one task waits for all of them and never for just one. What
+/// the script asks for comes from engines/postgres.c, which also says what the answers look like. Pools and transactions are
+/// up to js/postgres.ts.
+///
+/// How to sign in, and most of what's said, is the work of Blood's own `pg` package. Its connections aren't used: they wait
+/// for each answer, however long it takes.
+///
+/// What this can't do is left to libpq: encrypted connections, other ways to sign in than SCRAM, and settings it doesn't
+/// know. When the server turns out to want one of those, the connection is handed over.
+namespace onebase.postgres
+
+/// Something that was sent and hasn't been answered. `id`: 0 if nobody waits for it.
+@derive(Copy)
+priv struct Sent {
+    id: i64
+    name: i32
+    seconds: u64
+    kind: Kind
+    /// The answer says which columns there are.
+    described: bool
+    /// Postgres says when it's through with this one, and if it fails, goes on after it.
+    synced: bool
+}
+
+@derive(Copy, Eq)
+priv enum Kind { Commit, Rollback, Other }
+
+/// A column of an answer: its name as JSON, with what stands around it, and what its values are in JSON.
+priv struct Column { name: str, value: Value }
+
+@derive(Copy, Eq)
+priv enum Value { Text, Raw, Number, Bool }
+
+@derive(Copy, Eq)
+priv enum Phase {
+    /// Nobody uses this place.
+    Free
+    Dialing
+    /// It has asked whether the server wants to encrypt.
+    Asking
+    SigningIn
+    Open
+    /// It was lost, and the script hasn't closed it yet.
+    Gone
+    /// Not a connection for the script: it tells the server to stop what another one does.
+    Cancelling
+}
+
+priv struct Conn {
+    number: i32
+    phase: Phase
+    /// What the poller calls it: another for each socket.
+    token: u64
+    addresses: Vec<std.sys.SocketAddr>
+    tx: Vec<u8>
+    sent: u64
+    rx: std.bytes.Bytes
+    want_write: bool
+    /// When it has taken too long, 0 for never.
+    until: u64
+    /// Who waits for the connection, and for a notification.
+    opening: i64
+    waiting: i64
+    news: std.VecDeque<str>
+    scram: Option<pg.ScramClient>
+    /// Whether the server has shown that it knows the password too, and whether it has let us in.
+    proven: bool
+    welcome: bool
+    /// How to tell the server to stop what this one does.
+    pid: u32
+    secret: u32
+    /// Those before `first` have been answered.
+    asked: Vec<Sent>
+    first: u64
+    /// The server may keep its answers to what was sent last to itself.
+    quiet: bool
+    /// The answer to the first one.
+    text: std.bytes.Bytes
+    rows: u64
+    fine: bool
+    columns: Vec<Column>
+    /// The columns of the statements that are kept, by their number.
+    known: Vec<Vec<Column>>
+    /// What went wrong with something nobody waited for: everything after it fails, until ROLLBACK.
+    spoiled: std.bytes.Bytes
+}
+
+const BELL: u64 = 0
+const READ: u64 = 65_536
+const SECOND: u64 = 1_000_000_000
+const CONNECT_NS: u64 = 10_000_000_000
+/// The most that Postgres itself puts in one message.
+const MOST: u64 = 1_073_741_824
+const LOST: str = "Lost the connection to the database"
+
+/// How to reach a database from here, or nothing if that takes libpq.
+pub fn direct(url: str) -> Option<pg.Config> needs { onebase.engine.Js } {
+    if onebase.engine.Js.postgres_environment() != 0 { return .None }
+    let config: pg.Config = match (try pg.Config.from_url(url)) {
+        .Ok(c) => c
+        .Err(_) => return .None
+    }
+    // Other characters have to be normalized first, which `pg` doesn't do.
+    for b in std.bytes.of_str(config.password) { if b >= 0x80 { return .None } }
+    if config.sslmode is .Require | .VerifyFull { return .None }
+    .Some(config)
+}
+
+priv fn fresh(number: i32, phase: Phase) -> Conn {
+    Conn {
+        number, phase, token: 0, addresses: [], tx: [], sent: 0, rx: std.bytes.Bytes.new(), want_write: false, until: 0, opening: 0, waiting: 0, news: std.VecDeque.new(),
+        scram: .None, proven: false, welcome: false, pid: 0, secret: 0, asked: [], first: 0, quiet: false, text: std.bytes.Bytes.new(), rows: 0, fine: true, columns: [], known: [], spoiled: std.bytes.Bytes.new(),
+    }
+}
+
+// ---------- Answers ----------
+
+priv fn say(id: i64, fine: bool, text: [u8]) needs { onebase.engine.Js } {
+    if id != 0 { onebase.engine.Js.postgres_say(id, if fine { 1 } else { 0 }, text, text.len()) }
+}
+
+priv fn failure(message: str, code: str, detail: str, lost: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"message\":")
+    std.json.push_str(mut out, message)
+    if !code.is_empty() {
+        out.push_str(",\"code\":")
+        std.json.push_str(mut out, code)
+    }
+    if !detail.is_empty() {
+        out.push_str(",\"detail\":")
+        std.json.push_str(mut out, detail)
+    }
+    out.push_str(if lost { ",\"lost\":true}" } else { ",\"lost\":false}" })
+    out
+}
+
+priv fn push_json(mut out: std.bytes.Bytes, text: [u8]) {
+    out.push_byte('"')
+    let from: u64 = 0
+    for i in 0..text.len() {
+        let c = text[i]
+        if c >= ' ' && c != '"' && c != '\\' { continue }
+        out.push_bytes(text[from..i])
+        from = i + 1
+        if c == '"' || c == '\\' {
+            out.push_byte('\\')
+            out.push_byte(c)
+        } else {
+            out.push_str("\\u00")
+            out.push_byte('0' + (c >> 4))
+            let low = c & 15
+            out.push_byte(if low < 10 { '0' + low } else { 'a' + low - 10 })
+        }
+    }
+    out.push_bytes(text[from..text.len()])
+    out.push_byte('"')
+}
+
+/// Adds a row to an answer. Returns whether it was whole.
+priv fn push_row(mut out: std.bytes.Bytes, columns: [Column], row: [u8]) -> bool {
+    if row.len() < 2 || std.bytes.load_u16_be(row, 0).to_u64() != columns.len() { return false }
+    let at: u64 = 2
+    for i in 0..columns.len() {
+        if row.len() - at < 4 { return false }
+        let size = std.bytes.load_u32_be(row, at)
+        at += 4
+        out.push_str(columns[i].name)
+        if size == 0xffff_ffff {
+            out.push_str("null")
+            continue
+        }
+        let to = at + size.to_u64()
+        if to > row.len() { return false }
+        let v = row[at..to]
+        at = to
+        match columns[i].value {
+            .Raw => out.push_bytes(v)
+            .Text => push_json(mut out, v)
+            .Bool => out.push_str(if v.len() > 0 && v[0] == 't' { "true" } else { "false" })
+            // NaN and Infinity aren't JSON.
+            .Number => { if v.len() > 0 && v[v.len() - 1] <= '9' { out.push_bytes(v) } else { push_json(mut out, v) } }
+        }
+    }
+    at == row.len()
+}
+
+priv fn columns_of(fields: [pg.FieldDesc]) -> Vec<Column> {
+    let out: Vec<Column> = Vec.with_capacity(fields.len())
+    for i in 0..fields.len() {
+        let name = std.bytes.Bytes.new()
+        if i > 0 { name.push_byte(',') }
+        std.json.push_str(mut name, fields[i].name)
+        name.push_byte(':')
+        let oid = fields[i].type_oid
+        // An int8 or numeric may not fit a JavaScript number: they stay text, as in Bun.
+        let value: Value = if oid == pg.JSON || oid == pg.JSONB { .Raw } else if oid == pg.INT2 || oid == pg.INT4 || oid == pg.OID || oid == pg.FLOAT4 || oid == pg.FLOAT8 { .Number } else if oid == pg.BOOL { .Bool } else { .Text }
+        out.push(Column { name: std.bytes.Bytes.into_str_lossy(move name), value })
+    }
+    out
+}
+
+/// The next one gets its answer now.
+priv fn begin(mut c: Conn, now: u64) {
+    c.fine = true
+    c.rows = 0
+    c.text.clear()
+    c.until = 0
+    if c.first == c.asked.len() {
+        c.asked.clear()
+        c.first = 0
+        return
+    }
+    if c.first >= 1024 {
+        c.asked = c.asked.slice(c.first, c.asked.len())
+        c.first = 0
+    }
+    if c.asked[c.first].seconds > 0 {
+        c.until = now + c.asked[c.first].seconds * SECOND
+    }
+}
+
+/// The first one has been answered.
+priv fn finish(mut c: Conn, now: u64) needs { onebase.engine.Js } {
+    let s = c.asked[c.first]
+    if s.kind == .Rollback { c.spoiled.clear() }
+    if !c.spoiled.is_empty() { say(s.id, false, c.spoiled.view_of()) }
+    else if s.id != 0 { say(s.id, c.fine, c.text.view_of()) }
+    else if !c.fine {
+        c.spoiled.push_bytes(c.text.view_range(0, c.text.len() - 1))
+        c.spoiled.push_str(",\"spoiled\":true}")
+    }
+    c.first += 1
+    begin(mut c, now)
+}
+
+/// Tells everyone who waits for this connection.
+priv fn fail_all(mut c: Conn, message: str, code: str) needs { onebase.engine.Js } {
+    let text = failure(message, code, "", true)
+    for i in c.first..c.asked.len() { say(c.asked[i].id, false, text.view_of()) }
+    say(c.opening, false, text.view_of())
+    say(c.waiting, false, text.view_of())
+}
+
+// ---------- What's said to the server ----------
+
+/// Has the server go on after what was sent, also if that fails.
+priv fn sync(mut c: Conn) {
+    let last = c.asked.len()
+    if last == c.first || c.asked[last - 1].synced { return }
+    c.asked[last - 1].synced = true
+    c.quiet = false
+    pg.encode_sync(mut c.tx)
+}
+
+/// What the script asks for, as engines/postgres.c wrote it down.
+priv struct Asked { bytes: std.bytes.Bytes, at: u64 = 0 }
+
+priv fn Asked.byte(mut a: Asked) -> u8 {
+    a.at += 1
+    a.bytes.byte(a.at - 1)
+}
+priv fn Asked.number(mut a: Asked) -> u32 {
+    a.at += 4
+    std.bytes.load_u32_be(a.bytes.view_of(), a.at - 4)
+}
+/// Where the next text is.
+priv fn Asked.text(mut a: Asked) -> (u64, u64) {
+    let size = a.number().to_u64()
+    a.at += size
+    (a.at - size, a.at)
+}
+priv fn signed(n: u32) -> i32 { if n < 0x8000_0000 { n.to_i32() } else { (n.to_i64() - 0x1_0000_0000).to_i32() } }
+
+/// Sends a query, without waiting for those before it. What nobody waits for isn't followed by a sync: after a failure, what
+/// comes next would fail anyway, and Postgres answers it all at once.
+priv fn send(mut c: Conn, id: i64, mut a: Asked, now: u64) fails { pg.Error, std.Malformed } {
+    let name = signed(a.number())
+    let new = a.number() != 0
+    let seconds = a.number().to_u64()
+    let (from, to) = a.text()
+    let count = a.number()
+    let (values, end) = a.text()
+    let sql = a.bytes.view_range(from, to)
+    let undo = std.bytes.starts_with(sql, b"ROLLBACK")
+    let kind: Kind = if std.bytes.eq(sql, b"COMMIT") { .Commit } else if undo && sql.len() == 8 { .Rollback } else { .Other }
+    // It has to be heard, also if something before it failed.
+    if undo { sync(mut c) }
+
+    let called = if name >= 0 { "s$name" } else { "" }
+    if name < 0 || new { pg.encode_parse(called, std.bytes.to_str(sql)?, [], mut c.tx)? }
+    // As pg.encode_bind, but the values stand here as they're sent: as text, each after its length.
+    c.tx.push_byte('B')
+    c.tx.push_u32_be((4 + 1 + called.len() + 1 + 2 + 2 + (end - values) + 2).to_u32())
+    c.tx.push_byte(0)
+    c.tx.push_str(called)
+    c.tx.push_byte(0)
+    c.tx.push_u16_be(0)
+    c.tx.push_u16_be(count.to_u16())
+    c.tx.push_bytes(a.bytes.view_range(values, end))
+    c.tx.push_u16_be(0)
+    let known = name >= 0 && name.to_u64() < c.known.len() && !c.known[name.to_u64()].is_empty()
+    let described = id != 0 && !known
+    if described { pg.encode_describe('P', "", mut c.tx)? }
+    pg.encode_execute("", 0, mut c.tx)?
+    c.asked.push(Sent { id, name, seconds, kind, described, synced: false })
+    c.quiet = true
+    if id != 0 || kind != .Other { sync(mut c) }
+    if c.asked.len() == c.first + 1 { begin(mut c, now) }
+}
+
+// ---------- Sockets ----------
+
+/// All the connections. Of `fds`, the one at the same place is a connection's socket.
+priv struct All {
+    config: pg.Config
+    conns: Vec<Conn>
+    tokens: u64
+}
+
+priv fn interest(writes: bool) -> std.sys.Interest { if writes { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) } }
+
+priv fn hang_up(mut fds: Vec<Option<std.os.Fd>>, mut poller: std.sys.Poller, at: u64) needs { std.sys.Net, std.sys.Poll } {
+    let old = std.mem.replace<Option<std.os.Fd>>(mut fds[at], .None)
+    if move old is .Some(fd) {
+        let _ = try std.sys.Poll.deregister_fd(mut poller, fd.borrow())
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+/// A place for another connection.
+priv fn place(mut all: All, mut fds: Vec<Option<std.os.Fd>>, move c: Conn) -> u64 {
+    for i in 0..all.conns.len() {
+        if all.conns[i].phase == .Free {
+            all.conns[i] = move c
+            return i
+        }
+    }
+    all.conns.push(move c)
+    fds.push(.None)
+    all.conns.len() - 1
+}
+
+/// Tries the next address. Returns whether there was one.
+priv fn dial(mut all: All, mut fds: Vec<Option<std.os.Fd>>, mut poller: std.sys.Poller, at: u64) -> bool needs { std.sys.Net, std.sys.Poll } {
+    hang_up(mut fds, mut poller, at)
+    while !all.conns[at].addresses.is_empty() {
+        let address = all.conns[at].addresses[0]
+        let _ = try all.conns[at].addresses.remove(0)
+        let started = try std.sys.Net.connect_start(address)
+        if move started is .Ok(start) {
+            let fd = match move start {
+                .Connected { fd } => move fd
+                .InProgress { fd } => move fd
+            }
+            all.tokens += 1
+            all.conns[at].token = all.tokens
+            all.conns[at].want_write = true
+            let watched = try std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: all.tokens }, interest(true))
+            let old = std.mem.replace<Option<std.os.Fd>>(mut fds[at], .Some(move fd))
+            if move old is .Some(left) { std.sys.Net.close_quiet(move left) }
+            if watched is .Ok(_) { return true }
+            hang_up(mut fds, mut poller, at)
+        }
+    }
+    false
+}
+
+priv fn where_to(config: pg.Config) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns } {
+    let literal: Option<std.sys.IpAddr> = try std.sys.IpAddr.parse(config.host)
+    if literal is .Some(ip) { return [std.sys.SocketAddr.from_ip(ip, config.port)] }
+    let found: Option<Vec<std.sys.SocketAddr>> = try { std.sys.SocketAddr.from_dns(std.sys.Dns.resolve(config.host)?, config.port)? }
+    found ?? []
+}
+
+/// The connection is gone.
+priv fn lose(mut all: All, mut fds: Vec<Option<std.os.Fd>>, mut poller: std.sys.Poller, at: u64, why: str) needs { std.sys.Net, std.sys.Poll, onebase.engine.Js } {
+    let connecting = all.conns[at].phase is .Dialing | .Asking | .SigningIn
+    let message = if connecting { "Can't connect to the database: connection to server at \"${all.config.host}\", port ${all.config.port} failed: $why" } else { "$LOST: $why" }
+    drop_it(mut all, mut fds, mut poller, at, message, "", .Gone)
+}
+
+priv fn drop_it(mut all: All, mut fds: Vec<Option<std.os.Fd>>, mut poller: std.sys.Poller, at: u64, message: str, code: str, then: Phase) needs { std.sys.Net, std.sys.Poll, onebase.engine.Js } {
+    hang_up(mut fds, mut poller, at)
+    let number = all.conns[at].number
+    if all.conns[at].phase == .Cancelling {
+        all.conns[at] = fresh(0, .Free)
+        return
+    }
+    fail_all(mut all.conns[at], message, code)
+    all.conns[at] = fresh(number, then)
+}
+
+/// Whatever it still does in the database is told to stop, over another connection.
+priv fn cancel(mut all: All, mut fds: Vec<Option<std.os.Fd>>, mut poller: std.sys.Poller, at: u64, now: u64) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, onebase.engine.Js } {
+    let c = all.conns[at]
+    if c.first == c.asked.len() || c.pid == 0 { return }
+    let other = fresh(0, .Cancelling)
+    other.pid = c.pid
+    other.secret = c.secret
+    other.until = now + CONNECT_NS
+    other.addresses = where_to(all.config)
+    let there = place(mut all, mut fds, move other)
+    if !dial(mut all, mut fds, mut poller, there) { all.conns[there] = fresh(0, .Free) }
+}
+
+// ---------- Signing in ----------
+
+/// What comes of something the server says before it lets us in.
+priv enum Step {
+    Fine
+    /// Something only libpq can do.
+    HandOver
+    In
+    Failed(str)
+}
+
+priv fn start_up(mut c: Conn, config: pg.Config) -> Step {
+    c.phase = .SigningIn
+    let name = if config.application_name.is_empty() { "onebase" } else { config.application_name.clone() }
+    let written: Option<()> = try pg.encode_startup(pg.StartupParams { user: config.user.clone(), database: config.database.clone(), application_name: name, options: config.options.clone() }, mut c.tx)
+    if written is .None { .HandOver } else { .Fine }
+}
+
+priv fn sign_in(mut c: Conn, config: pg.Config, tag: u8, body: [u8]) -> Step needs { std.sys.Random } {
+    try { sign_in_with(mut c, config, pg.decode_backend(tag, body)?)? } catch {
+        pg.Error.Auth(why) => .Failed(why)
+        pg.Error.Protocol(why) => .Failed(why)
+        _ => .Failed("it can't be understood")
+    }
+}
+
+priv fn sign_in_with(mut c: Conn, config: pg.Config, move m: pg.BackendMsg) -> Step needs { std.sys.Random } fails { pg.Error, std.Malformed } {
+    match move m {
+        .AuthOk => {
+            // A server that skips the end of it hasn't shown that it knows the password.
+            if c.scram is .Some(_) && !c.proven { fail pg.Error.Auth("the server let us in without proving who it is") }
+            c.welcome = true
+        }
+        .AuthSasl { mechanisms } => {
+            if c.welcome || c.scram is .Some(_) { fail pg.Error.Protocol("it asked for the password twice") }
+            if config.password.is_empty() || !mechanisms.contains("SCRAM-SHA-256") { return .HandOver }
+            let random: Vec<u8> = match (try std.sys.Random.bytes(18)) {
+                .Ok(b) => b
+                .Err(_) => return .Failed("no random bytes from the system")
+            }
+            let (scram, first) = pg.ScramClient.client_first(std.enc.base64_str(random.view_of(), .Standard))?
+            c.scram = .Some(move scram)
+            pg.encode_sasl_initial_response("SCRAM-SHA-256", std.bytes.of_str(first).view_of(), mut c.tx)?
+        }
+        .AuthSaslContinue { data } => {
+            if c.scram is .Some(_) && !c.proven {
+                let scram = std.mem.replace<Option<pg.ScramClient>>(mut c.scram, .None)
+                if move scram is .Some(s) {
+                    let last = s.handle_server_first(config.password, std.bytes.to_str(data.view_of())?)?
+                    c.scram = .Some(move s)
+                    pg.encode_sasl_response(std.bytes.of_str(last).view_of(), mut c.tx)?
+                }
+            } else { fail pg.Error.Protocol("unexpected answer while signing in") }
+        }
+        .AuthSaslFinal { data } => {
+            if c.scram is .Some(_) && !c.proven {
+                let scram = std.mem.replace<Option<pg.ScramClient>>(mut c.scram, .None)
+                if move scram is .Some(s) {
+                    s.verify_server_final(std.bytes.to_str(data.view_of())?)?
+                    c.scram = .Some(move s)
+                    c.proven = true
+                }
+            } else { fail pg.Error.Protocol("unexpected answer while signing in") }
+        }
+        .AuthCleartext => return .HandOver
+        .AuthMd5 { .. } => return .HandOver
+        .AuthUnknown(_) => return .HandOver
+        .BackendKeyData { pid, secret_key } => {
+            c.pid = pid
+            c.secret = secret_key
+        }
+        .ErrorResponse(e) => return .Failed("${e.severity}: ${e.message}")
+        .ReadyForQuery { .. } => {
+            if !c.welcome { fail pg.Error.Protocol("it's ready before it let us in") }
+            return .In
+        }
+        // Its settings, and notices.
+        _ => {}
+    }
+    .Fine
+}
+
+// ---------- What the server says ----------
+
+/// Takes one message on an open connection. Returns why it can't go on, if so.
+priv fn hear(mut c: Conn, tag: u8, body: [u8], now: u64) -> Option<str> needs { onebase.engine.Js } {
+    let busy = c.first < c.asked.len()
+    match tag {
+        'D' => {
+            if !busy { return .Some("it sent a row nobody asked for") }
+            let s = c.asked[c.first]
+            if s.id == 0 || !c.fine { return .None }
+            c.text.push_str(if c.rows == 0 { "{\"rows\":[{" } else { "},{" })
+            c.rows += 1
+            let whole = if s.described || s.name < 0 { push_row(mut c.text, c.columns.view_of(), body) } else { push_row(mut c.text, c.known[s.name.to_u64()].view_of(), body) }
+            if !whole { return .Some("it sent a row that can't be understood") }
+        }
+        'C' | 'I' => {
+            if !busy { return .Some("it answered something nobody asked") }
+            let s = c.asked[c.first]
+            // How many rows is at the end of what it says it did.
+            let end = if body.len() > 0 { body.len() - 1 } else { 0 }
+            if s.kind == .Commit && end == 8 && std.bytes.eq(body[0..8], b"ROLLBACK") {
+                c.fine = false
+                c.text = failure("The transaction had failed, so nothing was saved", "25P02", "", false)
+            } else if s.id != 0 {
+                let from = end
+                while from > 0 && body[from - 1] >= '0' && body[from - 1] <= '9' { from -= 1 }
+                c.text.push_str(if c.rows == 0 { "{\"rows\":[" } else { "}" })
+                c.text.push_str("],\"count\":")
+                if from == end { c.text.push_byte('0') } else { c.text.push_bytes(body[from..end]) }
+                c.text.push_byte('}')
+            }
+            if s.described && s.name >= 0 {
+                let name = s.name.to_u64()
+                while c.known.len() <= name { c.known.push([]) }
+                c.known[name] = std.mem.take(mut c.columns)
+            }
+            if !s.synced { finish(mut c, now) }
+        }
+        'Z' => {
+            if !busy || !c.asked[c.first].synced { return .Some("it was ready too early") }
+            finish(mut c, now)
+        }
+        'T' => {
+            match (try pg.decode_backend(tag, body)) {
+                .Ok(.RowDescription { fields }) => c.columns = columns_of(fields.view_of())
+                _ => return .Some("it sent columns that can't be understood")
+            }
+        }
+        'n' => c.columns = []
+        'E' => {
+            let e: pg.ServerError = match (try pg.decode_backend(tag, body)) {
+                .Ok(.ErrorResponse(e)) => e
+                _ => return .Some("it sent an error that can't be understood")
+            }
+            if !busy || e.severity == "FATAL" || e.severity == "PANIC" { return .Some("${e.severity}: ${e.message}") }
+            // Everything up to the next sync is skipped.
+            c.fine = false
+            c.text = failure(e.message, e.code, e.detail, false)
+            let synced = false
+            for i in c.first..c.asked.len() { if c.asked[i].synced { synced = true } }
+            if !synced { sync(mut c) }
+            while !c.asked[c.first].synced {
+                finish(mut c, now)
+                c.fine = false
+            }
+        }
+        'A' => {
+            if (try pg.decode_backend(tag, body)) is .Ok(.NotificationResponse { payload, .. }) { c.news.push_back(payload.clone()) }
+            tell_news(mut c)
+        }
+        'G' | 'H' | 'W' => return .Some("it wants to copy, which isn't supported")
+        // That a statement was taken in, settings, notices.
+        _ => {}
+    }
+    .None
+}
+
+priv fn tell_news(mut c: Conn) needs { onebase.engine.Js } {
+    if c.waiting == 0 { return }
+    if c.news.pop_front() is .Some(text) {
+        say(c.waiting, true, std.bytes.of_str(text).view_of())
+        c.waiting = 0
+    }
+}
+
+/// Takes what has arrived.
+priv fn receive(mut all: All, mut fds: Vec<Option<std.os.Fd>>, mut poller: std.sys.Poller, at: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, onebase.engine.Js } {
+    let ended: Option<str> = .None
+    for _ in 0..8 {
+        let got: Result<u64, std.sys.IoError> = if fds[at] is .Some(fd) { try std.sys.Net.recv_upto(fd, mut all.conns[at].rx, READ) } else { return }
+        match got {
+            .Ok(n) => {
+                if n == 0 { ended = .Some("the server closed it") }
+                if n < READ { break }
+            }
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) && !e.is_interrupted() { ended = .Some("${e.kind}") }
+                break
+            }
+        }
+    }
+    if all.conns[at].phase == .Cancelling {
+        if ended is .Some(_) { drop_it(mut all, mut fds, mut poller, at, "", "", .Free) }
+        return
+    }
+    let rx = std.mem.replace(mut all.conns[at].rx, std.bytes.Bytes.new())
+    let from: u64 = 0
+    while true {
+        let left = rx.len() - from
+        if all.conns[at].phase == .Asking && left > 0 && rx.byte(from) != 'E' {
+            let answer = rx.byte(from)
+            from += 1
+            let step: Step = if answer == 'S' { .HandOver } else if answer == 'N' { start_up(mut all.conns[at], all.config) } else { .Failed("it doesn't speak Postgres's language") }
+            if !follow_step(mut all, mut fds, mut poller, at, step) { return }
+            continue
+        }
+        if left < 5 { break }
+        let size = std.bytes.load_u32_be(rx.view_of(), from + 1).to_u64()
+        if size < 4 || size > MOST {
+            lose(mut all, mut fds, mut poller, at, "it sent something that can't be understood")
+            return
+        }
+        if left < 1 + size { break }
+        let tag = rx.byte(from)
+        let body = rx.view_range(from + 5, from + 1 + size)
+        from += 1 + size
+        if all.conns[at].phase == .Open {
+            if hear(mut all.conns[at], tag, body, now) is .Some(why) {
+                lose(mut all, mut fds, mut poller, at, why)
+                return
+            }
+        } else if !follow_step(mut all, mut fds, mut poller, at, sign_in(mut all.conns[at], all.config, tag, body)) { return }
+    }
+    // The room of a large answer isn't kept.
+    if from == rx.len() && rx.cap() > 1_048_576 { rx = std.bytes.Bytes.new() } else { rx.consume(from) }
+    all.conns[at].rx = move rx
+    if ended is .Some(why) { lose(mut all, mut fds, mut poller, at, why) }
+}
+
+/// Returns whether the connection is still here.
+priv fn follow_step(mut all: All, mut fds: Vec<Option<std.os.Fd>>, mut poller: std.sys.Poller, at: u64, step: Step) -> bool needs { std.sys.Net, std.sys.Poll, onebase.engine.Js } {
+    match step {
+        .Fine => true
+        .In => {
+            all.conns[at].phase = .Open
+            all.conns[at].scram = .None
+            all.conns[at].until = 0
+            say(all.conns[at].opening, true, b"")
+            all.conns[at].opening = 0
+            true
+        }
+        .HandOver => {
+            hang_up(mut fds, mut poller, at)
+            onebase.engine.Js.postgres_hand_over(all.conns[at].opening, all.conns[at].number)
+            all.conns[at] = fresh(0, .Free)
+            false
+        }
+        .Failed(why) => {
+            lose(mut all, mut fds, mut poller, at, why)
+            false
+        }
+    }
+}
+
+/// The socket has connected, or it couldn't.
+priv fn dialed(mut all: All, mut fds: Vec<Option<std.os.Fd>>, mut poller: std.sys.Poller, at: u64) needs { std.sys.Net, std.sys.Poll, onebase.engine.Js } {
+    let failed: Option<str> = if fds[at] is .Some(fd) {
+        match (try std.sys.Net.connect_finish(fd)) {
+            .Ok(_) => {
+                onebase.engine.Js.postgres_tune(fd.borrow().raw_fd())
+                .None
+            }
+            .Err(e) => .Some("${e.kind}")
+        }
+    } else { return }
+    if failed is .Some(why) {
+        if !dial(mut all, mut fds, mut poller, at) { lose(mut all, mut fds, mut poller, at, why) }
+        return
+    }
+    if all.conns[at].phase == .Cancelling {
+        let c = all.conns[at]
+        let tx: Vec<u8> = []
+        tx.push_u32_be(16)
+        tx.push_u32_be(80_877_102)
+        tx.push_u32_be(c.pid)
+        tx.push_u32_be(c.secret)
+        all.conns[at].tx = move tx
+        all.conns[at].pid = 0
+    } else if all.config.sslmode is .Disable {
+        let _ = follow_step(mut all, mut fds, mut poller, at, start_up(mut all.conns[at], all.config))
+    } else {
+        all.conns[at].phase = .Asking
+        pg.encode_ssl_request(mut all.conns[at].tx)
+    }
+}
+
+priv fn flush(mut all: All, mut fds: Vec<Option<std.os.Fd>>, mut poller: std.sys.Poller, at: u64) needs { std.sys.Net, std.sys.Poll, onebase.engine.Js } {
+    if all.conns[at].quiet {
+        // Nothing that needs an answer comes after these, but whether they worked should be known.
+        if all.conns[at].first < all.conns[at].asked.len() { pg.encode_flush(mut all.conns[at].tx) }
+        all.conns[at].quiet = false
+    }
+    let size = all.conns[at].tx.len()
+    while all.conns[at].sent < size {
+        let took = if fds[at] is .Some(fd) { try std.sys.Net.send_vectored2(fd, all.conns[at].tx.view_of()[all.conns[at].sent..size], b"") } else { return }
+        match took {
+            .Ok(n) => all.conns[at].sent += n
+            .Err(e) => {
+                if e.is_interrupted() { continue }
+                if !(e.kind is .WouldBlock) {
+                    // It may have said why before it left, which receive() finds. Otherwise that finds that it's gone.
+                    all.conns[at].tx.clear()
+                    all.conns[at].sent = 0
+                }
+                break
+            }
+        }
+    }
+    let unsent = all.conns[at].sent < all.conns[at].tx.len()
+    if !unsent && size > 0 {
+        if all.conns[at].tx.cap() > 1_048_576 { all.conns[at].tx = [] } else { all.conns[at].tx.clear() }
+        all.conns[at].sent = 0
+    }
+    if unsent == all.conns[at].want_write { return }
+    all.conns[at].want_write = unsent
+    if fds[at] is .Some(fd) { let _ = try std.sys.Poll.modify_fd(mut poller, fd.borrow(), std.sys.Token { raw: all.conns[at].token }, interest(unsent)) }
+}
+
+// ---------- The task ----------
+
+/// Does everything that was asked. Returns whether to go on.
+priv fn follow(mut all: All, mut fds: Vec<Option<std.os.Fd>>, mut poller: std.sys.Poller, now: u64) -> bool needs { std.sys.Net, std.sys.Dns, std.sys.Poll, onebase.engine.Js } {
+    let len: u64 = 0
+    let text = onebase.engine.Js.postgres_take(mut len)
+    let a = Asked { bytes: onebase.engine.read(text, len) }
+    while a.at < a.bytes.len() {
+        let what = a.byte()
+        let high = a.number().to_u64()
+        let bits = high << 32 | a.number().to_u64()
+        let id: i64 = if bits < 0x8000_0000_0000_0000 { bits.to_i64() } else { 0 - ((~bits).to_i64() + 1) }
+        let number = signed(a.number())
+        if what == 4 { return false }
+        if what == 0 {
+            let c = fresh(number, .Dialing)
+            c.opening = id
+            c.until = now + CONNECT_NS
+            c.addresses = where_to(all.config)
+            let known = !c.addresses.is_empty()
+            let at = place(mut all, mut fds, move c)
+            if !dial(mut all, mut fds, mut poller, at) { lose(mut all, mut fds, mut poller, at, if known { "no route to it" } else { "no such host" }) }
+            continue
+        }
+        let found: Option<u64> = .None
+        for i in 0..all.conns.len() { if all.conns[i].number == number && all.conns[i].phase != .Free && number != 0 { found = .Some(i) } }
+        let open = if found is .Some(at) { all.conns[at].phase == .Open } else { false }
+        if what == 3 {
+            if found is .Some(at) {
+                cancel(mut all, mut fds, mut poller, at, now)
+                if open && all.conns[at].tx.is_empty() {
+                    pg.encode_terminate(mut all.conns[at].tx)
+                    flush(mut all, mut fds, mut poller, at)
+                }
+                drop_it(mut all, mut fds, mut poller, at, "Closed the connection to the database", "", .Free)
+            }
+            continue
+        }
+        let at = found ?? 0
+        if what == 2 {
+            if open {
+                all.conns[at].waiting = id
+                tell_news(mut all.conns[at])
+                continue
+            }
+        } else if open {
+            match (try send_it(mut all.conns[at], id, mut a, now)) {
+                .Ok(_) => {}
+                .Err(why) => lose(mut all, mut fds, mut poller, at, why.message)
+            }
+            continue
+        } else {
+            for _ in 0..3 { let _ = a.number() }
+            let _ = a.text()
+            let _ = a.number()
+            let _ = a.text()
+        }
+        say(id, false, failure("$LOST: it was closed", "", "", true).view_of())
+    }
+    true
+}
+
+priv struct Unsent { message: str }
+priv fn send_it(mut c: Conn, id: i64, mut a: Asked, now: u64) fails { Unsent } {
+    try { send(mut c, id, mut a, now)? } catch { _ => fail Unsent { message: "a statement is too large" } }
+}
+
+/// Follows what's asked until it's told to stop.
+pub fn work(config: pg.Config) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, onebase.engine.Js } {
+    let all = All { config: config.clone(), conns: [], tokens: BELL }
+    let fds = Vec.new_linear<Option<std.os.Fd>>()
+    if (try follow_all(mut all, mut fds)) is .Err(e) {
+        std.sys.Stdio.eprintln("Waiting for the database failed: ${e.kind}")
+        onebase.engine.Js.postgres_hand_over(0, 0)
+    }
+    for at in 0..all.conns.len() { fail_all(mut all.conns[at], "$LOST: the server stops", "") }
+    Vec.drain_with<Option<std.os.Fd>>(move fds) { move fd =>
+        if move fd is .Some(open) { std.sys.Net.close_quiet(move open) }
+    }
+}
+
+priv fn follow_all(mut all: All, mut fds: Vec<Option<std.os.Fd>>) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, onebase.engine.Js } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register(mut poller, onebase.engine.Js.postgres_bell(), std.sys.Token { raw: BELL }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(16)
+    while true {
+        let next: u64 = 0
+        for c in all.conns { if c.until > 0 && (next == 0 || c.until < next) { next = c.until } }
+        let before = std.sys.Clock.now()
+        let rest: Option<u64> = if next == 0 { .None } else { .Some(if next > before { next - before } else { 0 }) }
+        let _ = std.sys.Poll.wait(mut poller, mut events, rest)?
+        let now = std.sys.Clock.now()
+        for e in events {
+            for at in 0..all.conns.len() {
+                if all.conns[at].token != e.token.raw || e.token.raw == BELL { continue }
+                let dialing = all.conns[at].phase == .Dialing || (all.conns[at].phase == .Cancelling && all.conns[at].pid != 0)
+                if dialing { dialed(mut all, mut fds, mut poller, at) }
+                else if e.readable || e.hangup || e.error { receive(mut all, mut fds, mut poller, at, now) }
+                break
+            }
+        }
+        if !follow(mut all, mut fds, mut poller, now) { return }
+        for at in 0..all.conns.len() {
+            if all.conns[at].until > 0 && now >= all.conns[at].until {
+                if all.conns[at].phase == .Open {
+                    // If it's only busy with this, it's told to stop.
+                    cancel(mut all, mut fds, mut poller, at, now)
+                    drop_it(mut all, mut fds, mut poller, at, "The database didn't answer in time", "LATE", .Gone)
+                } else { lose(mut all, mut fds, mut poller, at, "no answer in 10 seconds") }
+            }
+            if !all.conns[at].tx.is_empty() || all.conns[at].quiet { flush(mut all, mut fds, mut poller, at) }
+        }
+    }
+}

@@ -1,14 +1,17 @@
-/* Connections to Postgres, through libpq, which is loaded when a server is given a database there. One thread waits for
-   all of them. Each request has a number, and its answer comes as in services.c: JSON, with the rows in it,
+/* Connections to Postgres, for js/postgres.ts, which looks after pools and transactions. Each request has a number, and its
+   answer comes as in services.c: JSON, with the rows in it,
 
      {"count":1,"rows":[{"id":"a","ct":5,"doc":{...}}]}        or when it failed        {"message":"...","code":"40001","lost":false}
 
-   Pools and transactions are up to js/postgres.ts. */
+   postgres.blood does the work: requests are written down for it here. What it can't do is left to libpq, in the second half
+   of this file: encrypted connections above all. libpq is only loaded for that. */
 #define _GNU_SOURCE
 #include "postgres.h"
 #include "services.h"
 #include <dlfcn.h>
 #include <errno.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <pthread.h>
 #include <stdarg.h>
@@ -16,10 +19,91 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/eventfd.h>
+#include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
 
 #define CONNECT_SECONDS 10
+
+static char *url;
+
+typedef struct { char *at; size_t len, room; } Text;
+
+static void add(Text *t, const char *from, size_t n) {
+    if (t->len + n + 1 > t->room) {
+        t->room = (t->len + n + 1) * 2;
+        if (!(t->at = realloc(t->at, t->room))) abort();
+    }
+    memcpy(t->at + t->len, from, n);
+    t->at[t->len += n] = 0;
+}
+/* ---------- Requests for postgres.blood ---------- */
+
+static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+static Text asked, taken;
+static int bell = -1, rung;
+/* Whether libpq has it all: from the start, or since postgres.blood met a server that it can't talk to. */
+static int by_libpq = 1;
+
+/* `what`: 0 opens, 1 is a query, 2 waits for a notification, 3 closes, 4 stops. Numbers stand as they do in Postgres's protocol. */
+static void note(int what, int64_t id, int conn) {
+    uint32_t n[] = {htonl((uint32_t)(id >> 32)), htonl((uint32_t)id), htonl(conn)};
+    add(&asked, &(char){what}, 1), add(&asked, (char *)n, sizeof n);
+}
+static void note_number(uint32_t n) { n = htonl(n), add(&asked, (char *)&n, 4); }
+static void note_text(const char *s) {
+    size_t n = s ? strlen(s) : 0;
+    note_number(s ? n : -1);
+    if (n) add(&asked, s, n);
+}
+
+/* It's rung once for all that's asked before it's heard. */
+static void ring(void) {
+    uint64_t one = 1;
+    if (!rung && write(bell, &one, sizeof one) < 0) {}
+    rung = 1;
+}
+
+int ob_pg_bell(void) { return bell; }
+
+/* All that was asked since the last time. It stays where it is until the next. */
+const char *ob_pg_take(size_t *len) {
+    uint64_t times;
+    pthread_mutex_lock(&lock);
+    if (rung && read(bell, &times, sizeof times) < 0) {}
+    Text t = taken;
+    taken = asked, asked = t;
+    if (asked.room > 1 << 20) free(asked.at), asked = (Text){0}; /* somebody saved something large */
+    rung = 0, asked.len = 0;
+    pthread_mutex_unlock(&lock);
+    *len = taken.len;
+    return taken.len ? taken.at : "";
+}
+
+/* Notices within half a minute that the other side is gone, as libpq is told to. */
+void ob_pg_tune(int fd) {
+    setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &(int){1}, sizeof(int));
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &(int){30}, sizeof(int));
+    setsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &(int){30000}, sizeof(int));
+}
+
+/* ---------- Answers to whoever waits for them on the spot: see ob_pg_now ---------- */
+
+typedef struct Wait { struct Wait *next; int64_t id; int fine; char *text; } Wait;
+static Wait *waits;
+static pthread_cond_t answered = PTHREAD_COND_INITIALIZER;
+
+void ob_pg_say(int64_t id, int fine, const char *text, size_t len) {
+    if (id > 0) return ob_done_say(id, fine, text, len);
+    pthread_mutex_lock(&lock);
+    for (Wait *w = waits; w; w = w->next) {
+        if (w->id != id || w->text) continue;
+        w->fine = fine, w->text = strndup(text, len);
+        if (!w->text) abort();
+    }
+    pthread_cond_broadcast(&answered);
+    pthread_mutex_unlock(&lock);
+}
 
 /* ---------- libpq, whose header isn't needed to run it, so not to build this either ---------- */
 
@@ -33,7 +117,6 @@ enum { PGRES_EMPTY_QUERY = 0, PGRES_COMMAND_OK = 1, PGRES_TUPLES_OK = 2, PGRES_P
 
 static struct {
     PGconn *(*connectStartParams)(const char *const *, const char *const *, int);
-    PGconn *(*connectdbParams)(const char *const *, const char *const *, int);
     int (*connectPoll)(PGconn *), (*status)(PGconn *), (*socket)(PGconn *);
     char *(*errorMessage)(PGconn *);
     void (*finish)(PGconn *);
@@ -41,7 +124,7 @@ static struct {
     int (*sendPrepare)(PGconn *, const char *, const char *, int, const unsigned *);
     int (*sendQueryPrepared)(PGconn *, const char *, int, const char *const *, const int *, const int *, int);
     int (*sendQueryParams)(PGconn *, const char *, int, const unsigned *, const char *const *, const int *, const int *, int);
-    PGresult *(*getResult)(PGconn *), *(*exec)(PGconn *, const char *);
+    PGresult *(*getResult)(PGconn *);
     int (*resultStatus)(PGresult *);
     char *(*resultErrorMessage)(PGresult *), *(*resultErrorField)(PGresult *, int), *(*cmdTuples)(PGresult *);
     int (*ntuples)(PGresult *), (*nfields)(PGresult *);
@@ -59,12 +142,11 @@ static struct {
     int (*enterPipelineMode)(PGconn *), (*pipelineSync)(PGconn *);
 } pq;
 static const char *missing; /* why there is no libpq */
-static char *url;
 
 static void load(void) {
     static const char *const names[] = {
-        "connectStartParams", "connectdbParams", "connectPoll", "status", "socket", "errorMessage", "finish", "setnonblocking", "flush",
-        "consumeInput", "isBusy", "sendPrepare", "sendQueryPrepared", "sendQueryParams", "getResult", "exec", "resultStatus",
+        "connectStartParams", "connectPoll", "status", "socket", "errorMessage", "finish", "setnonblocking", "flush",
+        "consumeInput", "isBusy", "sendPrepare", "sendQueryPrepared", "sendQueryParams", "getResult", "resultStatus",
         "resultErrorMessage", "resultErrorField", "cmdTuples", "ntuples", "nfields", "fname", "getvalue", "ftype", "getisnull", "getlength",
         "clear", "notifies", "freemem", "getCancel", "freeCancel", "cancel", "setNoticeProcessor",
         "cmdStatus", "enterPipelineMode", "pipelineSync",
@@ -72,7 +154,7 @@ static void load(void) {
     _Static_assert(sizeof pq == sizeof names, "one name for each function");
     void *lib = dlopen("libpq.so.5", RTLD_NOW);
     if (!lib) {
-        missing = "Postgres needs the library libpq.so.5 (libpq5 on Debian and Ubuntu, libpq on Alpine).";
+        missing = "This connection to Postgres needs the library libpq.so.5 (libpq5 on Debian and Ubuntu, libpq on Alpine).";
         return;
     }
     for (size_t i = 0; i < sizeof names / sizeof *names; i++) {
@@ -84,27 +166,17 @@ static void load(void) {
 
 static void quiet(void *of, const char *notice) { (void)of, (void)notice; } /* "relation already exists, skipping" */
 
-static PGconn *connect_to(PGconn *(*how)(const char *const *, const char *const *, int)) {
+static PGconn *start_connecting(void) {
     /* What the URL says comes last, so it wins. */
     const char *keys[] = {"client_encoding", "application_name", "connect_timeout", "keepalives_idle", "tcp_user_timeout", "dbname", NULL};
     const char *values[] = {"UTF8", "onebase", "10", "30", "30000", url, NULL};
-    PGconn *pg = how(keys, values, 1);
+    PGconn *pg = pq.connectStartParams(keys, values, 1);
     if (pg) pq.setNoticeProcessor(pg, quiet, NULL);
     return pg;
 }
 
 /* ---------- Answers ---------- */
 
-typedef struct { char *at; size_t len, room; } Text;
-
-static void add(Text *t, const char *from, size_t n) {
-    if (t->len + n + 1 > t->room) {
-        t->room = (t->len + n + 1) * 2;
-        if (!(t->at = realloc(t->at, t->room))) abort();
-    }
-    memcpy(t->at + t->len, from, n);
-    t->at[t->len += n] = 0;
-}
 static void add_text(Text *t, const char *s) { add(t, s, strlen(s)); }
 
 static void add_json(Text *t, const char *s, size_t n) {
@@ -170,7 +242,7 @@ static int add_result(Text *t, PGresult *r) {
 }
 
 static void answer(int64_t *id, int fine, Text *t) {
-    if (*id) ob_done_say(*id, fine, t->at ? t->at : "", t->len);
+    if (*id) ob_pg_say(*id, fine, t->at ? t->at : "", t->len);
     *id = 0;
     free(t->at);
     *t = (Text){0};
@@ -204,9 +276,8 @@ typedef struct Conn {
     Text spoiled;         /* what went wrong with a query nobody waited for: everything after it fails, until ROLLBACK */
 } Conn;
 
-static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static Order *first_order, **last_order = &first_order;
-static int bell = -1;
+static int pq_bell = -1;
 
 static void free_order(Order *o) {
     if (!o) return;
@@ -359,7 +430,7 @@ static void follow(Order *o, Conn **all) {
         if (!(c = calloc(1, sizeof *c))) abort();
         *c = (Conn){.next = *all, .number = o->conn, .id = o->id, .polling = PGRES_POLLING_WRITING, .until = time(NULL) + CONNECT_SECONDS};
         *all = c;
-        c->pg = connect_to(pq.connectStartParams);
+        c->pg = start_connecting();
         if (!c->pg || pq.status(c->pg) == CONNECTION_BAD) lose(c, c->pg ? pq.errorMessage(c->pg) : "no memory");
     } else if (o->what == CLOSE) {
         if (c) {
@@ -385,7 +456,7 @@ static void *connections_thread(void *unused) {
     size_t room = 0;
     for (;;) {
         uint64_t rung;
-        if (read(bell, &rung, sizeof rung) < 0) {} /* it hadn't */
+        if (read(pq_bell, &rung, sizeof rung) < 0) {} /* it hadn't */
         pthread_mutex_lock(&lock);
         Order *o = first_order;
         first_order = NULL, last_order = &first_order;
@@ -395,7 +466,7 @@ static void *connections_thread(void *unused) {
         size_t n = 1;
         for (Conn *c = all; c; c = c->next) n++;
         if (n > room && !(fds = realloc(fds, (room = n * 2) * sizeof *fds))) abort();
-        fds[0] = (struct pollfd){.fd = bell, .events = POLLIN};
+        fds[0] = (struct pollfd){.fd = pq_bell, .events = POLLIN};
         n = 1;
         int limited = 0;
         for (Conn *c = all; c; c = c->next, n++) {
@@ -430,37 +501,88 @@ static void order(Order from) {
     if (!started) {
         pthread_t t;
         started = 1;
-        bell = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-        if (bell < 0 || pthread_create(&t, NULL, connections_thread, NULL)) abort();
+        pq_bell = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+        if (pq_bell < 0 || pthread_create(&t, NULL, connections_thread, NULL)) abort();
         pthread_detach(t);
     }
     *last_order = o;
     last_order = &o->next;
     pthread_mutex_unlock(&lock);
     uint64_t one = 1;
-    if (write(bell, &one, sizeof one) < 0) {} /* it's ringing already */
+    if (write(pq_bell, &one, sizeof one) < 0) {} /* it's ringing already */
 }
 
 /* ---------- For the script ---------- */
 
-/* The database this server uses. */
-void ob_pg_use(const char *database) {
+/* Whether variables that libpq reads say how to connect. postgres.blood doesn't know them; where to is in the URL. */
+int ob_pg_environment(void) {
+    extern char **environ;
+    static const char *const known[] = {"PGHOST=", "PGPORT=", "PGUSER=", "PGDATABASE=", "PGDATA="};
+    for (char **e = environ; *e; e++) {
+        int ignored = strncmp(*e, "PG", 2) != 0;
+        for (size_t i = 0; i < sizeof known / sizeof *known; i++) ignored |= !strncmp(*e, known[i], strlen(known[i]));
+        if (!ignored) return 1;
+    }
+    return 0;
+}
+
+/* The database this server uses, and whether postgres.blood is there to talk to it. */
+void ob_pg_use(const char *database, int blood) {
     url = strdup(database);
-    load();
+    by_libpq = !blood;
+    bell = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (!url || bell < 0) abort();
+    if (by_libpq) load();
+}
+
+/* postgres.blood can't talk to this server: that's for libpq now, and so is opening this connection, if there's an `id`. */
+void ob_pg_hand_over(int64_t id, int conn) {
+    pthread_mutex_lock(&lock);
+    if (!by_libpq) load();
+    by_libpq = 1;
+    pthread_mutex_unlock(&lock);
+    if (missing) fail(&id, missing, 0);
+    else if (id) order((Order){.what = OPEN, .id = id, .conn = conn});
+}
+
+/* Writes a request down for postgres.blood and returns 1, unless libpq does it all. It may have changed hands since the
+   connection was opened: then it's lost, as far as libpq knows, and postgres.blood is told to close it as well. */
+static int ask_blood(int what, int64_t id, int conn) {
+    pthread_mutex_lock(&lock);
+    int mine = !by_libpq;
+    if (mine || what == 3) note(what, id, conn), ring();
+    pthread_mutex_unlock(&lock);
+    return mine;
 }
 
 /* Opens another connection, and returns its number. */
 int ob_pg_open(int64_t id) {
-    static int count;
-    if (missing || !url) return fail(&id, missing ? missing : "This server has no Postgres database.", 0), 0;
-    order((Order){.what = OPEN, .id = id, .conn = ++count});
-    return count;
+    static _Atomic int count;
+    if (!url) return fail(&id, "This server has no Postgres database.", 0), 0;
+    int conn = ++count;
+    if (ask_blood(0, id, conn)) return conn;
+    if (missing) return fail(&id, missing, 0), 0;
+    order((Order){.what = OPEN, .id = id, .conn = conn});
+    return conn;
 }
 
 /* `name`: the number to keep the statement under, -1 for not at all. `fresh`: the database hasn't seen it on this connection.
    After `seconds` without an answer the connection is given up, unless that's 0. Queries on one connection run in order, and
    needn't wait for each other's answers. Without an `id` nobody hears of it, but if it fails, so does everything after it. */
 void ob_pg_query(int64_t id, int conn, const char *sql, int name, int fresh, int seconds, int count, const char **values) {
+    pthread_mutex_lock(&lock);
+    int mine = !by_libpq;
+    if (mine) {
+        note(1, id, conn), note_number(name), note_number(fresh), note_number(seconds), note_text(sql), note_number(count);
+        size_t from = asked.len;
+        note_number(0);
+        for (int i = 0; i < count; i++) note_text(values[i]);
+        uint32_t size = htonl(asked.len - from - 4);
+        memcpy(asked.at + from, &size, 4);
+        ring();
+    }
+    pthread_mutex_unlock(&lock);
+    if (mine) return;
     Order o = {.what = QUERY, .id = id, .conn = conn, .name = name, .fresh = fresh, .seconds = seconds, .count = count, .sql = strdup(sql), .values = calloc(count + 1, sizeof(char *))};
     if (!o.sql || !o.values) abort();
     for (int i = 0; i < count; i++) o.values[i] = values[i] ? strdup(values[i]) : NULL;
@@ -468,25 +590,43 @@ void ob_pg_query(int64_t id, int conn, const char *sql, int name, int fresh, int
 }
 
 /* The next notification that comes over a connection, or that it was lost. */
-void ob_pg_notified(int64_t id, int conn) { order((Order){.what = NOTIFIED, .id = id, .conn = conn}); }
+void ob_pg_notified(int64_t id, int conn) {
+    if (!ask_blood(2, id, conn)) order((Order){.what = NOTIFIED, .id = id, .conn = conn});
+}
 
 /* Whatever it was doing ends. */
-void ob_pg_close(int conn) { order((Order){.what = CLOSE, .conn = conn}); }
+void ob_pg_close(int conn) {
+    if (!ask_blood(3, 0, conn)) order((Order){.what = CLOSE, .conn = conn});
+}
+
+/* The server stops, and postgres.blood with it. */
+void ob_pg_stop(void) {
+    pthread_mutex_lock(&lock);
+    note(4, 0, 0), ring();
+    pthread_mutex_unlock(&lock);
+}
 
 /* Asks one thing and waits for it: only for the start. Returns 1, 0 if it failed, or -1 without a Postgres database. */
 int ob_pg_now(const char *sql, char **out) {
+    static int64_t count;
     *out = NULL;
     if (!url) return -1;
-    if (missing) return 0;
-    PGconn *pg = connect_to(pq.connectdbParams);
-    Text t = {0};
-    int fine = 0;
-    if (pg && pq.status(pg) == CONNECTION_OK) {
-        PGresult *r = pq.exec(pg, sql);
-        fine = r && add_result(&t, r);
-        pq.clear(r);
+    Wait w = {0};
+    int conn = 0;
+    for (int step = 0; step < 2 && (!step || w.fine); step++) { /* first the connection, then the question */
+        free(w.text), w.text = NULL;
+        pthread_mutex_lock(&lock);
+        w.id = --count, w.next = waits, waits = &w;
+        pthread_mutex_unlock(&lock);
+        if (step) ob_pg_query(w.id, conn, sql, -1, 1, 10, 0, NULL);
+        else conn = ob_pg_open(w.id);
+        pthread_mutex_lock(&lock);
+        while (!w.text) pthread_cond_wait(&answered, &lock);
+        for (Wait **at = &waits; *at; at = &(*at)->next)
+            if (*at == &w) { *at = w.next; break; }
+        pthread_mutex_unlock(&lock);
     }
-    if (pg) pq.finish(pg);
-    *out = t.at;
-    return fine;
+    ob_pg_close(conn);
+    *out = w.text;
+    return w.fine;
 }

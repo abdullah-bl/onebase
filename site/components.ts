@@ -1,13 +1,12 @@
-// Docs for the optional component packages, which live in their own repository
-// (https://github.com/abdullah-bl/onebase-components). The site build reads a checkout of
-// it: a package's README.md when it has one, otherwise a page put together from the
-// package's source (its header comment, configuration type, functions and tables).
+// Docs for the optional component packages in packages/: a package's README.md when it has
+// one, otherwise a page put together from the package's source (its header comment,
+// configuration type, functions and tables).
 
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
 
-export const COMPONENTS_REPO = "https://github.com/abdullah-bl/onebase-components";
-const COMPONENTS_GIT = `${COMPONENTS_REPO}.git`;
+export const REPO = "https://github.com/abdullah-bl/onebase";
+const PACKAGES = join(import.meta.dir, "..", "packages");
 
 export type ComponentDoc = {
   /** Page slug on the site: the package directory name, e.g. "teams". */
@@ -23,56 +22,32 @@ export type ComponentDoc = {
   fromReadme: boolean;
 };
 
-/**
- * Finds a checkout of onebase-components: $ONEBASE_COMPONENTS_DIR, else site/.components
- * (the Pages workflow checks the repository out there), else a fresh shallow clone into it.
- * Returns null when there is none and none can be made (offline, say).
- */
-export function componentsCheckout(cacheDir: string): { dir: string; commit: string } | null {
-  const fromEnv = process.env.ONEBASE_COMPONENTS_DIR;
-  let dir = fromEnv ?? cacheDir;
-  if (!fromEnv) {
-    const git = (...args: string[]) => Bun.spawnSync(["git", ...args], { stdout: "ignore", stderr: "pipe" });
-    if (existsSync(join(cacheDir, ".git"))) {
-      if (!process.env.CI) git("-C", cacheDir, "pull", "--ff-only", "--quiet"); // best effort; offline keeps the old copy
-    } else {
-      const r = git("clone", "--depth", "1", "--quiet", COMPONENTS_GIT, cacheDir);
-      if (r.exitCode !== 0) {
-        console.warn(`site: couldn't clone ${COMPONENTS_GIT} (${r.stderr.toString().trim()}); building without component pages`);
-        return null;
-      }
-    }
-  }
-  if (!existsSync(join(dir, "packages"))) return null;
-  const head = Bun.spawnSync(["git", "-C", dir, "rev-parse", "HEAD"], { stdout: "pipe", stderr: "ignore" });
-  return { dir, commit: head.exitCode === 0 ? head.stdout.toString().trim() : "main" };
-}
+const packageDirs = () => readdirSync(PACKAGES).filter((d) => existsSync(join(PACKAGES, d, "package.json")));
 
-/** Reads every package in the checkout, in the order the repository's README lists them. */
-export function loadComponents(dir: string, published: Set<string>): ComponentDoc[] {
-  const pkgsDir = join(dir, "packages");
-  const names = readdirSync(pkgsDir).filter((d) => existsSync(join(pkgsDir, d, "package.json")));
-  const readme = existsSync(join(dir, "README.md")) ? readFileSync(join(dir, "README.md"), "utf8") : "";
+/** Reads every package, in the order packages/README.md lists them. */
+export function loadComponents(published: Set<string>): ComponentDoc[] {
+  const readme = readFileSync(join(PACKAGES, "README.md"), "utf8");
   const rank = (d: string) => {
-    const i = readme.indexOf(`(packages/${d})`);
+    const i = readme.indexOf(`(./${d})`);
     return i < 0 ? Infinity : i;
   };
-  names.sort((a, b) => rank(a) - rank(b) || a.localeCompare(b));
-  return names.map((d) => loadPackage(join(pkgsDir, d), d, published));
+  return packageDirs()
+    .sort((a, b) => rank(a) - rank(b) || a.localeCompare(b))
+    .map((d) => loadPackage(join(PACKAGES, d), d, published));
 }
 
 function loadPackage(pkgDir: string, slug: string, published: Set<string>): ComponentDoc {
   const pkg = JSON.parse(readFileSync(join(pkgDir, "package.json"), "utf8")) as { name: string; description?: string };
   const description = (pkg.description ?? "").replace(/\.$/, "") + (pkg.description ? "." : "");
-  const tree = `${COMPONENTS_REPO}/tree/main/packages/${slug}`;
+  const tree = `${REPO}/tree/main/packages/${slug}`;
   const readmePath = join(pkgDir, "README.md");
   if (existsSync(readmePath)) {
     let body = readFileSync(readmePath, "utf8").replace(/^---\n[\s\S]*?\n---\n/, "");
     if (!/^#\s/m.test(body)) body = `# ${pkg.name}\n\n${body}`;
     return {
       slug, name: pkg.name, description, fromReadme: true,
-      editUrl: `${COMPONENTS_REPO}/edit/main/packages/${slug}/README.md`,
-      markdown: frontmatter(pkg.name, description) + resolveLinks(body, `${COMPONENTS_REPO}/blob/main/packages/${slug}/`),
+      editUrl: `${REPO}/edit/main/packages/${slug}/README.md`,
+      markdown: frontmatter(pkg.name, description) + resolveLinks(body, `${REPO}/blob/main/packages/${slug}/`),
     };
   }
   return {
@@ -170,7 +145,7 @@ function generated(pkgDir: string, slug: string, name: string, onNpm: boolean): 
   const srcDir = join(pkgDir, "src");
   const files = sourceFiles(srcDir);
   const index = readFileSync(join(srcDir, "index.ts"), "utf8");
-  const blob = (file: string) => `${COMPONENTS_REPO}/blob/main/packages/${slug}/${relative(pkgDir, file)}`;
+  const blob = (file: string) => `${REPO}/blob/main/packages/${slug}/${relative(pkgDir, file)}`;
   const parts: string[] = [`# ${name}`];
 
   // Overview: the entry point's header comment; for a thin one, every file's.
@@ -194,7 +169,7 @@ function generated(pkgDir: string, slug: string, name: string, onNpm: boolean): 
   parts.push(
     onNpm
       ? `\`\`\`bash\nbun add ${name}\n\`\`\``
-      : `\`${name}\` isn't on npm yet. Until it is, clone [onebase-components](${COMPONENTS_REPO}) next to your app and add the package from that checkout, after onebase itself (see [Getting started](./getting-started.md)):\n\n\`\`\`bash\ngit clone ${COMPONENTS_REPO}.git\nbun add ${name}@file:../onebase-components/packages/${slug}\n\`\`\``,
+      : `\`${name}\` isn't on npm yet. Until it is, clone the [onebase repository](${REPO}) next to your app and add the package from that checkout, after onebase itself (see [Getting started](./getting-started.md)):\n\n\`\`\`bash\ngit clone ${REPO}.git\nbun add ${name}@file:../onebase/packages/${slug}\n\`\`\``,
   );
 
   const config = typeSource(index, /^export type \w*Config\b[^=]*=/m);
@@ -247,7 +222,7 @@ function generated(pkgDir: string, slug: string, name: string, onNpm: boolean): 
 
   parts.push(
     "## Source",
-    `This page is generated from the package's source in [onebase-components](${COMPONENTS_REPO}/tree/main/packages/${slug}). Start with [src/index.ts](${blob(join(srcDir, "index.ts"))}); the tests in \`test/\` show each function in use. See [Components](./components.md) for how mounting, \`expose\` and \`auth\` work.`,
+    `This page is generated from the package's source in [\`packages/${slug}\`](${REPO}/tree/main/packages/${slug}). Start with [src/index.ts](${blob(join(srcDir, "index.ts"))}); the tests in \`test/\` show each function in use. See [Components](./components.md) for how mounting, \`expose\` and \`auth\` work.`,
   );
   return parts.join("\n\n") + "\n";
 }
@@ -267,9 +242,6 @@ export async function publishedOnNpm(names: string[]): Promise<Set<string>> {
 }
 
 /** Package names for every package directory, read before the pages are built. */
-export function packageNames(dir: string): string[] {
-  const pkgsDir = join(dir, "packages");
-  return readdirSync(pkgsDir)
-    .filter((d) => existsSync(join(pkgsDir, d, "package.json")))
-    .map((d) => (JSON.parse(readFileSync(join(pkgsDir, d, "package.json"), "utf8")) as { name: string }).name);
+export function packageNames(): string[] {
+  return packageDirs().map((d) => (JSON.parse(readFileSync(join(PACKAGES, d, "package.json"), "utf8")) as { name: string }).name);
 }

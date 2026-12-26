@@ -16,8 +16,11 @@ export type BlobStat = { size: number; contentType: string | null };
 export interface BlobBackend {
   readonly description: string;
   put(id: string, body: ReadableStream<Uint8Array>, contentType: string | null): Promise<void>;
-  /** A lazy Blob for reading the file. */
-  get(id: string): Blob;
+  /**
+   * The file as a Blob of its size and `contentType`. It has to survive postMessage: actions run on
+   * worker threads (see action-pool.ts). Throws when the bytes can't be read.
+   */
+  get(id: string, contentType: string | null): Promise<Blob>;
   /** Response for GET /api/storage/<id>. */
   serve(id: string, meta: FileMetadata): Response;
   remove(id: string): Promise<void>;
@@ -113,8 +116,8 @@ export class LocalBlobs implements BlobBackend {
     );
     await Bun.write(this.path(id), new Response(checked));
   }
-  get(id: string) {
-    return Bun.file(this.path(id));
+  async get(id: string, contentType: string | null) {
+    return Bun.file(this.path(id), { type: contentType || "application/octet-stream" });
   }
   serve(id: string, meta: FileMetadata) {
     return new Response(Bun.file(this.path(id)), {
@@ -133,6 +136,55 @@ export class LocalBlobs implements BlobBackend {
     const file = Bun.file(this.path(id));
     // A local file has no type of its own: the upload records it.
     return (await file.exists()) ? { size: file.size, contentType: null } : null;
+  }
+}
+
+/** Reading a file from S3 fails once the store has sent nothing for this long. */
+const S3_STALL_MS = 30_000;
+
+/** The bytes of a Blob that lives in S3 (Bun's S3 file), as an ordinary Blob in memory. */
+async function readS3File(file: Blob, contentType: string, stallMs = S3_STALL_MS): Promise<Blob> {
+  const reader = file.stream().getReader();
+  const body = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      // A store that takes the connection and never answers would otherwise hold the action until its time limit.
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const stalled = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`nothing arrived for ${stallMs / 1000}s`)), stallMs);
+      });
+      try {
+        const { done, value } = await Promise.race([reader.read(), stalled]);
+        if (done) controller.close();
+        else controller.enqueue(value);
+      } finally {
+        clearTimeout(timer);
+      }
+    },
+  });
+  try {
+    const blob = await new Response(body).blob();
+    return new Blob([blob], { type: contentType }); // slice() would drop an empty file's type
+  } catch (err) {
+    void reader.cancel().catch(() => {});
+    const { code, message } = err as { code?: string; message?: string };
+    throw new Error(`${code ? `${code}: ` : ""}${message ?? String(err)}`);
+  }
+}
+
+/**
+ * `blob` as one that can be posted to another thread. A Blob that lives in S3 can't: posting it
+ * doesn't throw, but the message never arrives (Bun 1.5.0). Its bytes are read into memory here.
+ */
+export async function postableBlob(blob: Blob): Promise<Blob> {
+  try {
+    // Fails for anything backed by S3, however it's wrapped or sliced. Empty, so nothing is copied.
+    structuredClone(blob.slice(0, 0));
+    return blob;
+  } catch {}
+  try {
+    return await readS3File(blob, blob.type);
+  } catch (err) {
+    throw new OnebaseError(`Couldn't read the S3 file given to ctx.storage.store(): ${(err as Error).message}`, "A file couldn't be read.");
   }
 }
 
@@ -167,7 +219,10 @@ export function parseS3Url(url: string): S3Location {
  * the server. Only plain S3 calls are used: PUT, GET, HEAD and DELETE of single objects.
  */
 export class S3Blobs implements BlobBackend {
-  constructor(private readonly loc: S3Location) {}
+  constructor(
+    private readonly loc: S3Location,
+    private readonly stallMs = S3_STALL_MS,
+  ) {}
   get description() {
     return this.loc.description;
   }
@@ -177,8 +232,17 @@ export class S3Blobs implements BlobBackend {
   async put(id: string, body: ReadableStream<Uint8Array>, contentType: string | null) {
     await this.loc.client.write(this.key(id), new Response(body), contentType ? { type: contentType } : undefined);
   }
-  get(id: string) {
-    return this.loc.client.file(this.key(id));
+  /**
+   * Reads the whole file into memory. Bun's own S3 file would read it lazily, but it isn't a Blob
+   * an action can use: posted to a worker thread the message is lost (Bun 1.5.0), its size is NaN,
+   * and a FormData it's put in sends no bytes.
+   */
+  async get(id: string, contentType: string | null) {
+    try {
+      return await readS3File(this.loc.client.file(this.key(id)), contentType || "application/octet-stream", this.stallMs);
+    } catch (err) {
+      throw new OnebaseError(`Couldn't read file "${id}" from ${this.description}: ${(err as Error).message}`, "A stored file couldn't be read.");
+    }
   }
   serve(id: string, meta: FileMetadata) {
     // The type and disposition the bucket answers with are pinned here (response-content-type /

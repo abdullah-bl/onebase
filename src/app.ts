@@ -7,9 +7,10 @@ import { startBackups, type BackupOptions } from "./backup";
 import { createDriver } from "./engine/driver";
 import type { MemoryUse } from "./engine/memory";
 import { startWatchdog } from "./engine/watchdog";
+import { surviveStrayErrors } from "./engine/guard";
 import { LocalBlobs, parseS3Url, S3Blobs } from "./engine/files";
 import type { AuthConfig } from "./engine/jwt";
-import { consoleLogger, DEFAULT_TIME_LIMITS, formatMs, jsonLogger, Runtime, type Authenticate, type Modules, type TimeLimits } from "./engine/runtime";
+import { consoleLogger, DEFAULT_TIME_LIMITS, formatMs, jsonLogger, Runtime, type Authenticate, type Logger, type Modules, type TimeLimits } from "./engine/runtime";
 import { DEFAULT_CALL_LIMITS, formatBytes, type CallLimits } from "./engine/limits";
 import type { ComponentsDefinition } from "./components";
 import type { SchemaDefinition } from "./schema";
@@ -124,6 +125,19 @@ export function embeddedAssets(files: Record<string, string>): AssetResolver {
 }
 
 export async function startApp(opts: AppOptions) {
+  // ONEBASE_LOG_FORMAT=json: one JSON object per line instead of coloured text.
+  const log = process.env.ONEBASE_LOG_FORMAT?.trim().toLowerCase() === "json" ? jsonLogger : consoleLogger;
+  // Not when quiet: the process is then somebody else's (a test's), as with the signals below.
+  const stopSurviving = opts.quiet ? null : surviveStrayErrors((message) => log.error(message));
+  try {
+    return await start(opts, log, () => stopSurviving?.());
+  } catch (err) {
+    stopSurviving?.(); // a server that couldn't start ends as usual
+    throw err;
+  }
+}
+
+async function start(opts: AppOptions, log: Logger, closed: () => void) {
   // First: a refused key should stop the server before it has opened the database.
   const adminKey = opts.dashboard === false ? null : loadAdminKey(opts.dataDir, { dev: opts.dev });
   const driver = createDriver(opts.db ?? join(opts.dataDir, "db.sqlite"));
@@ -134,8 +148,7 @@ export async function startApp(opts: AppOptions) {
     processEnvVars().apply(await driver.read(readEnvVars));
     code = await opts.load();
   }
-  // ONEBASE_LOG_FORMAT=json: one JSON object per line instead of coloured text.
-  const json = process.env.ONEBASE_LOG_FORMAT?.trim().toLowerCase() === "json";
+  const json = log === jsonLogger;
   const runtime = new Runtime({
     driver,
     driverReady: Boolean(opts.load),
@@ -148,7 +161,7 @@ export async function startApp(opts: AppOptions) {
     crons: code.crons?.jobs ?? [],
     components: code.components ?? null,
     dev: opts.dev,
-    log: json ? jsonLogger : consoleLogger,
+    log,
     loadCode: opts.deploys === false ? null : importBundle,
     loadTimeoutMs: opts.loadTimeoutMs,
     maxUploadBytes: opts.maxBodyBytes,
@@ -247,6 +260,7 @@ export async function startApp(opts: AppOptions) {
     watchdog?.stop();
     await server.stop(true);
     await driver.close();
+    closed();
   };
   if (!opts.quiet) {
     const shutdown = () => void close().finally(() => process.exit(0));

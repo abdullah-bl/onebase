@@ -47,7 +47,7 @@ Vector indexes work the same way: a side table of float32 vectors on SQLite and 
 ## Transactions
 
 - **Mutations** run one at a time per process, each inside a transaction. On Postgres they're `SERIALIZABLE` and retried on serialization failures, so several instances can write concurrently without lost updates.
-- **Nested `ctx.runMutation`** calls use savepoints.
+- **Nested `ctx.runMutation`** calls use savepoints. Savepoints are a stack, so calls that start together run one after another, and the caller's own reads and writes wait for them.
 - **Queries** read a consistent snapshot: a separate WAL reader connection on SQLite, `REPEATABLE READ` on Postgres.
 
 ## Reactivity

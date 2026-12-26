@@ -165,6 +165,7 @@ priv struct Slow {
     /// What had been written when it started, and by which code it runs.
     since: u64
     version: u64
+    code: u64
     /// For a Postgres database, only so many run at once. The others wait here, where more can join them.
     started: bool = true
     asked_ns: u64 = 0
@@ -330,10 +331,12 @@ pub fn serve(address: std.sys.SocketAddr, move app: onebase.app.App, ready: str,
     while running {
         events.clear()
         let rest = if s.notes.is_empty() && s.jobs.is_empty() && s.resumed.is_empty() { if s.waiting.is_empty() && s.held_back.is_empty() && s.joining.is_empty() && s.refused.is_empty() { 1_000_000_000 } else { GAUGE_NS } } else { 0 }
+        onebase.engine.Js.loop_rests(1)
         if (try std.sys.Poll.wait(mut poller, mut events, .Some(rest))) is .Err(e) {
             std.sys.Stdio.eprintln("Polling failed: ${e.kind}")
             running = false
         }
+        onebase.engine.Js.loop_rests(0)
         let now = std.sys.Clock.now()
         s.now = now
         if now - gauged > GAUGE_NS {
@@ -764,7 +767,8 @@ priv fn next_request(mut s: Server, slot: u64) -> bool {
         s.jobs.push(Job { slot, what: .Request, request: move request, body: onebase.app.copied(s.conns[slot].rx.view_of()[end..end + length]) })
     } else if get {
         let functions = s.app.count()
-        let body = "{\"ok\":true,\"functions\":$functions,\"subscriptions\":${s.hub.watched},\"deployment\":null}"
+        let deployment = if s.app.deployment is .Some(id) { "\"$id\"" } else { "null" }
+        let body = "{\"ok\":true,\"functions\":$functions,\"subscriptions\":${s.hub.watched},\"deployment\":$deployment}"
         respond(mut s.conns[slot], "200 OK", body, "")
         s.active.push(slot)
     } else {
@@ -927,7 +931,7 @@ priv struct Answered { job: Job, tail: str }
 
 /// Does what has arrived, and what has been finished meanwhile: first what was written and the live queries that
 /// changed, then the reads.
-priv fn round(mut s: Server, lines: onebase.app.Lines) needs { onebase.engine.Js, onebase.sqlite.C, std.tasks.Tasks } {
+priv fn round(mut s: Server, lines: onebase.app.Lines) needs { std.sys.Clock, onebase.engine.Js, onebase.sqlite.C, std.tasks.Tasks } {
     let jobs = std.mem.take(mut s.jobs)
     let reads: Vec<Job> = []
     let answered: Vec<Answered> = []
@@ -954,15 +958,17 @@ priv fn round(mut s: Server, lines: onebase.app.Lines) needs { onebase.engine.Js
     let wrote: Vec<str> = []
     let revoked: Vec<str> = []
     let renewed = false
+    let code = s.app.code
     let found_there: Vec<onebase.slow.Found> = []
     Vec.drain_with<onebase.writer.News>(move news) { move n =>
         finish_done(mut s, move n.done, mut answered, mut found_there)
         for key in n.wrote { wrote.push(key.clone()) }
         for id in n.revoked { revoked.push(id.clone()) }
         if n.functions is .Some(about) {
-            s.app.renew(about)
+            s.app.renew(about, lines)
             renewed = true
         }
+        for number in n.unused { s.app.drop_tried(number, lines) }
     }
     if !wrote.is_empty() && s.slow.len() > 0 {
         s.writes += 1
@@ -970,6 +976,7 @@ priv fn round(mut s: Server, lines: onebase.app.Lines) needs { onebase.engine.Js
     }
     if renewed {
         s.version += 1
+        if s.app.code != code { with_new_code(mut s, mut reads) }
         let all = s.hub.stale_all()
         renew(mut s, all, lines)
     } else if !wrote.is_empty() {
@@ -1039,6 +1046,22 @@ priv fn round(mut s: Server, lines: onebase.app.Lines) needs { onebase.engine.Js
         s.hub.let_go(q)
     }
     if s.app.remote is .Some(most) { run_remote(mut s, most, lines) }
+}
+
+/// How long the old functions took, and what they were, says nothing about the new ones.
+priv fn with_new_code(mut s: Server, mut reads: Vec<Job>) {
+    s.slow_paths.clear()
+    s.large_paths.clear()
+    let all = std.mem.take(mut reads)
+    Vec.drain_with<Job>(move all) { move j =>
+        let what = if j.what is .Read { what_of(s.app, j.path, j.kind) } else { j.what }
+        if what is .Mutation || what is .Action {
+            j.what = what
+            s.jobs.push(move j)
+        } else {
+            reads.push(move j)
+        }
+    }
 }
 
 /// Finds out which of the calls may have the result of one before them. None with a Postgres database: other servers write too.
@@ -1449,11 +1472,11 @@ priv fn too_slow(mut s: Server, path: str) { let _ = s.slow_paths.put(path.clone
 priv fn start_slow(mut s: Server, ask: onebase.app.Ask, jobs: Vec<Job>, renews: Option<u64>, key: str, lines: onebase.app.Lines) {
     let number = s.app.number()
     if s.app.remote is .Some(_) {
-        s.slow.push(Slow { number, ask: ask.clone(), jobs: jobs.clone(), renews, key: key.clone(), since: 0, version: 0, started: false, asked_ns: s.now })
+        s.slow.push(Slow { number, ask: ask.clone(), jobs: jobs.clone(), renews, key: key.clone(), since: 0, version: 0, code: 0, started: false, asked_ns: s.now })
         return
     }
-    s.slow.push(Slow { number, ask: ask.clone(), jobs: jobs.clone(), renews, key: key.clone(), since: s.writes, version: s.version })
-    let _ = lines.slow.try_send(onebase.slow.Asked { number, ask: ask.clone(), version: s.version })
+    s.slow.push(Slow { number, ask: ask.clone(), jobs: jobs.clone(), renews, key: key.clone(), since: s.writes, version: s.version, code: s.app.code })
+    let _ = lines.slow.try_send(onebase.slow.Asked { number, ask: ask.clone(), version: s.version, deployment: s.app.deployment.clone() })
 }
 
 /// Has a read answered by an engine that has the time.
@@ -1496,6 +1519,7 @@ priv fn run_remote(mut s: Server, most: u64, lines: onebase.app.Lines) needs { o
             s.slow[i].started = true
             s.slow[i].since = s.writes
             s.slow[i].version = s.version
+            s.slow[i].code = s.app.code
             s.running += 1
             let _ = lines.to_writer.try_send(onebase.writer.Message.Step { text: onebase.app.query_message(s.slow[i].number, s.slow[i].ask), body: std.bytes.Bytes.new() })
             handed = true
@@ -1601,9 +1625,24 @@ priv fn take_slow(mut s: Server, move all: Vec<onebase.slow.Found>, lines: oneba
         }
         let .Some(at) = place else { return }
         let .Ok(x) = (try s.slow.remove(at)) else { return }
+        let replaced = x.started && x.code != s.app.code
         if remote {
             if x.started { s.running -= 1 }
-        } else if f.ns < FINE_NS && !f.answer.late { let _ = s.slow_paths.remove(x.ask.path) } else { too_slow(mut s, x.ask.path) }
+        } else if replaced {} else if f.ns < FINE_NS && !f.answer.late { let _ = s.slow_paths.remove(x.ask.path) } else { too_slow(mut s, x.ask.path) }
+        if replaced {
+            // By now there's other code, and nobody gets what the old one said.
+            if x.renews is .Some(q) {
+                if s.hub.queries[q].key == x.key && !s.hub.queries[q].watchers.is_empty() { renew(mut s, [q], lines) }
+                return
+            }
+            for j in x.jobs {
+                let again = j.clone()
+                if again.what is .Read { again.what = what_of(s.app, j.path, j.kind) }
+                again.slow = false
+                s.jobs.push(move again)
+            }
+            return
+        }
         note_made(mut s, f.answer.tail.len())
         let old = x.version != s.version
         for r in f.answer.reads {

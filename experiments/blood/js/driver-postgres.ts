@@ -64,12 +64,17 @@ export class HostPostgres extends PostgresDriver {
       throw err instanceof PostgresError && err.lost ? unreachable(err.message, err.errno === LATE, null) : err;
     });
   }
-  override write<T>(fn: (tx: Exec) => Promise<T>): Promise<T> {
-    return this.inner.sql.write(this.within(fn)).catch((err) => {
+  /** `committed`: as in driver.ts. */
+  override async write<T>(fn: (tx: Exec) => Promise<T>, committed?: (result: T) => void): Promise<T> {
+    const saved = this.inner.sql.write(this.within(fn)).catch((err): never => {
       if (!(err instanceof PostgresError && err.lost)) throw err;
       if (err.unsure) this.doubt();
       throw unreachable(err.message, err.errno === LATE, err);
     });
+    if (!committed) return saved;
+    const value = await saved;
+    committed(value);
+    return value;
   }
   /** Nobody waits for the answer: if it fails, so does saving. */
   override publish(tx: Exec, message: string) {
@@ -90,9 +95,10 @@ export class HostPostgres extends PostgresDriver {
   stop(which: (context: unknown) => boolean, err: Error) {
     this.inner.sql.stop(which, err);
   }
+  resume() {
+    this.inner.sql.resume();
+  }
   committing(which: (context: unknown) => boolean) {
     return this.inner.sql.committing(which);
   }
-  /** Postgres does it when it makes the index. */
-  async fillVectors(_created: string[]) {}
 }

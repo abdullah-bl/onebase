@@ -28,7 +28,7 @@ export async function start(which: Which, port: number, data = mkdtempSync(join(
   const url = `http://127.0.0.1:${port}`;
   // A server left over from another run would answer in place of the new one.
   if (await fetch(url).then(() => true, () => false)) throw new Error(`Something already listens on port ${port}.`);
-  const proc = Bun.spawn([binary, ...args], { cwd: import.meta.dir, env: { ...process.env, ONEBASE_DATA: data }, stdout: "ignore", stderr: "inherit" });
+  const proc = Bun.spawn([binary, ...args], { cwd: import.meta.dir, env: { ...process.env, ONEBASE_DATA: data }, stdout: "ignore", stderr: process.env.QUIET ? "ignore" : "inherit" });
   process.once("exit", () => proc.kill());
   const until = Date.now() + 10_000;
   while (!(await fetch(`${url}/api/health`).then((r) => r.ok, () => false))) {

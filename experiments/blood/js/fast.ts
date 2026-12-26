@@ -6,21 +6,23 @@
 // and vector indexes, and every error in a value. build.ts stops if one of the functions this repeats has changed.
 
 import * as calllog from "../../../src/engine/calllog";
-import { TableScope, validatesTable, type Catalog } from "../../../src/engine/catalog";
-import { DatabaseImpl, getPath, readerView, type Doc, type ReadSet, type Write as Written } from "../../../src/engine/database";
+import { indexIdent, TableScope, validatesTable, type Catalog } from "../../../src/engine/catalog";
+import * as database_ from "../../../src/engine/database";
+import { DatabaseImpl, readerView, type Doc, type ReadSet, type Write as Written } from "../../../src/engine/database";
 import { isIdForTable } from "../../../src/engine/dialect";
 import type { Exec } from "../../../src/engine/driver";
 import { currentFunction, type FunctionFrame } from "../../../src/engine/guard";
 import { CallBudget } from "../../../src/engine/limits";
 import { Turns } from "../../../src/engine/turns";
 import type { RegisteredFunction, UserIdentity } from "../../../src/server";
-import { isPlainObject } from "../../../src/values";
 import type { AsyncLocalStorage } from "./async_hooks";
-import { GET, READER, RUN, Tx, type HostDriver, type Write } from "./driver";
+import { DELETE, INSERT, READER, Tx, UPDATE, type HostDriver, type Write } from "./driver";
 import { native } from "./native";
-import { beginTurn, clearTimeout, type setTimeout } from "./tasks";
+import { beginTurn, clearTimeout, later, type setTimeout } from "./tasks";
 
-const { capture, reasonOf } = calllog as any; // build.ts exports them
+// build.ts exports these.
+const { capture, reasonOf, bucketOf, FN_SLOT_MS, SLOW_MS } = calllog as any;
+const { wellFormed } = database_ as any;
 /** The clocks without onebase's guard, which only looks at what queries do. */
 const now = Date.now;
 
@@ -38,6 +40,8 @@ export type Host = {
   failed(scope: Scope, err: unknown, about?: object): void;
   wrote(writes: Written[]): void;
   readKeys(reads: ReadSet): string[];
+  /** Has onebase's own code run a mutation. */
+  whole(id: number, name: string, args: unknown, who: Identity, source: string): void;
 };
 let host: Host;
 let runtime: any;
@@ -45,9 +49,12 @@ let runtime: any;
 // ---------- The code as it is now ----------
 
 /** One of the app's functions, and what's the same for all its calls. */
-type Known = { name: string; type: string; fn: RegisteredFunction; frame: FunctionFrame; budget: CallBudget };
-/** `simple`: its documents can be written here. `indexes`: for each, its fields, and how they're called in a key of what was written. */
-type Table = { name: string; simple: boolean; validator: unknown; indexes: { path: string; key: string }[][] };
+type Known = { name: string; type: string; fn: RegisteredFunction; frame: FunctionFrame; budget: CallBudget; counts: any; countsUntil: number };
+/** Tables whose queries the engine takes (engines/hot.c and hot.blood), by their numbers there. */
+let queried: { name: string; indexes: string[] }[] = [];
+let numbers = new Map<string, number>();
+/** `simple`: its documents can be written here. `number`: what the engine knows it by. */
+type Table = { name: string; simple: boolean; validator: unknown; number: number };
 
 let generation = -1;
 let known = new Map<string, Known>();
@@ -65,10 +72,9 @@ function readCode() {
   const catalog = runtime.catalog as Catalog | null;
   for (const [name, def] of Object.entries((catalog?.tables ?? {}) as Record<string, any>)) {
     if (name.includes(".")) continue; // a component's
-    const indexes = def.indexes.map(({ fields }: { fields: string[] }) => fields.map((path) => ({ path, key: `|${path}=` })));
-    const simple = !def.searchIndexes?.length && !def.vectorIndexes?.length && !indexes.flat().some(({ path }: { path: string }) => path.startsWith("_"));
-    tables.set(name, { name, simple, indexes, validator: validatesTable(catalog!, name) ? def.validator : null });
+    tables.set(name, { name, simple: !def.searchIndexes?.length && !def.vectorIndexes?.length, number: -1, validator: validatesTable(catalog!, name) ? def.validator : null });
   }
+  readTables(catalog);
   const { dialect } = runtime.driver;
   const nextCreationTime = () => runtime.nextCreationTime();
   const same = { dialect, catalog, nextCreationTime, warned: runtime.warnedQueries, onWarning: runtime.dev ? runtime.warn : undefined };
@@ -85,6 +91,57 @@ function readCode() {
   Object.defineProperties(commonOwn, { opts, tx: { get(this: Own) { return this.call.gate; } } });
 }
 
+/** Tells the engine about the tables it takes queries of: all of the app's, but for those with an index on what onebase adds to a document. */
+function readTables(catalog: Catalog | null) {
+  queried = [];
+  numbers = new Map();
+  const all: unknown[] = [];
+  for (const name of tables.keys()) {
+    const { indexes } = catalog!.tables[name] as unknown as { indexes: { name: string; fields: string[] }[] };
+    if (indexes.some(({ fields }) => !fields.length || fields.some((f) => f.startsWith("_")))) continue;
+    numbers.set(name, queried.length);
+    queried.push({ name, indexes: indexes.map((i) => i.name) });
+    all.push([name, tables.get(name)!.simple, indexes.map((i) => [i.name, indexIdent("cl", name, i.name), i.fields])]);
+  }
+  if (!native.tables(JSON.stringify(all), runtime.callLimits, whole, ready, slowly, wellFormed, notUnique)) numbers = new Map();
+  for (const table of tables.values()) table.simple &&= (table.number = numbers.get(table.name) ?? -1) >= 0;
+}
+
+// What the engine asks for when a query isn't one of the usual.
+
+/** The query as onebase makes it. `bounds`: which comparison, the field and the value, one after another. */
+function whole(db: Local, table: number, index: number, bounds: unknown[], descending: boolean): any {
+  const { name, indexes } = queried[table]!;
+  const query = DatabaseImpl.prototype.query.call(db, name) as any;
+  if (index !== NO_INDEX) {
+    query.withIndex(indexes[index] ?? "by_creation_time", bounds.length ? (q: any) => {
+      for (let i = 0; i < bounds.length; i += 3) q[COMPARISONS[bounds[i] as number]!](bounds[i + 1], bounds[i + 2]);
+    } : undefined);
+  }
+  if (descending) query.order("desc");
+  return query;
+}
+const NO_INDEX = 255;
+const COMPARISONS = ["eq", "gt", "gte", "lt", "lte"] as const;
+/** Which connection a statement goes to now: 0, or READER. -1: it has to wait, or can't run any more. */
+function ready(db: Local): number {
+  const { call } = db;
+  return call && call.waits() ? -1 : db.on;
+}
+/** Runs a query as onebase's own code would. `named`: the SQL with the index's name in it, which a deploy may just have dropped. */
+function slowly(db: any, sql: string, named: string, params: unknown[], most: number, ok: (rows: unknown[]) => void, failed: (err: unknown) => void) {
+  const limit = sql.includes(" LIMIT ") || !Number.isSafeInteger(most) ? "" : ` LIMIT ${most}`;
+  const run = (text: string, otherwise: (err: any) => void) => void native.settled(db.tx.all(text + limit, params), ok, otherwise);
+  if (named === sql) run(sql, failed);
+  else run(named, (err) => (/no such index|no query solution/.test(err instanceof Error ? err.message : "") ? run(sql, failed) : failed(err)));
+}
+/** .unique() found two. */
+function notUnique(table: number, docs: Doc[], promise: Promise<unknown>, rounds: number) {
+  const query = DatabaseImpl.prototype.query.call(common, queried[table]!.name) as any;
+  query.run = async () => ({ docs });
+  native.settled(query.unique(), () => {}, (err) => native.settle(rounds, promise, err));
+}
+
 /** The function a client means. null: onebase finds out what's wrong, or what to do. */
 function find(name: string, type: "query" | "mutation"): Known | null {
   if (generation !== runtime.codeGeneration) readCode();
@@ -95,39 +152,40 @@ function learn(name: string): Known | null {
   const fn = runtime.functions.get(name) as RegisteredFunction | undefined;
   if (!fn || fn.type === "action" || fn.visibility === "internal" || runtime.componentFunctions.has(name) || /\.(ts|js):/.test(name)) return null;
   const frame = { type: fn.type, name, handle: (ref: unknown) => runtime.createHandle(ref, null) };
-  const k = { name, type: fn.type, fn, frame, budget: new CallBudget(name, fn.type as "query" | "mutation", runtime.callLimits) };
+  const k = { name, type: fn.type, fn, frame, budget: new CallBudget(name, fn.type as "query" | "mutation", runtime.callLimits), counts: null, countsUntil: 0 };
   known.set(name, k);
   return k;
 }
 
 // ---------- The database ----------
 
-const INSERT = "INSERT INTO documents (id, tbl, ct, doc) VALUES (?, ?, ?, ?)";
-const READ = "SELECT id, tbl, ct, doc FROM documents WHERE id = ?";
-const UPDATE = "UPDATE documents SET doc = ? WHERE id = ?";
-const DELETE = "DELETE FROM documents WHERE id = ?";
-
-/** What was written, as a commit listener sees it. `keys`: as the Blood half matches it with what was read. */
-export class Change implements Written {
-  readonly keys: string[];
-  constructor(readonly table: string, readonly id: string, readonly before: Doc | null, private readonly ct: number, private readonly text: string | null) {
-    this.keys = [`i|${id}`, `t|${table}`];
-  }
-  get after(): Doc | null {
-    return this.text === null ? null : { _id: this.id, _creationTime: this.ct, ...JSON.parse(this.text) };
-  }
-  /** Adds the values it has in indexes, now: the app may change the document later. */
-  of(table: Table, doc: Record<string, unknown>) {
-    for (const fields of table.indexes) {
-      let key = `k|${table.name}`;
-      for (const { path, key: name } of fields) this.keys.push((key += name + JSON.stringify(getPath(doc, path) ?? null)));
-    }
-    return this;
+/**
+ * A value in a key of what was read or written. Two that a database takes for the same have to be the same here: to SQLite true is 1, and
+ * an object is its text. To Postgres the order of an object's fields doesn't matter.
+ */
+export function keyValue(value: unknown): string {
+  switch (typeof value) {
+    case "string": return value[0] === "{" || value[0] === "[" ? "{}" : JSON.stringify(value);
+    case "boolean": return value ? "1" : "0";
+    case "number": return JSON.stringify(value);
+    case "bigint": return String(value);
+    default: return typeof value === "object" && value ? "{}" : "null";
   }
 }
 
-/** The text of the document that prepare() saw last. */
-let text: string;
+/** What was written, as a commit listener sees it. `keys`: as the Blood half matches it with what was read, each on a line. null: nobody has looked yet. */
+export class Change implements Written {
+  constructor(readonly table: string, readonly id: string, readonly before: Doc | null, private readonly ct: number, private readonly text: string | null, readonly keys: string | null) {}
+  get after(): Doc | null {
+    return this.text === null ? null : { _id: this.id, _creationTime: this.ct, ...JSON.parse(this.text) };
+  }
+}
+
+/** What the write that prepare() saw last changes. */
+let keys: string | null;
+const VERBS = ["insert", "patch", "replace"] as const;
+/** What native.change() does to a document. */
+const [NEW, PATCH, REPLACE, GONE] = [0, 1, 2, 3] as const;
 
 /** onebase's database over SQLite, for the app's tables. Each function takes as many rounds as onebase's: see `soon` in native.ts. */
 class Local extends DatabaseImpl {
@@ -136,52 +194,75 @@ class Local extends DatabaseImpl {
   /** Where its statements go. */
   protected get direct() { return (this.call ? this.call.tx : this.tx) as Tx; }
 
+  /** The connection its statements go to. -1: none will any more. */
+  get on(): number { return this.direct.on_; }
+
+  override query(name: unknown): any {
+    const table = numbers.get(name as string);
+    return table === undefined ? super.query(name) : native.query(this, table);
+  }
+
   /** The table, if its documents can be written here. */
   protected simple(name: unknown): Table | null {
     const table = tables.get(name as string);
     return table?.simple ? table : null;
   }
 
-  /** The document as it's going to be. */
-  protected prepare(table: Table, value: any, verb: string): Record<string, unknown> {
-    if (isPlainObject(value) && value._id === undefined && value._creationTime === undefined) {
-      const stored = native.stored(value);
-      if (stored !== undefined && (!table.validator || native.fits(table.validator, value, undefined))) {
-        text = stored;
-        return value;
-      }
+  /** The text a write stores: the document `value`, or `before` with its fields. */
+  protected prepare(how: 0 | 1 | 2, table: Table, id: string, before: Doc | null, value: any): string {
+    const text = native.change(how, table.number, id, before, value, table.validator);
+    if (typeof text === "string") {
+      keys = native.written();
+      return text;
     }
-    const clean = (this as any).prepareValue(table.name, value, verb);
-    text = JSON.stringify(clean);
+    // Something's wrong with it, or only onebase's own code can tell.
+    let next = value;
+    if (how === PATCH) {
+      const { _id, _creationTime, ...rest } = before!;
+      next = rest;
+      for (const k of Object.keys(value)) {
+        if (value[k] !== undefined) next[k] = value[k];
+        else delete next[k];
+      }
+    } else if (how === REPLACE) {
+      const { _id, _creationTime, ...rest } = value;
+      next = rest;
+    }
+    const clean = JSON.stringify((this as any).prepareValue(table.name, next, VERBS[how]));
+    keys = null;
     return clean;
+  }
+  /** Counts what prepare() saw last as written. */
+  protected spend(table: Table, text: string) {
+    if (keys === null || !native.spend(this.budget!)) this.budget!.write(table.name, text);
   }
 
   /** An existing document, for a call with the table first or without. undefined: onebase has something to say about it. */
   protected find(args: unknown[], withTable: boolean): { id: string; tbl: string; ct: number; doc: Doc } | null | undefined {
     const id = args[withTable ? 1 : 0];
     if (typeof id !== "string" || !id || (withTable && !(tables.has(args[0] as string) && isIdForTable(id, args[0] as string)))) return undefined;
-    const row = this.direct.send(GET, READ, [id])[0];
+    const row = this.direct.row(id) as any;
     return !row ? null : (withTable && row.tbl !== args[0]) || row.tbl.includes(".") ? undefined : row;
   }
 
-  /** Stores a document that was prepared, and returns its id. */
-  protected add(table: Table, doc: Record<string, unknown>, text: string): string {
-    this.budget!.write(table.name, text);
-    const id = native.id(table.name);
+  /** Stores a new document that was prepared, and returns its id. */
+  protected add(table: Table, id: string, text: string, changed: string | null): string {
     const ct = runtime.nextCreationTime();
-    this.direct.send(RUN, INSERT, [id, table.name, ct, text]);
-    (this as any).writes.push(new Change(table.name, id, null, ct, text).of(table, doc));
+    this.direct.put(INSERT, [id, table.name, ct, text], text.length);
+    (this as any).writes.push(new Change(table.name, id, null, ct, text, changed));
     return id;
   }
 
   override prepareInsert(name: unknown, value: unknown): () => Promise<string> {
     const table = this.simple(name);
     if (!table) return super.prepareInsert(name, value);
-    const doc = this.prepare(table, value, "insert");
-    const stored = text;
+    const id = native.id(table.name);
+    const text = this.prepare(NEW, table, id, null, value);
+    const changed = keys;
     return () => {
       try {
-        return native.soon(5, this.add(table, doc, stored));
+        this.budget!.write(table.name, text);
+        return native.soon(5, this.add(table, id, text, changed));
       } catch (err) {
         return Promise.reject(err);
       }
@@ -203,38 +284,29 @@ class Local extends DatabaseImpl {
   }
 
   override patch(...args: unknown[]): Promise<void> {
-    return this.change("patch", args) ?? super.patch(...args);
+    return this.change(PATCH, args) ?? super.patch(...args);
   }
   override replace(...args: unknown[]): Promise<void> {
-    return this.change("replace", args) ?? super.replace(...args);
+    return this.change(REPLACE, args) ?? super.replace(...args);
   }
   override delete(...args: unknown[]): Promise<void> {
     return this.remove(args) ?? super.delete(...args);
   }
 
   /** Both return null if onebase has to do it. `over`: for a mutation's own, whose turn ends a round later. */
-  protected change(verb: "patch" | "replace", args: unknown[], over?: () => void): Promise<void> | null {
-    const value = args[args.length > 2 ? 2 : 1] as Record<string, unknown>;
-    if (!isPlainObject(value) || value._id !== undefined || value._creationTime !== undefined) return null;
+  protected change(how: 1 | 2, args: unknown[], over?: () => void): Promise<void> | null {
+    const value = args[args.length > 2 ? 2 : 1];
+    if (!native.plain(value)) return null;
     try {
       const row = this.find(args, args.length > 2);
       const table = row && this.simple(row.tbl);
       if (!table) return null;
       return native.after(5, () => {
         const { doc: before, id, ct } = row!;
-        let next: Record<string, unknown>;
-        const { _id, _creationTime, ...rest } = verb === "patch" ? before : value;
-        next = rest;
-        if (verb === "patch") {
-          for (const k of Object.keys(value)) {
-            if (value[k] !== undefined) next[k] = value[k];
-            else delete next[k];
-          }
-        }
-        next = this.prepare(table, next, verb);
-        this.budget!.write(table.name, text);
-        this.direct.send(RUN, UPDATE, [text, id]);
-        (this as any).writes.push(new Change(table.name, id, before, ct, text).of(table, before).of(table, next));
+        const text = this.prepare(how, table, id, before, value);
+        this.spend(table, text);
+        this.direct.put(UPDATE, [text, id], text.length);
+        (this as any).writes.push(new Change(table.name, id, before, ct, text, keys));
       }, over ? 7 : 6, over);
     } catch (err) {
       return over ? native.soon(1, err as never, over, 0, true) : Promise.reject(err);
@@ -248,9 +320,11 @@ class Local extends DatabaseImpl {
       // Deleting a user ends their sign-ins too.
       if (table && table.name !== "users") {
         return native.after(5, () => {
+          const { doc: before, id, ct } = row!;
           this.budget!.write(table.name, null);
-          this.direct.send(RUN, DELETE, [row!.id]);
-          (this as any).writes.push(new Change(table.name, row!.id, row!.doc, row!.ct, null).of(table, row!.doc));
+          this.direct.put(DELETE, [id], 0);
+          const known = native.change(GONE, table.number, id, before, undefined, null) === null;
+          (this as any).writes.push(new Change(table.name, id, before, ct, null, known ? native.written() : null));
         }, over ? 6 : 5, over);
       }
     } catch (err) {
@@ -271,15 +345,17 @@ class Own extends Local {
     const { call } = this;
     const table = call.waits() ? null : this.simple(args[0]);
     if (!table) return call.whole().db.insert(...args);
-    let doc: Record<string, unknown>;
+    const id = native.id(table.name);
+    let text: string;
     try {
-      doc = this.prepare(table, args[1], "insert");
+      text = this.prepare(NEW, table, id, null, args[1]);
     } catch (err) {
       return Promise.reject(err);
     }
     (call.turns as any).writing++;
     try {
-      return native.soon(6, this.add(table, doc, text), call.over, 1);
+      this.spend(table, text);
+      return native.soon(6, this.add(table, id, text, keys), call.over, 1);
     } catch (err) {
       return native.soon(1, err as never, call.over, 1, true);
     }
@@ -288,10 +364,10 @@ class Own extends Local {
     return this.call.waits() ? this.call.whole().db.get(...args) : super.get(...args);
   }
   override patch(...args: unknown[]): Promise<void> {
-    return this.now((over) => this.change("patch", args, over)) ?? this.call.whole().db.patch(...args);
+    return this.now((over) => this.change(PATCH, args, over)) ?? this.call.whole().db.patch(...args);
   }
   override replace(...args: unknown[]): Promise<void> {
-    return this.now((over) => this.change("replace", args, over)) ?? this.call.whole().db.replace(...args);
+    return this.now((over) => this.change(REPLACE, args, over)) ?? this.call.whole().db.replace(...args);
   }
   override delete(...args: unknown[]): Promise<void> {
     return this.now((over) => this.remove(args, over)) ?? this.call.whole().db.delete(...args);
@@ -355,7 +431,10 @@ function template<C extends { made: Record<string, unknown> | null }>(plain: obj
   return Object.defineProperty(object, of, { value: null, writable: true });
 }
 
-const bound = (name: string) => (call: { ctxDb: any }) => call.ctxDb[name].bind(call.ctxDb);
+const bound = (name: string) => (call: { ctxDb: any; again?: () => any }) => {
+  const db = call.ctxDb ?? call.again!();
+  return db[name].bind(db);
+};
 const refusals = readerView(DatabaseImpl.prototype) as any;
 const readerDb = template<Query>(refusals, { get: bound("get"), query: bound("query"), normalizeId: bound("normalizeId"), insert: null, patch: null, replace: null, delete: null });
 const writerDb = template<Mutation>({}, Object.fromEntries(["get", "query", "normalizeId", "insert", "patch", "replace", "delete"].map((name) => [name, bound(name)])));
@@ -399,12 +478,61 @@ function handle({ name, fn }: Known, ctx: unknown, args: unknown, ok: (value: un
 }
 const checkReturn = ({ name, fn }: Known, value: unknown) => (fn.returns ? runtime.checkReturn(name, fn, value) : value === undefined ? null : value);
 
+/** Where onebase's call log counts at the moment, and until when. `function`s have theirs in `Known`. */
+let second: any = null, minute: any = null, from = 0, until = 0;
+/**
+ * As CallLog.add() for a mutation that went well, once add() has counted one in the same second. It has then made, or cleared, all that's
+ * counted in, so only the numbers change.
+ */
+function count(log: any, k: Known, record: { at: number; ms: number; [more: string]: unknown }) {
+  const { at, ms } = record;
+  const time = at + ms;
+  if (!(time >= from && time < until && k.counts && k.countsUntil > time) || log.max <= 0 || log.listeners.size) {
+    // Not before add() has been here for this one: find out where it counts.
+    log.add(record, false, k.fn.expectedMs);
+    const s = Math.floor(time / 1000), m = Math.floor(time / 60_000), slot = log.fnSlots.at(-1);
+    second = log.seconds.buckets[s % 60];
+    minute = log.minutes.buckets[m % 60];
+    if (second?.at === s && minute?.at === m && slot?.at === Math.floor(time / FN_SLOT_MS)) {
+      from = s * 1000;
+      until = from + 1000;
+      k.counts = slot.fns.get(k.name) ?? null; // null: it shares a row with others
+      k.countsUntil = (slot.at + 1) * FN_SLOT_MS;
+    } else until = 0;
+    return;
+  }
+  log.totals.calls++;
+  const b = bucketOf(ms);
+  second.ok++;
+  second.runs++;
+  second.hist[b]++;
+  minute.ok++;
+  minute.runs++;
+  minute.hist[b]++;
+  const c = k.counts;
+  c.calls++;
+  c.runs++;
+  c.lastAt = time;
+  const { expectedMs } = k.fn;
+  c.expectedMs = expectedMs;
+  if (ms > (expectedMs ?? SLOW_MS.mutation)) c.over++;
+  c.hist[b]++;
+  if (ms > c.maxMs) c.maxMs = ms;
+  log.records[log.head] = record;
+  log.head = (log.head + 1) % log.max;
+  if (log.count < log.max) log.count++;
+}
+
+/** Why a mutation that waited behind a deploy ends here: with the new code it's one for onebase's own code, for example because tables have hooks now. */
+const MOVED = new Error("moved");
+
 /** A mutation: what onebase calls TxState, what the driver runs, and what the time limit stops. */
 class Mutation implements Write {
   declare readonly name: string;
   declare readonly context: unknown[];
   declare readonly tx: Tx;
-  declare readonly ctxDb: Own;
+  /** null once it's over: see leave(). */
+  declare ctxDb: Own | null;
   declare readonly turns: Turns;
   /** Says that one of its own writes is over. */
   declare readonly over: () => void;
@@ -418,12 +546,14 @@ class Mutation implements Write {
   declare private reads: Gate | null;
   declare private value: unknown;
   declare private readonly at: number;
+  /** For which code's tables ctxDb is. */
+  declare private code: number;
   declare private readonly start: number;
   declare private later: (() => Promise<void> | void)[] | null;
   declare private signedOut: string[] | null;
   declare private cursors: Map<string, number> | null;
 
-  constructor(private readonly known: Known, readonly scope: Scope, readonly who: Identity, private readonly args: unknown, private readonly source: string) {
+  constructor(private known: Known, readonly scope: Scope, readonly who: Identity, private readonly args: unknown, private readonly source: string) {
     this.at = now();
     this.start = native.now();
     this.name = known.name;
@@ -438,11 +568,18 @@ class Mutation implements Write {
       turns.next();
     };
     this.context = enter(scope, [], known.frame);
-    const db = (this.ctxDb = database(commonOwn, known));
+    this.again();
+  }
+  /** Makes its ctx.db: again, if the app still uses it when the mutation is over, and is then told so. */
+  again(): Own {
+    const db = (this.ctxDb = database(commonOwn, this.known));
     db.writes = this.writes;
     db.call = this;
+    this.code = generation;
+    return db;
   }
   get kind() { return "mutation" as const; }
+  get light() { return true; }
   /** Whether a call of the function has to wait, or is refused, as in Turns. */
   waits(): boolean {
     const turns = this.turns as any;
@@ -453,7 +590,7 @@ class Mutation implements Write {
     if (!this.inner) {
       const db = (this.inner = Object.create(common));
       db.tx = this.tx;
-      db.budget = this.ctxDb.budget;
+      db.budget = (this.ctxDb ?? this.again()).budget;
       db.writes = this.writes;
       db.call = this;
     }
@@ -472,6 +609,8 @@ class Mutation implements Write {
     runtime.stats.writes++;
     runtime.stats.writeWaitMs += native.now() - this.start;
     host.running.add(this);
+    if (generation !== runtime.codeGeneration) readCode();
+    if (this.code !== generation && !this.moves()) return;
     const ctx = native.copy(writerCtx, this);
     ctx.db = native.copy(writerDb, this);
     const failed = (err: unknown) => this.undo(err);
@@ -481,6 +620,24 @@ class Mutation implements Write {
       // Not here: undo() starts the next one, and a long queue of these would go ever deeper.
       Promise.reject(err).catch(failed);
     }
+  }
+
+  /** A deploy went first while this waited: the new code runs, on the new tables. false: it doesn't run here. */
+  private moves(): boolean {
+    const known = find(this.name, "mutation");
+    if (known) {
+      this.known = known;
+      this.again();
+      return true;
+    }
+    try {
+      runtime.resolve(this.name, "mutation", false);
+    } catch (err) {
+      this.undo(err); // the new code doesn't have it
+      return false;
+    }
+    host.driver.undo(this, MOVED);
+    return false;
   }
 
   private undo(err: unknown) {
@@ -506,11 +663,16 @@ class Mutation implements Write {
     if (host.driver.running !== this) return;
     try {
       if (this.lost) throw this.lost.error;
-      this.ctxDb.budget!.check(); // a limit error the function caught still undoes it
+      this.ctxDb!.budget!.check(); // a limit error the function caught still undoes it
     } catch (err) {
       return this.undo(err);
     }
-    if (runtime.precheck && this.writes.length) runtime.precheck.overflowed = true; // a deploy then checks every document again
+    const { precheck } = runtime;
+    if (precheck) {
+      // A deploy looks at these again, or at everything if they're too many: as in transact().
+      if (precheck.touched.size + this.writes.length > 100_000) precheck.overflowed = true;
+      else for (const { id } of this.writes) precheck.touched.add(id);
+    }
     this.leave();
     host.driver.keep(this);
   }
@@ -523,6 +685,8 @@ class Mutation implements Write {
   private leave() {
     host.running.delete(this);
     if (this.timer) clearTimeout(this.timer);
+    // These point back here. Without them its memory is free as soon as it's answered, and nobody has to look for garbage.
+    this.ctxDb = this.made = this.all = this.inner = this.reads = null;
   }
 
   saved() {
@@ -551,6 +715,10 @@ class Mutation implements Write {
   }
   failed(err: unknown) {
     this.leave();
+    if (err === MOVED) {
+      runtime.calls.active--;
+      return later(() => host.whole(this.scope.id, this.name, this.args, this.who, this.source));
+    }
     this.record(false, err instanceof Error ? err.message : String(err), reasonOf(err, this.name, this.source));
     host.failed(this.scope, err);
   }
@@ -563,7 +731,8 @@ class Mutation implements Write {
     const lines = this.context[capture.place];
     const id = log.nextId++;
     const type = "mutation";
-    log.add(ok ? { id, at, name, type, source, ms, ok, lines } : { id, at, name, type, source, ms, ok, error, reason, lines }, false, this.known.fn.expectedMs);
+    if (ok) count(log, this.known, { id, at, name, type, source, ms, ok, lines });
+    else log.add({ id, at, name, type, source, ms, ok, error, reason, lines }, false, this.known.fn.expectedMs);
     log.active--;
   }
 }
@@ -579,7 +748,7 @@ class Query {
 
   constructor(private readonly known: Known, readonly scope: Scope, readonly who: Identity) {
     this.name = known.name;
-    this.reads = { ids: new Set(), ranges: [] };
+    this.reads = { ids: new Set(), ranges: [], keys: [] } as ReadSet;
     this.tx = new Tx(READER);
     this.tx.rounds = 2;
     this.made = this.all = null;

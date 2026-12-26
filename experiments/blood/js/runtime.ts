@@ -7,6 +7,7 @@ import type { FunctionType } from "../../../src/api";
 import { createAdmin, loadAdminKey, type DashboardAssets } from "../../../src/engine/admin";
 import { AuthError } from "../../../src/engine/auth";
 import { getPath, OnebaseError, type ReadSet, type Write } from "../../../src/engine/database";
+import * as deployments from "../../../src/engine/deployments";
 import { EnvVars } from "../../../src/engine/env-vars";
 import { LocalBlobs, parseS3Url, S3Blobs, type BlobBackend } from "../../../src/engine/files";
 import { currentFunction } from "../../../src/engine/guard";
@@ -16,9 +17,10 @@ import { formatMs, Runtime, type ProjectCode } from "../../../src/engine/runtime
 import type { UserIdentity } from "../../../src/server";
 import { VERSION } from "../../../src/version";
 import { AsyncLocalStorage } from "./async_hooks";
+import { checkImports, load } from "./deploy";
 import { HostDriver, type Tx } from "./driver";
 import { HostPostgres, Unreachable, unreachable } from "./driver-postgres";
-import { Change, mutate, query, setUp } from "./fast";
+import { Change, keyValue, mutate, query, setUp } from "./fast";
 import { native } from "./native";
 import { basename, extname, join } from "./node/path";
 import { format } from "./node/util";
@@ -33,7 +35,8 @@ type Identity = UserIdentity | null;
 type Options = { path: string; site: string; public: string; hops: number; reader: boolean; ms: number; mb: number };
 
 type Message =
-  | { boot: Options }
+  /** `deployment`: for a reader, the one whose code it runs. That's in the database, or comes along if it isn't yet. `mb`: all the memory it has. */
+  | { boot: Options; deployment?: string | null; mb?: number }
   | { id: number; query: string; as: FunctionType | null; args: unknown; who: Identity }
   | { id: number; call: string; kind: "mutation" | "action"; args: unknown; who: Identity; from: "client" | "http" }
   | { id: number; token: string }
@@ -214,7 +217,7 @@ function idle(): boolean {
   if (written.length) {
     const writes = written;
     written = []; // first: if this fails, it shouldn't fail in every turn from now on
-    emit({ wrote: [...writeKeys(writes)] });
+    native.emit('{"wrote":1}', native.encode(writeKeys(writes)));
   }
   sayWhen();
   return false;
@@ -222,12 +225,14 @@ function idle(): boolean {
 
 /** This turn went over a limit, and what it still had to do is gone. `why`: 2, its time was up; 3, it wanted too much memory. */
 function stopped(why: number) {
+  const over = why === 2 ? `ran for more than ${formatMs(options.ms)}` : `needed more than ${options.mb} MB of memory`;
+  if (!ready) return emit({ broken: `The deployed code ${over} while it was loading.`, plain: true });
+  const deploy = deploying.within(turn);
+  if (deploy && !deploy.over) return stopDeploy(deploy, new OnebaseError(`The deploy ${over}, the limit for one call.`));
   const scope = scopes.within(turn);
   const mine = [...running].filter((r) => r.scope === scope);
   const name = mine.at(-1)?.name ?? scope?.name ?? "A background task";
-  const err = new OnebaseError(
-    why === 2 ? `${name} ran for more than ${formatMs(options.ms)}, the limit for one call.` : `${name} needed more than ${options.mb} MB of memory, the limit for one call.`,
-  );
+  const err = new OnebaseError(`${name} ${over}, the limit for one call.`);
   for (const r of mine) {
     running.delete(r);
     if (r.timer) clearTimeout(r.timer);
@@ -240,7 +245,6 @@ function stopped(why: number) {
 
 // ---------- What was read and written, as keys the Blood half can match ----------
 
-const keyValue = (value: unknown) => JSON.stringify(value ?? null);
 const indexesOf = (table: string) => ((runtime.catalog?.tables[table] as any)?.indexes ?? []) as { name: string; fields: string[] }[];
 
 /**
@@ -249,7 +253,7 @@ const indexesOf = (table: string) => ((runtime.catalog?.tables[table] as any)?.i
  * query may re-run for nothing, but never misses a change.
  */
 function readKeys(reads: ReadSet): string[] {
-  const keys = new Set<string>();
+  const keys = new Set<string>((reads as { keys?: string[] }).keys); // those of queries that the engine took
   for (const id of reads.ids) keys.add(`i|${id}`);
   for (const { table, eq } of reads.ranges) {
     const values = new Map(eq);
@@ -270,16 +274,19 @@ function readKeys(reads: ReadSet): string[] {
 
 let written: Write[] = [];
 /** Without the gaps that onebase leaves in the list when nested mutations side by side fail in the order they began. */
-const wrote = (writes: Write[]) => void written.push(...writes.filter(Boolean));
+function wrote(writes: Write[]) {
+  for (let i = 0; i < writes.length; i++) if (writes[i]) written.push(writes[i]!);
+}
 let ready = false;
 /** Any result may be another now: every live query runs again. */
-const changedAnywhere = () => void (ready && emit({ functions: functionTypes() }));
+const changedAnywhere = () => void (ready && emit({ functions: functionTypes(), deployment: runtime.deployment?.id ?? null, same: true }));
 
-function writeKeys(writes: Write[]): Set<string> {
+/** Each on a line. */
+function writeKeys(writes: Write[]): string {
   const keys = new Set<string>();
   for (const write of writes) {
-    if (write instanceof Change) {
-      for (const key of write.keys) keys.add(key);
+    if (write instanceof Change && write.keys !== null) {
+      keys.add(write.keys);
       continue;
     }
     const { table, id, before, after } = write;
@@ -296,7 +303,7 @@ function writeKeys(writes: Write[]): Set<string> {
       }
     }
   }
-  return keys;
+  return [...keys].join("\n");
 }
 
 // ---------- Startup ----------
@@ -307,12 +314,16 @@ type Job = { fn: string };
 
 const isPlain = (context: unknown) => scopes.within(context)?.kind === "mutation";
 
-async function boot() {
+async function boot(deployment: string | null, pushed?: Uint8Array) {
   const postgres = /^postgres(ql)?:/.test(options.path);
-  driver = postgres ? new HostPostgres(options.path) : new HostDriver(options.path, {
+  driver = postgres && !options.reader ? new HostPostgres(options.path) : new HostDriver(options.path, {
     opened: () => emit({ opened: true }),
     isPlain,
-    vectors: (changed) => emit({ vectors: changed }),
+    isDeploy,
+    vectors: (changed, made) => {
+      if (made.length) emit({ made });
+      if (changed.length) emit({ vectors: changed });
+    },
     search: (index, select, dimensions, vector, limit, tag) =>
       new Promise((resolve, reject) => {
         const id = enqueue((ok, text) => (ok ? resolve(JSON.parse(text)) : reject(new Error(text))));
@@ -320,43 +331,53 @@ async function boot() {
       }),
     tableOf: (index) => Object.keys(runtime.catalog!.tables).find((t) => ((runtime.catalog!.tables[t] as any).vectorIndexes ?? []).includes(index))!,
   }, options.reader);
-  hooks.resumed = changedAnywhere;
+  hooks.resumed = () => {
+    changedAnywhere();
+    void (runtime as any).syncDeployment(); // another server may have deployed meanwhile
+  };
   hooks.isPlain = isPlain;
+  hooks.isDeploy = isDeploy;
   const dir = postgres ? `${(env.ONEBASE_DATA || "./onebase_data").replace(/\/$/, "")}/` : options.path.replace(/[^/]*$/, "") || "./";
-  if (postgres) native.file(dir, 2);
+  if (postgres && !options.reader) native.file(dir, 2);
+  if (options.reader && deployment) {
+    const source = pushed ? native.decode(pushed) : (await driver.read((tx) => tx.get("SELECT code FROM _deployments WHERE id = ?", [deployment])))?.code;
+    if (!source) throw new Error(`Deployment ${deployment} isn't stored any more.`);
+    code = await load(source, deployment, options.ms);
+  }
   const blobs = options.reader ? ({} as BlobBackend) : env.ONEBASE_FILES ? new S3Blobs(parseS3Url(env.ONEBASE_FILES)) : new LocalBlobs(join(dir, "files"));
   // What came from the database is in `env` already, and mustn't count as the server's own.
   let first = true;
   const envVars = new EnvVars(() => (first ? ((first = false), startupEnv) : env));
   runtime = new Runtime({
-    driver, ...code, blobs, envVars, siteUrl: options.site, loadCode: null, actionWorkers: 0, queryWorkers: 0, timeLimits: { queryMs: 0, mutationMs: 0 },
+    driver, ...code, blobs, envVars, siteUrl: options.site, loadCode: off(startupEnv.ONEBASE_DEPLOY) ? null : loadCode, actionWorkers: 0, queryWorkers: 0, timeLimits: { queryMs: 0, mutationMs: 0 },
     log: { info: (m) => native.log(m, false), warn: (m) => native.log(`warn ${m}`, true), error: (m) => native.log(`error ${m}`, true) },
   });
   (runtime as any).withinLimit = withinLimit;
-  if (driver instanceof HostDriver) setUp({ runtime, driver, scopes, running, done, failed, wrote, readKeys });
+  if (driver instanceof HostDriver) setUp({ runtime, driver, scopes, running, done, failed, wrote, readKeys, whole });
   if (options.reader) {
+    if (postgres) return; // it's only to see whether the code loads
     const key = await driver.read((tx) => tx.get(`SELECT value FROM _meta WHERE "key" = 'handles'`));
     (runtime as any).handleKey = Buffer.from(key!.value, "base64");
     return;
   }
 
-  const { created } = await runtime.init();
-  await driver.fillVectors(created);
+  watchDeploys();
+  await runtime.init();
   // Another server may say only which tables it wrote to.
   runtime.onCommit(Object.assign(async ({ writes }: { writes?: Write[] }) => (writes ? wrote(writes) : changedAnywhere()), { idle: () => true }));
   runtime.onSessionsRevoked((ids) => emit({ revoked: ids }));
-  runtime.onDeploy(() => emit({ functions: functionTypes() }));
   // So that a job stopped by a limit is known by itself, and not taken for others.
   const scheduler = (runtime as any).scheduler;
   const runJob = scheduler.runJob.bind(scheduler);
   scheduler.runJob = (job: Job) => scopes.run({ id: 0, name: job.fn, kind: "other", over: true }, () => runJob(job));
 
+  const folder = options.public ? assets(options.public) : null;
   const admin = off(startupEnv.ONEBASE_DASHBOARD) ? null : loadAdminKey(dir, { dev: false });
   serveHttp({
     runtime,
     memoryUse: null, // the Blood half looks after that
     clientBundle: clientBundle(),
-    assets: options.public ? assets(options.public) : null,
+    assets: (path) => (runtime.deployment?.assets ? deployments.serveAsset(runtime.deployment.assets, path) : (folder?.(path) ?? null)),
     trustProxy: options.hops,
     adminHost: startupEnv.ONEBASE_ADMIN_HOST,
     admin: admin ? (createAdmin({ runtime, key: admin.key, assets: dashboard, version: VERSION }) as any) : null,
@@ -365,9 +386,113 @@ async function boot() {
   await runtime.startScheduler();
 }
 
+const off = (value = "") => ["0", "false", "no", "off"].includes(value.toLowerCase());
+
+// ---------- Deploys ----------
+
+/**
+ * A deploy, rollback or change of variables, and how to end it from outside. Timers it has started, as for crons, still have
+ * this when it's long over. `placed`: its code is what runs now.
+ */
+type Deploy = { reject(err: Error): void; again: boolean; placed: boolean; over: boolean };
+const deploying = new AsyncLocalStorage<Deploy>();
+/** Whether something belongs to a deploy whose code isn't in place yet. */
+const isDeploy = (context: unknown) => {
+  const deploy = deploying.within(context);
+  return !!deploy && !deploy.placed && !deploy.over;
+};
+/** Whoever waits to write may go on, in a turn that belongs to nobody. */
+function letWrite() {
+  const before = native.context(undefined);
+  later(() => driver.resume());
+  native.context(before);
+}
+/** The number of the engine that has loaded the code before this one did. Queries go on in it once the code is in place. */
+let tried = 0;
+/** How many deploys are over, one way or another. */
+let over = 0;
+
 const functionTypes = () => Object.fromEntries([...runtime.functions].map(([name, fn]) => [name, fn.type]));
 
-const off = (value = "") => ["0", "false", "no", "off"].includes(value.toLowerCase());
+/** For the Blood half: which functions there are, whose code that is, and the engine that has it already, or 0. */
+function whatRuns() {
+  const engine = tried;
+  tried = 0;
+  return { functions: functionTypes(), deployment: runtime.deployment?.id ?? null, engine };
+}
+
+/**
+ * Loads what was pushed, first in another engine on a thread of its own: code that runs forever, takes all memory or never
+ * finishes does no harm there.
+ */
+async function loadCode(source: string, id: string): Promise<ProjectCode> {
+  checkImports(source);
+  const at = over;
+  await new Promise<void>((resolve, reject) => {
+    const n = enqueue((fine, said) => {
+      if (fine) {
+        if (at !== over) return emit({ unused: n }); // given up meanwhile
+        tried = n;
+        return resolve();
+      }
+      const { broken, plain, never } = JSON.parse(said);
+      if (never) return; // onebase gives up on it, and says why
+      reject(plain ? new OnebaseError(broken) : new Error(broken));
+    });
+    emit({ try: n, deployment: id }, native.encode(source));
+  });
+  return load(source, id, options.ms);
+}
+
+let resync = () => {};
+/** Puts this server's side of it around what onebase does for a deploy. */
+function watchDeploys() {
+  const { deploys } = runtime as any;
+  const run = deploys.run.bind(deploys);
+  let again = false;
+  deploys.run = (fn: () => Promise<unknown>) => {
+    const store: Deploy = { again, reject: () => {}, placed: false, over: false };
+    return run(() =>
+      new Promise((resolve, reject) => {
+        store.reject = reject;
+        deploying.run(store, fn).then(resolve, reject);
+      }).finally(() => {
+        over++;
+        store.over = true;
+        letWrite();
+        (runtime as any).precheck = null;
+        if (tried) emit({ unused: tried });
+        tried = 0;
+      }),
+    );
+  };
+  // If it was stopped after it was saved, what's saved has to run.
+  resync = () => {
+    again = true;
+    void (runtime as any).syncDeployment();
+    again = false;
+  };
+  // At once: whoever has an answer from the new code mustn't get one from the old code after it.
+  const setCode = (runtime as any).setCode.bind(runtime);
+  (runtime as any).setCode = (...with_: unknown[]) => {
+    setCode(...with_);
+    const deploy = deploying.getStore();
+    if (deploy) deploy.placed = true;
+    if (ready) emit(whatRuns());
+    letWrite();
+  };
+  const activate = (runtime as any).activate.bind(runtime);
+  (runtime as any).activate = (stored: deployments.StoredDeployment, how: { dryRun: boolean }) => {
+    if (!how.dryRun) (deployments as any).made.set(stored, deployments.toDeployment(stored));
+    return activate(stored, how);
+  };
+}
+
+function stopDeploy(deploy: Deploy, err: Error) {
+  driver.stop((context) => deploying.within(context) === deploy, err);
+  deploy.reject(err);
+  if (!deploy.again) later(resync);
+}
 
 /** The dashboard's files, from build.ts. */
 let dashboard: DashboardAssets;
@@ -439,9 +564,18 @@ async function sendParts(scope: Scope, answer: { gone: AbortController; sent: nu
 
 const endsSession = (err: unknown) => (err instanceof AuthError || err instanceof TokenRejected) && err.status === 401;
 
+/** A mutation, run by onebase's own code. */
+function whole(id: number, name: string, args: unknown, who: Identity, source: any) {
+  const scope = begin(id, name, "mutation");
+  const result = runtime.runMutation(name, args, { identity: who, source, settle: "none" });
+  limitWait(scope, "mutation", result);
+  result.then((value) => done(scope, value), (err) => failed(scope, err));
+}
+
 function step(m: Message, body?: Uint8Array<ArrayBuffer>) {
   if ("query" in m) {
-    if (m.as === "query" && driver instanceof HostDriver && query(m.query, m)) return;
+    // null, from /api/run: whatever it is. It gets here only if it isn't a mutation or an action.
+    if ((m.as === "query" || m.as === null) && driver instanceof HostDriver && query(m.query, m)) return;
     const scope = begin(m.id, m.query, "query");
     const readSet: ReadSet = { ids: new Set(), ranges: [] };
     try {
@@ -459,11 +593,9 @@ function step(m: Message, body?: Uint8Array<ArrayBuffer>) {
     }
   } else if ("call" in m) {
     if (m.kind === "mutation" && driver instanceof HostDriver && mutate(m.call, m, m.from)) return;
+    if (m.kind === "mutation") return whole(m.id, m.call, m.args, m.who, m.from);
     const scope = begin(m.id, m.call, m.kind);
-    const how = { identity: m.who, source: m.from, settle: "none" as const };
-    const result = m.kind === "mutation" ? runtime.runMutation(m.call, m.args, how) : runtime.runAction(m.call, m.args, how);
-    if (m.kind === "mutation") limitWait(scope, "mutation", result);
-    result.then((value) => done(scope, value), (err) => failed(scope, err));
+    runtime.runAction(m.call, m.args, { identity: m.who, source: m.from }).then((value) => done(scope, value), (err) => failed(scope, err));
   } else if ("commit" in m) {
     beginTurn();
     driver.commit();
@@ -513,10 +645,10 @@ function step(m: Message, body?: Uint8Array<ArrayBuffer>) {
     answering.get(m.gone)?.gone.abort();
   } else {
     const scope = begin(0, "startup", "other");
-    options = m.boot;
-    boot().then(
-      () => ((ready = true), emit({ ready: VERSION, functions: functionTypes() })),
-      (err) => ((scope.over = true), emit({ broken: err instanceof Error ? err.message : String(err) })),
+    options = { ...m.boot, mb: m.mb ?? m.boot.mb };
+    boot(m.deployment ?? null, body).then(
+      () => ((ready = true), emit({ ready: VERSION, ...whatRuns() })),
+      (err) => ((scope.over = true), emit({ broken: err instanceof Error ? err.message : String(err), plain: err instanceof OnebaseError })),
     );
   }
 }

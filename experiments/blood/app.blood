@@ -28,6 +28,11 @@ pub struct App {
     priv path: str
     priv plan: Plan
     priv functions: std.SecureMap<str, Kind>
+    /// Whose code it is, if it was pushed; and the number of the code, which goes up with each.
+    pub deployment: Option<str>
+    pub code: u64
+    /// Engines that have loaded pushed code, which isn't in place yet.
+    priv tried: Vec<onebase.trial.Tried>
     priv calls: u64
     /// The database is a Postgres server: queries wait for its answers, so they all run in the first engine and none here. This
     /// many at once.
@@ -42,6 +47,8 @@ pub struct Lines {
     pub engines: std.sync.Channel<Option<onebase.engine.Engine>>
     pub slow: std.sync.Channel<onebase.slow.Asked>
     pub from_slow: std.sync.Channel<onebase.slow.Found>
+    pub trials: std.sync.Channel<onebase.trial.Order>
+    pub tried: std.sync.Channel<onebase.trial.Tried>
 }
 
 pub fn Lines.new() -> Lines {
@@ -49,17 +56,20 @@ pub fn Lines.new() -> Lines {
         to_writer: std.sync.Channel.unbounded<onebase.writer.Message>(), from_writer: std.sync.Channel.unbounded<onebase.writer.News>(),
         orders: std.sync.Channel.unbounded<onebase.background.Order>(), engines: std.sync.Channel.unbounded<Option<onebase.engine.Engine>>(),
         slow: std.sync.Channel.unbounded<onebase.slow.Asked>(), from_slow: std.sync.Channel.unbounded<onebase.slow.Found>(),
+        trials: std.sync.Channel.unbounded<onebase.trial.Order>(), tried: std.sync.Channel.unbounded<onebase.trial.Tried>(),
     }
 }
 
 pub fn Lines.release(move l: Lines) {
-    let Lines { to_writer, from_writer, orders, engines, slow, from_slow } = move l
+    let Lines { to_writer, from_writer, orders, engines, slow, from_slow, trials, tried } = move l
     std.sync.Channel.release(move to_writer)
     std.sync.Channel.release(move from_writer)
     std.sync.Channel.release(move orders)
     std.sync.Channel.release(move engines)
     std.sync.Channel.release(move slow)
     std.sync.Channel.release(move from_slow)
+    std.sync.Channel.release(move trials)
+    std.sync.Channel.release(move tried)
 }
 
 /// How a call ended.
@@ -162,19 +172,19 @@ pub fn texts_of(about: str, name: str) -> Vec<str> {
 
 /// Starts the first engine with an app's bundle in it, and brings the database up to date with its schema.
 /// `cores`: how many queries may run at once here; `remote`: see App. Returns the engine too: writer.blood goes on with it.
-pub fn load(path: str, plan: Plan, cores: u64, remote: Option<u64>, orders: std.sync.Channel<onebase.background.Order>) -> (App, onebase.engine.Engine)
+pub fn load(path: str, plan: Plan, cores: u64, remote: Option<u64>, lines: Lines) -> (App, onebase.engine.Engine)
     needs { onebase.engine.Js, onebase.sqlite.C, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { onebase.engine.Thrown, onebase.sqlite.Failed, std.sys.IoError }
 {
     let db = onebase.store.open(path)?
     let js = onebase.engine.start(plan.script, db, onebase.store.reader(path)?, plan.limits)?
     // It may take as long as it needs: a new index has to read every document.
     let w = onebase.writer.Writer.new(js, onebase.engine.Limits { ms: 0, memory: plan.limits.memory })
-    let _ = w.step(plan.boot, b"", orders)
+    let _ = w.step(plan.boot, b"", lines)
     let started = std.sys.Clock.now()
     let functions: Option<str> = .None
     let broken: Option<str> = .None
     while functions is .None && broken is .None {
-        let did = w.work(1, orders)
+        let did = w.work(1, lines)
         onebase.engine.Js.tend_wal()
         let news = w.news()
         functions = news.functions
@@ -187,10 +197,10 @@ pub fn load(path: str, plan: Plan, cores: u64, remote: Option<u64>, orders: std.
         }
     }
     if broken is .Some(message) { fail onebase.engine.Thrown { message: message.clone() } }
-    let a = App { engines: [], most: cores, starting: false, outdated: false, path: path.clone(), plan: plan.clone(), functions: std.SecureMap.new()?, calls: 0, remote }
+    let a = App { engines: [], most: cores, starting: false, outdated: false, path: path.clone(), plan: plan.clone(), functions: std.SecureMap.new()?, deployment: .None, code: 0, tried: [], calls: 0, remote }
     a.learn_functions(functions ?? "")
     if remote is .Some(_) { return (move a, js) }
-    let .Some(first) = another(path, plan, plan.quick) else { fail onebase.engine.Thrown { message: "There's no second engine to be had." } }
+    let .Some(first) = a.engine_for(functions ?? "", lines) else { fail onebase.engine.Thrown { message: "There's no second engine to be had." } }
     a.engines.push(first)
     (move a, js)
 }
@@ -199,14 +209,40 @@ pub fn load(path: str, plan: Plan, cores: u64, remote: Option<u64>, orders: std.
 priv fn App.learn_functions(mut a: App, about: str) {
     a.functions.clear()
     a.read_functions(about)
+    let id = text_of(about, "deployment")
+    a.deployment = if id.is_empty() { .None } else { .Some(id) }
+    if !has(about, "same") { a.code += 1 }
 }
 
-/// The code, or the variables it sees, are others now.
-pub fn App.renew(mut a: App, about: str) needs { onebase.engine.Js, onebase.sqlite.C } {
+/// The engine that has loaded the code the first engine now runs, or a new one.
+priv fn App.engine_for(mut a: App, about: str, lines: Lines) -> Option<onebase.engine.Engine>
+    needs { onebase.engine.Js, onebase.sqlite.C, std.sys.Clock, std.tasks.Tasks }
+{
+    let number = std.num.parse_u64(raw_of(about, "engine")) ?? 0
+    let _ = lines.tried.drain(mut a.tried)
+    for i in 0..a.tried.len() {
+        if a.tried[i].number == number {
+            if (try a.tried.remove(i)) is .Ok(t) { return .Some(t.engine) }
+        }
+    }
+    another(a.path, a.plan, a.plan.quick, a.deployment)
+}
+
+/// The deploy that this engine loaded the code for has failed.
+pub fn App.drop_tried(mut a: App, number: u64, lines: Lines) {
+    let _ = lines.tried.drain(mut a.tried)
+    for t in a.tried {
+        if t.number == number { let _ = lines.trials.try_send(onebase.trial.Order.End(t.engine)) }
+    }
+    a.tried.retain { t => t.number != number }
+}
+
+/// The code, or the variables it sees, are others now. Every query from here on runs with them.
+pub fn App.renew(mut a: App, about: str, lines: Lines) needs { onebase.engine.Js, onebase.sqlite.C, std.sys.Clock, std.tasks.Tasks } {
     a.learn_functions(about)
     if a.remote is .Some(_) { return }
-    if another(a.path, a.plan, a.plan.quick) is .Some(fresh) {
-        for e in a.engines { onebase.engine.Js.free(e) }
+    if a.engine_for(about, lines) is .Some(fresh) {
+        for e in a.engines { let _ = lines.trials.try_send(onebase.trial.Order.End(e)) }
         a.engines.clear()
         a.engines.push(fresh)
         a.outdated = a.starting
@@ -219,30 +255,14 @@ pub fn App.number(mut a: App) -> u64 {
     a.calls
 }
 
-/// Another engine, which only answers queries, with this much memory. None if it can't start.
-pub fn another(path: str, plan: Plan, memory: u64) -> Option<onebase.engine.Engine> needs { onebase.engine.Js, onebase.sqlite.C } {
-    try {
-        let db = onebase.store.reader(path)?
-        let started = try onebase.engine.start(plan.script, db, db, onebase.engine.Limits { ms: plan.limits.ms, memory })
-        match started {
-            .Ok(e) => {
-                let said = e.step(plan.boot_reader, b"", 0)
-                let ready = false
-                while said.next() is .Some(event) {
-                    if event.about.starts_with("{\"ready\"") { ready = true }
-                }
-                if ready { .Some(e) } else {
-                    onebase.engine.Js.free(e)
-                    db.close()
-                    .None
-                }
-            }
-            .Err(_) => {
-                db.close()
-                .None
-            }
-        }
-    } catch { onebase.sqlite.Failed { .. } => .None }
+/// Another engine, which only answers queries, with this much memory and a deployment's code. None if it can't start.
+pub fn another(path: str, plan: Plan, memory: u64, deployment: Option<str>) -> Option<onebase.engine.Engine>
+    needs { onebase.engine.Js, onebase.sqlite.C, std.sys.Clock, std.tasks.Tasks }
+{
+    match onebase.trial.start(path, plan, memory, deployment, b"") {
+        .Ready(e) => .Some(e)
+        .Broken(_) => .None
+    }
 }
 
 pub fn App.count(a: App) -> u64 { a.functions.len() }
@@ -311,8 +331,8 @@ priv fn App.take_engines(mut a: App, lines: Lines, wanted: u64) needs { onebase.
             .Ok(made) => {
                 a.starting = false
                 if made is .Some(e) {
-                    if a.outdated { onebase.engine.Js.free(e) } else { a.engines.push(e) }
-                } else {
+                    if a.outdated { let _ = lines.trials.try_send(onebase.trial.Order.End(e)) } else { a.engines.push(e) }
+                } else if !a.outdated {
                     a.most = a.engines.len()
                 }
                 a.outdated = false
@@ -322,7 +342,7 @@ priv fn App.take_engines(mut a: App, lines: Lines, wanted: u64) needs { onebase.
     }
     if !a.starting && a.engines.len() < a.most && wanted > a.engines.len() {
         a.starting = true
-        let _ = lines.orders.try_send(onebase.background.Order.Engine)
+        let _ = lines.orders.try_send(onebase.background.Order.Engine { deployment: a.deployment.clone() })
     }
 }
 

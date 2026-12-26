@@ -15,6 +15,10 @@ pub struct Text { priv raw: u64 }
 pub shareable extern service Js {
     fn create(db: onebase.sqlite.Db, reader: onebase.sqlite.Db, memory: u64) -> Engine = "ob_js_new";
     fn free(e: Engine) = "ob_js_free";
+    /// Frees one that only answers queries, and closes its connection.
+    fn end(e: Engine) = "ob_js_end";
+    /// Whether what the code fetches comes to it: for one that only answers queries, just while it starts.
+    fn waits(e: Engine, waits: i32) = "ob_js_waits";
     fn load(e: Engine, @ptr script: [u8], len: u64) -> i32 = "ob_js_load";
     fn ready(e: Engine) -> i32 = "ob_js_ready";
     fn step(e: Engine, @ptr text: [u8], len: u64, @ptr body: [u8], body_len: u64, ms: u64) -> i32 = "ob_js_step";
@@ -32,6 +36,10 @@ pub shareable extern service Js {
     fn loop_fd() -> i32 = "ob_loop_fd";
     fn wake_loop() = "ob_loop_wake";
     fn woken() = "ob_loop_woken";
+    /// Says that the event loop is about to wait, or no longer does.
+    fn loop_rests(waits: i32) = "ob_loop_rests";
+    /// 1: it waits, and has a core of its own to go on with as soon as there's something for it.
+    fn loop_idle() -> i32 = "ob_loop_idle";
     /// Sleeps until something for the first engine has finished, `wake_writer` is called or `ms` have gone by; below 0, without end.
     fn writer_rest(ms: i64) = "ob_writer_rest";
     fn wake_writer() = "ob_writer_wake";

@@ -107,9 +107,14 @@ priv fn run(address: std.sys.SocketAddr, path: str, direct: Option<pg.Config>, p
             lines.orders.close()
             std.tasks.Task.join_ok(move helper)
         }
-        let (app, js) = onebase.app.load(path, plan, cores(), remote, lines.orders)?
+        let trying = fork { onebase.trial.work(lines.trials, lines.tried, path, plan, remote is .Some(_)) }
+        defer {
+            lines.trials.close()
+            std.tasks.Task.join_ok(move trying)
+        }
+        let (app, js) = onebase.app.load(path, plan, cores(), remote, lines)?
         let limits = plan.limits
-        let writing = fork { onebase.writer.work(js, limits, lines.to_writer, lines.from_writer, lines.orders) }
+        let writing = fork { onebase.writer.work(js, limits, lines) }
         let one = fork { onebase.slow.work(lines.slow, lines.from_slow, path, plan) }
         let two = fork { onebase.slow.work(lines.slow, lines.from_slow, path, plan) }
         defer {

@@ -41,6 +41,7 @@ export const hooks = {
   saved(): void {},
   /** Whether whoever began a write runs only onebase's code once it's answered, so it needn't get a turn of its own. */
   isPlain: (_context: unknown): boolean => false,
+  isDeploy: (_context: unknown): boolean => false,
   /** Notifications are coming in again, and some may have been missed. */
   resumed(): void {},
 };
@@ -318,6 +319,7 @@ export class Pool {
   }
 
   /** Whether a call has asked for something to be saved, and doesn't know yet if it was. */
+  resume = () => this.writes.resume();
   committing = (which: (context: unknown) => boolean) => this.writes.saves(which);
 
   /** Ends the transactions of a call that went over a limit. */

@@ -36,6 +36,7 @@ typedef struct {
     sqlite3_stmt *s;
     int columns;
     int id, ct, doc;  /* which column is which, or -1 */
+    int commits;
     JSShape *shape;   /* of a row */
 } Statement;
 
@@ -54,6 +55,15 @@ typedef struct {
 
 enum { KIND, OPTIONAL, TABLE, ELEMENT, FIELDS, VALUES, MEMBERS, VALUE, NAMES };
 
+/* What fast.ts does for hot.c, and names hot.c looks up. */
+enum { WHOLE, READY, SLOW, WELL_FORMED, NOT_UNIQUE, HOSTS };
+enum { BUDGET, READS, EXCEEDED, READ, READ_SET, READ_KEYS, ID, CREATION, WRITES, BYTES, ATOMS };
+#define PLANS 128
+/* What one call may write, and has written. */
+typedef struct {
+    double document_bytes, most_writes, most_bytes, writes, bytes;
+} Spent;
+
 /* A promise that failed while nobody waited for it. */
 typedef struct {
     JSValue promise, reason, context;
@@ -63,6 +73,8 @@ typedef struct {
     JSRuntime *rt;
     JSContext *ctx;
     JSValue step, idle, stopped;
+    JSValue modules;  /* finds what the app's code imports, see `module` */
+    int64_t owner;    /* what's added to its ids, see services.h */
     Text out;         /* what the script has to say to the server */
     const char *thrown;
     int64_t deadline; /* when to stop the running function, in ns, or 0 */
@@ -71,7 +83,7 @@ typedef struct {
     size_t memory, most;
 
     sqlite3 *db, *reader; /* the second sees only what has been committed */
-    Statement statements[MAX_STATEMENTS];
+    Statement statements[MAX_STATEMENTS], own[5]; /* `own`: see own_sql */
     JSClassID document;
     JSShape *document_shape;
 
@@ -98,6 +110,24 @@ typedef struct {
     Template templates[TEMPLATES];
     Template *last[8]; /* the last one at each depth */
     Key keys[KEYS];
+
+    /* hot.c's. */
+    JSClassID query;
+    JSValue range, hosts[HOSTS];
+    void *ranging;      /* the query whose range is being made */
+    JSAtom atoms[ATOMS];
+    double most_reads;  /* how many documents a call may read, or 0 */
+    Spent limits;
+    JSValue written;    /* what the last write changed, as keys */
+    double bytes;       /* and how long its document is */
+    Text made;          /* text that hot.blood puts together */
+    uint32_t *words, tables; /* the tables, as hot.blood has written them down, and how often they've changed */
+    uint8_t *names_text;
+    size_t words_len, names_len;
+    struct Planned {
+        uint64_t plan;
+        sqlite3_stmt *s;
+    } plans[PLANS * 2]; /* on the first connection, then on the reader */
 } ObEngine;
 
 static inline ObEngine *engine_of(JSContext *ctx) { return JS_GetRuntimeOpaque(ctx->rt); }
@@ -830,6 +860,8 @@ static int write_json(ObEngine *e, Text *t, JSValueConst v) {
     return 1;
 }
 
+#define NATIVE(name) static JSValue native_##name(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+
 /* ---------- SQLite ---------- */
 
 /* The bytes of a typed array. Never NULL unless it isn't one. */
@@ -850,6 +882,12 @@ static JSValue sql_failed(ObEngine *e, sqlite3 *db) {
         JS_SetPropertyStr(e->ctx, err, "code", JS_NewString(e->ctx, "SQLITE_FULL"));
         JS_Throw(e->ctx, err);
     }
+    if (db == e->db && sqlite3_get_autocommit(db)) {
+        /* Not only the statement: there's no transaction now. */
+        JSValue err = JS_GetException(e->ctx);
+        JS_SetPropertyStr(e->ctx, err, "undone", JS_TRUE);
+        JS_Throw(e->ctx, err);
+    }
     return JS_EXCEPTION;
 }
 
@@ -866,6 +904,7 @@ static int statement_start(ObEngine *e, sqlite3 *db, Statement *st, JSValueConst
     const char *text = JS_ToCStringLen(ctx, &n, sql);
     if (!text) return -1;
     int bad = sqlite3_prepare_v3(db, text, (int)n, SQLITE_PREPARE_PERSISTENT, &st->s, NULL);
+    st->commits = n == 6 && !memcmp(text, "COMMIT", 6);
     JS_FreeCString(ctx, text);
     if (bad) {
         sql_failed(e, db);
@@ -894,54 +933,61 @@ static int statement_start(ObEngine *e, sqlite3 *db, Statement *st, JSValueConst
     return fine ? 0 : -1;
 }
 
+/* Returns whether it threw. */
+static int bind_value(ObEngine *e, sqlite3_stmt *s, int at, JSValueConst v) {
+    JSContext *ctx = e->ctx;
+    int bad = 0;
+    switch (JS_VALUE_GET_NORM_TAG(v)) {
+    case JS_TAG_UNDEFINED:
+    case JS_TAG_NULL: bad = sqlite3_bind_null(s, at); break;
+    case JS_TAG_BOOL:
+    case JS_TAG_INT: bad = sqlite3_bind_int64(s, at, JS_VALUE_GET_INT(v)); break;
+    case JS_TAG_FLOAT64: {
+        /* Whole numbers go in as such, as bun:sqlite does. */
+        double d = JS_VALUE_GET_FLOAT64(v);
+        if (d == floor(d) && fabs(d) < 9e18) bad = sqlite3_bind_int64(s, at, (int64_t)d);
+        else if (isnan(d)) bad = sqlite3_bind_null(s, at);
+        else bad = sqlite3_bind_double(s, at, d);
+        break;
+    }
+    case JS_TAG_STRING:
+    case JS_TAG_STRING_ROPE: {
+        size_t len;
+        const char *text = JS_ToCStringLen(ctx, &len, v);
+        if (!text) return -1;
+        bad = sqlite3_bind_text(s, at, text, (int)len, SQLITE_TRANSIENT);
+        JS_FreeCString(ctx, text);
+        break;
+    }
+    case JS_TAG_SHORT_BIG_INT:
+    case JS_TAG_BIG_INT: {
+        int64_t n;
+        if (JS_ToBigInt64(ctx, &n, v)) return -1;
+        bad = sqlite3_bind_int64(s, at, n);
+        break;
+    }
+    default: {
+        size_t len;
+        const uint8_t *bytes = JS_GetTypedArrayType(v) >= 0 ? bytes_of(ctx, v, &len) : NULL;
+        if (!bytes) {
+            JS_ThrowTypeError(ctx, "A value of this kind can't go into a query.");
+            return -1;
+        }
+        bad = sqlite3_bind_blob(s, at, bytes, (int)len, SQLITE_TRANSIENT);
+    }
+    }
+    if (bad) sql_failed(e, sqlite3_db_handle(s));
+    return bad ? -1 : 0;
+}
 static int statement_bind(ObEngine *e, Statement *st, JSValueConst params) {
     JSContext *ctx = e->ctx;
     int64_t n;
     if (JS_GetLength(ctx, params, &n)) return -1;
     for (int64_t i = 0; i < n; i++) {
         JSValue v = JS_GetPropertyInt64(ctx, params, i);
-        int at = (int)i + 1, bad = 0;
-        switch (JS_VALUE_GET_NORM_TAG(v)) {
-        case JS_TAG_UNDEFINED:
-        case JS_TAG_NULL: bad = sqlite3_bind_null(st->s, at); break;
-        case JS_TAG_BOOL:
-        case JS_TAG_INT: bad = sqlite3_bind_int64(st->s, at, JS_VALUE_GET_INT(v)); break;
-        case JS_TAG_FLOAT64: {
-            /* Whole numbers go in as such, as bun:sqlite does. */
-            double d = JS_VALUE_GET_FLOAT64(v);
-            if (d == floor(d) && fabs(d) < 9e18) bad = sqlite3_bind_int64(st->s, at, (int64_t)d);
-            else if (!isfinite(d)) bad = sqlite3_bind_null(st->s, at);
-            else bad = sqlite3_bind_double(st->s, at, d);
-            break;
-        }
-        case JS_TAG_STRING:
-        case JS_TAG_STRING_ROPE: {
-            size_t len;
-            const char *text = JS_ToCStringLen(ctx, &len, v);
-            if (!text) {
-                JS_FreeValue(ctx, v);
-                return -1;
-            }
-            bad = sqlite3_bind_text(st->s, at, text, (int)len, SQLITE_TRANSIENT);
-            JS_FreeCString(ctx, text);
-            break;
-        }
-        default: {
-            size_t len;
-            const uint8_t *bytes = JS_GetTypedArrayType(v) >= 0 ? bytes_of(ctx, v, &len) : NULL;
-            if (!bytes) {
-                JS_FreeValue(ctx, v);
-                JS_ThrowPlainError(ctx, "A value of this kind can't go into a query.");
-                return -1;
-            }
-            bad = sqlite3_bind_blob(st->s, at, bytes, (int)len, SQLITE_TRANSIENT);
-        }
-        }
+        int bad = bind_value(e, st->s, (int)i + 1, v);
         JS_FreeValue(ctx, v);
-        if (bad) {
-            sql_failed(e, sqlite3_db_handle(st->s));
-            return -1;
-        }
+        if (bad) return -1;
     }
     return 0;
 }
@@ -954,19 +1000,16 @@ static JSValue column_text(ObEngine *e, sqlite3_stmt *s, int i) {
     return js_new_string8_len(e->ctx, text, n);
 }
 
-/* The document in a row, with its id and creation time in front, as onebase hands it out. */
-static JSValue column_document(ObEngine *e, Statement *st) {
+/* A stored document, with its id and creation time in front, as onebase hands it out. */
+static JSValue whole_document(ObEngine *e, const uint8_t *id, size_t id_len, double ct, const char *json, size_t n) {
     JSContext *ctx = e->ctx;
-    const char *json = (const char *)sqlite3_column_text(st->s, st->doc);
-    size_t n = sqlite3_column_bytes(st->s, st->doc);
-    if (!json) return JS_NULL;
-    if (st->id < 0 || st->ct < 0 || n < 2 || json[0] != '{') return parse(e, json, n);
+    if (n < 2 || json[0] != '{') return parse(e, json, n);
     Text *t = &e->spare;
     text_clear(t);
     text_add(t, "{\"_id\":", 7);
-    text_quoted8(t, sqlite3_column_text(st->s, st->id), sqlite3_column_bytes(st->s, st->id));
+    text_quoted8(t, id, id_len);
     text_add(t, ",\"_creationTime\":", 17);
-    text_double(t, sqlite3_column_double(st->s, st->ct));
+    text_double(t, ct);
     if (json[1] != '}') text_byte(t, ',');
     Document *d = js_malloc(ctx, sizeof *d + t->len + n);
     if (!d) return JS_EXCEPTION;
@@ -988,6 +1031,13 @@ static JSValue column_document(ObEngine *e, Statement *st) {
     }
     JS_VALUE_GET_OBJ(v)->u.opaque = d;
     return v;
+}
+static JSValue column_document(ObEngine *e, Statement *st) {
+    const char *json = (const char *)sqlite3_column_text(st->s, st->doc);
+    size_t n = sqlite3_column_bytes(st->s, st->doc);
+    if (!json) return JS_NULL;
+    if (st->id < 0 || st->ct < 0) return parse(e, json, n);
+    return whole_document(e, sqlite3_column_text(st->s, st->id), sqlite3_column_bytes(st->s, st->id), sqlite3_column_double(st->s, st->ct), json, n);
 }
 
 /* `before`: the row before, or undefined. */
@@ -1051,6 +1101,7 @@ static JSValue native_sql(JSContext *ctx, JSValueConst this_val, int argc, JSVal
     if (statement_bind(e, st, argv[3])) goto end;
     /* A write that's interrupted would undo the whole transaction, with other calls' writes in it. */
     if (e->deadline && sqlite3_stmt_readonly(st->s)) sqlite3_progress_handler(db, 10000, statement_late, e);
+    if (st->commits) ob_wal_gather(1);
     while ((got = sqlite3_step(st->s)) == SQLITE_ROW) {
         if (kind == 0) continue;
         JSValue row = statement_row(e, st, e->used > mark ? e->stack[e->used - 1] : JS_UNDEFINED);
@@ -1061,6 +1112,7 @@ static JSValue native_sql(JSContext *ctx, JSValueConst this_val, int argc, JSVal
             break;
         }
     }
+    if (st->commits) ob_wal_gather(0);
     if (got != SQLITE_DONE) {
         sql_failed(e, db);
         goto end;
@@ -1070,7 +1122,7 @@ static JSValue native_sql(JSContext *ctx, JSValueConst this_val, int argc, JSVal
     } else {
         int n = e->used - mark;
         e->used = mark;
-        result = JS_NewArrayFrom(ctx, n, e->stack + mark);
+        result = JS_NewArrayFrom(ctx, n, n ? e->stack + mark : NULL);
     }
 end:
     pop_to(e, mark);
@@ -1078,6 +1130,48 @@ end:
     sqlite3_reset(st->s);
     sqlite3_clear_bindings(st->s);
     return result;
+}
+
+/* What ctx.db.get() and the writes run. These are always prepared: the first for each connection. */
+static const char *const own_sql[] = {
+    "SELECT id, tbl, ct, doc FROM documents WHERE id = ?", "INSERT INTO documents (id, tbl, ct, doc) VALUES (?, ?, ?, ?)",
+    "UPDATE documents SET doc = ? WHERE id = ?", "DELETE FROM documents WHERE id = ?",
+};
+static Statement *own_statement(ObEngine *e, int which, int committed) {
+    Statement *st = &e->own[committed ? 4 : which];
+    if (st->s) return st;
+    JSValue sql = JS_NewString(e->ctx, own_sql[which]);
+    int bad = JS_IsException(sql) || statement_start(e, committed ? e->reader : e->db, st, sql);
+    JS_FreeValue(e->ctx, sql);
+    return bad ? statement_end(e, st), NULL : st;
+}
+
+/* row(on, id): a document's row, or null. `on`: 0, or 4 for what has been committed. undefined: it has to be read the usual way, which
+   says what's wrong. */
+NATIVE(row) {
+    ObEngine *e = engine_of(ctx);
+    int committed = JS_VALUE_GET_INT(argv[0]) >> 2;
+    Statement *st = own_statement(e, 0, committed);
+    JSValue row = JS_UNDEFINED;
+    if (st && !bind_value(e, st->s, 1, argv[1])) {
+        int got = sqlite3_step(st->s);
+        row = got == SQLITE_ROW ? statement_row(e, st, JS_UNDEFINED) : got == SQLITE_DONE ? JS_NULL : JS_UNDEFINED;
+    }
+    if (JS_IsUndefined(row) && JS_HasException(ctx)) JS_FreeValue(ctx, JS_GetException(ctx));
+    if (st) sqlite3_reset(st->s), sqlite3_clear_bindings(st->s);
+    return row;
+}
+
+/* put(which, params): one of the statements that write. */
+NATIVE(put) {
+    ObEngine *e = engine_of(ctx);
+    Statement *st = own_statement(e, JS_VALUE_GET_INT(argv[0]), 0);
+    if (!st) return JS_EXCEPTION;
+    int bad = statement_bind(e, st, argv[1]);
+    if (!bad && sqlite3_step(st->s) != SQLITE_DONE) sql_failed(e, e->db), bad = 1;
+    sqlite3_reset(st->s);
+    sqlite3_clear_bindings(st->s);
+    return bad ? JS_EXCEPTION : JS_UNDEFINED;
 }
 
 /* documents(rows): the document in each row `native_sql` returned. */
@@ -1093,8 +1187,6 @@ static JSValue native_documents(JSContext *ctx, JSValueConst this_val, int argc,
 }
 
 /* ---------- What else the script gets ---------- */
-
-#define NATIVE(name) static JSValue native_##name(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
 
 /* Two lengths and a line end, which come before each message. */
 #define HEAD 22
@@ -1377,10 +1469,19 @@ NATIVE(log) {
 
 static JSValue refused(JSContext *ctx, const char *why) { return JS_ThrowPlainError(ctx, "%s", why); }
 
+/* The id something gets outside this engine. Only the first waits for things once it has started. */
+static int own_id(JSContext *ctx, int64_t *id, JSValueConst v) {
+    ObEngine *e = engine_of(ctx);
+    if (JS_ToInt64(ctx, id, v)) return -1;
+    if (e->db == e->reader && !e->owner) return refused(ctx, "This engine only answers queries: nothing can be fetched here."), -1;
+    *id |= e->owner << OB_OWN;
+    return 0;
+}
+
 /* fetch(id, method, url, headers, body, redirects): the answer comes from finished(). fetch(id): gives it up. */
 NATIVE(fetch) {
     int64_t id;
-    if (JS_ToInt64(ctx, &id, argv[0])) return JS_EXCEPTION;
+    if (own_id(ctx, &id, argv[0])) return JS_EXCEPTION;
     if (argc < 6 || JS_IsUndefined(argv[1])) {
         ob_fetch_stop(id);
         return JS_UNDEFINED;
@@ -1398,7 +1499,7 @@ NATIVE(password) {
     int64_t id;
     size_t n;
     const uint8_t *b = bytes_of(ctx, argv[1], &n);
-    if (!b || JS_ToInt64(ctx, &id, argv[0])) return JS_EXCEPTION;
+    if (!b || own_id(ctx, &id, argv[0])) return JS_EXCEPTION;
     if (!JS_IsString(argv[2])) return ob_password_hash(id, b, n), JS_UNDEFINED;
     const char *hash = JS_ToCString(ctx, argv[2]);
     if (!hash) return JS_EXCEPTION;
@@ -1449,9 +1550,9 @@ NATIVE(postgres_now) {
 }
 /* finished(): [id, status, head, body] of something that has ended, or undefined. */
 NATIVE(finished) {
-    ObDone *d = ob_done();
+    ObDone *d = ob_done(engine_of(ctx)->owner);
     if (!d) return JS_UNDEFINED;
-    JSValue parts[4] = {JS_NewInt64(ctx, d->id), js_int32(d->status), JS_NewStringLen(ctx, d->head ? d->head : "", d->head_len), new_bytes(ctx, d->body, d->body_len)};
+    JSValue parts[4] = {JS_NewInt64(ctx, d->id & ((1ll << OB_OWN) - 1)), js_int32(d->status), JS_NewStringLen(ctx, d->head ? d->head : "", d->head_len), new_bytes(ctx, d->body, d->body_len)};
     ob_done_free(d);
     if (JS_IsException(parts[2]) || JS_IsException(parts[3])) {
         JS_FreeValue(ctx, parts[2]), JS_FreeValue(ctx, parts[3]);
@@ -1841,6 +1942,9 @@ NATIVE(soon) {
     return promise;
 }
 
+/* settle(rounds, promise, error): fails a promise that new_promise() made. */
+NATIVE(settle) { return answer(ctx, argv[0], argv[1], argv[2], true, JS_UNDEFINED, JS_UNDEFINED) ? JS_EXCEPTION : JS_UNDEFINED; }
+
 static JSValue call_job(JSContext *ctx, int argc, JSValueConst *argv) {
     int r = again(ctx, call_job, argc, argv);
     if (r) return r < 0 ? JS_EXCEPTION : JS_UNDEFINED;
@@ -1899,6 +2003,87 @@ NATIVE(settled) {
     return perform_promise_then(ctx, argv[0], none, argv + 1) ? JS_EXCEPTION : JS_TRUE;
 }
 
+/* ---------- Code that was deployed ----------
+
+   It's a module, and comes while the server runs. What it imports are objects the script already has: see js/deploy.ts. */
+
+static char *module_name(JSContext *ctx, const char *base, const char *name, void *opaque) { return js_strdup(ctx, name); }
+
+static int module_fill(JSContext *ctx, JSModuleDef *m) {
+    JSValueConst from = m->private_value;
+    for (int i = 0; i < m->export_entries_count; i++) {
+        JSExportEntry *me = &m->export_entries[i];
+        JSValue v = JS_GetProperty(ctx, from, me->export_name);
+        if (JS_IsException(v)) return -1;
+        set_value(ctx, me->u.local.var_ref->pvalue, v);
+    }
+    return 0;
+}
+
+static JSModuleDef *module_find(JSContext *ctx, const char *name, void *opaque) {
+    ObEngine *e = opaque;
+    JSPropertyEnum *names;
+    uint32_t n;
+    JSValue wanted = JS_NewString(ctx, name);
+    JSValue from = JS_Call(ctx, e->modules, JS_UNDEFINED, 1, vc(&wanted));
+    JS_FreeValue(ctx, wanted);
+    if (JS_IsException(from)) return NULL;
+    JSModuleDef *m = NULL;
+    if (!JS_GetOwnPropertyNames(ctx, &names, &n, from, JS_GPN_STRING_MASK)) {
+        m = JS_NewCModule(ctx, name, module_fill);
+        for (uint32_t i = 0; m && i < n; i++)
+            if (!add_export_entry2(ctx, NULL, m, JS_ATOM_NULL, names[i].atom, JS_EXPORT_TYPE_LOCAL)) js_free_module_def(ctx, m), m = NULL;
+        JS_FreePropertyEnum(ctx, names, n);
+    }
+    if (m) m->private_value = from;
+    else JS_FreeValue(ctx, from);
+    return m;
+}
+
+/* module(code, name, meta, modules): runs a module, and returns the promise for that. `meta`: its import.meta; `modules`: returns
+   the exports of what's imported by a name, or throws. No two may have the same name. */
+NATIVE(module) {
+    ObEngine *e = engine_of(ctx);
+    size_t n;
+    set_value(ctx, &e->modules, js_dup(argv[3]));
+    const char *code = JS_ToCStringLen(ctx, &n, argv[0]), *name = JS_ToCString(ctx, argv[1]);
+    JSValue m = code && name ? JS_Eval(ctx, code, n, name, JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY) : JS_EXCEPTION;
+    JS_FreeCString(ctx, code), JS_FreeCString(ctx, name);
+    if (JS_IsException(m)) return m;
+    set_value(ctx, &((JSModuleDef *)JS_VALUE_GET_PTR(m))->meta_obj, js_dup(argv[2]));
+    return JS_EvalFunction(ctx, m);
+}
+
+/* moduleOver(name): returns the exports of one that has run, or couldn't. QuickJS would keep it for good: this leaves only what
+   import.meta needs. Its functions have the rest, for as long as somebody has them. */
+NATIVE(module_over) {
+    JSAtom name = JS_ValueToAtom(ctx, argv[0]);
+    if (name == JS_ATOM_NULL) return JS_EXCEPTION;
+    JSModuleDef *m = js_find_loaded_module_by_name(ctx, name);
+    if (!m) return JS_FreeAtom(ctx, name), JS_UNDEFINED;
+    JSValue out = m->status == JS_MODULE_STATUS_EVALUATED && !m->eval_has_exception ? JS_GetModuleNamespace(ctx, m) : JS_UNDEFINED, meta = js_dup(m->meta_obj);
+    js_free_module_def(ctx, m);
+    if ((m = js_new_module_def(ctx, name))) {
+        m->meta_obj = meta;
+        m->resolved = true;
+        m->status = JS_MODULE_STATUS_EVALUATED;
+    } else {
+        JS_FreeValue(ctx, meta);
+    }
+    return out;
+}
+
+/* patience(ms): what runs now may go on for so long from now, or with 0 without end. Returns how long it could have before. */
+NATIVE(patience) {
+    ObEngine *e = engine_of(ctx);
+    double ms, before = e->deadline ? fmax(1, (e->deadline - now_ns()) / 1e6) : 0;
+    if (JS_ToFloat64(ctx, &ms, argv[0])) return JS_EXCEPTION;
+    if (!e->late) e->deadline = ms > 0 ? now_ns() + (int64_t)(ms * 1e6) : 0;
+    return JS_NewFloat64(ctx, before);
+}
+
+#include "hot.c"
+
 /* ---------- The calls engine.blood makes ---------- */
 
 /* Stops the script. No `catch` in it can prevent that. */
@@ -1939,7 +2124,8 @@ ObEngine *ob_js_new(sqlite3 *db, sqlite3 *reader, uint64_t memory) {
     if (!(e->ctx = JS_NewContext(e->rt))) abort();
     JSContext *ctx = e->ctx;
     e->db = db, e->reader = reader;
-    e->step = e->idle = e->stopped = e->context = JS_UNDEFINED;
+    e->step = e->idle = e->stopped = e->context = e->modules = JS_UNDEFINED;
+    JS_SetModuleLoaderFunc(e->rt, module_name, module_find, e);
     e->wake_at = INFINITY;
     JS_NewClassID(e->rt, &e->document);
     JS_NewClass(e->rt, e->document, &document_class);
@@ -1956,10 +2142,14 @@ ObEngine *ob_js_new(sqlite3 *db, sqlite3 *reader, uint64_t memory) {
         {"verify", native_verify, 5}, {"sign", native_sign, 3}, {"aes", native_aes, 5}, {"postgres", native_postgres, 8}, {"postgresNow", native_postgres_now, 1},
         {"id", native_id, 1}, {"fits", native_fits, 3}, {"stored", native_stored, 1}, {"copy", native_copy, 2}, {"soon", native_soon, 5}, {"after", native_after, 4}, {"strays", native_strays, 0},
         {"wait", native_wait, 2}, {"last", native_last, 1}, {"settled", native_settled, 3},
+        {"module", native_module, 4}, {"moduleOver", native_module_over, 1}, {"patience", native_patience, 1},
+        {"query", native_query, 2}, {"tables", native_tables, 7}, {"settle", native_settle, 3},
+        {"plain", native_plain, 1}, {"change", native_change, 6}, {"written", native_written, 0}, {"spend", native_spend, 1}, {"row", native_row, 2}, {"put", native_put, 2},
     };
     static const char *const names[NAMES] = {"kind", "isOptional", "tableName", "element", "fields", "values", "members", "value"};
     for (int i = 0; i < NAMES; i++) e->names[i] = JS_NewAtom(ctx, names[i]);
     for (size_t i = 0; i < countof(calls); i++) JS_SetPropertyStr(ctx, native, calls[i].name, JS_NewCFunction(ctx, calls[i].call, calls[i].name, calls[i].args));
+    hot_start(e);
     JS_SetPropertyStr(ctx, global, "onebaseNative", native);
     JS_SetPropertyStr(ctx, json, "stringify", JS_NewCFunction(ctx, native_stringify, "stringify", 3));
     JS_SetPropertyStr(ctx, json, "parse", JS_NewCFunction(ctx, native_parse, "parse", 2));
@@ -1979,6 +2169,8 @@ void ob_js_free(ObEngine *e) {
     JS_SetHostPromiseRejectionTracker(e->rt, NULL, NULL);
     drop_strays(e);
     for (int i = 0; i < MAX_STATEMENTS; i++) statement_end(e, &e->statements[i]);
+    for (int i = 0; i < 5; i++) statement_end(e, &e->own[i]);
+    hot_end(e);
     for (int i = 0; i < TEMPLATES; i++) js_free_shape_null(e->rt, e->templates[i].shape);
     for (int i = 0; i < KEYS; i++) JS_FreeAtom(e->ctx, e->keys[i].atom);
     for (int i = 0; i < NAMES; i++) JS_FreeAtom(e->ctx, e->names[i]);
@@ -1987,9 +2179,24 @@ void ob_js_free(ObEngine *e) {
     JS_FreeValue(e->ctx, e->idle);
     JS_FreeValue(e->ctx, e->stopped);
     JS_FreeValue(e->ctx, e->context);
+    JS_FreeValue(e->ctx, e->modules);
+    ob_disown(e->owner);
     JS_FreeContext(e->ctx);
     JS_FreeRuntime(e->rt);
     free(e->stack), free(e->wide), free(e->out.at), free(e->spare.at), free(e->contexts), free(e->strays), free(e);
+}
+
+/* One that only answers queries, with its connection. */
+void ob_js_end(ObEngine *e) {
+    sqlite3 *reader = e->reader;
+    ob_js_free(e);
+    sqlite3_close_v2(reader);
+}
+
+/* Whether what its code asks for from outside comes to it: only until it has started. */
+void ob_js_waits(ObEngine *e, int waits) {
+    ob_disown(e->owner);
+    e->owner = waits ? ob_own() : 0;
 }
 
 static void start_turn(ObEngine *e, uint64_t ms) {
@@ -2094,7 +2301,7 @@ const char *ob_js_thrown(ObEngine *e, size_t *len) {
 
 /* How many ms until the script has something to do on its own: 0, it has already; -1, never. */
 int64_t ob_js_due(ObEngine *e) {
-    if (ob_done_waiting()) return 0;
+    if (ob_done_waiting(e->owner)) return 0;
     if (e->wake_at == INFINITY) return -1;
     double left = e->wake_at - clock_ms(CLOCK_MONOTONIC);
     return left <= 0 ? 0 : left > 1e9 ? 1000000000 : (int64_t)ceil(left);

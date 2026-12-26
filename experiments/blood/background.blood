@@ -7,8 +7,10 @@ pub enum Order {
     Search { id: i64, table: str, select: str, dimensions: u64, search: onebase.vectors.Search },
     /// The vector of a document may have been written or removed.
     Changed { table: str, id: str },
-    /// Another engine for queries, with the app in it.
-    Engine
+    /// These indexes have been made, maybe in place of others with their names.
+    Made { tables: Vec<str> },
+    /// Another engine for queries, with the app in it, or with the code of a deployment.
+    Engine { deployment: Option<str> }
 }
 
 /// A vector index in memory, since somebody has searched it.
@@ -25,7 +27,7 @@ priv struct Asked { id: i64, table: str, select: str, dimensions: u64, search: o
 
 /// Follows orders until there are no more. `make`: starts an engine.
 pub fn work(orders: std.sync.Channel<Order>, engines: std.sync.Channel<Option<onebase.engine.Engine>>, path: str, plan: onebase.app.Plan)
-    needs { onebase.engine.Js, onebase.sqlite.C, std.sys.Random, std.tasks.Tasks }
+    needs { onebase.engine.Js, onebase.sqlite.C, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
 {
     let loaded: Vec<Loaded> = []
     let connection: Option<onebase.sqlite.Db> = .None
@@ -42,7 +44,8 @@ pub fn work(orders: std.sync.Channel<Order>, engines: std.sync.Channel<Option<on
             match move order {
                 .Search { id, table, select, dimensions, search } => asked.push(Asked { id, table, select, dimensions, search: move search })
                 .Changed { table, id } => { if connection is .Some(db) { update(mut loaded, db, table, id) } }
-                .Engine => { let _ = engines.try_send(onebase.app.another(path, plan, plan.quick)) }
+                .Made { tables } => forget(mut loaded, tables)
+                .Engine { deployment } => { let _ = engines.try_send(onebase.app.another(path, plan, plan.quick, deployment)) }
             }
         }
         if asked.is_empty() { continue }
@@ -58,6 +61,18 @@ pub fn work(orders: std.sync.Channel<Order>, engines: std.sync.Channel<Option<on
 
 priv fn say(id: i64, fine: bool, text: str) needs { onebase.engine.Js } {
     onebase.engine.Js.say_done(id, if fine { 1 } else { 0 }, text, text.len())
+}
+
+priv fn forget(mut loaded: Vec<Loaded>, tables: Vec<str>) needs { onebase.sqlite.C } {
+    let i: u64 = 0
+    while i < loaded.len() {
+        if tables.contains(loaded[i].name) {
+            loaded[i].one.finish()
+            let _ = try loaded.remove(i)
+        } else {
+            i += 1
+        }
+    }
 }
 
 priv fn update(mut loaded: Vec<Loaded>, db: onebase.sqlite.Db, table: str, id: str) needs { onebase.sqlite.C } {

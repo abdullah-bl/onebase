@@ -33,8 +33,12 @@ export interface Driver {
   init(): Promise<void>;
   /** Runs `fn` on a consistent read-only snapshot. */
   read<T>(fn: (tx: Exec) => Promise<T>): Promise<T>;
-  /** Runs `fn` in a serializable read-write transaction. It may be retried on conflicts. */
-  write<T>(fn: (tx: Exec) => Promise<T>): Promise<T>;
+  /**
+   * Runs `fn` in a serializable read-write transaction. It may be retried on conflicts.
+   * `committed` (pipelined drivers only) is called once it has committed, before the next write
+   * starts; if it throws, so does the write, which stays committed.
+   */
+  write<T>(fn: (tx: Exec) => Promise<T>, committed?: (result: T) => void): Promise<T>;
   /** Sends a message to other instances once the transaction commits. */
   publish?(tx: Exec, message: string): Promise<void>;
   /** Receives messages published by any instance (including this one). */
@@ -55,6 +59,10 @@ export class SerialQueue {
     this.tail = result.catch(() => {});
     return result;
   }
+  /** As Semaphore's: here nothing ever runs at the same time. */
+  runAlone<T>(fn: () => Promise<T>): Promise<T> {
+    return this.run(fn);
+  }
 }
 
 /** Runs at most `limit` tasks at once; the rest wait in order. */
@@ -65,16 +73,35 @@ export class Semaphore {
   constructor(readonly limit: number) {}
 
   async run<T>(fn: () => Promise<T>): Promise<T> {
-    if (this.active < this.limit) this.active++;
-    else await new Promise<void>((resolve) => this.waiting.push(resolve));
+    await this.acquire();
     try {
       return await fn();
     } finally {
-      // Hand the slot straight to the next waiter, so a new caller can't take it first.
-      const next = this.waiting.shift();
-      if (next) next();
-      else this.active--;
+      this.release();
     }
+  }
+
+  /** Runs `fn` with nothing else running: after what was asked for before it, and before the rest. */
+  async runAlone<T>(fn: () => Promise<T>): Promise<T> {
+    // Every slot, asked for at once: they come in order, so two of these can't each hold half.
+    await Promise.all(Array.from({ length: this.limit }, () => this.acquire()));
+    try {
+      return await fn();
+    } finally {
+      for (let i = 0; i < this.limit; i++) this.release();
+    }
+  }
+
+  private async acquire(): Promise<void> {
+    if (this.active < this.limit) this.active++;
+    else await new Promise<void>((resolve) => this.waiting.push(resolve));
+  }
+
+  private release() {
+    // Hand the slot straight to the next waiter, so a new caller can't take it first.
+    const next = this.waiting.shift();
+    if (next) next();
+    else this.active--;
   }
 }
 
@@ -489,8 +516,9 @@ export class SqliteDriver implements Driver {
    * Group commit: writes queued behind each other share one transaction, each in a savepoint so
    * a failing one is undone alone. The group commits a turn after no write is waiting (or once
    * it's grown big or old), and only then are its callers answered, so N writes cost one fsync.
+   * A write with something to do once it's committed closes its group itself.
    */
-  write<T>(fn: (tx: Exec) => Promise<T>): Promise<T> {
+  write<T>(fn: (tx: Exec) => Promise<T>, onCommitted?: (result: T) => void): Promise<T> {
     this.waitingWrites++;
     const done = this.writes.run(async () => {
       this.waitingWrites--;
@@ -521,7 +549,8 @@ export class SqliteDriver implements Driver {
         throw err;
       }
       const committed = new Promise<void>((resolve, reject) => this.group.push({ resolve, reject }));
-      this.endGroupIfDone();
+      if (!onCommitted) this.endGroupIfDone();
+      else if (this.commitGroup()) onCommitted(result);
       return { result, committed };
     });
     return done.then(async ({ result, committed }) => {
@@ -551,18 +580,18 @@ export class SqliteDriver implements Driver {
     });
   }
 
-  /** Commits the open group, if any, and answers its writes. Runs on the write queue. */
-  private commitGroup() {
+  /** Commits the open group, if any, and answers its writes. False if it failed. Runs on the write queue. */
+  private commitGroup(): boolean {
     if (this.groupTurn) {
       clearImmediate(this.groupTurn);
       this.groupTurn = null;
     }
-    if (!this.writer.inTransaction) return;
+    if (!this.writer.inTransaction) return true;
     try {
       this.writer.run("COMMIT");
     } catch (err) {
       this.failGroup(this.explained(err));
-      return;
+      return false;
     }
     const group = this.group;
     this.group = [];
@@ -572,6 +601,7 @@ export class SqliteDriver implements Driver {
     if (Math.floor(before / OPTIMIZE_EVERY_WRITES) !== Math.floor(this.writeCount / OPTIMIZE_EVERY_WRITES)) {
       void this.optimize().catch(() => {}); // queued behind the writes waiting now
     }
+    return true;
   }
 
   private failGroup(err: unknown) {

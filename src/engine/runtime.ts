@@ -50,7 +50,6 @@ import { secretKey } from "./secrets";
 import {
   activeDeployment,
   activeDeploymentId,
-  forgetModule,
   getDeployment,
   previousDeployment,
   releaseModules,
@@ -411,7 +410,7 @@ export class Runtime {
   codeGeneration = 0;
   private schedulerStarted = false;
   /** Mutations from this process run one at a time; other instances are handled by the driver. */
-  private readonly mutations: { run<T>(fn: () => Promise<T>): Promise<T> };
+  private readonly mutations: SerialQueue | Semaphore;
   /** Deploys and rollbacks, one at a time, so the code running is always the one recorded. */
   private readonly deploys = new SerialQueue();
   private commitListeners: ((event: CommitEvent) => Promise<void>)[] = [];
@@ -847,8 +846,13 @@ export class Runtime {
   }
 
   /** Swaps in new code, restarts crons, and lets the HTTP layer re-run live queries. */
-  private async install(prepared: PreparedCode, deployment: Deployment | null) {
+  private install(prepared: PreparedCode, deployment: Deployment | null): Promise<void> {
     this.setCode(prepared, deployment);
+    return this.installed(deployment);
+  }
+
+  /** What follows setCode(). It writes (crons, hooks), so never call it while holding the writer. */
+  private async installed(deployment: Deployment | null) {
     // The replaced deployment's module is dropped from the module cache, so its memory can be
     // freed once the calls already running with it finish.
     releaseModules(deployment?.id ?? null);
@@ -1007,6 +1011,7 @@ export class Runtime {
         ? `The onebase CLI that pushed this didn't send its version, so it's older than this server (${VERSION}). Update it, so a version mismatch can be caught.`
         : versionWarning(builtWith);
     const schema = opts.dryRun ? this.dryRunSchema(opts.schema) : prepared!.catalog;
+    const deployment = toDeployment(stored);
     // The long part of a schema change, done before the transaction (and, for a dry run, instead of a long read).
     const prechecked = await this.precheckDocuments(schema);
     const apply = async (tx: Exec) => {
@@ -1018,11 +1023,12 @@ export class Runtime {
       if (this.driver.shared && this.driver.publish) await this.driver.publish(tx, JSON.stringify({ o: this.instanceId, d: stored.id }));
       return { indexes, warnings };
     };
-    // Queued with this process's mutations, so none of them runs between the check and the swap.
-    const { indexes, warnings } = await (opts.dryRun ? this.driver.read(apply) : this.withWriter(apply)).finally(() => this.endPrecheck());
-    const deployment = toDeployment(stored);
+    // The code is swapped before the writer moves on, so no mutation runs between the check and the
+    // swap: the old code would write to indexes that are gone, or not to the new ones.
+    const swap = () => this.setCode(prepared!, deployment);
+    const { indexes, warnings } = await (opts.dryRun ? this.driver.read(apply) : this.withWriterAlone(apply, swap)).finally(() => this.endPrecheck());
     if (!opts.dryRun) {
-      await this.install(prepared!, deployment);
+      await this.installed(deployment);
       this.log.info(`Deployment ${stored.id} is live: ${prepared!.functions.size} function(s).`);
     }
     if (!opts.dryRun && indexes.created.length) await this.driver.optimize?.();
@@ -1110,8 +1116,7 @@ export class Runtime {
         try {
           const stored = await this.driver.read((tx) => getDeployment(tx, running.id));
           if (!stored) throw new OnebaseError(`deployment ${running.id} is no longer stored`);
-          forgetModule(running.id); // so loading it runs its top level again
-          await this.install(await this.load(stored), toDeployment(stored));
+          await this.install(await this.load(stored), toDeployment(stored)); // runs its top level again
           this.log.info(`Environment variables changed: deployment ${running.id} reloaded.`);
           return { reload: "deployment" as const };
         } catch (err) {
@@ -1135,10 +1140,31 @@ export class Runtime {
 
   /** Runs `fn` in a write transaction, queued behind this process's mutations. */
   withWriter<T>(fn: (tx: Exec) => Promise<T>): Promise<T> {
+    const timed = this.timedWrite(fn);
     // A pipelined driver keeps the order itself, and lets queued writes share a commit.
+    if (this.driver.pipelined) return this.driver.write(timed);
+    return this.mutations.run(() => this.driver.write(timed));
+  }
+
+  /**
+   * withWriter() with no other write of this process running meanwhile, and `committed` called
+   * after the commit but before the next one starts. It must not write: the writer is still taken.
+   */
+  private withWriterAlone<T>(fn: (tx: Exec) => Promise<T>, committed: () => void): Promise<T> {
+    const timed = this.timedWrite(fn);
+    if (this.driver.pipelined) return this.driver.write(timed, committed);
+    return this.mutations.runAlone(async () => {
+      const result = await this.driver.write(timed);
+      committed();
+      return result;
+    });
+  }
+
+  /** `fn`, counting the write and how long it was queued from now. */
+  private timedWrite<T>(fn: (tx: Exec) => Promise<T>): (tx: Exec) => Promise<T> {
     const asked = performance.now();
     let counted = false;
-    const timed = (tx: Exec) => {
+    return (tx: Exec) => {
       // Once per write: a retry after a conflict isn't more time in the queue.
       if (!counted) {
         counted = true;
@@ -1147,8 +1173,6 @@ export class Runtime {
       }
       return fn(tx);
     };
-    if (this.driver.pipelined) return this.driver.write(timed);
-    return this.mutations.run(() => this.driver.write(timed));
   }
 
   withReader<T>(fn: (tx: Exec) => Promise<T>): Promise<T> {
@@ -2053,10 +2077,14 @@ export class Runtime {
       settle?: object | "all" | "none";
     } = {},
   ): Promise<unknown> {
-    const { name, fn, mount } = this.resolve(ref, "mutation", opts.allowInternal ?? false, this.callerOf(opts));
+    const generation = this.codeGeneration;
+    const called = this.resolve(ref, "mutation", opts.allowInternal ?? false, this.callerOf(opts));
+    const { name } = called;
     return this.calls.track(name, "mutation", opts.source ?? "function", () =>
       this.transact(
         async (state) => {
+          // A deploy went first while this was queued: the new code runs on the new tables.
+          const { fn, mount } = generation === this.codeGeneration ? called : this.resolveAgain(ref, name, opts);
           const value = await this.invoke(name, fn, this.mutationCtx(state, state.turns, opts.identity ?? null, mount), args);
           await state.turns.close();
           await opts.inTransaction?.(state.tx);
@@ -2064,8 +2092,15 @@ export class Runtime {
         },
         { beforeCommit: opts.beforeCommit, limit: name, settle: opts.settle === "none" ? undefined : (opts.settle ?? "all") },
       ),
-      fn.expectedMs,
+      called.fn.expectedMs,
     );
+  }
+
+  /** The mutation resolve() found before the code was replaced, in the code running now. */
+  private resolveAgain(ref: FunctionLike, name: string, opts: CallOptions) {
+    // A component may call it: that was checked already, against the mount it had in the old code.
+    const caller = this.callerOf(opts) && "system";
+    return this.resolve(isFunctionHandle(ref) ? ref : name, "mutation", opts.allowInternal ?? false, caller);
   }
 
   /**

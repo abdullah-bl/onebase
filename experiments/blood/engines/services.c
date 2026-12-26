@@ -10,6 +10,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <sched.h>
+#include <stdatomic.h>
 #include <sqlite3.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -35,18 +36,25 @@ int ob_wake_fd(void) {
     return wake;
 }
 
-int ob_done_waiting(void) {
+/* Whose it is: see OB_OWN in services.h. */
+static ObDone **first_of(int64_t owner) {
+    ObDone **at = &first_done;
+    while (*at && (*at)->id >> OB_OWN != owner) at = &(*at)->next;
+    return at;
+}
+
+int ob_done_waiting(int64_t owner) {
     pthread_mutex_lock(&lock);
-    int waiting = first_done != NULL;
+    int waiting = *first_of(owner) != NULL;
     pthread_mutex_unlock(&lock);
     return waiting;
 }
 
-ObDone *ob_done(void) {
+ObDone *ob_done(int64_t owner) {
     uint64_t n;
     pthread_mutex_lock(&lock);
-    ObDone *d = first_done;
-    if (d && !(first_done = d->next)) last_done = &first_done;
+    ObDone **at = first_of(owner), *d = *at;
+    if (d && !(*at = d->next)) last_done = at;
     if (!first_done && wake >= 0 && read(wake, &n, sizeof n) < 0) {} /* nothing was written: fine */
     pthread_mutex_unlock(&lock);
     return d;
@@ -67,6 +75,14 @@ static void slept(int fd) {
     if (read(fd, &n, sizeof n) < 0) {}
 }
 void ob_loop_wake(void) { wake_up(loop_wake); }
+/* Whether the event loop has nothing to do, on a core of its own: then it can go on with what's finished right away. */
+static atomic_int loop_waits;
+void ob_loop_rests(int waits) { atomic_store_explicit(&loop_waits, waits, memory_order_relaxed); }
+int ob_loop_idle(void) {
+    static uint64_t cores;
+    if (!cores) cores = ob_cores();
+    return cores > 1 && atomic_load_explicit(&loop_waits, memory_order_relaxed);
+}
 void ob_loop_woken(void) { slept(loop_wake); }
 void ob_writer_wake(void) { wake_up(ob_wake_fd()); }
 void ob_writer_rest(int64_t ms) {
@@ -172,11 +188,11 @@ uint64_t ob_cores(void) {
     return sched_getaffinity(0, sizeof cores, &cores) ? 1 : (uint64_t)CPU_COUNT(&cores);
 }
 
-/* Four tasks mostly wait: the first engine's, the background's and the two for slow queries. Each keeps a thread, so
-   there have to be that many more than there are cores. Blood reads this before main(). */
+/* Five tasks mostly wait: the first engine's, the background's, the one for pushed code and the two for slow queries.
+   Each keeps a thread, so there have to be that many more than there are cores. Blood reads this before main(). */
 __attribute__((constructor)) static void enough_threads(void) {
     char n[24];
-    snprintf(n, sizeof n, "%d", (int)ob_cores() + 4);
+    snprintf(n, sizeof n, "%d", (int)ob_cores() + 5);
     setenv("BLOOD_THREADS", n, 1);
 }
 
@@ -185,6 +201,32 @@ __attribute__((constructor)) static void enough_threads(void) {
    that doesn't last. */
 void ob_give_back(void) { mallopt(M_MMAP_THRESHOLD, 1 << 20); }
 
+/* The engines besides the first that wait for something: only while they start. */
+static int64_t owners[16];
+int64_t ob_own(void) {
+    static int64_t last;
+    int64_t mine = 0;
+    pthread_mutex_lock(&lock);
+    for (size_t i = 0; i < sizeof owners / sizeof *owners && !mine; i++)
+        if (!owners[i]) mine = owners[i] = ++last;
+    pthread_mutex_unlock(&lock);
+    return mine;
+}
+void ob_disown(int64_t owner) {
+    if (!owner) return;
+    pthread_mutex_lock(&lock);
+    for (size_t i = 0; i < sizeof owners / sizeof *owners; i++)
+        if (owners[i] == owner) owners[i] = 0;
+    pthread_mutex_unlock(&lock);
+    for (ObDone *d; (d = ob_done(owner));) ob_done_free(d);
+}
+static int is_owned(int64_t owner) {
+    if (!owner) return 1;
+    for (size_t i = 0; i < sizeof owners / sizeof *owners; i++)
+        if (owners[i] == owner) return 1;
+    return 0;
+}
+
 /* Takes over `head` and `body`. */
 static void finish(int64_t id, int status, char *head, size_t head_len, char *body, size_t body_len) {
     ObDone *d = calloc(1, sizeof *d);
@@ -192,6 +234,10 @@ static void finish(int64_t id, int status, char *head, size_t head_len, char *bo
     *d = (ObDone){.id = id, .status = status, .head = head, .head_len = head_len, .body = body, .body_len = body_len};
     uint64_t one = 1;
     pthread_mutex_lock(&lock);
+    if (!is_owned(id >> OB_OWN)) {
+        pthread_mutex_unlock(&lock);
+        return ob_done_free(d);
+    }
     *last_done = d;
     last_done = &d->next;
     if (wake >= 0 && write(wake, &one, sizeof one) < 0) {} /* it's readable already */
@@ -213,13 +259,142 @@ static int spawn(void *(*run)(void *), void *with) {
     return failed;
 }
 
+/* ---------- Writing the WAL ----------
+
+   A commit appends each page it changed to the WAL with two calls to the system, one for 24 bytes that say which page
+   it is and one for the page. That was a fifth of what a small write cost. Here what one COMMIT appends is joined and
+   goes in few calls.
+
+   SQLite tells other connections of a commit once its last page is written, so nothing may be held back after that
+   one, and that call has to say if any of it couldn't be written. The 24 bytes of the last page are the only ones
+   with a number after the page's: see "WAL File Format" in SQLite's documentation. Only such pairs of calls, one after
+   another, are joined. The first call that's anything else ends it for this commit, and goes straight through as
+   everything does at any other time. */
+
+#define GATHER (128 << 10)
+#define HEAD 24
+#define MAX_PAGE (64 << 10)
+
+typedef struct {
+    sqlite3_file file;
+    sqlite3_file *real; /* right behind this */
+    char *held;
+    int len;
+    int page; /* 1: what's held ends in the 24 bytes before a page; 2: before the last one */
+    sqlite3_int64 at;
+} WalFile;
+
+static sqlite3_vfs *system_vfs, wal_vfs;
+static _Thread_local int gathering;
+static _Thread_local WalFile *gathered;
+
+static int wal_flush(WalFile *f) {
+    int n = f->len;
+    f->len = f->page = 0;
+    return n ? f->real->pMethods->xWrite(f->real, f->held, n, f->at) : SQLITE_OK;
+}
+/* Nothing more is held back. */
+static int wal_end(WalFile *f) {
+    if (gathered != f) return SQLITE_OK;
+    gathering = 0;
+    return wal_flush(f);
+}
+static void wal_hold(WalFile *f, const void *from, int n) {
+    memcpy(f->held + f->len, from, n);
+    f->len += n;
+}
+static int wal_write(sqlite3_file *file, const void *from, int n, sqlite3_int64 at) {
+    WalFile *f = (WalFile *)file;
+    const unsigned char *b = from;
+    int bad, next = f->len && at == f->at + f->len;
+    if (gathering && n == HEAD && !f->page && (next || !f->len)) {
+        if (f->len + HEAD + MAX_PAGE > GATHER && (bad = wal_flush(f))) return bad;
+        if (f->held || (f->held = malloc(GATHER))) {
+            if (!f->len) f->at = at;
+            wal_hold(f, from, n);
+            f->page = b[4] || b[5] || b[6] || b[7] ? 2 : 1;
+            gathered = f;
+            return SQLITE_OK;
+        }
+    } else if (gathering && f->page && next && n <= MAX_PAGE) {
+        int last = f->page == 2;
+        wal_hold(f, from, n);
+        f->page = 0;
+        return last ? wal_end(f) : SQLITE_OK;
+    }
+    if ((bad = wal_end(f))) return bad;
+    return f->real->pMethods->xWrite(f->real, from, n, at);
+}
+static int wal_read(sqlite3_file *file, void *to, int n, sqlite3_int64 at) {
+    WalFile *f = (WalFile *)file;
+    int bad = wal_end(f);
+    return bad ? bad : f->real->pMethods->xRead(f->real, to, n, at);
+}
+static int wal_truncate(sqlite3_file *file, sqlite3_int64 size) {
+    WalFile *f = (WalFile *)file;
+    int bad = wal_end(f);
+    return bad ? bad : f->real->pMethods->xTruncate(f->real, size);
+}
+static int wal_sync(sqlite3_file *file, int flags) {
+    WalFile *f = (WalFile *)file;
+    int bad = wal_end(f);
+    return bad ? bad : f->real->pMethods->xSync(f->real, flags);
+}
+static int wal_size(sqlite3_file *file, sqlite3_int64 *size) {
+    WalFile *f = (WalFile *)file;
+    int bad = wal_end(f);
+    return bad ? bad : f->real->pMethods->xFileSize(f->real, size);
+}
+static int wal_close(sqlite3_file *file) {
+    WalFile *f = (WalFile *)file;
+    if (gathered == f) gathered = NULL;
+    free(f->held);
+    return f->real->pMethods->xClose(f->real);
+}
+static int wal_control(sqlite3_file *file, int op, void *arg) { return ((WalFile *)file)->real->pMethods->xFileControl(((WalFile *)file)->real, op, arg); }
+static int wal_sector(sqlite3_file *file) { return ((WalFile *)file)->real->pMethods->xSectorSize(((WalFile *)file)->real); }
+static int wal_device(sqlite3_file *file) { return ((WalFile *)file)->real->pMethods->xDeviceCharacteristics(((WalFile *)file)->real); }
+/* A WAL needs no locks: those are on the database file. */
+static sqlite3_io_methods wal_methods = {
+    .iVersion = 1, .xClose = wal_close, .xRead = wal_read, .xWrite = wal_write, .xTruncate = wal_truncate, .xSync = wal_sync,
+    .xFileSize = wal_size, .xFileControl = wal_control, .xSectorSize = wal_sector, .xDeviceCharacteristics = wal_device,
+};
+
+static int wal_open(sqlite3_vfs *vfs, const char *name, sqlite3_file *file, int flags, int *got) {
+    if (!(flags & SQLITE_OPEN_WAL)) return system_vfs->xOpen(system_vfs, name, file, flags, got);
+    WalFile *f = (WalFile *)file;
+    memset(f, 0, sizeof *f);
+    f->real = (sqlite3_file *)(f + 1);
+    int bad = system_vfs->xOpen(system_vfs, name, f->real, flags, got);
+    if (f->real->pMethods) f->file.pMethods = &wal_methods;
+    return bad;
+}
+/* Every connection opened after this uses it. */
+__attribute__((constructor)) static void use_wal_vfs(void) {
+    if (sqlite3_initialize() || !(system_vfs = sqlite3_vfs_find(NULL))) return;
+    wal_vfs = *system_vfs;
+    wal_vfs.zName = "onebase";
+    wal_vfs.szOsFile = sizeof(WalFile) + system_vfs->szOsFile;
+    wal_vfs.xOpen = wal_open;
+    sqlite3_vfs_register(&wal_vfs, 1);
+}
+
+/* `on`: a COMMIT begins on this thread. 0: it's over. If it failed something may be left: it doesn't count, and by the
+   next commit another's may be in its place. */
+void ob_wal_gather(int on) {
+    gathering = on;
+    if (gathered) gathered->len = gathered->page = 0;
+    gathered = NULL;
+}
+
 /* ---------- Checkpoints ---------- */
 
 /* What's written goes to SQLite's WAL, and from there to the database file: a checkpoint, which waits for the disk
    several times. Left alone, SQLite does one after every 1000 pages, on the thread that commits. Here another thread
    does them, while writes go on. But the WAL only starts from the front again when a checkpoint has reached its end,
    which that one never does while there's always more. So when the WAL is full, the writer does the last bit itself. */
-#define COPY_EVERY 1000 /* pages */
+#define COPY_EVERY 5000 /* pages. A page that has changed several times by then is copied once. */
+#define COPY_LAST 1000  /* one more when so many are left until the WAL is full, so that little is left for the writer */
 #define WAL_FULL 16384  /* 64 MB, as onebase's journal_size_limit */
 /* The WAL file is cut back after nothing much was written for this long. */
 #define QUIET_S 300
@@ -285,7 +460,7 @@ void ob_wal_tend(void) {
     /* If it's at work, the next commit will do. */
     if (pthread_mutex_trylock(&copying)) return;
     if (again) copied = 0;
-    if (seen - copied >= COPY_EVERY) {
+    if (seen - copied >= COPY_EVERY || (seen >= wal_full - COPY_LAST && copied < wal_full - COPY_LAST)) {
         if (!has_copier) has_copier = !spawn(copier, NULL);
         more = 1;
         pthread_cond_signal(&wake_copier);

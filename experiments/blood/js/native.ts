@@ -31,6 +31,33 @@ export type Native = {
   last(fn: () => void): boolean;
   /** promise.then(ok, failed). false: it isn't a promise. */
   settled(promise: unknown, ok: (value: any) => void, failed: (err: unknown) => void): boolean;
+  /** Runs a module, whose import.meta is `meta`. `modules` returns the exports of what it imports. */
+  module(code: string, name: string, meta: object, modules: (name: string) => object): Promise<unknown>;
+  /** The exports of a module that has run, or undefined. The engine lets go of it. */
+  moduleOver(name: string): { default?: unknown } | undefined;
+  /** What runs now may go on for this many ms from now, or with 0 without end. Returns how long it could have before. */
+  patience(ms: number): number;
+  /** ctx.db.query() of a table by its number: see engines/hot.c. */
+  query(db: object, table: number): unknown;
+  /** The app's tables, as JSON, and what those queries need from fast.ts. false: the engine can't take queries of them. */
+  tables(json: string, limits: object, ...hosts: ((...args: any[]) => unknown)[]): boolean;
+  /** Whether it's a plain object without an id or a creation time. */
+  plain(value: unknown): boolean;
+  /**
+   * The text a write stores: 0, a new document; 1, `before` with the fields of `value`; 2, `value` in its place. null for 3, nothing any more.
+   * undefined: onebase's own code has to look at it.
+   */
+  change(how: 0 | 1 | 2 | 3, table: number, id: string, before: object | null, value: unknown, validator: unknown): string | null | undefined;
+  /** What that changes, as keys: see Change in fast.ts. */
+  written(): string;
+  /** CallBudget.write() for the document change() saw last. false: that has to be asked itself. */
+  spend(budget: object): boolean;
+  /** A document's row. undefined: it can't be read this way. `on`: as `kind` in sql(). */
+  row(on: number, id: string): any;
+  /** Inserts, updates or deletes a document: see PUTS in driver.ts. */
+  put(which: 1 | 2 | 3, params: unknown[]): void;
+  /** Rejects a promise of the engine's with an error, after some rounds. */
+  settle(rounds: number, promise: Promise<unknown>, err: unknown): void;
   random<T extends ArrayBufferView>(into: T): T;
   byteLength(text: string): number;
   /** What AsyncLocalStorage holds. With a value, sets it and returns the old one. */

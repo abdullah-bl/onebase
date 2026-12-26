@@ -21,16 +21,24 @@ uint64_t ob_cores(void);
 int ob_loop_fd(void);
 void ob_loop_wake(void);
 void ob_loop_woken(void);
+void ob_loop_rests(int waits);
+int ob_loop_idle(void);
 void ob_writer_wake(void);
 void ob_writer_rest(int64_t ms);
 
 struct sqlite3;
 void ob_wal_watch(struct sqlite3 *db);
 void ob_wal_tend(void);
+void ob_wal_gather(int on);
 
 int ob_wake_fd(void);
-int ob_done_waiting(void);
-ObDone *ob_done(void);
+/* The first engine's own ids are below 1 << OB_OWN. Another one that starts adds a number it has from ob_own() above that, so
+   that the answers go to whoever asked. 0: too many are starting. After ob_disown() nothing more comes for it. */
+#define OB_OWN 40
+int64_t ob_own(void);
+void ob_disown(int64_t owner);
+int ob_done_waiting(int64_t owner);
+ObDone *ob_done(int64_t owner);
 void ob_done_free(ObDone *d);
 void ob_done_say(int64_t id, int fine, const char *text, size_t len);
 

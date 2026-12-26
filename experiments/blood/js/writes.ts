@@ -38,6 +38,8 @@ export class Writes {
   private done: Write[] = [];
   private running: { write: Write; tx: Transaction } | null = null;
   private saving = false;
+  /** A deploy has been saved, and its code isn't in place yet: nothing writes until resume(). As in driver.ts. */
+  private held: { over: Promise<void>; end: () => void } | null = null;
 
   constructor(private readonly pool: Pool) {}
 
@@ -54,10 +56,18 @@ export class Writes {
     this.busy = true;
     const before = native.context(undefined);
     later(async () => {
-      while (this.queue.length) await this.group();
+      while (this.queue.length) {
+        if (this.held) await this.held.over;
+        await this.group();
+      }
       this.busy = false;
     });
     native.context(before);
+  }
+
+  resume() {
+    this.held?.end();
+    this.held = null;
   }
 
   private async group() {
@@ -80,6 +90,10 @@ export class Writes {
     if (!why) {
       this.attempts = 0;
       this.room = Math.min(this.room * 2, GROUP);
+      if (all.some((w) => !w.over && !("err" in w.outcome!) && hooks.isDeploy(w.context))) {
+        let end!: () => void;
+        this.held = { over: new Promise<void>((resolve) => (end = resolve)), end };
+      }
       for (const w of all) this.tell(w, w.outcome!);
       return;
     }
@@ -133,6 +147,7 @@ export class Writes {
         if (on.asked) return on.close(); // it was stopped, and what it asked for would go on
         on.undo();
       }
+      if (hooks.isDeploy(w.context)) break; // those after it would write without knowing the new indexes
     }
     if (!open || on.broken) return;
     this.saving = true;

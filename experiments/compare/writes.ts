@@ -10,7 +10,7 @@ process.env.ONEBASE_ADMIN_KEY = "an-admin-key-that-is-long-enough";
 const KNOWN: [name: RegExp, why: string][] = [
   [/^ways:viaAction .*throws(Text|Nothing)/, "what isn't an Error reaches an action as it is"],
   [/^(ways:useKept|after keepsCtx)/, "a kept ctx can't write once its mutation is over, and queries run in another process"],
-  [/"tooMany/, "the engine writes numbers without the commas"],
+  [/"tooMany|^queries:tooMany/, "the engine writes numbers without the commas"],
   [/(circle|deep(999|1000|1200))\b/, "the engine's stack ends before a thousand levels"],
 ];
 /**
@@ -180,12 +180,57 @@ async function run(s: Server): Promise<Step[]> {
   const ofClients = records.filter((r) => r.source === "client").map(({ id, at, ms, lines, ...r }) => ({ ...r, at: typeof at, ms: typeof ms, lines: lines.filter((l: any) => !/Scheduled .* failed/.test(l.text)) }));
   steps.push({ name: "the call log", answer: normal(ofClients.toSorted((a, b) => (JSON.stringify(a) < JSON.stringify(b) ? -1 : 1))) });
 
+  // What's counted for each function, also when many are over in the same second. onebase itself counts a query when it answers it from its cache too.
+  const counted = await admin("metrics");
+  const metrics = counted.value ?? counted;
+  const changing = (metrics?.functions ?? []).filter((f: any) => f.type === "mutation");
+  steps.push({ name: "the counts of each mutation", answer: normal(changing.map((f: any) => [f.name, f.calls, f.errors, f.cached, f.badArguments, f.expectedMs, f.slow, f.lastError, f.maxMs >= f.p95 && f.p95 > 0, Date.now() - f.lastAt < 60_000]).toSorted()) });
+  const sums = ["1m", "1h"].map((r) => metrics.ranges[r]).map(({ calls, errors, p50, p95 }: any) => [calls >= changing.reduce((n: number, f: any) => n + f.calls, 0) || calls, errors > 0, p50 > 0, p95 >= p50]);
+  steps.push({ name: "the counts of all calls", answer: sums });
+
   // How long everything takes, in rounds of the queue of jobs.
   await raw("chains:clear");
   for (const path of ["ask", "change", "viaAction"]) await call(`rounds:${path}`, { id: await raw("rounds:make").then((x) => x[1].value) });
   await docs("rounds");
   await call("rounds:goesOn");
   await docs("goesOn");
+
+  // ctx.db.query(), in every form.
+  await raw("queries:fill");
+  for (const way of (await raw("queries:names"))[1].value as string[]) for (const how of ["see", "seeThere"]) await call(`queries:${how}`, { way });
+  for (const path of ["tooMany", "tooManyCaught"]) await call(`queries:${path}`);
+  steps.push({ name: "a query for an answer", answer: (await raw("queries:itself"))[0] });
+  const INDEXES: Record<string, string[]> = { by_a: ["a"], by_ab: ["a", "b"], by_x: ["a.x", "c"], by_c: ["c"], by_creation_time: [] };
+  const roll = dice(SEED + 77);
+  /** Any query: now and then one that's wrong. */
+  const made = () => {
+    const index = roll(8) ? Object.keys(INDEXES)[roll(5)]! : undefined;
+    const fields = [...(INDEXES[index!] ?? []), "_creationTime"];
+    const range: [string, string, number][] = [];
+    const eq = roll(fields.length + 1);
+    for (let i = 0; i < eq; i++) range.push(["eq", fields[i]!, roll(23)]);
+    const field = fields[roll(12) ? Math.min(eq, fields.length - 1) : 0]!;
+    if (!roll(3)) range.push([["gt", "gte"][roll(2)]!, field, roll(23)]);
+    if (!roll(3)) range.push([["lt", "lte"][roll(2)]!, field, roll(23)]);
+    return { index, ...(roll(6) && { range }), ...(roll(2) && { order: ["asc", "desc"][roll(2)] }), end: ["collect", "take", "first", "unique"][roll(4)]!, n: roll(12), ...(!roll(5) && { filter: roll(3) }) };
+  };
+  for (let i = 0; i < MANY * 2; i++) await call(`queries:${["ask", "askThere", "askNested"][i % 3]}`, { q: made() });
+  // Whatever changes, who follows a query hears of it.
+  const follower = new OnebaseClient(s.url);
+  const followed = Array.from({ length: MANY ? 60 : 0 }, () => ({ q: made(), last: undefined as any }));
+  for (const f of followed) follower.onUpdate("queries:ask" as any, { q: f.q } as any, (x: any) => (f.last = x));
+  const missed: unknown[] = [];
+  for (let i = 0; i < 12 && followed.length; i++) {
+    for (let k = 0; k < 6; k++) await raw("queries:change", { n: roll(1000), a: roll(23), b: roll(23), how: ["insert", "patch", "replace", "delete"][roll(4)] });
+    await Bun.sleep(60);
+    for (const f of followed) {
+      const now = (await raw("queries:askThere", { q: f.q }))[1].value;
+      if (!Bun.deepEquals(f.last, now)) missed.push([JSON.stringify(f.q), f.last, now]);
+    }
+  }
+  follower.close();
+  // onebase misses some: to SQLite true is 1, to its check of what a query read it isn't.
+  steps.push({ name: "changes that nobody heard of", answer: s.name === "onebase" ? [] : missed });
 
   // Made up.
   for (let i = SEED; i < SEED + MANY; i++) {
@@ -221,7 +266,7 @@ for (const [i, which] of SERVERS.entries()) {
     const why = KNOWN.find(([name]) => name.test(want.name))?.[1];
     if (why) return void known.set(why, (known.get(why) ?? 0) + 1);
     differ++;
-    console.log(`DIFFERS ${want.name}\n  ${SERVERS[0]}: ${JSON.stringify(want.answer).slice(0, 900)}\n  ${which}: ${JSON.stringify(got.answer).slice(0, 900)}`);
+    console.log(`DIFFERS ${want.name}\n  ${SERVERS[0]}: ${JSON.stringify(want.answer).slice(0, 9000)}\n  ${which}: ${JSON.stringify(got.answer).slice(0, 9000)}`);
   });
   console.log(`${which}: ${answers[0]!.length} answers compared with ${SERVERS[0]}'s, ${differ} differ`);
   for (const [why, n] of known) console.log(`  and ${n} as before: ${why}`);

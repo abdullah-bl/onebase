@@ -1,8 +1,8 @@
 #!/bin/sh
 # Compiles the JavaScript engine and SQLite to vendor/lib/libengine.a, which package.blood links. First with counters in
 # them, to run an app and see which paths matter, then for real: every call takes 10 to 20% less than with -O3 alone.
-# Run it once, and again when quickjs.c, quickjs.patch or vendor/ has changed. Needs clang and its
-# llvm-profdata, patch and bun.
+# Run it once, and again when quickjs.c, hot.c, quickjs.patch or vendor/ has changed. Needs clang and its
+# llvm-profdata, patch, bun and blood.
 set -e
 cd "$(dirname "$0")/.."
 work=$(mktemp -d)
@@ -19,6 +19,17 @@ patch -s -F0 -o "$work/quickjs-amalgam.c" vendor/quickjs-amalgam.c engines/quick
   echo "engines/quickjs.patch doesn't fit vendor/quickjs-amalgam.c, which must be the one of QuickJS 0.19.0." >&2
   exit 1
 }
+# What the engine calls in hot.blood, for the program that counts. The server has its own copy, from the same file.
+mkdir "$work/hot"
+cp hot.blood sqlite.blood "$work/hot/"
+cat > "$work/hot/package.blood" << 'END'
+Package {
+    name: "onebase_hot"
+    toolchain: "0.0.23"
+    ffi: Ffi { symbols: ["sqlite3_*", "memcpy", "strlen", "ob_*"] }
+}
+END
+(cd "$work/hot" && blood build . --emit staticlib -o "$work/libhot.a")
 bun js/build.ts ../compare/onebase "$work/app.js" > /dev/null
 clang $flags -c engines/services.c -o "$work/services.o" &
 clang $flags -c engines/postgres.c -o "$work/postgres.o" &
@@ -26,7 +37,7 @@ clang $flags -c engines/train.c -o "$work/train.o" &
 clang $flags $sqlite -fprofile-generate="$work/counts" -c vendor/sqlite3.c -o "$work/counting-sqlite.o" &
 clang $flags -fprofile-generate="$work/counts" -c engines/quickjs.c -o "$work/counting.o"
 wait
-link="$work/train.o $work/services.o $work/postgres.o -lm -lpthread -ldl"
+link="$work/train.o $work/services.o $work/postgres.o $work/libhot.a -lm -lpthread -ldl"
 clang -fprofile-generate="$work/counts" "$work/counting.o" "$work/counting-sqlite.o" $link -o "$work/counting"
 "$work/counting" "$work/app.js" "$work/a.sqlite" 4000 > /dev/null
 "$profdata" merge "$work/counts" -o "$work/profile"

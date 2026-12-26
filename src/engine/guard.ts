@@ -4,6 +4,7 @@
 // Queries may read the clock or a random source, but their results then can't be reused.
 
 import { AsyncLocalStorage } from "node:async_hooks";
+import { format } from "node:util";
 import type { FunctionType } from "../api";
 import { OnebaseError, type ReadSet } from "./database";
 
@@ -17,6 +18,33 @@ export type FunctionFrame = {
 };
 
 export const currentFunction = new AsyncLocalStorage<FunctionFrame>();
+
+/** What a call fails with when the query or mutation making it is over. */
+export function alreadyFinished(): OnebaseError {
+  const name = currentFunction.getStore()?.name;
+  return new OnebaseError(
+    `${name ?? "The function"} had already finished, so this call was refused: its transaction has ended. ` +
+      "Await every ctx call before the function returns.",
+  );
+}
+
+/**
+ * Logs the errors nobody handled (a promise that wasn't awaited, a throw in a timer), with the
+ * function they came from. Without this they end the process, and with it every other call it was
+ * answering. Returns a function that stops it.
+ */
+export function surviveStrayErrors(log: (message: string) => void): () => void {
+  const report = (err: unknown) => {
+    const name = currentFunction.getStore()?.name;
+    log(`${name ? `${name}: ` : ""}an error nobody handled (is an await missing?): ${err instanceof OnebaseError ? err.message : format(err)}`);
+  };
+  process.on("unhandledRejection", report);
+  process.on("uncaughtException", report);
+  return () => {
+    process.off("unhandledRejection", report);
+    process.off("uncaughtException", report);
+  };
+}
 
 /** The real fetch, for onebase's own network calls made inside a mutation (e.g. the libSQL driver). */
 export const unguardedFetch: typeof fetch = globalThis.fetch.bind(globalThis);

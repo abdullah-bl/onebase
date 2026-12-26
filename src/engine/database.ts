@@ -830,6 +830,11 @@ export class DatabaseImpl {
     return scope === this.scope ? this : new DatabaseImpl({ ...this.opts, warned: this.warned, scope });
   }
 
+  /** The same database, read set and writes, with its statements sent through `tx`. */
+  withTx(tx: Exec): DatabaseImpl {
+    return new DatabaseImpl({ ...this.opts, warned: this.warned, tx });
+  }
+
   /** Checks a table name this scope uses and returns its stored name. */
   private checkTable(table: unknown): string {
     if (typeof table !== "string") {
@@ -1092,9 +1097,18 @@ export class DatabaseImpl {
   // -- DatabaseWriter --
 
   async insert(table: unknown, value: unknown): Promise<string> {
+    return this.prepareInsert(table, value)();
+  }
+
+  /** Checks and serializes a new document now; the function it returns stores it, maybe later. */
+  prepareInsert(table: unknown, value: unknown): () => Promise<string> {
     const t = this.checkTable(table);
     const doc = this.prepareValue(t, value, "insert");
     const json = JSON.stringify(doc);
+    return () => this.store(t, doc, json);
+  }
+
+  private async store(t: string, doc: Record<string, unknown>, json: string): Promise<string> {
     this.budget?.write(t, json);
     const id = newId(t);
     const ct = this.nextCreationTime();
@@ -1218,13 +1232,14 @@ export function readerView(db: DatabaseImpl) {
   };
 }
 
-export function writerView(db: DatabaseImpl) {
+/** What a mutation's ctx.db exposes: `reads` and `db` are the same database, and each write goes through `turn`. */
+export function writerView(reads: DatabaseImpl, db: DatabaseImpl, turn: <T>(write: () => Promise<T>) => Promise<T>) {
   return {
-    ...readerView(db),
-    insert: db.insert.bind(db),
-    patch: db.patch.bind(db),
-    replace: db.replace.bind(db),
-    delete: db.delete.bind(db),
+    ...readerView(reads),
+    insert: async (table: unknown, value: unknown) => turn(db.prepareInsert(table, value)),
+    patch: (...args: unknown[]) => turn(() => db.patch(...args)),
+    replace: (...args: unknown[]) => turn(() => db.replace(...args)),
+    delete: (...args: unknown[]) => turn(() => db.delete(...args)),
   };
 }
 

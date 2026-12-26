@@ -81,6 +81,19 @@ const FILES: Record<string, string> = {
         return { texts: await texts(ctx), where: where() };
       },
     });
+    /** Leaves a read for after it has returned; a later run on the same worker tells what became of it. */
+    export const late = query({
+      args: {},
+      handler: async (ctx) => {
+        await texts(ctx);
+        const g = globalThis as any;
+        const before = g.lateRead ?? null;
+        if (!Bun.isMainThread) {
+          void Bun.sleep(5).then(() => ctx.db.query("notes").first()).then(() => { g.lateRead = "read"; }, (err: Error) => { g.lateRead = err.message; });
+        }
+        return { before, where: where() };
+      },
+    });
     export const nested = query({ args: {}, handler: (ctx) => ctx.runQuery(internal.notes.secret, {}).then((s) => ({ s, where: where() })) });
   `,
 };
@@ -188,6 +201,17 @@ test("a write still waits only for its caller's own queries, which run on the ma
   // Delivered before the write returned, by a run on the main thread (not queued behind workers).
   expect(last(mine).value.texts).toContain("waited");
   expect(last(mine).value.where).toBe("main");
+});
+
+test("on a worker too, what a query tries after it returned is refused", async () => {
+  const got = watch("notes:late");
+  await until(() => got.length > 0, "the first result");
+  for (let i = 0; i < 20 && !last(got).value?.before; i++) {
+    await runtime.runMutation("notes:add", { text: `late-${i}` }, { settle: "none" });
+    await settled();
+    await Bun.sleep(10);
+  }
+  expect(last(got)).toEqual({ ok: true, value: { before: expect.stringContaining("notes:late had already finished"), where: "worker" } });
 });
 
 test("a query that throws on a worker fails as it would on the main thread, and recovers", async () => {

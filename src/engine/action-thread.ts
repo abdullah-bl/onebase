@@ -12,7 +12,7 @@ import { encodeRefs, fromWire, toWire, type CodeSource, type FromThread, type To
 import { indexCode, lookupRoute, type IndexedCode, type MountCode } from "./code";
 import { OnebaseError } from "./database";
 import { postableBlob } from "./files";
-import { currentFunction } from "./guard";
+import { currentFunction, surviveStrayErrors } from "./guard";
 import type { HttpRouter } from "../server";
 import { serveQueries } from "./query-thread";
 import type { ToQueryThread } from "./query-wire";
@@ -35,8 +35,7 @@ export function serveActions(embedded?: () => ProjectCode | Promise<ProjectCode>
 
   // A stray error (a promise nobody awaited, a throw in a timer) is logged rather than ending the
   // thread, and with it every other action running on it.
-  process.on("unhandledRejection", (reason) => console.error(reason));
-  process.on("uncaughtException", (err) => console.error(err));
+  surviveStrayErrors((message) => console.error(message));
 
   // A function's console output also goes to its call's record on the main thread.
   for (const level of ["log", "info", "warn", "error", "debug"] as const) {

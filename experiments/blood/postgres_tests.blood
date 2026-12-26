@@ -1,0 +1,150 @@
+namespace onebase.postgres
+
+const SYNC: [u8] = b"S\x00\x00\x00\x04"
+const WRONG: [u8] = b"SERROR\x00VERROR\x00C22012\x00Mdivision by zero\x00\x00"
+
+/// A query as engines/postgres.c writes it down, after what it's for.
+priv fn ask(mut c: Conn, id: i64, sql: str, name: u32) fails { pg.Error, std.Malformed } {
+    let b = std.bytes.Bytes.new()
+    for n in [name, 1, 0, sql.len().to_u32()] { b.push_u32_be(n) }
+    b.push_str(sql)
+    b.push_u32_be(1)
+    b.push_u32_be(5)
+    b.push_bytes(b"\x00\x00\x00\x01x")
+    let a = Asked { bytes: move b }
+    send(mut c, id, mut a, 0)?
+}
+
+priv fn syncs(c: Conn) -> u64 {
+    let n: u64 = 0
+    let all = c.tx.view_of()
+    for i in 0..all.len() { if i + 5 <= all.len() && std.bytes.eq(all[i..i + 5], SYNC) { n += 1 } }
+    n
+}
+
+test "a row becomes JSON" {
+    let columns: Vec<Column> = [
+        Column { name: "\"a\":", value: .Text }, Column { name: ",\"b\":", value: .Raw }, Column { name: ",\"c\":", value: .Number },
+        Column { name: ",\"d\":", value: .Number }, Column { name: ",\"e\":", value: .Bool }, Column { name: ",\"f\":", value: .Text },
+    ]
+    let row = std.bytes.Bytes.new()
+    row.push_u16_be(6)
+    for v in ["é\"\\\n\x01🩸", "{\"x\":[1]}", "-1.5e+30", "NaN", "t"] {
+        row.push_u32_be(v.len().to_u32())
+        row.push_str(v)
+    }
+    row.push_u32_be(0xffff_ffff)
+    let out = std.bytes.Bytes.new()
+    assert push_row(mut out, columns.view_of(), row.view_of())
+    assert out.to_str()? == "\"a\":\"é\\\"\\\\\\u000a\\u0001🩸\",\"b\":{\"x\":[1]},\"c\":-1.5e+30,\"d\":\"NaN\",\"e\":true,\"f\":null"
+    // Cut short anywhere, it's refused.
+    for n in 0..row.len() {
+        let some = std.bytes.Bytes.new()
+        assert !push_row(mut some, columns.view_of(), row.view_range(0, n))
+    }
+}
+
+test "what follows a failure nobody waited for fails too, until ROLLBACK" {
+    provide { onebase.engine.Js } {
+        let c = fresh(1, .Open)
+        ask(mut c, 0, "BEGIN", 1)?
+        ask(mut c, 0, "INSERT 1", 2)?
+        ask(mut c, 0, "INSERT 2", 3)?
+        assert syncs(c) == 0
+        ask(mut c, -7, "SELECT", 4)?
+        assert syncs(c) == 1
+        assert hear(mut c, 'C', b"BEGIN\x00", 0) is .None
+        assert c.first == 1
+        assert hear(mut c, 'E', WRONG, 0) is .None
+        // The second INSERT was skipped with it. The SELECT is over when the server says so.
+        assert c.first == 3
+        assert c.spoiled.to_str()? == "{\"message\":\"division by zero\",\"code\":\"22012\",\"lost\":false,\"spoiled\":true}"
+        assert hear(mut c, 'Z', b"E", 0) is .None
+        assert c.asked.is_empty() && !c.spoiled.is_empty()
+        ask(mut c, 0, "ROLLBACK", 5)?
+        let _ = hear(mut c, 'C', b"ROLLBACK\x00", 0)
+        assert hear(mut c, 'Z', b"I", 0) is .None
+        assert c.spoiled.is_empty()
+    }
+}
+
+test "after a failure with nothing behind it, the server is told to go on" {
+    provide { onebase.engine.Js } {
+        let c = fresh(1, .Open)
+        ask(mut c, 0, "INSERT 1", 1)?
+        assert syncs(c) == 0
+        assert hear(mut c, 'E', WRONG, 0) is .None
+        assert syncs(c) == 1 && c.first == 0
+        ask(mut c, 0, "ROLLBACK", 2)?
+        assert syncs(c) == 2
+        assert hear(mut c, 'Z', b"E", 0) is .None
+        assert c.asked.len() - c.first == 1 && !c.spoiled.is_empty()
+        // A ROLLBACK that comes before anybody knows of the failure must be heard as well.
+        let d = fresh(1, .Open)
+        ask(mut d, 0, "INSERT 1", 1)?
+        ask(mut d, 0, "ROLLBACK TO one", 2)?
+        assert syncs(d) == 1 && d.asked[0].synced && !d.asked[1].synced
+    }
+}
+
+test "COMMIT has worked only if the server says so" {
+    provide { onebase.engine.Js } {
+        let c = fresh(1, .Open)
+        ask(mut c, -7, "COMMIT", 1)?
+        assert hear(mut c, 'Z', b"I", 0) is .Some(_)
+        let d = fresh(1, .Open)
+        ask(mut d, -7, "COMMIT", 1)?
+        assert hear(mut d, 'C', b"ROLLBACK\x00", 0) is .None
+        assert !d.fine
+        let e = fresh(1, .Open)
+        ask(mut e, -7, "COMMIT", 1)?
+        assert hear(mut e, 'C', b"COMMIT\x00", 0) is .None
+        assert e.fine && e.done && e.first == 0
+        assert hear(mut e, 'C', b"COMMIT\x00", 0) is .Some(_)
+    }
+}
+
+test "columns are asked for once" {
+    provide { onebase.engine.Js } {
+        let c = fresh(1, .Open)
+        ask(mut c, -7, "SELECT", 0)?
+        assert c.asked[0].described
+        assert hear(mut c, 'T', b"\x00\x01id\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x19\xff\xff\xff\xff\xff\xff\x00\x00", 0) is .None
+        assert hear(mut c, 'D', b"\x00\x01\x00\x00\x00\x01a", 0) is .None
+        assert hear(mut c, 'C', b"SELECT 1\x00", 0) is .None
+        assert c.text.to_str()? == "{\"rows\":[{\"id\":\"a\"}],\"count\":1}"
+        assert hear(mut c, 'Z', b"I", 0) is .None
+        ask(mut c, -8, "SELECT", 0)?
+        assert !c.asked[0].described
+        assert hear(mut c, 'D', b"\x00\x01\x00\x00\x00\x01b", 0) is .None
+        assert c.text.to_str()? == "{\"rows\":[{\"id\":\"b\""
+    }
+}
+
+test "a server has to prove that it knows the password" {
+    provide { std.sys.Host } {
+        let config = pg.Config.from_url("postgres://a:b@c/d")?
+        let c = fresh(1, .SigningIn)
+        assert sign_in(mut c, config, 'R', b"\x00\x00\x00\x0aSCRAM-SHA-256\x00\x00") is .Fine
+        assert sign_in(mut c, config, 'R', b"\x00\x00\x00\x00") is .Failed(_)
+        assert sign_in(mut c, config, 'R', b"\x00\x00\x00\x0bnonsense") is .Failed(_)
+        let d = fresh(1, .SigningIn)
+        assert sign_in(mut d, config, 'R', b"\x00\x00\x00\x0cv=AAAA") is .Failed(_)
+        assert sign_in(mut d, config, 'Z', b"I") is .Failed(_)
+        // For libpq: MD5, the password itself, and ways that aren't known.
+        let ways: Vec<[u8; 8]> = [b"\x00\x00\x00\x051234", b"\x00\x00\x00\x03\x00\x00\x00\x00", b"\x00\x00\x00\x07\x00\x00\x00\x00"]
+        for i in 0..ways.len() {
+            let e = fresh(1, .SigningIn)
+            assert sign_in(mut e, config, 'R', if i == 1 { ways[i][0..4] } else { ways[i][0..8] }) is .HandOver
+        }
+    }
+}
+
+test "what an address asks for decides who talks to the server" {
+    provide { onebase.engine.Js } {
+        for url in ["postgres://a:b@c/d", "postgresql://a@c:5433/d?sslmode=disable", "postgres://a:b@[::1]/d?application_name=x"] { assert direct(url) is .Some(_) }
+        for url in ["postgres://a:b@c/d?sslmode=require", "postgres://a:b@c/d?sslmode=verify-full&sslrootcert=x", "postgres://a:p%C3%A4@c/d", "postgres://a:b@c,e/d", "postgres:///d", "postgres://a:b@c/d?target_session_attrs=read-write"] {
+            assert direct(url) is .None
+        }
+    }
+}

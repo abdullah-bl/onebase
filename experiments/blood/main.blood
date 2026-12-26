@@ -5,7 +5,8 @@ Database: a SQLite file, or a postgres:// URL. Without one, ONEBASE_DB says whic
 Address: 127.0.0.1 (the default) or 0.0.0.0. The app sees this program's environment variables;
 ONEBASE_SITE_URL is where people reach it, and ONEBASE_ADMIN_KEY the key for the dashboard at /_admin.
 ONEBASE_RATE_LIMIT, like 100/10s or 600/m, is how often one client may call functions. Behind a proxy that sets
-X-Forwarded-For, ONEBASE_TRUST_PROXY=1 says so (or how many proxies there are)."
+X-Forwarded-For, ONEBASE_TRUST_PROXY=1 says so (or how many proxies there are).
+With ONEBASE_LIBPQ=1, Postgres is reached through libpq even without encryption."
 
 /// What one call may take.
 const MS: u64 = 5000
@@ -56,7 +57,9 @@ pub fn main() -> u8 {
         let address = std.sys.Ipv4Addr.from_bits(if everywhere { 0 } else { 0x7f00_0001 })
         let site = (try std.os.env("ONEBASE_SITE_URL")).ok() ?? (if everywhere { "http://localhost:$port" } else { "http://127.0.0.1:$port" })
         provide { onebase.engine.Js, onebase.sqlite.C, std.tasks.PoolTasks } {
-            if onebase.store.is_postgres(path) { onebase.engine.Js.use_postgres(std.bytes.of_str("$path\0").view_of()) }
+            // Without libpq, unless the connection needs it or it's asked for.
+            let direct: Option<pg.Config> = if onebase.store.is_postgres(path) && env("ONEBASE_LIBPQ") != "1" { onebase.postgres.direct(path) } else { .None }
+            if onebase.store.is_postgres(path) { onebase.engine.Js.use_postgres(std.bytes.of_str("$path\0").view_of(), if direct is .Some(_) { 1 } else { 0 }) }
             let failed: Option<str> = try {
                 let remote = onebase.store.is_postgres(path)
                 let pool = std.num.parse_u64((try std.os.env("ONEBASE_DB_POOL")).ok() ?? "") ?? POOL
@@ -67,7 +70,7 @@ pub fn main() -> u8 {
                 }
                 let megabytes = std.num.parse_u64((try std.os.env("ONEBASE_QUERY_CACHE_MB")).ok() ?? "") ?? CACHE_MB
                 let cache = std.num.min(megabytes << 20, onebase.engine.Js.memory_limit() / CACHE_SHARE)
-                run(std.sys.SocketAddr.v4(address, port.to_u16()), path, plan, cache, move doors, if remote { .Some(std.num.max(2, pool)) } else { .None }, "Listening on port $port")?
+                run(std.sys.SocketAddr.v4(address, port.to_u16()), path, direct, plan, cache, move doors, if remote { .Some(std.num.max(2, pool)) } else { .None }, "Listening on port $port")?
                 .Some("The server stopped.")
             } catch {
                 std.sys.IoError { path, kind } => .Some("Can't be opened: $path ($kind)")
@@ -85,8 +88,8 @@ pub fn main() -> u8 {
 priv fn env(name: str) -> str needs { std.sys.Env } { ((try std.os.env(name)).ok() ?? "").trim().clone() }
 
 /// Runs the server, and next to it the tasks for what would hold it up.
-priv fn run(address: std.sys.SocketAddr, path: str, plan: onebase.app.Plan, cache: u64, move doors: onebase.server.Doors, remote: Option<u64>, ready: str)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, onebase.engine.Js, onebase.sqlite.C }
+priv fn run(address: std.sys.SocketAddr, path: str, direct: Option<pg.Config>, plan: onebase.app.Plan, cache: u64, move doors: onebase.server.Doors, remote: Option<u64>, ready: str)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, onebase.engine.Js, onebase.sqlite.C }
     fails { std.sys.IoError, onebase.engine.Thrown, onebase.sqlite.Failed }
 {
     let lines = onebase.app.Lines.new()
@@ -94,6 +97,11 @@ priv fn run(address: std.sys.SocketAddr, path: str, plan: onebase.app.Plan, cach
     onebase.engine.Js.give_back()
     let _ = onebase.engine.Js.loop_fd()
     scope {
+        let database = fork { if direct is .Some(config) { onebase.postgres.work(config) } }
+        defer {
+            onebase.engine.Js.postgres_stop()
+            std.tasks.Task.join_ok(move database)
+        }
         let helper = fork { onebase.background.work(lines.orders, lines.engines, path, plan) }
         defer {
             lines.orders.close()

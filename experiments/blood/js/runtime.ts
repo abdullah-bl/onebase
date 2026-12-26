@@ -214,7 +214,7 @@ function idle(): boolean {
   if (written.length) {
     const writes = written;
     written = []; // first: if this fails, it shouldn't fail in every turn from now on
-    emit({ wrote: [...writeKeys(writes)] });
+    native.emit('{"wrote":1}', native.encode(writeKeys(writes)));
   }
   sayWhen();
   return false;
@@ -274,11 +274,12 @@ let ready = false;
 /** Any result may be another now: every live query runs again. */
 const changedAnywhere = () => void (ready && emit({ functions: functionTypes() }));
 
-function writeKeys(writes: Write[]): Set<string> {
+/** Each on a line. */
+function writeKeys(writes: Write[]): string {
   const keys = new Set<string>();
   for (const write of writes) {
-    if (write instanceof Change) {
-      for (const key of write.keys) keys.add(key);
+    if (write instanceof Change && write.keys !== null) {
+      keys.add(write.keys);
       continue;
     }
     const { table, id, before, after } = write;
@@ -295,7 +296,7 @@ function writeKeys(writes: Write[]): Set<string> {
       }
     }
   }
-  return keys;
+  return [...keys].join("\n");
 }
 
 // ---------- Startup ----------

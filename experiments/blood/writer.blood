@@ -114,7 +114,7 @@ pub fn Writer.step(mut w: Writer, message: str, body: [u8], orders: std.sync.Cha
         } else if about.starts_with("{\"opened\"") {
             w.opened = true
         } else if about.starts_with("{\"wrote\"") {
-            for key in onebase.app.texts_of(about, "wrote") { w.news.wrote.push(key.clone()) }
+            for key in std.bytes.Bytes.into_str_lossy(onebase.app.copied(said.value(event))).split("\n") { w.news.wrote.push(key.clone()) }
         } else if about.starts_with("{\"vectors\"") {
             changed_vectors(about, orders)
         } else if about.starts_with("{\"search\"") {

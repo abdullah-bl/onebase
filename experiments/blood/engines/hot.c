@@ -17,6 +17,8 @@ void ob_blood_sql(ObEngine *e, const uint32_t *words, size_t n, const uint8_t *t
 sqlite3_stmt *ob_blood_prepare(const uint32_t *words, size_t n, const uint8_t *text, size_t len, sqlite3 *db, uint64_t plan);
 int32_t ob_blood_read_key(ObEngine *e, const uint32_t *words, size_t n, const uint8_t *text, size_t len, uint64_t plan, const JSValue *values, size_t count);
 int32_t ob_blood_rows(ObEngine *e, sqlite3_stmt *s, uint64_t most);
+int32_t ob_blood_write_keys(ObEngine *e, const uint32_t *words, size_t n, const uint8_t *text, size_t len, uint32_t table, const uint8_t *id, size_t id_len, const JSValue *docs, size_t count);
+int32_t ob_blood_may_write(Spent b, double size);
 #define TABLES e->words, e->words_len, e->names_text, e->names_len
 
 enum { NO_INDEX = 255, MOST_BOUNDS = 12 };
@@ -72,7 +74,23 @@ int32_t ob_hot_write(ObEngine *e, JSValueConst v) {
 }
 void ob_hot_add(ObEngine *e, const uint8_t *text, size_t n) { text_add(&e->made, text, n); }
 
-static JSValue whole_document(ObEngine *e, const uint8_t *id, size_t id_len, double ct, const char *json, size_t n);
+uint64_t ob_hot_made(ObEngine *e) { return e->made.len; }
+void ob_hot_again(ObEngine *e, uint64_t from, uint64_t to) {
+    text_room(&e->made, to - from);
+    text_add(&e->made, e->made.at + from, to - from);
+}
+void ob_hot_drop_same(ObEngine *e, uint64_t from, uint64_t middle) {
+    Text *t = &e->made;
+    if (middle - from == t->len - middle && !memcmp(t->at + from, t->at + middle, middle - from)) t->len = middle;
+}
+
+void ob_hot_part(ObEngine *e, JSValueConst v, uint32_t name, JSValue *out) {
+    JSObject *p = usual(e, v);
+    JSProperty *found;
+    JSShapeProperty *own = p ? find_own_property(&found, p, name) : NULL;
+    *out = own && !(own->flags & JS_PROP_TMASK) ? found->u.value : JS_UNDEFINED;
+}
+
 int32_t ob_hot_document(ObEngine *e, const uint8_t *id, int32_t id_len, double ct, const char *text, int32_t len) {
     JSValue v = text ? whole_document(e, id, id_len, ct, text, len) : JS_NULL;
     return JS_IsException(v) ? 0 : push(e, v) >= 0;
@@ -485,13 +503,122 @@ whole:
     return query_forward_async(ctx, this_val, names[kind], argc, argv);
 }
 
-/* tables(json, most reads, whole, ready, slow, wellFormed, notUnique): see fast.ts. Returns whether hot.blood can use them. */
+/* ---------- Writes ---------- */
+
+/* Copies a document's fields into a new object, but for its id and creation time. Undefined ones too if `all`; if not, they take
+   the field away. Returns -1 if that can't be done here. */
+static int copy_fields(ObEngine *e, JSValueConst to, JSValueConst from, int all) {
+    JSContext *ctx = e->ctx;
+    JSObject *p = usual(e, from);
+    if (!p) return -1;
+    for (int i = 0; i < p->shape->prop_count; i++) {
+        JSShapeProperty *name = &get_shape_prop(p->shape)[i];
+        if (!is_key(e, name)) continue;
+        if (name->flags & JS_PROP_TMASK) return -1;
+        JSValue v = p->prop[i].u.value;
+        if (name->atom == e->atoms[ID] || name->atom == e->atoms[CREATION]) {
+            if (!all && !JS_IsUndefined(v)) return -1;
+            continue;
+        }
+        if (JS_IsUndefined(v) && !all) JS_DeleteProperty(ctx, to, name->atom, 0);
+        else if (JS_DefinePropertyValue(ctx, to, name->atom, js_dup(v), JS_PROP_C_W_E) < 0) return JS_FreeValue(ctx, JS_GetException(ctx)), -1;
+    }
+    return 0;
+}
+
+static int is_plain(ObEngine *e, JSValueConst v) {
+    JSObject *p = usual(e, v);
+    return p && (!p->shape->proto || p->shape->proto == JS_VALUE_GET_OBJ(e->ctx->class_proto[JS_CLASS_OBJECT]));
+}
+
+/* Whether it's a plain object without an id or creation time: those are never the app's to give. */
+static int is_nameless(ObEngine *e, JSValueConst v) {
+    if (!is_plain(e, v)) return 0;
+    for (int i = ID; i <= CREATION; i++) {
+        JSProperty *found;
+        JSShapeProperty *own = find_own_property(&found, JS_VALUE_GET_OBJ(v), e->atoms[i]);
+        if (own && ((own->flags & JS_PROP_TMASK) || !JS_IsUndefined(found->u.value))) return 0;
+    }
+    return 1;
+}
+NATIVE(plain) { return js_bool(is_nameless(engine_of(ctx), argv[0])); }
+
+/* change(how, table, id, before, value, validator): what a write stores: 0, a new document; 1, `before` with the fields of `value`;
+   2, `value` in place of `before`; 3, nothing any more. Returns the text, and written() what changes by it. undefined: onebase's
+   own code has to do it. */
+NATIVE(change) {
+    ObEngine *e = engine_of(ctx);
+    int how = JS_VALUE_GET_INT(argv[0]);
+    JSString *id = plain_text(argv[2]);
+    JSValue next = JS_UNDEFINED, text = JS_UNDEFINED, docs[2];
+    Text t = {0};
+    int n = 0;
+    if (!id) return JS_UNDEFINED;
+    if (how) docs[n++] = argv[3];
+    if (how < 3) {
+        next = how == 0 ? js_dup(argv[4]) : JS_NewObject(ctx);
+        if (JS_IsException(next)) return next;
+        if ((how == 1 && copy_fields(e, next, argv[3], 1)) || (how && copy_fields(e, next, argv[4], how == 2)) || !is_nameless(e, next)) goto no;
+        if (!storable(e, next, 0)) goto no;
+        if (JS_IsObject(argv[5])) {
+            int fine = fits(e, argv[5], next, JS_UNDEFINED);
+            if (fine < 0) JS_FreeValue(ctx, JS_GetException(ctx));
+            if (fine <= 0) goto no;
+        }
+        int r = write_json(e, &t, next);
+        if (r < 0) JS_FreeValue(ctx, JS_GetException(ctx));
+        /* Half a character: see wellFormedJson() in database.ts. */
+        if (r <= 0 || memmem(t.at, t.len, "\\ud", 3)) goto no;
+        docs[n++] = next;
+    }
+    text_clear(&e->made);
+    if (!ob_blood_write_keys(e, TABLES, JS_VALUE_GET_INT(argv[1]), str8(id), id->len, docs, n)) goto no;
+    JS_FreeValue(ctx, e->written);
+    e->written = text_string(ctx, &e->made);
+    e->bytes = t.len;
+    text = JS_IsException(e->written) ? JS_EXCEPTION : how < 3 ? text_string(ctx, &t) : JS_NULL;
+    if (JS_IsException(e->written)) e->written = JS_UNDEFINED;
+no:
+    free(t.at);
+    JS_FreeValue(ctx, next);
+    return text;
+}
+NATIVE(written) {
+    ObEngine *e = engine_of(ctx);
+    JSValue v = e->written;
+    e->written = JS_UNDEFINED;
+    return v;
+}
+
+/* spend(budget): counts the document of the last change() as written, as CallBudget.write(). false: onebase's own code has to, which
+   says what's wrong. */
+NATIVE(spend) {
+    ObEngine *e = engine_of(ctx);
+    JSValue exceeded = JS_GetProperty(ctx, argv[0], e->atoms[EXCEEDED]);
+    int fine = JS_IsNull(exceeded);
+    JS_FreeValue(ctx, exceeded);
+    if (!fine) return JS_FALSE;
+    Spent b = e->limits;
+    b.writes = number_of(ctx, argv[0], e->atoms[WRITES]), b.bytes = number_of(ctx, argv[0], e->atoms[BYTES]);
+    if (b.writes < 0 || b.bytes < 0 || !ob_blood_may_write(b, e->bytes)) return JS_FALSE;
+    if (JS_SetProperty(ctx, argv[0], e->atoms[WRITES], js_number(b.writes + 1)) < 0 || JS_SetProperty(ctx, argv[0], e->atoms[BYTES], js_number(b.bytes + e->bytes)) < 0) return JS_EXCEPTION;
+    return JS_TRUE;
+}
+
+/* tables(json, limits, whole, ready, slow, wellFormed, notUnique): see fast.ts. Returns whether hot.blood can use them. */
 NATIVE(tables) {
     ObEngine *e = engine_of(ctx);
     size_t n;
     const char *json = JS_ToCStringLen(ctx, &n, argv[0]);
     if (!json) return JS_EXCEPTION;
-    JS_ToFloat64(ctx, &e->most_reads, argv[1]);
+    /* As CallLimits in limits.ts names them. */
+    static const char *const names[] = {"documentsRead", "documentBytes", "documentsWritten", "bytesWritten"};
+    double *to[] = {&e->most_reads, &e->limits.document_bytes, &e->limits.most_writes, &e->limits.most_bytes};
+    for (int i = 0; i < countof(names); i++) {
+        JSValue v = JS_GetPropertyStr(ctx, argv[1], names[i]);
+        JS_ToFloat64(ctx, to[i], v);
+        JS_FreeValue(ctx, v);
+    }
     for (int i = 0; i < HOSTS; i++) {
         JS_FreeValue(ctx, e->hosts[i]);
         e->hosts[i] = js_dup(argv[2 + i]);
@@ -512,10 +639,11 @@ static const JSCFunctionListEntry range_methods[] = {
 };
 
 static void hot_start(ObEngine *e) {
-    static const char *const atoms[ATOMS] = {"budget", "reads", "exceeded", "read", "readSet", "keys"};
+    static const char *const atoms[ATOMS] = {"budget", "reads", "exceeded", "read", "readSet", "keys", "_id", "_creationTime", "writes", "bytes"};
     JSContext *ctx = e->ctx;
     for (int i = 0; i < ATOMS; i++) e->atoms[i] = JS_NewAtom(ctx, atoms[i]);
     for (int i = 0; i < HOSTS; i++) e->hosts[i] = JS_UNDEFINED;
+    e->written = JS_UNDEFINED;
     JS_NewClassID(e->rt, &e->query);
     JS_NewClass(e->rt, e->query, &query_class);
     JSValue proto = JS_NewObject(ctx);
@@ -530,5 +658,5 @@ static void hot_end(ObEngine *e) {
     free(e->words), free(e->names_text), free(e->made.at);
     for (int i = 0; i < ATOMS; i++) JS_FreeAtom(e->ctx, e->atoms[i]);
     for (int i = 0; i < HOSTS; i++) JS_FreeValue(e->ctx, e->hosts[i]);
-    JS_FreeValue(e->ctx, e->range);
+    JS_FreeValue(e->ctx, e->range), JS_FreeValue(e->ctx, e->written);
 }

@@ -17,9 +17,17 @@ pub shareable extern service Values {
     fn name(e: Engine, @ptr text: [u8], len: u64) -> u32 = "ob_hot_name";
     /// Keeps the tables for later calls, which get them back as they are.
     fn keep(e: Engine, words: [u32], text: [u8]) = "ob_hot_keep";
-    /// Adds a value to the text that's being made, as JSON. 0: it can't be done here.
+    /// A field of an object, by its name's number. Nothing, as JavaScript says undefined, if it has none or isn't a plain object.
+    fn part(e: Engine, move v: Value, name: u32, mut out: Value) = "ob_hot_part";
+    /// Adds a value to the text that's being made, as it is in a key. 0: it can't be done here.
     fn write(e: Engine, move v: Value) -> i32 = "ob_hot_write";
     fn add(e: Engine, text: [u8]) = "ob_hot_add";
+    /// How long that text is.
+    fn made(e: Engine) -> u64 = "ob_hot_made";
+    /// Adds a part of that text again.
+    fn again(e: Engine, from: u64, to: u64) = "ob_hot_again";
+    /// Takes the text from `middle` on away if it's the same as the text from `from` to `middle`.
+    fn drop_same(e: Engine, from: u64, middle: u64) = "ob_hot_drop_same";
     /// Adds a document to the list that's being made: its id and its text are in SQLite's memory. 0: there's no memory for it.
     fn document(e: Engine, id: u64, id_len: i32, ct: f64, text: u64, len: i32) -> i32 = "ob_hot_document";
 }
@@ -309,4 +317,75 @@ pub fn rows(e: Engine, statement: onebase.sqlite.Stmt, most: u64) -> i32 needs {
         if Values.document(e, id, onebase.sqlite.C.column_bytes(statement, 0), onebase.sqlite.C.column_double(statement, 1), text, onebase.sqlite.C.column_bytes(statement, 2)) == 0 { return -1 }
     }
     DONE
+}
+
+// ---------- Writes ----------
+
+/// The value of an index's field in a document.
+priv fn value_at(e: Engine, words: [u32], field: u64, move doc: Value) -> Value needs { Values } {
+    let v = doc
+    for i in 0..words[field + 2].to_u64() {
+        let of = v
+        Values.part(e, move of, words[field + 3 + i], mut v)
+    }
+    v
+}
+
+/// What a write changes, as keys, each on a line: the document, its table, and all that has the same values in the first fields
+/// of an index. A read has one of them if the write may matter to it: see readKeys() in runtime.ts and `read_key`.
+/// `docs`: the document before, after, or both. 0: it can't be done here.
+@export("ob_blood_write_keys")
+pub fn write_keys(e: Engine, words: [u32], text: [u8], table: u32, id: [u8], docs: [Value]) -> i32 needs { Values } {
+    let at = table_at(words, table)
+    let name = text_at(words, text, at)
+    Values.add(e, "i|")
+    Values.add(e, id)
+    Values.add(e, "\nt|")
+    Values.add(e, name)
+    for i in 0..words[at + 3].to_u64() {
+        let index = words[at + 4 + i].to_u64()
+        let fields = words[index + 4].to_u64()
+        // Where the last key of the document before begins and ends: the next one begins with the same.
+        let begins: [u64; 2] = [0, 0]
+        let ends: [u64; 2] = [0, 0]
+        for f in 0..fields {
+            let field = field_at(words, index, f)
+            let from = Values.made(e)
+            for d in 0..docs.len() {
+                let start = Values.made(e)
+                if f == 0 {
+                    Values.add(e, "\nk|")
+                    Values.add(e, name)
+                } else {
+                    Values.again(e, begins[d], ends[d])
+                }
+                Values.add(e, "|")
+                Values.add(e, text_at(words, text, field))
+                Values.add(e, "=")
+                if Values.write(e, value_at(e, words, field, docs[d])) == 0 { return 0 }
+                begins[d] = start
+                ends[d] = Values.made(e)
+                if d == 1 {
+                    Values.drop_same(e, from, start)
+                    if Values.made(e) == start {
+                        begins[1] = begins[0]
+                        ends[1] = ends[0]
+                    }
+                }
+            }
+        }
+    }
+    1
+}
+
+/// What one call may write, and has written: see CallBudget in limits.ts. 0: no limit.
+@repr(C)
+@derive(Copy)
+pub struct Budget { document_bytes: f64, most_writes: f64, most_bytes: f64, writes: f64, bytes: f64 }
+
+/// Whether another document of this size is within the limits.
+@export("ob_blood_may_write")
+pub fn may_write(b: Budget, size: f64) -> i32 {
+    let fits = (b.document_bytes == 0.0 || size <= b.document_bytes) && (b.most_writes == 0.0 || b.writes + 1.0 <= b.most_writes) && (b.most_bytes == 0.0 || b.bytes + size <= b.most_bytes)
+    if fits { 1 } else { 0 }
 }

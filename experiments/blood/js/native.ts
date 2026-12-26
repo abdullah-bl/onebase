@@ -34,7 +34,22 @@ export type Native = {
   /** ctx.db.query() of a table by its number: see engines/hot.c. */
   query(db: object, table: number): unknown;
   /** The app's tables, as JSON, and what those queries need from fast.ts. false: the engine can't take queries of them. */
-  tables(json: string, mostReads: number, ...hosts: ((...args: any[]) => unknown)[]): boolean;
+  tables(json: string, limits: object, ...hosts: ((...args: any[]) => unknown)[]): boolean;
+  /** Whether it's a plain object without an id or a creation time. */
+  plain(value: unknown): boolean;
+  /**
+   * The text a write stores: 0, a new document; 1, `before` with the fields of `value`; 2, `value` in its place. null for 3, nothing any more.
+   * undefined: onebase's own code has to look at it.
+   */
+  change(how: 0 | 1 | 2 | 3, table: number, id: string, before: object | null, value: unknown, validator: unknown): string | null | undefined;
+  /** What that changes, as keys: see Change in fast.ts. */
+  written(): string;
+  /** CallBudget.write() for the document change() saw last. false: that has to be asked itself. */
+  spend(budget: object): boolean;
+  /** A document's row. undefined: it can't be read this way. `on`: as `kind` in sql(). */
+  row(on: number, id: string): any;
+  /** Inserts, updates or deletes a document: see PUTS in driver.ts. */
+  put(which: 1 | 2 | 3, params: unknown[]): void;
   /** Rejects a promise of the engine's with an error, after some rounds. */
   settle(rounds: number, promise: Promise<unknown>, err: unknown): void;
   random<T extends ArrayBufferView>(into: T): T;

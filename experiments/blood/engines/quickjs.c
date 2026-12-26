@@ -57,8 +57,12 @@ enum { KIND, OPTIONAL, TABLE, ELEMENT, FIELDS, VALUES, MEMBERS, VALUE, NAMES };
 
 /* What fast.ts does for hot.c, and names hot.c looks up. */
 enum { WHOLE, READY, SLOW, WELL_FORMED, NOT_UNIQUE, HOSTS };
-enum { BUDGET, READS, EXCEEDED, READ, READ_SET, READ_KEYS, ATOMS };
+enum { BUDGET, READS, EXCEEDED, READ, READ_SET, READ_KEYS, ID, CREATION, WRITES, BYTES, ATOMS };
 #define PLANS 128
+/* What one call may write, and has written. */
+typedef struct {
+    double document_bytes, most_writes, most_bytes, writes, bytes;
+} Spent;
 
 /* A promise that failed while nobody waited for it. */
 typedef struct {
@@ -77,7 +81,7 @@ typedef struct {
     size_t memory, most;
 
     sqlite3 *db, *reader; /* the second sees only what has been committed */
-    Statement statements[MAX_STATEMENTS];
+    Statement statements[MAX_STATEMENTS], own[5]; /* `own`: see own_sql */
     JSClassID document;
     JSShape *document_shape;
 
@@ -111,6 +115,9 @@ typedef struct {
     void *ranging;      /* the query whose range is being made */
     JSAtom atoms[ATOMS];
     double most_reads;  /* how many documents a call may read, or 0 */
+    Spent limits;
+    JSValue written;    /* what the last write changed, as keys */
+    double bytes;       /* and how long its document is */
     Text made;          /* text that hot.blood puts together */
     uint32_t *words, tables; /* the tables, as hot.blood has written them down, and how often they've changed */
     uint8_t *names_text;
@@ -851,6 +858,8 @@ static int write_json(ObEngine *e, Text *t, JSValueConst v) {
     return 1;
 }
 
+#define NATIVE(name) static JSValue native_##name(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+
 /* ---------- SQLite ---------- */
 
 /* The bytes of a typed array. Never NULL unless it isn't one. */
@@ -1121,6 +1130,48 @@ end:
     return result;
 }
 
+/* What ctx.db.get() and the writes run. These are always prepared: the first for each connection. */
+static const char *const own_sql[] = {
+    "SELECT id, tbl, ct, doc FROM documents WHERE id = ?", "INSERT INTO documents (id, tbl, ct, doc) VALUES (?, ?, ?, ?)",
+    "UPDATE documents SET doc = ? WHERE id = ?", "DELETE FROM documents WHERE id = ?",
+};
+static Statement *own_statement(ObEngine *e, int which, int committed) {
+    Statement *st = &e->own[committed ? 4 : which];
+    if (st->s) return st;
+    JSValue sql = JS_NewString(e->ctx, own_sql[which]);
+    int bad = JS_IsException(sql) || statement_start(e, committed ? e->reader : e->db, st, sql);
+    JS_FreeValue(e->ctx, sql);
+    return bad ? statement_end(e, st), NULL : st;
+}
+
+/* row(on, id): a document's row, or null. `on`: 0, or 4 for what has been committed. undefined: it has to be read the usual way, which
+   says what's wrong. */
+NATIVE(row) {
+    ObEngine *e = engine_of(ctx);
+    int committed = JS_VALUE_GET_INT(argv[0]) >> 2;
+    Statement *st = own_statement(e, 0, committed);
+    JSValue row = JS_UNDEFINED;
+    if (st && !bind_value(e, st->s, 1, argv[1])) {
+        int got = sqlite3_step(st->s);
+        row = got == SQLITE_ROW ? statement_row(e, st, JS_UNDEFINED) : got == SQLITE_DONE ? JS_NULL : JS_UNDEFINED;
+    }
+    if (JS_IsUndefined(row) && JS_HasException(ctx)) JS_FreeValue(ctx, JS_GetException(ctx));
+    if (st) sqlite3_reset(st->s), sqlite3_clear_bindings(st->s);
+    return row;
+}
+
+/* put(which, params): one of the statements that write. */
+NATIVE(put) {
+    ObEngine *e = engine_of(ctx);
+    Statement *st = own_statement(e, JS_VALUE_GET_INT(argv[0]), 0);
+    if (!st) return JS_EXCEPTION;
+    int bad = statement_bind(e, st, argv[1]);
+    if (!bad && sqlite3_step(st->s) != SQLITE_DONE) sql_failed(e, e->db), bad = 1;
+    sqlite3_reset(st->s);
+    sqlite3_clear_bindings(st->s);
+    return bad ? JS_EXCEPTION : JS_UNDEFINED;
+}
+
 /* documents(rows): the document in each row `native_sql` returned. */
 static JSValue native_documents(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
     ObEngine *e = engine_of(ctx);
@@ -1134,8 +1185,6 @@ static JSValue native_documents(JSContext *ctx, JSValueConst this_val, int argc,
 }
 
 /* ---------- What else the script gets ---------- */
-
-#define NATIVE(name) static JSValue native_##name(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
 
 /* Two lengths and a line end, which come before each message. */
 #define HEAD 22
@@ -2002,6 +2051,7 @@ ObEngine *ob_js_new(sqlite3 *db, sqlite3 *reader, uint64_t memory) {
         {"verify", native_verify, 5}, {"sign", native_sign, 3}, {"aes", native_aes, 5}, {"postgres", native_postgres, 8}, {"postgresNow", native_postgres_now, 1},
         {"id", native_id, 1}, {"fits", native_fits, 3}, {"stored", native_stored, 1}, {"copy", native_copy, 2}, {"soon", native_soon, 5}, {"after", native_after, 4}, {"strays", native_strays, 0},
         {"wait", native_wait, 2}, {"last", native_last, 1}, {"settled", native_settled, 3}, {"query", native_query, 2}, {"tables", native_tables, 7}, {"settle", native_settle, 3},
+        {"plain", native_plain, 1}, {"change", native_change, 6}, {"written", native_written, 0}, {"spend", native_spend, 1}, {"row", native_row, 2}, {"put", native_put, 2},
     };
     static const char *const names[NAMES] = {"kind", "isOptional", "tableName", "element", "fields", "values", "members", "value"};
     for (int i = 0; i < NAMES; i++) e->names[i] = JS_NewAtom(ctx, names[i]);
@@ -2026,6 +2076,7 @@ void ob_js_free(ObEngine *e) {
     JS_SetHostPromiseRejectionTracker(e->rt, NULL, NULL);
     drop_strays(e);
     for (int i = 0; i < MAX_STATEMENTS; i++) statement_end(e, &e->statements[i]);
+    for (int i = 0; i < 5; i++) statement_end(e, &e->own[i]);
     hot_end(e);
     for (int i = 0; i < TEMPLATES; i++) js_free_shape_null(e->rt, e->templates[i].shape);
     for (int i = 0; i < KEYS; i++) JS_FreeAtom(e->ctx, e->keys[i].atom);

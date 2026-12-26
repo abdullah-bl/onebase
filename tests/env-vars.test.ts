@@ -7,12 +7,12 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startApp } from "../src/app";
-import { deploy } from "../src/deploy";
+import { bundleProject, deploy } from "../src/deploy";
 import { SqliteDriver } from "../src/engine/driver";
 import { EnvVars } from "../src/engine/env-vars";
 import type { Runtime } from "../src/engine/runtime";
 import { envCommand } from "../src/env-command";
-import { loadProjectCode } from "../src/project";
+import { importBundle, loadProjectCode } from "../src/project";
 import { openRuntime, quiet } from "./helpers";
 
 const root = mkdtempSync(join(tmpdir(), "onebase-env-vars-"));
@@ -31,10 +31,10 @@ export const get = query({ args: {}, handler: async () => ({ now: process.env.OB
 export const inAction = action({ args: {}, handler: async () => ({ now: process.env.OBTEST_GREETING ?? null, atLoad }) });
 `;
 
-function writeProject(name: string): string {
+function writeProject(name: string, source = GREET): string {
   const dir = join(root, name, "onebase");
   mkdirSync(dir, { recursive: true });
-  writeFileSync(join(dir, "greet.ts"), GREET);
+  writeFileSync(join(dir, "greet.ts"), source);
   return dir;
 }
 
@@ -109,6 +109,59 @@ describe("runtime with local code", () => {
     expect(r.overridden).toEqual(["OBTEST_FROM_SHELL"]);
     expect(process.env.OBTEST_FROM_SHELL).toBe("shell");
     expect(await opened.runtime.listEnvVars()).toMatchObject([{ name: "OBTEST_FROM_SHELL", value: "stored", overridden: true }]);
+  });
+});
+
+describe("reloading a deployment", () => {
+  const start = async (name: string, source: string, opts: { loadTimeoutMs?: number } = {}) => {
+    const { driver, runtime } = await openRuntime(() => new SqliteDriver(join(root, name, "db.sqlite")), {
+      schema: null,
+      modules: {},
+      loadCode: importBundle,
+      actionWorkers: 0,
+      queryWorkers: 0,
+      envVars: new EnvVars(),
+      ...opts,
+    });
+    cleanup.push(() => driver.close(), () => runtime.stop());
+    await runtime.deploy({ code: (await bundleProject(writeProject(name, source))).code });
+    return runtime;
+  };
+  const greeting = async (runtime: Runtime) => (await runtime.runQuery("greet:get", {})).value;
+
+  // A bundle whose top level really waits can't be loaded with require(), only with import().
+  // (Bun does require one that awaits something already settled, such as Promise.resolve().)
+  for (const [kind, prefix] of [["without", ""], ["with", "await Bun.sleep(1);\n"]] as const) {
+    test(`runs its top level again on every change, ${kind} top-level await`, async () => {
+      const runtime = await start(`reload-${kind}`, prefix + GREET.replaceAll("OBTEST_GREETING", "OBTEST_RELOAD"));
+      expect(await greeting(runtime)).toEqual({ now: null, atLoad: null });
+      for (const value of ["one", "two", "three"]) {
+        expect((await runtime.setEnvVars({ OBTEST_RELOAD: value })).reload).toBe("deployment");
+        expect(await greeting(runtime)).toEqual({ now: value, atLoad: value });
+      }
+      await runtime.setEnvVars({}, ["OBTEST_RELOAD"]);
+    });
+
+    test(`recovers once a variable its top level refused is fixed, ${kind} top-level await`, async () => {
+      const check = `if (process.env.OBTEST_CHECKED === "bad") throw new Error("OBTEST_CHECKED is bad");\n`;
+      const runtime = await start(`recover-${kind}`, prefix + check + GREET.replaceAll("OBTEST_GREETING", "OBTEST_CHECKED"));
+      await runtime.setEnvVars({ OBTEST_CHECKED: "good" });
+      const failed = await runtime.setEnvVars({ OBTEST_CHECKED: "bad" });
+      expect(failed.error).toContain("OBTEST_CHECKED is bad");
+      expect(await greeting(runtime)).toEqual({ now: "bad", atLoad: "good" }); // still the code as it was
+      expect(await runtime.setEnvVars({ OBTEST_CHECKED: "better" })).toEqual({ changed: ["OBTEST_CHECKED"], overridden: [], reload: "deployment" });
+      expect(await greeting(runtime)).toEqual({ now: "better", atLoad: "better" });
+      await runtime.setEnvVars({}, ["OBTEST_CHECKED"]);
+    });
+  }
+
+  test("recovers after a change that made its top level wait forever", async () => {
+    const wait = `if (process.env.OBTEST_WAITS === "forever") await new Promise(() => {});\n`;
+    const runtime = await start("recover-hang", wait + GREET.replaceAll("OBTEST_GREETING", "OBTEST_WAITS"), { loadTimeoutMs: 300 });
+    expect((await runtime.setEnvVars({ OBTEST_WAITS: "forever" })).error).toContain("didn't finish loading");
+    expect((await runtime.setEnvVars({ OBTEST_WAITS: "no" })).error).toBeUndefined();
+    expect(await greeting(runtime)).toEqual({ now: "no", atLoad: "no" });
+    await runtime.setEnvVars({}, ["OBTEST_WAITS"]);
   });
 });
 

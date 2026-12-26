@@ -23,13 +23,14 @@ Given a `postgres://` URL instead of a file, it keeps the data [in Postgres](#po
 ## How it's built
 
 - **The event loop** (`server.blood`) has the connections and live queries, and never waits for a function that's slow.
-- **The first engine** (`writer.blood`) has a thread of its own and does everything that writes or waits: mutations, actions, jobs, HTTP routes, sign-in. Mutations that arrive together are saved together.
+- **The first engine** (`writer.blood`) has a thread of its own and does everything that writes or waits: mutations, jobs, sign-in, and actions and HTTP routes that are quick. Mutations that arrive together are saved together.
 - **Checkpoints** (`engines/services.c`), which copy what was written from SQLite's WAL to the database file, have a thread of their own too, so writes needn't wait for the disk. Under constant load the WAL grows to 64 MB, then the first engine waits about 10 ms for the rest and it starts from the front again.
 - **More engines** answer queries, on as many cores as there are. Each is started when several queries arrive at once.
 - **Slow queries** (`slow.blood`) run again in one of two engines kept for them, so an endless one doesn't hold up anyone else.
 - **With Postgres,** queries have engines of their own instead (`reader.blood`), each on a thread: [one per core](#postgres).
 - **Vector search** (`background.blood`) has a thread of its own.
 - **Pushed code** (`trial.blood`) loads on a thread of its own first: see [Deploys](#deploys).
+- **Actions and HTTP routes** (`acting.blood`, `js/workers.ts`) run in engines of their own, unless they're always quick: see [Actions that take long](#actions-that-take-long).
 - **Slow mutations** (`rehearsal.blood`) are tried in one of two more engines: see [Mutations that take long](#mutations-that-take-long).
 
 A call may run for 5 seconds without a pause and use 256 MB, less on a small server. After that it gets an error that names the function, and nothing it wrote is saved.
@@ -44,10 +45,20 @@ Mutations run one after another, so an endless one would hold up every other wri
 
 The server remembers which functions needed this and tries them first from then on, also when an action, a job or an HTTP route calls them. Next to endless mutations, other writes took up to 116 ms the first time and up to 75 ms after that.
 
-- **A mutation that takes long and does end** still holds up other writes while it's saved, for as long as it computes. So does an action or HTTP route that computes, for up to 5 seconds.
+- **A mutation that takes long and does end** still holds up other writes while it's saved, for as long as it computes.
 - **The app's code runs twice** then. So what it prints with `console.log` can be in the server's output more than once.
 - **With Postgres,** the rows it wrote stay locked until its try is rolled back.
 - They wait up to 10 seconds to be tried, 1,024 at most. After that, clients are told to try again.
+
+### Actions that take long
+
+onebase runs actions and HTTP routes on threads, and so does this server, with onebase's own code for it (`action-pool.ts` and `action-thread.ts`). Each thread has an engine of its own, and what they tell each other goes straight from one to the other, without passing through the event loop.
+
+- **How many:** one per core, but at least 2 and at most 8, or `ONEBASE_ACTION_WORKERS`. They start when they're needed. With 0, everything runs in the first engine.
+- **Quick ones stay in the first engine.** Going to another engine and back makes a short action take about twice as long. So a function that has ended 20 times without computing for 50 ms in one go runs in the first engine from then on. If it ever takes that long there, others wait for that one time, and it moves out again. One that has computed for a second stays out until the next deploy.
+- **Variables outside a function** have a value for each engine, so an action can't count on seeing what another one left there. It's the same with onebase's threads.
+
+Next to endless actions and routes, other writes took up to 31 ms.
 
 ## What running TypeScript costs
 
@@ -199,18 +210,35 @@ Identical reads that arrive together run once.
 
 ### Which client is used
 
-The one in Blood does plain connections that sign in with SCRAM-SHA-256, Postgres's default. The system's `libpq` (14 or newer) does the rest, and is only loaded then:
+The one in Blood, for nearly everything. It encrypts with the system's OpenSSL 3 (`libssl3` in Debian, Ubuntu and Alpine; `engines/tls.c`), which is loaded when a database first wants encryption.
 
-- when the server offers encryption, unless the address says `sslmode=disable`, and when `sslmode` asks for it. Most hosted databases need this.
-- when the server wants an MD5 or a clear password, or the password isn't plain ASCII.
-- when the address has several hosts or settings the client doesn't know, or a `PG*` variable such as `PGSSLMODE` is set.
+`sslmode` means what it means to `libpq`, and `sslrootcert` too: a file, `system`, or `~/.postgresql/root.crt` if it's there.
+
+| `sslmode` | Encrypted | Who the server is |
+|---|---|---|
+| `disable` | no | not checked |
+| `allow` | only if the server refuses it otherwise | as below |
+| `prefer`, the default | if the server can; without if that fails, also when its certificate is wrong | as below |
+| `require` | always | checked only if there's a root certificate |
+| `verify-ca` | always | its certificate has to come from somebody you trust |
+| `verify-full` | always | and has to be for this host |
+
+Use `verify-full` for a database elsewhere. With less, somebody on the network can claim that the server has no encryption, or be the server. If the file in `sslrootcert` isn't there, `require` connects without a check, as with `libpq`, but says so in the log. One thing is stricter: OpenSSL doesn't take a certificate for `*.internal`, with a single name after the star.
+
+The system's `libpq` (14 or newer) does the rest, and is only loaded then:
+
+- when the address has several hosts or settings the client doesn't know, such as `sslcert` or `sslcrl`, or a `PG*` variable such as `PGSSLMODE` is set.
+- when there's a certificate of your own or a `root.crl` in `~/.postgresql` as the server starts.
+- when the server wants an MD5 or a clear password, unless `sslmode` is `require` or stricter, or a way to sign in that the client doesn't know, or the password isn't plain ASCII.
 - with `ONEBASE_LIBPQ=1`.
 
-Blood's cryptography is unaudited. Here it only does the sign-in, HMAC and SHA-256, and the server has to prove that it knows the password too. It never encrypts anything. As with `libpq`, without `sslmode=require` somebody on the network could claim that the server has no encryption, so use it (or better `verify-full`) for a database elsewhere.
+**The password is tied to the encrypted connection** when the server can do that (channel binding, `SCRAM-SHA-256-PLUS`), as with `libpq`. With `sslmode=require`, somebody in the middle with a certificate of their own is then found out while signing in, even if nobody checks certificates. By default that has two gaps, here and in `libpq`: they can ask for the password in the clear instead, and get it, or let everybody in without one. `channel_binding=require` in the address closes both, and refuses every server that can't do it; `disable` turns it off. Some proxies in front of a database can't. A certificate signed with Ed25519 has nothing to tie the password to, so there it's `disable` or no connection. `verify-full` protects without any of this.
+
+Blood's cryptography is unaudited. Here it only does the sign-in, in [`src/scram.blood`](src/scram.blood) with HMAC and SHA-256, or MD5 if the server asks for that. With SCRAM the server has to prove that it knows the password too. It never encrypts anything, and the certificate's hash comes from OpenSSL.
 
 - **If the database stops answering,** health checks and live results that are already there go on. Everything else gets an error after 30 seconds at most. When it isn't known whether a write was saved, the error says so.
 - **Writes have one engine:** see [Mutations that take long](#mutations-that-take-long).
-- **Not tested:** a hosted database, connection poolers and long runs. Encryption was only tried with a certificate made for it.
+- **Not tested:** a hosted database, connection poolers and long runs. Encryption was only tried with certificates made for it.
 
 ## Who may call, and how often
 
@@ -261,13 +289,15 @@ Eight files of 60 MB at once, on ten cores, next to a client that writes:
 
 With 2 cores and 512 MB, 300 uploads of 20 MB at once all arrived, and so did 300 downloads, half of them by slow clients. Other clients' writes took 5 and 2 ms (median), and at worst 137 and 390 ms. With a disk that reads 20 MB a second, others waited 1 ms during downloads (median); without the thread for reading it was 195 ms.
 
-A client that stops sending, or doesn't take what it asked for, is let go of after two minutes. What it had sent is removed. Only when the server itself is killed does a half-sent file stay, with `.part` at the end of its name: nothing cleans those up yet.
+A client that stops sending, or doesn't take what it asked for, is let go of after two minutes. What it had sent is removed. If the server itself is killed, the half-sent files are removed after the next start, once nobody has added to them for ten minutes.
+
+Bodies for an app's own HTTP routes pass through in pieces too, if they're larger than 1 MB or don't say how long they are. A route that reads `req.body` bit by bit can take any size up to the limit: eight of 90 MB at once took 77 MB of memory, and 1,900 MB in onebase, which reads them whole first. A route that wants everything at once, with `req.arrayBuffer()` for example, can have 40 MB on a server with 512 MB. Together such bodies may take a sixth of the memory. After that, clients are told to try again.
 
 ## What's missing
 
 - **The dashboard** doesn't say when a newer onebase is out. Queries appear in its logs up to a quarter of a second late, and when there are very many, only the first 250 of each quarter of a second from each engine. The counts have them all.
-- **Bodies for an app's own HTTP routes** are held in memory whole: up to 64 MB, or 30 to 40 MB on a server with 512 MB. Uploads to file storage [aren't](#files).
-- **An action or HTTP route that computes without a pause** holds up all writes for up to the 5 seconds it gets. Reads go on.
+- **Actions and HTTP routes aren't faster than in onebase.** On two cores, calls per second, here and there: an action that does nothing 40,200 and 37,600, one with a query 27,500 and 24,900, one with a mutation 10,800 and 12,300. A route that returns a text gets 13,500 and 16,700, one with a query about 10,600 in both, and one with a query and an action 8,300 and 14,700.
+- **Many large answers at once, on many cores with little memory,** can still end the server: 200 clients that all read the same 5 MB, on ten cores with 512 MB. On two cores it turns some away and stays up.
 - **Live queries** run again a little more often than in onebase. Clients don't notice: an answer that didn't change isn't sent.
 - MySQL and libSQL.
 
@@ -287,6 +317,8 @@ Each of these makes the same calls to onebase and to this server and compares ev
 - [`compare/writes.ts`](compare/writes.ts), 1,957 answers: odd values, every form of query right and wrong, 60 live queries while documents change, the call log and its counts, what an app can do with `ctx`, how many steps each call takes, and hundreds of made-up mutations that write side by side, also after they have returned or failed. 6,000 more of those didn't differ either. On Postgres the made-up ones are left out: what comes back first depends on the network, and there onebase differs from itself just as often.
 - [`compare/calls.ts`](compare/calls.ts), 19 answers: queries in the dashboard's logs and counts, over HTTP and sockets, live, from the cache, and failing in every way.
 - [`compare/endless.ts`](compare/endless.ts): endless mutations next to other writes, called by clients, actions, jobs and other mutations. No confirmed write was lost, and nothing of a mutation that was only tried was saved.
+- [`compare/actions.ts`](compare/actions.ts), 114 answers: actions and HTTP routes, every kind of value they can get and give, their errors and what they log. Then endless and greedy ones next to other calls, also one that used to be quick. After 60,000 short ones memory is where it was: each used to leave its time limit's timer behind for up to ten minutes.
+- [`compare/bodies.ts`](compare/bodies.ts), 81 answers: large bodies for an app's own routes, with and without a length, read whole, bit by bit, halfway or not at all, sent back while they arrive, and clients that leave. Then memory, and how long others wait.
 - [`compare/platform.ts`](compare/platform.ts), 91 answers: scheduler, crons, HTTP routes, variables, `fetch`, timers, components, accounts over HTTP and sockets, files, `kill -9`, and a new schema.
 - [`compare/files.ts`](compare/files.ts), 363 answers: files in S3-compatible storage, here SeaweedFS, also in parts, 24 at once, and when it's down, silent or cut off halfway. 41 signed links are the same as those of Bun's own client. AWS and R2 themselves weren't tested.
 - [`compare/large.ts`](compare/large.ts), 29 answers: files of 60 MB up and down, parts of files, bodies without a length or over the limit, clients that leave halfway, files missing on the disk. Then memory, and how long others wait.
@@ -298,6 +330,7 @@ Each of these makes the same calls to onebase and to this server and compares ev
 - [`compare/deploy.ts`](compare/deploy.ts), 185 answers: pushes by onebase's CLI, 20 that are refused, rollbacks, restarts, variables, and a database passed on to the other server and back. Then 30 deploys while 30 clients read, write and watch, about 900,000 calls each time. No answer came from old code after a deploy was confirmed, and no confirmed write or index entry was lost. After 110 deploys memory was where it was after 10. And 17 deploys while 120 mutations at a time wait (`waiting`): none ran old code after a deploy, and none was missing from a new search index.
 - [`compare/cache.ts`](compare/cache.ts): results older than a confirmed write, shared random numbers, somebody else's answer, and memory. None were found, and memory stayed level for 600,000 calls.
 - [`compare/postgres.ts`](compare/postgres.ts), 58 checks: 40 clients writing one document, made-up documents that have to come back as the same text, endless queries next to other calls, how many connections there are, two servers on one database, 400 writes at once of which some fail, `kill -9` during writes, and a database that restarts or freezes. No answered write was lost. The first three comparisons were also run on Postgres, with the same result; of `writes.ts` that's 1,051 answers. Besides, connections were cut in the middle of an answer and right before or after a `COMMIT`, and the database was killed seven times: every confirmed write was there once, and none that was said to have failed.
+- [`compare/tls.ts`](compare/tls.ts), 310 situations: every `sslmode` with right, wrong, expired and foreign certificates, with `libpq` next to it, which has to connect or refuse in the same places. The same for every `channel_binding`, with eight kinds of certificates, every way to sign in, and somebody in the middle who passes the sign-in along, takes the offer to tie the password out, or asks for it in the clear. Then messages slipped in before the encryption starts, connections that break off or go silent in the handshake, documents of 12 MB, 3,000 calls at once, cancelling, a restart, and 150 times all connections cut.
 - [`limits/stress.ts`](limits/stress.ts): endless and greedy functions, large uploads, clients that never read, and searching while vectors change.
 - The `chat`, `jobs` and `notes-auth` examples run on it as they are. `chat` was used in a browser, the other two over HTTP.
 
@@ -324,7 +357,7 @@ Then compile the JavaScript engine. This takes about a minute and also needs `ll
 sh engines/build.sh
 ```
 
-For `fetch`, passwords and signed tokens the server uses the system's `libcurl`, `libargon2` and `libcrypto`, once an app needs them.
+For `fetch`, passwords and signed tokens the server uses the system's `libcurl`, `libargon2` and `libcrypto`, once an app needs them, and `libssl` for encrypted connections to Postgres.
 
 ```sh
 blood test
@@ -346,6 +379,7 @@ SECONDS=1.2 SERVER_CPUS=5-9 LOAD_CPUS=15-19 bun compare/bench.ts
 bun js/build.ts compare/kinds kinds.js && export BLOOD_APP=$PWD/kinds.js
 bun compare/undo.ts
 LOAD_CPUS=15-19 taskset -c 5-6 bun compare/kinds.ts     # other kinds of mutation
+bun js/build.ts compare/postgres postgres.js && BLOOD_APP=$PWD/postgres.js bun compare/tls.ts     # needs Docker and openssl
 ```
 
 Choose CPU numbers that suit your machine, or leave them out.

@@ -30,7 +30,7 @@ pub fn work(orders: std.sync.Channel<Order>, tried: std.sync.Channel<Tried>, pat
         match move next {
             .End(engine) => onebase.engine.Js.end(engine)
             .Try { number, deployment, code } => {
-                match start(path, plan, plan.quick, .Some(deployment), code.view_of(), 0, false) {
+                match start(path, plan, plan.quick, .Some(deployment), code.view_of(), 0, .Reads) {
                     .Ready(engine) => {
                         if remote { onebase.engine.Js.end(engine) } else { let _ = tried.try_send(Tried { number, engine }) }
                         say(number, true, "")
@@ -49,13 +49,19 @@ priv fn say(number: u64, fine: bool, text: str) needs { onebase.engine.Js } {
 /// `Broken`: why, as the script says it.
 pub enum Started { Ready(onebase.engine.Engine), Broken(str) }
 
-/// An engine that only answers queries, with this much memory and the code of a deployment: `code`, or if that's empty, what the
+/// What an engine is for: queries, trying mutations (rehearsal.blood), or actions (acting.blood), with where the first engine
+/// listens for it.
+@derive(Copy)
+pub enum Role { Reads, Rehearses, Acts(u64) }
+
+/// An engine that doesn't write, with this much memory and the code of a deployment: `code`, or if that's empty, what the
 /// database has. Without a deployment it's the app the server was started with. The code gets as much time as a call.
-/// `bell`: with a Postgres database, what to ring for the engine, which goes on asking for things. 0 otherwise. `rehearses`: it's
-/// for rehearsal.blood.
-pub fn start(path: str, plan: onebase.app.Plan, memory: u64, deployment: Option<str>, code: [u8], bell: i32, rehearses: bool) -> Started
+/// `bell`: with a Postgres database, what to ring for the engine, which goes on asking for things. The same for
+/// actions. 0 otherwise.
+pub fn start(path: str, plan: onebase.app.Plan, memory: u64, deployment: Option<str>, code: [u8], bell: i32, role: Role) -> Started
     needs { onebase.engine.Js, onebase.sqlite.C, std.sys.Clock, std.tasks.Tasks }
 {
+    let rehearses = role is .Rehearses
     let made: Option<onebase.engine.Engine> = try {
         let db = onebase.store.reader(path)?
         let own = if rehearses && bell == 0 { onebase.store.private(path)? } else { db }
@@ -66,7 +72,11 @@ pub fn start(path: str, plan: onebase.app.Plan, memory: u64, deployment: Option<
     let .Some(e) = made else { return .Broken(NO_ENGINE) }
     let boot = plan.boot_reader[0..plan.boot_reader.len() - 1].clone()
     if deployment is .Some(id) { boot.push(",\"deployment\":\"$id\",\"mb\":${memory >> 20}") }
-    if rehearses { boot.push(",\"rehearses\":true") }
+    match role {
+        .Reads => {}
+        .Rehearses => boot.push(",\"rehearses\":true")
+        .Acts(number) => boot.push(",\"acts\":$number")
+    }
     boot.push("}")
     onebase.engine.Js.waits(e, bell)
     let from = std.sys.Clock.now()

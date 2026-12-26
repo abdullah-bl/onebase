@@ -28,8 +28,9 @@ import { native } from "./native";
 import { basename, extname, join } from "./node/path";
 import { format } from "./node/util";
 import { hooks } from "./postgres";
-import { beginTurn, clearTimeout, enqueue, here, later, resumes, runNext, sayWhen, setInterval, setTimeout, turn, whenFinished } from "./tasks";
+import { beginTurn, clearTimeout, enqueue, here, later, resumes, runNext, sayWhen, setInterval, setTimeout, since, turn, whenFinished } from "./tasks";
 import { ReadableStream, Request, Response } from "./web";
+import { act, isQuick, LONG_MS, tellLong, tellVariables, tookLong, turns } from "./workers";
 
 /** build.ts exports these. */
 const { capture, reasonOf } = calllog as any;
@@ -39,14 +40,14 @@ const { capture, reasonOf } = calllog as any;
 type Identity = UserIdentity | null;
 /** `ms` and `mb`: the limits on one turn. */
 /** `long`: no call takes the way of fast.ts. For engines/train.c. */
-type Options = { path: string; site: string; public: string; hops: number; reader: boolean; ms: number; mb: number; long?: boolean };
+type Options = { path: string; site: string; public: string; hops: number; cores: number; reader: boolean; ms: number; mb: number; long?: boolean };
 
 /** A mutation that is only tried, in an engine of its own: see `rehearse`. `inside`: the app or its scheduler called it, not a client. */
 type Rehearsal = { rehearse: string; args: unknown; who: Identity; inside: boolean };
 
 type Message =
   /** `deployment`: for a reader, the one whose code it runs. That's in the database, or comes along if it isn't yet. `mb`: all the memory it has. */
-  | { boot: Options; deployment?: string | null; mb?: number; rehearses?: boolean }
+  | { boot: Options; deployment?: string | null; mb?: number; rehearses?: boolean; acts?: number }
   | Rehearsal
   | { drop: 1 }
   /** `from`: "client" if it isn't there. `last`: nobody runs it again if it takes too long. */
@@ -73,6 +74,13 @@ let short = false;
 let options: Options;
 /** This engine is for rehearsal.blood: it only tries mutations. */
 let rehearses = false;
+/** This one runs actions, and where the first engine listens for it. */
+let acts = 0;
+/**
+ * The most of those at once. There are two at least, so that an endless action doesn't hold up all others. And there are twice as
+ * many threads: after a deploy, what still runs is left to finish.
+ */
+const MOST_WORKERS = 8;
 
 /** As in cli.ts: a number (`mb`: of megabytes), or off (0). Unset: the default. */
 function callLimit(name: string, mb: boolean): number | undefined {
@@ -87,8 +95,8 @@ function callLimit(name: string, mb: boolean): number | undefined {
 // ---------- Calls under way, and their limits ----------
 
 /** Something a client waits for. `expired`: why it no longer does. `saved`: a Postgres database has what it wrote. */
-/** `again`: a mutation that can be put off, and what it takes to run it again. */
-type Scope = { id: number; name: string; kind: FunctionType | "other"; over: boolean; expired?: Error; saved?: boolean; again?: Again; unlogged?: boolean };
+/** `lost`, `job`: see `turns` in workers.ts. `fn`: an action or HTTP route that runs in the first engine. `again`: a mutation that can be put off, and what it takes to run it again. */
+type Scope = { id: number; name: string; kind: FunctionType | "other"; over: boolean; expired?: Error; saved?: boolean; again?: Again; unlogged?: boolean; lost?: (err: Error) => void; job?: number; fn?: object };
 const scopes = new AsyncLocalStorage<Scope>();
 
 function begin(id: number, name: string, kind: Scope["kind"]): Scope {
@@ -101,6 +109,8 @@ function begin(id: number, name: string, kind: Scope["kind"]): Scope {
 function done(scope: Scope, value: unknown, about: object = {}) {
   if (scope.over) return;
   if (rehearses) return rehearsed(scope);
+  // Bytes go as they are, which only an HTTP answer's should.
+  if (!("status" in about) && ArrayBuffer.isView(value)) value = { ...value };
   try {
     emit({ id: scope.id, ...about }, value);
     scope.over = true;
@@ -123,6 +133,7 @@ function failed(scope: Scope, err: unknown, about: object = {}) {
 class Running {
   tx: { dead: Error | null } | null = null;
   expired: Error | null = null;
+  private last: (() => void) | null = null;
   timer: ReturnType<typeof setTimeout> | null = null;
   constructor(readonly kind: FunctionType, readonly name: string, readonly scope: Scope | undefined, private readonly reject: (err: Error) => void) {}
 
@@ -130,6 +141,11 @@ class Running {
     this.expired = err;
     if (this.tx) this.tx.dead = err;
     this.reject(err);
+    this.last?.();
+  }
+  /** For the action pool. */
+  onExpire(fn: () => void) {
+    this.last = fn;
   }
   check() {
     if (this.expired) throw this.expired;
@@ -156,6 +172,7 @@ function withinLimit(kind: FunctionType, name: string, body: (limit: Running) =>
     const end = () => {
       running.delete(r);
       if (r.timer) clearTimeout(r.timer);
+      if (kind === "action") r.expired ??= new OnebaseError("ctx was called after its action had returned. Await its calls before returning.");
     };
     body(r).then((value) => (end(), resolve(value)), (err) => (end(), reject(err)));
   });
@@ -236,8 +253,16 @@ function logStray(err: unknown, context: unknown) {
   runtime.log.error(`${name ? `${name}: ` : ""}an error nobody handled (is an await missing?): ${err instanceof OnebaseError ? err.message : format(err)}`);
 }
 
+/** An action has computed for this long. It may have to run in another engine from now on. */
+function sayLong(scope: Scope | undefined, ms: number) {
+  if (scope?.job) tellLong(scope.job, ms);
+  else if (scope?.fn) tookLong(scope.fn, ms);
+}
+
 /** Nothing is left to do in this turn: whatever hasn't ended waits for something outside. Returns whether that led to more. */
 function idle(): boolean {
+  const took = native.now() - since;
+  if (took > LONG_MS) sayLong(scopes.within(turn), took);
   const strays = ready ? native.strays() : undefined;
   for (let i = 0; strays && i < strays.length; i += 2) logStray(strays[i], strays[i + 1]);
   let more = false;
@@ -267,6 +292,7 @@ function stopped(why: number) {
   const deploy = deploying.within(turn);
   if (deploy && !deploy.over) return stopDeploy(deploy, new OnebaseError(`The deploy ${over}, the limit for one call.`));
   const scope = scopes.within(turn);
+  sayLong(scope, Infinity);
   const mine = [...running].filter((r) => r.scope === scope);
   const name = mine.at(-1)?.name ?? scope?.name ?? "A background task";
   const err = new OnebaseError(`${name} ${over}, the limit for one call.`);
@@ -280,6 +306,7 @@ function stopped(why: number) {
     r.end(err);
   }
   driver.stop((context) => scopes.within(context) === scope, err);
+  if (scope?.lost && !mine.length) return scope.lost(err);
   // Not left to the function's promise: if it was stopped before its first `await`, nobody is listening to that yet.
   if (scope) failed(scope, err);
 }
@@ -493,27 +520,45 @@ async function boot(deployment: string | null, pushed?: Uint8Array) {
     code = await load(source, deployment, options.ms);
   }
   const blobs = options.reader ? ({} as BlobBackend) : env.ONEBASE_FILES ? new S3Blobs(parseS3Url(env.ONEBASE_FILES)) : new LocalBlobs(join(dir, "files"));
+  if (blobs instanceof LocalBlobs && !rehearses) native.file(join(dir, "files"), 7);
   // What came from the database is in `env` already, and mustn't count as the server's own.
   let first = true;
   const envVars = new EnvVars(() => (first ? ((first = false), startupEnv) : env));
   const maxUpload = startupEnv.ONEBASE_MAX_UPLOAD?.trim() ? parseSize(startupEnv.ONEBASE_MAX_UPLOAD) : undefined;
   runtime = new Runtime({
-    driver, ...code, blobs, envVars, siteUrl: options.site, loadCode: off(startupEnv.ONEBASE_DEPLOY) ? null : loadCode, actionWorkers: 0, queryWorkers: 0, timeLimits: { queryMs: 0, mutationMs: 0 },
+    driver, ...code, blobs, envVars, siteUrl: options.site, loadCode: off(startupEnv.ONEBASE_DEPLOY) ? null : loadCode, actionWorkers: options.reader ? 0 : Math.min(callLimit("ONEBASE_ACTION_WORKERS", false) ?? Math.max(2, options.cores), MOST_WORKERS), queryWorkers: 0, timeLimits: { queryMs: 0, mutationMs: 0 },
     maxUploadBytes: maxUpload,
     callLimits: Object.fromEntries(Object.entries(CALL_LIMIT_ENV).map(([limit, name]) => [limit, callLimit(name, /_MB$/.test(name))])),
     log: rehearses ? { info() {}, warn() {}, error() {} } : { info: (m) => native.log(m, false), warn: (m) => native.log(`warn ${m}`, true), error: (m) => native.log(`error ${m}`, true) },
   });
   (runtime as any).withinLimit = withinLimit;
+  turns.begin = (name, lost, job) => {
+    native.context(undefined);
+    Object.assign(begin(0, name, "other"), { over: true, lost, job });
+  };
+  (runtime as any).poolFor = (fn: object) => {
+    const scope = scopes.getStore();
+    if (!isQuick(fn) || !scope) return runtime.actionPool;
+    scope.fn = fn;
+    return null;
+  };
   if (driver instanceof HostDriver) setUp({ runtime, driver, scopes, running, done, failed, wrote, readKeys, whole, putOff });
   short = driver instanceof HostDriver && !options.long;
   if (options.reader) {
     if (postgres && pushed) return;
     const key = await driver.read((tx) => tx.get(`SELECT value FROM _meta WHERE "key" = 'handles'`));
     (runtime as any).handleKey = Buffer.from(key!.value, "base64");
+    if (acts) return act(acts, code);
     if (postgres) setInterval(losePatience, PATIENCE_CHECK_MS);
     return;
   }
 
+  const apply = envVars.apply.bind(envVars);
+  envVars.apply = (stored) => {
+    const changed = apply(stored);
+    if (changed.length) tellVariables(changed);
+    return changed;
+  };
   watchDeploys();
   rehearseInside();
   await runtime.init();
@@ -775,6 +820,7 @@ function tellNotes() {
 }
 
 function step(m: Message, body?: Uint8Array<ArrayBuffer>) {
+  beginTurn(undefined);
   if ("query" in m) {
     final = !!m.last;
     // null, from /api/run: whatever it is. It gets here only if it isn't a mutation or an action.
@@ -871,6 +917,7 @@ function step(m: Message, body?: Uint8Array<ArrayBuffer>) {
     const scope = begin(0, "startup", "other");
     options = { ...m.boot, mb: m.mb ?? m.boot.mb };
     rehearses = !!m.rehearses;
+    acts = m.acts ?? 0;
     boot(m.deployment ?? null, body).then(
       () => ((ready = true), emit({ ready: VERSION, ...whatRuns() })),
       (err) => ((scope.over = true), emit({ broken: err instanceof Error ? err.message : String(err), plain: err instanceof OnebaseError })),
@@ -881,7 +928,7 @@ function step(m: Message, body?: Uint8Array<ArrayBuffer>) {
 /** Called by the bundle's entry file. */
 export function serve(app: Omit<ProjectCode, "auth" | "crons"> & { authConfig: ProjectCode["auth"]; crons: { jobs: ProjectCode["crons"] } | null }, browserClient: string, adminPage: DashboardAssets) {
   const { authConfig, crons, ...rest } = app;
-  code = { ...rest, auth: authConfig, crons: crons?.jobs ?? [] };
+  code = { ...rest, source: { embedded: true }, auth: authConfig, crons: crons?.jobs ?? [] };
   client = browserClient;
   dashboard = adminPage;
   Object.assign(globalThis, { step, idle, stopped });

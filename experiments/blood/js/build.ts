@@ -60,6 +60,8 @@ const FASTER: Record<string, [from: string, to: string][]> = {
   "engine/calllog.ts": [
     [`const capture = new AsyncLocalStorage`, `export const capture = new AsyncLocalStorage`],
     [`function reasonOf(`, `export function reasonOf(`],
+    [`const bucketOf =`, `export const bucketOf =`],
+    [`const FN_SLOT_MS =`, `export const FN_SLOT_MS =`],
   ],
   // The Blood half has the live queries. This one only has those asked for over HTTP with a token.
   "engine/sync.ts": [
@@ -74,6 +76,7 @@ const FASTER: Record<string, [from: string, to: string][]> = {
     ],
   ],
   "engine/database.ts": [
+    [`function wellFormed(value`, `export function wellFormed(value`],
     [
       `function checkStorable(value: unknown, path: string, depth = 1): void {\n`,
       `/** Whether checkStorable() finds nothing wrong. */
@@ -119,7 +122,7 @@ const entry = [
 ].join("\n");
 
 /**
- * What fast.ts and native_* in engines/quickjs.c do in place of onebase, as it was when they were written: every function between a
+ * What fast.ts, hot.blood and native_* in engines/quickjs.c and hot.c do in place of onebase, as it was when they were written: every function between a
  * client's call and its handler, and between ctx.db and the SQL. Also those that say whether that's right for a call (which function
  * and tables it means, what a document may be), and those with an `await` on the way: see `soon` in native.ts. Not what is only
  * called, or only says what's wrong.
@@ -135,16 +138,20 @@ const REPEATED: Record<string, Record<string, string>> = {
     tableTag: "2e122473", newId: "9918b758", isIdForTable: "e5d7d01d", ID_ALPHABET: "f5277c3b", ID_PATTERN: "85cd053",
   },
   "engine/calllog.ts": {
-    track: "e95f0e4", "CallLog.add": "81d036ed",
+    track: "e95f0e4", "CallLog.add": "81d036ed", "CallLog.measure": "8982e8c4", "TimeRing.add": "38683a97", FN_SLOT_MS: "dbb3355e", SLOW_MS: "4d759c4d",
   },
   "engine/catalog.ts": {
-    tableMount: "3b176c04", validatesTable: "3bcf870d", "TableScope.table": "ef89e4fb", "TableScope.owns": "cc13be7",
+    tableMount: "3b176c04", validatesTable: "3bcf870d", "TableScope.table": "ef89e4fb", "TableScope.owns": "cc13be7", indexIdent: "d543f943",
   },
   "engine/code.ts": {
     lookupFunction: "610e71d5",
   },
   "engine/database.ts": {
     checkStorable: "696e8355", prepareValue: "eef4b286", loadRaw: "d1562f90", tableFirst: "bca44c5d", get: "b629fb2e", insert: "9cced50f", prepareInsert: "5cc8568a", store: "72e43a1b", withTx: "c1f96de9", existing: "c4997d67", writeDoc: "c04456fb", patch: "8a104deb", replace: "b3c18ab5", delete: "ebcf1e1e", readerView: "81f6be83", writerView: "c5dae3f5", cleanDocument: "594edcb8", "DatabaseImpl.constructor": "db7c0ad4", withScope: "259db359", checkTable: "704f74aa", validateDoc: "dcab571e", requireId: "43f36800", syncSearch: "3e2bbfc0", syncVectors: "44383c25",
+    "QueryImpl.withIndex": "395201c6", "QueryImpl.checkRange": "55b85b57", "QueryImpl.order": "77ea0f8", "QueryImpl.keys": "8d97bea", "QueryImpl.condSql": "bbe65840", "QueryImpl.run": "9056aaa1", "QueryImpl.rows": "966f448b", "QueryImpl.shouldNameIndex": "9978b703", "QueryImpl.recordRead": "db4f7254", "QueryImpl.collect": "883fff82", "QueryImpl.take": "3b765817", "QueryImpl.first": "ef45d6d1", "QueryImpl.unique": "59f60ec3", condSql: "5e9e1679", checkPlan: "86cdbbed", indexFields: "af9c5d79", "DatabaseImpl.query": "bd513187", getPath: "99585240", wellFormed: "7476b6b6",
+  },
+  "engine/dialect.ts": {
+    sqliteEncode: "ba8a4296", tableLiteral: "16e2e97", sqliteDialect: "6a998c0f",
   },
   "engine/driver.ts": {
     retrying: "a48f4710", savepoint: "f1ba3605", whileOpen: "ad450fba", "PostgresDriver.read": "788c0e3", "PostgresDriver.write": "6132228e", "SqliteDriver.exec": "636d5be5", "SqliteDriver.write": "603ac846",
@@ -170,7 +177,8 @@ const REPEATED: Record<string, Record<string, string>> = {
 function linesOf(lines: string[], path: string): string[] | null {
   const [name, holder] = path.split(".").reverse();
   if (holder) lines = linesOf(lines, holder) ?? [];
-  const starts = lines.filter((line) => new RegExp(`^((export )?const ${name}\\b.*;|(export )?const ${name}\\b.*[{(]| {0,2}(export |private |async |function |class )*${name}(?=[(<{ ]).*[{(])$`).test(line));
+  let starts = lines.filter((line) => new RegExp(`^((export )?const ${name}\\b.*;|(export )?const ${name}\\b.*[{(]| {0,2}(export |private |async |function |class )*${name}(?=[(<{ ]).*[{(])$`).test(line));
+  if (starts.length > 1) starts = starts.filter((line) => line[0] !== " "); // a function and a method of the same name
   if (starts.length !== 1) return null;
   const start = lines.indexOf(starts[0]!);
   const close = `${/^ */.exec(starts[0]!)![0]}}`;
@@ -188,7 +196,7 @@ async function checkRepeated() {
       if (is !== was) changed.push(`${file}: ${name} (${is})`);
     }
   }
-  if (changed.length) throw new Error(`js/fast.ts and engines/quickjs.c repeat functions of onebase that have changed:\n  ${changed.join("\n  ")}`);
+  if (changed.length) throw new Error(`js/fast.ts, hot.blood and the engine repeat functions of onebase that have changed:\n  ${changed.join("\n  ")}`);
 }
 await checkRepeated();
 

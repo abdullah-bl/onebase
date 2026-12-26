@@ -100,6 +100,13 @@ pub fn Db.prepare(db: Db, sql: str) -> Stmt needs { C } fails { Failed } {
     s
 }
 
+/// Prepares a statement for the engine, which keeps it as a number. `sql` ends with a zero.
+pub fn Db.prepare_raw(db: Db, sql: [u8]) -> Option<u64> needs { C } {
+    let s = Stmt { raw: 0 }
+    if C.prepare(db, sql, sql.len().to_i32(), PERSISTENT, mut s, 0) != 0 { return .None }
+    .Some(s.raw)
+}
+
 pub fn Db.watch_wal(db: Db) needs { C } { C.watch_wal(db) }
 
 /// How many rows the last write changed.

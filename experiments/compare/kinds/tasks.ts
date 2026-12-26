@@ -53,3 +53,14 @@ export const addFour = mutation({
 });
 
 export const count = query({ args: {}, handler: async (ctx) => (await ctx.db.query("projects").collect()).length });
+
+/** One document. */
+export const get = query({ args: { id: v.id("tasks") }, handler: async (ctx, { id }) => await ctx.db.get(id) });
+
+/** A project's tasks, by position. */
+export const list = query({
+  args: { project: v.id("projects") },
+  handler: async (ctx, { project }) => await ctx.db.query("tasks").withIndex("by_project", (q) => q.eq("project", project)).take(10),
+});
+
+export const ping = query({ args: {}, handler: async () => "pong" });

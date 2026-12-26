@@ -20,7 +20,7 @@ import { AsyncLocalStorage } from "./async_hooks";
 import { checkImports, load } from "./deploy";
 import { HostDriver, type Tx } from "./driver";
 import { HostPostgres, Unreachable, unreachable } from "./driver-postgres";
-import { Change, mutate, query, setUp } from "./fast";
+import { Change, keyValue, mutate, query, setUp } from "./fast";
 import { native } from "./native";
 import { basename, extname, join } from "./node/path";
 import { format } from "./node/util";
@@ -217,7 +217,7 @@ function idle(): boolean {
   if (written.length) {
     const writes = written;
     written = []; // first: if this fails, it shouldn't fail in every turn from now on
-    emit({ wrote: [...writeKeys(writes)] });
+    native.emit('{"wrote":1}', native.encode(writeKeys(writes)));
   }
   sayWhen();
   return false;
@@ -245,7 +245,6 @@ function stopped(why: number) {
 
 // ---------- What was read and written, as keys the Blood half can match ----------
 
-const keyValue = (value: unknown) => JSON.stringify(value ?? null);
 const indexesOf = (table: string) => ((runtime.catalog?.tables[table] as any)?.indexes ?? []) as { name: string; fields: string[] }[];
 
 /**
@@ -254,7 +253,7 @@ const indexesOf = (table: string) => ((runtime.catalog?.tables[table] as any)?.i
  * query may re-run for nothing, but never misses a change.
  */
 function readKeys(reads: ReadSet): string[] {
-  const keys = new Set<string>();
+  const keys = new Set<string>((reads as { keys?: string[] }).keys); // those of queries that the engine took
   for (const id of reads.ids) keys.add(`i|${id}`);
   for (const { table, eq } of reads.ranges) {
     const values = new Map(eq);
@@ -275,16 +274,19 @@ function readKeys(reads: ReadSet): string[] {
 
 let written: Write[] = [];
 /** Without the gaps that onebase leaves in the list when nested mutations side by side fail in the order they began. */
-const wrote = (writes: Write[]) => void written.push(...writes.filter(Boolean));
+function wrote(writes: Write[]) {
+  for (let i = 0; i < writes.length; i++) if (writes[i]) written.push(writes[i]!);
+}
 let ready = false;
 /** Any result may be another now: every live query runs again. */
 const changedAnywhere = () => void (ready && emit({ functions: functionTypes(), deployment: runtime.deployment?.id ?? null, same: true }));
 
-function writeKeys(writes: Write[]): Set<string> {
+/** Each on a line. */
+function writeKeys(writes: Write[]): string {
   const keys = new Set<string>();
   for (const write of writes) {
-    if (write instanceof Change) {
-      for (const key of write.keys) keys.add(key);
+    if (write instanceof Change && write.keys !== null) {
+      keys.add(write.keys);
       continue;
     }
     const { table, id, before, after } = write;
@@ -301,7 +303,7 @@ function writeKeys(writes: Write[]): Set<string> {
       }
     }
   }
-  return keys;
+  return [...keys].join("\n");
 }
 
 // ---------- Startup ----------
@@ -564,7 +566,8 @@ const endsSession = (err: unknown) => (err instanceof AuthError || err instanceo
 
 function step(m: Message, body?: Uint8Array<ArrayBuffer>) {
   if ("query" in m) {
-    if (m.as === "query" && driver instanceof HostDriver && query(m.query, m)) return;
+    // null, from /api/run: whatever it is. It gets here only if it isn't a mutation or an action.
+    if ((m.as === "query" || m.as === null) && driver instanceof HostDriver && query(m.query, m)) return;
     const scope = begin(m.id, m.query, "query");
     const readSet: ReadSet = { ids: new Set(), ranges: [] };
     try {

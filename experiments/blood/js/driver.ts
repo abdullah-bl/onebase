@@ -45,10 +45,17 @@ function perform(kind: number, sql: string, params: unknown[]): any {
     return native.sql(kind, number, known ? null : sql, params);
   } catch (err) {
     map.delete(sql); // it may have failed to prepare, and then the number stands for nothing
-    if (kind < READER && (err as { undone?: boolean }).undone) gone = err;
-    throw (err as { code?: string }).code === "SQLITE_FULL" ? new StorageFullError(describeFullDisk(path)) : err;
+    throw failure(err, kind);
   }
 }
+function failure(err: unknown, kind: number) {
+  if (kind < READER && (err as { undone?: boolean }).undone) gone = err;
+  return (err as { code?: string }).code === "SQLITE_FULL" ? new StorageFullError(describeFullDisk(path)) : err;
+}
+/** Those that native.row() and native.put() run. */
+const READ = "SELECT id, tbl, ct, doc FROM documents WHERE id = ?";
+const PUTS = ["", "INSERT INTO documents (id, tbl, ct, doc) VALUES (?, ?, ?, ?)", "UPDATE documents SET doc = ? WHERE id = ?", "DELETE FROM documents WHERE id = ?"] as const;
+export const [, INSERT, UPDATE, DELETE] = [0, 1, 2, 3] as const;
 let path = "";
 
 /** Stands for a statement of onebase's that fills a new vector index: see `fill` below. The index's name comes after it. */
@@ -99,6 +106,29 @@ export class Tx implements Exec {
   }
   private refusal() {
     return this.dead === ENDED ? alreadyFinished() : this.dead!;
+  }
+  /** A document's row. */
+  row(id: string): Row | null {
+    const on = this.on_;
+    let row: Row | null | undefined;
+    return on < 0 || (row = native.row(on, id)) === undefined ? (this.send(GET, READ, [id])[0] ?? null) : row;
+  }
+  /** Writes a document. `size`: about how much there is in the parameters. */
+  put(which: 1 | 2 | 3, params: unknown[], size: number) {
+    if (this.on_) return void this.send(RUN, PUTS[which], params); // that says why it can't
+    try {
+      native.put(which, params);
+    } catch (err) {
+      throw failure(err, RUN);
+    }
+    if (redo && room > 0) {
+      redo.push(RUN, PUTS[which], params);
+      room -= 1000 + size;
+    }
+  }
+  /** Which connection a statement would go to now, 0 or READER. -1: neither, it's refused. */
+  get on_() {
+    return this.dead || (!this.on && gone) ? -1 : this.on;
   }
   end() {
     this.dead ??= ENDED;

@@ -2,7 +2,7 @@ namespace onebase
 
 const USAGE: str = "Usage: onebase_blood <app bundle> [port] [database file] [address] [folder of files to serve]
 Database: a SQLite file, or a postgres:// URL. Without one, ONEBASE_DB says which; with Postgres, files are kept in ONEBASE_DATA.
-Address: 127.0.0.1 (the default) or 0.0.0.0. The app sees this program's environment variables;
+Address: 127.0.0.1 (the default), 0.0.0.0 for every one of this machine, or :: for every one with IPv6 too. The app sees this program's environment variables;
 ONEBASE_SITE_URL is where people reach it, and ONEBASE_ADMIN_KEY the key for the dashboard at /_admin.
 ONEBASE_RATE_LIMIT, like 100/10s or 600/m, is how often one client may call functions. Behind a proxy that sets
 X-Forwarded-For, ONEBASE_TRUST_PROXY=1 says so (or how many proxies there are).
@@ -59,9 +59,15 @@ pub fn main() -> u8 {
             return 2
         }
         let doors = onebase.server.Doors { rate, hops, fly: !env("FLY_APP_NAME").is_empty() }
-        let everywhere = (args.get(3) ?? "") == "0.0.0.0"
-        let address = std.sys.Ipv4Addr.from_bits(if everywhere { 0 } else { 0x7f00_0001 })
-        let site = (try std.os.env("ONEBASE_SITE_URL")).ok() ?? (if everywhere { "http://localhost:$port" } else { "http://127.0.0.1:$port" })
+        let host = args.get(3) ?? "127.0.0.1"
+        let address = match (try std.sys.SocketAddr.parse_ip(if host == "localhost" { "127.0.0.1" } else { host }, port.to_u16())) {
+            .Ok(a) => a
+            .Err(_) => {
+                std.sys.Stdio.eprintln("\"$host\" isn't an address: use 127.0.0.1, 0.0.0.0 or ::, for example.")
+                return 2
+            }
+        }
+        let site = (try std.os.env("ONEBASE_SITE_URL")).ok() ?? (if host == "127.0.0.1" { "http://127.0.0.1:$port" } else { "http://localhost:$port" })
         provide { onebase.engine.Js, onebase.sqlite.C, std.tasks.PoolTasks } {
             // Without libpq, unless the connection needs it or it's asked for.
             let direct: Option<pg.Config> = if onebase.store.is_postgres(path) && env("ONEBASE_LIBPQ") != "1" { onebase.postgres.direct(path) } else { .None }
@@ -79,7 +85,7 @@ pub fn main() -> u8 {
                 }
                 let megabytes = std.num.parse_u64((try std.os.env("ONEBASE_QUERY_CACHE_MB")).ok() ?? "") ?? CACHE_MB
                 let cache = std.num.min(megabytes << 20, onebase.engine.Js.memory_limit() / CACHE_SHARE)
-                run(std.sys.SocketAddr.v4(address, port.to_u16()), path, direct, plan, cache, move doors, if remote { .Some(std.num.max(2, pool)) } else { .None }, readers, "Listening on port $port")?
+                run(address, path, direct, plan, cache, move doors, if remote { .Some(std.num.max(2, pool)) } else { .None }, readers, "Listening on port $port")?
                 .Some("The server stopped.")
             } catch {
                 std.sys.IoError { path, kind } => .Some("Can't be opened: $path ($kind)")

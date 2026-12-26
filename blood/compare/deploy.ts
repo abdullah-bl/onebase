@@ -10,6 +10,8 @@ import { VERSION } from "../../src/version";
 import { SERVERS, start, type Server, type Which } from "./servers";
 
 const KEY = "a-key-only-for-this-test";
+// At the end every note is read in one query, and a fast machine writes more of them than a query may read.
+process.env.ONEBASE_MAX_READS ??= "10000000";
 process.env.ONEBASE_ADMIN_KEY = KEY;
 const PORT = Number(process.env.COMPARE_PORT ?? 3990);
 const parts = process.argv.slice(2);

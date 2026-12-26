@@ -1,7 +1,7 @@
 /// Queries for a Postgres database, in engines of their own: each has a thread, and goes on with others while the database works
 /// on one. So they use every core, and one that computes for long holds up neither what writes nor the queries in other engines.
 ///
-/// server.blood says which engine a query goes to. Until one has started, that's the first engine.
+/// server.blood says which engine a query goes to. If none can start, that's the first engine.
 namespace onebase.reader
 
 pub enum Message {
@@ -63,6 +63,7 @@ pub fn work(at: u64, bell: i32, path: str, plan: onebase.app.Plan, lines: onebas
                             .None
                         }
                     }
+                    if engine is .Some(e) { onebase.engine.Js.shares(e, lines.to_readers.len().to_i32()) }
                     if engine is .Some(e) { w.push(onebase.writer.Writer.new(e, plan.limits)) }
                     let news = onebase.writer.nothing()
                     news.reader = .Some(Started { reader: at, code, fine: engine is .Some(_) })

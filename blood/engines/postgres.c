@@ -127,6 +127,23 @@ static Link *links, *unused; /* the unused ones are in `unused`, the last to be 
 typedef struct Waiter { struct Waiter *next; int64_t id; } Waiter;
 static Waiter *waiters, **last_waiter = &waiters;
 static int places_taken, places_held[OB_OWNERS]; /* by all, those that opened connections keep; and by each engine */
+static int places, places_used;                  /* how many there may be, and how many some engine has */
+static int shares[OB_OWNERS];                    /* how many an engine for queries may have; 0 for the others */
+
+/* Whether an engine may have another one. A query that never ends keeps all that its engine has until its time is up. So the
+   engines for queries share them evenly, and the last one is for the first engine, which writes. If that has one already, nothing
+   is kept back: under many writes, everybody takes turns. */
+static int may_have(int owner) {
+    int kept = owner && !places_held[0];
+    return places - places_used > kept && (!shares[owner] || places_held[owner] < shares[owner]);
+}
+/* This engine answers queries, and is one of `of`. */
+void ob_pg_share(int64_t owner, int of) {
+    pthread_mutex_lock(&lock);
+    int share = (places - 1 + of - 1) / of; /* rounded up */
+    shares[owner % OB_OWNERS] = share > 1 ? share : 1;
+    pthread_mutex_unlock(&lock);
+}
 
 static Link **find(Link **at, int number) {
     while (*at && (*at)->number != number) at = &(*at)->next;
@@ -139,14 +156,15 @@ static void free_link(Link *l) {
 
 /* These want `lock`, and give what's left to say to ob_pg_say, which takes it itself, in `told`. */
 typedef struct { int64_t id; char text[16]; } Told;
-/* The next engine in line gets this connection, or with none, the place of one. Returns whether there was any. */
+/* The next engine in line that may have it gets this connection, or with none, the place of one. Returns whether there was any. */
 static int pass_on(Link *l, Told *told) {
-    Waiter *w = waiters;
+    Waiter **at = &waiters, *w;
+    while ((w = *at) && !may_have((w->id >> OB_OWN) % OB_OWNERS)) at = &w->next;
     if (!w) return 0;
-    if (!(waiters = w->next)) last_waiter = &waiters;
+    if (!(*at = w->next)) last_waiter = at;
     told->id = w->id;
     snprintf(told->text, sizeof told->text, "%d", l ? l->number : -1);
-    places_held[(w->id >> OB_OWN) % OB_OWNERS]++;
+    places_held[(w->id >> OB_OWN) % OB_OWNERS]++, places_used++;
     if (l) l->owner = w->id >> OB_OWN, l->next = links, links = l;
     free(w);
     return 1;
@@ -158,24 +176,26 @@ static void tell(const Told *told) {
 static int ask_blood(int what, int64_t id, int conn);
 static void close_it(int conn);
 
-/* A connection that nobody uses, or -1 for a place to open one in, of which there are `most`. If there's neither, `id` hears
+/* A connection that nobody uses, or -1 for a place to open one in, of which there are `most`. If it can't have either, `id` hears
    of the next, and this returns 0. Only the engine matters in an `id` that has no number: then nobody hears. */
 int ob_pg_borrow(int64_t id, int most) {
     int64_t owner = id >> OB_OWN;
     int nameless = !(id & ((1ll << OB_OWN) - 1)), got = 0;
     Told told = {0};
     pthread_mutex_lock(&lock);
-    Link *l = unused;
+    places = most;
+    int may = may_have(owner % OB_OWNERS);
+    Link *l = may ? unused : NULL;
     if (l) {
         unused = l->next;
         l->owner = owner, l->next = links, links = l;
         got = l->number;
-    } else if (places_taken < most) {
+    } else if (may && places_taken < most) {
         places_taken++;
         got = -1;
     }
     if (got) {
-        places_held[owner % OB_OWNERS]++;
+        places_held[owner % OB_OWNERS]++, places_used++;
         if (!nameless) told.id = id, snprintf(told.text, sizeof told.text, "%d", got);
     } else if (!nameless) {
         Waiter *w = malloc(sizeof *w);
@@ -192,7 +212,7 @@ int ob_pg_borrow(int64_t id, int most) {
 void ob_pg_give(int64_t owner, int conn) {
     Told told = {0};
     pthread_mutex_lock(&lock);
-    places_held[owner % OB_OWNERS]--;
+    places_held[owner % OB_OWNERS]--, places_used--;
     Link **at = find(&links, conn), *l = conn ? *at : NULL;
     if (l) *at = l->next;
     if (!pass_on(l, &told)) {
@@ -229,7 +249,8 @@ void ob_pg_leave(int64_t owner) {
         else last_waiter = &w->next;
     }
     int left = places_held[owner % OB_OWNERS];
-    places_held[owner % OB_OWNERS] = 0;
+    places_held[owner % OB_OWNERS] = shares[owner % OB_OWNERS] = 0;
+    places_used -= left;
     for (; left; left--)
         if (n == sizeof told / sizeof *told || !pass_on(NULL, &told[n])) places_taken--;
         else n++;

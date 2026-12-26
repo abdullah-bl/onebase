@@ -1,4 +1,4 @@
-// Runs the same checks against every server: bun compare/check.ts [server, crash, handover, vectors]
+// Runs the same checks against every server: bun compare/check.ts [server, crash, handover, vectors, limits]
 // Name some to run only those; each uses ports of its own, so they can run side by side.
 import { OnebaseClient } from "../../src/client/index";
 import { Database } from "bun:sqlite";
@@ -232,6 +232,27 @@ async function vectors(other: Which) {
   await last.stop();
 }
 
+/** What one call may read and write is set in the same variables. */
+async function limits(which: Which, port: number) {
+  const set = { ONEBASE_MAX_READS: "3", ONEBASE_MAX_WRITES: "0", ONEBASE_MAX_DOCUMENT_MB: "0.001", ONEBASE_MAX_WRITE_MB: "off" };
+  Object.assign(process.env, set);
+  const s = await start(which, port).finally(() => { for (const name in set) delete process.env[name]; });
+  try {
+    console.log(`${which}, with limits`);
+    const channel = await call(s.url, "channels:getOrCreate", { name: "general" });
+    const send = (body: string) => call(s.url, "messages:send", { channel, author: "Ada", body });
+    for (let i = 0; i < 3; i++) await send("short");
+    ok("as many documents as may be read", (await call(s.url, "messages:list", { channel })).length === 3);
+    const long = await error(send("x".repeat(1100)));
+    ok("a document that's too large", /1 KB/.test(long ?? "") && /ONEBASE_MAX_DOCUMENT_MB/.test(long ?? ""), long);
+    await send("one more");
+    const many = await error(call(s.url, "messages:list", { channel }));
+    ok("one document too many", /more than 3 documents/.test(many ?? "") && /ONEBASE_MAX_READS/.test(many ?? ""), many);
+  } finally {
+    await s.stop();
+  }
+}
+
 const parts = process.argv.slice(2);
 const wanted = (part: string) => !parts.length || parts.includes(part);
 for (const [i, which] of SERVERS.entries()) {
@@ -244,6 +265,7 @@ for (const [i, which] of SERVERS.entries()) {
     }
   }
   if (wanted("crash")) await crash(which, 3961 + i);
+  if (wanted("limits")) await limits(which, 3976 + i);
 }
 for (const other of ["blood", "rust"] as const) if (wanted("handover") && SERVERS.includes("onebase") && SERVERS.includes(other)) await handOver(other);
 if (wanted("vectors") && SERVERS.includes("onebase") && SERVERS.includes("blood")) await vectors("blood");

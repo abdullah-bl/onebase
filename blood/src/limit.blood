@@ -72,10 +72,11 @@ pub fn Limiter.why(l: Limiter, ms: u64) -> str { "Too many requests (limit: ${l.
 
 pub fn seconds(ms: u64) -> u64 { (ms + 999) / 1000 }
 
-/// An IPv4 address, from its bits.
-pub fn address(bits: u32) -> str {
-    let n = bits.to_u64()
-    "${n >> 24}.${(n >> 16) & 255}.${(n >> 8) & 255}.${n & 255}"
+/// How an address is written. An IPv4 one is there as the last part of an IPv6 one.
+pub fn address(ip: std.sys.Ipv6Addr) -> str {
+    let (hi, n) = (ip.hi, ip.lo)
+    if hi != 0 || n >> 32 != 0xffff { return ip.text() }
+    "${(n >> 24) & 255}.${(n >> 16) & 255}.${(n >> 8) & 255}.${n & 255}"
 }
 
 /// The client in an X-Forwarded-For header, when `hops` proxies in front of this server add to it. What's further left was

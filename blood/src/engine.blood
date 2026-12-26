@@ -20,6 +20,7 @@ pub shareable extern service Js {
     /// What the code of an engine that only answers queries asks for from outside comes to it from now on, and rings `bell`, if
     /// that's above 0. Below 0: no longer.
     fn waits(e: Engine, bell: i32) = "ob_js_waits";
+    fn shares(e: Engine, of: i32) = "ob_js_shares";
     /// Only the time this engine's thread really runs counts for its limit, and this is how much that was, in ms.
     fn own_time(e: Engine) = "ob_js_own_time";
     fn time(e: Engine) -> u64 = "ob_js_time";
@@ -37,7 +38,8 @@ pub shareable extern service Js {
     fn memory_used(trim_above: i32) -> i32 = "ob_memory_used";
     fn resident_mb() -> u64 = "ob_resident_mb";
     fn cores() -> u64 = "ob_cores";
-    fn peer(fd: i32) -> u32 = "ob_peer";
+    fn peer(fd: i32) -> u64 = "ob_peer";
+    fn peer_low() -> u64 = "ob_peer_low";
     /// Readable when `wake_loop` has been called, until `woken` is.
     fn loop_fd() -> i32 = "ob_loop_fd";
     fn wake_loop() = "ob_loop_wake";

@@ -33,6 +33,12 @@ test "the client is the address the nearest trusted proxy saw" {
     assert forwarded(" , ", 1) is .None
 }
 
+test "addresses are written as usual" {
+    assert address(std.sys.Ipv6Addr { hi: 0, lo: 0xffff_0102_0304 }) == "1.2.3.4"
+    assert address(std.sys.Ipv6Addr.LOCALHOST) == "::1"
+    assert network(address(std.sys.Ipv6Addr { hi: 0x2001_0db8_0000_0001, lo: 5 })) == "2001:db8:0:1::/64"
+}
+
 test "networks are those of onebase" {
     let same = [
         ("1.2.3.4", "1.2.3.4"), ("::ffff:1.2.3.4", "1.2.3.4"), ("0:0:0:0:0:ffff:1.2.3.4", "1.2.3.4"), ("::1.2.3.4", "1.2.3.4"),

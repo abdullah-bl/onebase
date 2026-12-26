@@ -3,8 +3,8 @@
 namespace onebase.writer
 
 pub enum Message {
-    /// For the script: see runtime.ts.
-    Step { text: str, body: std.bytes.Bytes },
+    /// For the script: see runtime.ts. `patient`: a client's action. It may go on for long anyway, so writes go first.
+    Step { text: str, body: std.bytes.Bytes, patient: bool = false },
     Stop
 }
 
@@ -50,6 +50,8 @@ const GROUP: u64 = 256
 const FEW: u64 = 16
 /// How long to wait, in ms, before trying again to save.
 const AGAIN_MS: i64 = 10
+/// While there are writes to do, actions and what they wait for get as much time as those took, but at least this much.
+const PATIENT_NS: u64 = 1_000_000
 /// News is held back this long at most while there's more to do.
 const HOLD_NS: u64 = 3_000_000
 
@@ -68,14 +70,21 @@ pub fn work(js: onebase.engine.Engine, limits: onebase.engine.Limits, lines: one
     let w = Writer.new(js, limits)
     let bell = onebase.engine.Js.first_bell()
     let running = true
+    // Actions that nobody has started yet.
+    let later: std.VecDeque<Message> = std.VecDeque.new()
     while running {
         let all: Vec<Message> = []
         let _ = lines.to_writer.drain(mut all)
-        let from = std.sys.Clock.now()
+        let start = std.sys.Clock.now()
+        let from = start
         let since: u64 = 0
         Vec.drain_with<Message>(move all) { move message =>
             match move message {
-                .Step { text, body } => {
+                .Step { text, body, patient } => {
+                    if patient {
+                        later.push_back(Message.Step { text: move text, body: move body, patient })
+                        return
+                    }
                     if text.starts_with("{\"id\":") { let _ = onebase.engine.Js.calls(-1) }
                     let _ = w.step(text, body.view_of(), lines)
                 }
@@ -94,10 +103,29 @@ pub fn work(js: onebase.engine.Engine, limits: onebase.engine.Limits, lines: one
                 from = std.sys.Clock.now()
             }
         }
-        let _ = w.work(TASKS, lines)
+        // What has been written is saved first.
+        let until = std.sys.Clock.now()
+        until += std.num.max(until - start, PATIENT_NS)
+        let n: u64 = 0
+        while w.work(1, lines) > 0 {
+            n += 1
+            if n >= TASKS || (lines.to_writer.len() > 0 && std.sys.Clock.now() > until) { break }
+        }
+        n = TASKS
+        while later.pop_front() is .Some(message) {
+            if move message is .Step { text, body, .. } {
+                let _ = onebase.engine.Js.calls(-1)
+                let _ = w.step(text, body.view_of(), lines)
+                n += 1
+            }
+            if w.opened && n >= TASKS + FEW { break }
+            if running && (lines.to_writer.len() > 0 || onebase.engine.Js.due(w.js) == 0) && std.sys.Clock.now() > until { break }
+        }
+        // Some of those may have written already.
+        if w.opened { let _ = w.save(lines) }
         w.tell(lines.from_writer)
         onebase.engine.Js.tend_wal()
-        if lines.to_writer.len() == 0 && running { onebase.engine.Js.rest(bell, if w.opened { AGAIN_MS } else { onebase.engine.Js.due(w.js) }) }
+        if lines.to_writer.len() == 0 && later.is_empty() && running { onebase.engine.Js.rest(bell, if w.opened { AGAIN_MS } else { onebase.engine.Js.due(w.js) }) }
     }
 }
 

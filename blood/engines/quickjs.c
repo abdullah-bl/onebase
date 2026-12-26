@@ -2456,6 +2456,8 @@ void ob_js_waits(ObEngine *e, int bell) {
     ob_disown(e->owner);
     e->owner = bell < 0 ? 0 : ob_own(bell);
 }
+/* It answers queries for a Postgres database, as one of `of` engines. */
+void ob_js_shares(ObEngine *e, int of) { ob_pg_share(e->owner, of); }
 
 static void start_turn(ObEngine *e, uint64_t ms) {
     drop_thrown(e);

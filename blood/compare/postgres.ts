@@ -170,6 +170,16 @@ async function longest(s: Server, n: number, make: (i: number) => [string, unkno
   }
 }
 {
+  // The same as the first thing a server hears, when it has one engine for queries at most: it mustn't get all the connections.
+  const s = await start("blood", port + 8);
+  const spinning = Array.from({ length: 12 }, () => call(s, "spinInQuery"));
+  await Bun.sleep(100);
+  const writes = await longest(s, 200, () => ["bump", { name: "beside" }]);
+  say(!writes.failed && writes.ms < 1000, `beside 12 endless queries on a server that has just started: 200 writes, the longest ${writes.ms.toFixed(0)} ms`);
+  await Promise.all(spinning);
+  await s.stop();
+}
+{
   // The most connections there may be, whatever the engines do.
   const sql = new SQL(process.env.COMPARE_DB!.replace("WHICH", "blood"), { max: 1 });
   const connections = async () => Number((await sql`SELECT count(*) AS n FROM pg_stat_activity WHERE datname = current_database() AND backend_type = 'client backend'`)[0].n);

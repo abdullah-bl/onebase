@@ -1,0 +1,28 @@
+/// An experiment: a small onebase-style server in Blood. See README.md.
+Package {
+    name: "onebase_blood"
+    version: "0.3.0"
+    toolchain: "0.0.23"
+    entry: "onebase.main"
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+    // The real SQLite, compiled in, as the JavaScript engine is: engines/build.sh compiles both. Get vendor/ with the
+    // command in README.md.
+    ffi: Ffi {
+        symbols: ["sqlite3_*", "memcpy", "strlen", "ob_*"]
+        common: Link {
+            c_sources: ["engines/services.c", "engines/postgres.c"]
+            // engines/quickjs.c, which includes the whole JavaScript engine, and SQLite.
+            libs: ["engine"]
+            ld_flags: ["-Lvendor/lib"]
+            include_dirs: ["vendor", "engines"]
+            c_flags: ["-O3"]
+        }
+    }
+}

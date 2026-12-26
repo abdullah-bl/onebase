@@ -1,0 +1,180 @@
+/// What would hold up the event loop: vector searches, bringing their indexes into memory, and starting more
+/// JavaScript engines. One task does it, with a connection of its own; a search uses all the cores.
+namespace onebase.background
+
+pub enum Order {
+    /// Finds the documents nearest to a vector. `id`: the number the answer goes under.
+    Search { id: i64, table: str, select: str, dimensions: u64, search: onebase.vectors.Search },
+    /// The vector of a document may have been written or removed.
+    Changed { table: str, id: str },
+    /// These indexes have been made, maybe in place of others with their names.
+    Made { tables: Vec<str> },
+    /// Another engine for queries, with the app in it, or with the code of a deployment.
+    Engine { deployment: Option<str> }
+}
+
+/// A vector index in memory, since somebody has searched it.
+priv struct Loaded {
+    name: str
+    index: onebase.vectors.Index
+    dimensions: u64
+    /// Finds one document's vector and tag.
+    one: onebase.sqlite.Stmt
+}
+
+/// A search, while its index is found.
+priv struct Asked { id: i64, table: str, select: str, dimensions: u64, search: onebase.vectors.Search }
+
+/// Follows orders until there are no more. `make`: starts an engine.
+pub fn work(orders: std.sync.Channel<Order>, engines: std.sync.Channel<Option<onebase.engine.Engine>>, path: str, plan: onebase.app.Plan)
+    needs { onebase.engine.Js, onebase.sqlite.C, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+{
+    let loaded: Vec<Loaded> = []
+    let connection: Option<onebase.sqlite.Db> = .None
+    while true {
+        // Everything there is to do. What was written comes first: a search may see it, and must if it was saved before.
+        let all: Vec<Order> = []
+        match (try orders.recv()) {
+            .Ok(first) => all.push(move first)
+            .Err(_) => return
+        }
+        let _ = orders.drain(mut all)
+        let asked: Vec<Asked> = []
+        Vec.drain_with<Order>(move all) { move order =>
+            match move order {
+                .Search { id, table, select, dimensions, search } => asked.push(Asked { id, table, select, dimensions, search: move search })
+                .Changed { table, id } => { if connection is .Some(db) { update(mut loaded, db, table, id) } }
+                .Made { tables } => forget(mut loaded, tables)
+                .Engine { deployment } => { let _ = engines.try_send(onebase.app.another(path, plan, plan.quick, deployment)) }
+            }
+        }
+        if asked.is_empty() { continue }
+        if connection is .None {
+            match (try onebase.store.reader(path)) {
+                .Ok(db) => connection = .Some(db)
+                .Err(e) => { for a in asked { say(a.id, false, e.message) } }
+            }
+        }
+        if connection is .Some(db) { search_all(mut loaded, db, asked) }
+    }
+}
+
+priv fn say(id: i64, fine: bool, text: str) needs { onebase.engine.Js } {
+    onebase.engine.Js.say_done(id, if fine { 1 } else { 0 }, text, text.len())
+}
+
+priv fn forget(mut loaded: Vec<Loaded>, tables: Vec<str>) needs { onebase.sqlite.C } {
+    let i: u64 = 0
+    while i < loaded.len() {
+        if tables.contains(loaded[i].name) {
+            loaded[i].one.finish()
+            let _ = try loaded.remove(i)
+        } else {
+            i += 1
+        }
+    }
+}
+
+priv fn update(mut loaded: Vec<Loaded>, db: onebase.sqlite.Db, table: str, id: str) needs { onebase.sqlite.C } {
+    for i in 0..loaded.len() {
+        if loaded[i].name != table { continue }
+        let q = loaded[i].one
+        q.text(1, id)
+        match (try add_rows(q, db, mut loaded[i].index, loaded[i].dimensions)) {
+            .Ok(n) => { if n == 0 { loaded[i].index.remove(id) } }
+            .Err(_) => {
+                // The next search reads it all again.
+                q.finish()
+                let _ = try loaded.remove(i)
+            }
+        }
+        return
+    }
+}
+
+/// Adds every row of a statement that gives a document's id, vector and tag, and returns how many.
+priv fn add_rows(q: onebase.sqlite.Stmt, db: onebase.sqlite.Db, mut index: onebase.vectors.Index, dimensions: u64) -> u64
+    needs { onebase.sqlite.C } fails { onebase.sqlite.Failed }
+{
+    let vector: Vec<f32> = Vec.with_capacity(dimensions)
+    for _ in 0..dimensions { vector.push(0.0) }
+    let added: u64 = 0
+    while q.next(db)? {
+        if !q.read_floats(1, mut vector.view_of_mut()) { continue }
+        let id = std.bytes.Bytes.with_capacity(20)
+        q.push_column(0, mut id)
+        let tag = std.bytes.Bytes.new()
+        q.push_column(2, mut tag)
+        index.put(id.to_str() ?? "", tag.to_str() ?? "", vector.view_of())
+        added += 1
+    }
+    added
+}
+
+/// Those of the same index are done at once.
+priv fn search_all(mut loaded: Vec<Loaded>, db: onebase.sqlite.Db, asked: Vec<Asked>)
+    needs { onebase.engine.Js, onebase.sqlite.C, std.sys.Random, std.tasks.Tasks }
+{
+    let done: Vec<bool> = []
+    for _ in asked { done.push(false) }
+    for first in 0..asked.len() {
+        if done[first] { continue }
+        let together: Vec<i64> = []
+        let searches: Vec<onebase.vectors.Search> = []
+        for i in first..asked.len() {
+            if asked[i].table == asked[first].table {
+                done[i] = true
+                together.push(asked[i].id)
+                searches.push(asked[i].search.clone())
+            }
+        }
+        let failed: Option<str> = try {
+            let at = index_of(mut loaded, db, asked[first])?
+            let found = loaded[at].index.search(searches.view_of())
+            for n in 0..together.len() { say(together[n], true, hits_json(found[n].view_of())) }
+            .None
+        } catch {
+            onebase.sqlite.Failed { message } => .Some(message)
+            std.sys.IoError { .. } => .Some("No random bytes from the system.")
+        }
+        if failed is .Some(message) {
+            for id in together { say(id, false, message) }
+        }
+    }
+}
+
+/// The place of an index in `loaded`, bringing it into memory first if it isn't.
+priv fn index_of(mut loaded: Vec<Loaded>, db: onebase.sqlite.Db, a: Asked) -> u64
+    needs { onebase.sqlite.C, std.sys.Random } fails { onebase.sqlite.Failed, std.sys.IoError }
+{
+    for i in 0..loaded.len() {
+        if loaded[i].name == a.table { return i }
+    }
+    // In the order the documents are in the file: they're much bigger than their vectors, and may have to come from disk.
+    let index = onebase.vectors.Index.new(a.dimensions)?
+    let all = db.prepare(a.select)?
+    let read = try add_rows(all, db, mut index, a.dimensions)
+    all.finish()
+    let _ = read?
+    let one = db.prepare("${a.select} AND d.id = ?")?
+    loaded.push(Loaded { name: a.table.clone(), index: move index, dimensions: a.dimensions, one })
+    loaded.len() - 1
+}
+
+/// What a search found, as JSON.
+priv fn hits_json(hits: [onebase.vectors.Hit]) -> str {
+    let out = std.bytes.Bytes.with_capacity(hits.len() * 64 + 2)
+    out.push_byte('[')
+    for i in 0..hits.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str("{\"_id\":\"")
+        out.push_str(hits[i].id)
+        out.push_str("\",\"_score\":")
+        let score = ""
+        std.text.push_f64_shortest(mut score, hits[i].score)
+        out.push_str(score)
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    std.bytes.Bytes.into_str_lossy(move out)
+}

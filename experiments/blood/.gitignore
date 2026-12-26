@@ -1,0 +1,12 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/onebase_blood
+*.sqlite*
+/vendor/
+/*.js

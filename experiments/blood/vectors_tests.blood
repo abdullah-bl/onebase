@@ -1,0 +1,83 @@
+namespace onebase.vectors
+
+/// Vectors that point a little further away from the first axis each time, so the nearest to it are known.
+priv fn fan(n: u64) -> Index needs { std.sys.Random } fails { std.sys.IoError } {
+    let index = Index.new(16)?
+    for i in 0..n {
+        let v: Vec<f32> = [1.0, i.to_f32() / 100.0]
+        while v.len() < 16 { v.push(0.0) }
+        index.put("d${1000 + i}", if i % 2 == 0 { "even" } else { "odd" }, v.view_of())
+    }
+    index
+}
+
+priv fn along_first_axis(limit: u64, move tag: Option<str>) -> Search {
+    let v: Vec<f32> = [2.0]
+    while v.len() < 16 { v.push(0.0) }
+    Search { vector: move v, limit, tag: move tag }
+}
+
+priv fn ids(hits: Vec<Hit>) -> str {
+    let out = ""
+    for h in hits { out.push(if out.is_empty() { h.id.clone() } else { " ${h.id}" }) }
+    out
+}
+
+test "searches together each get their own nearest, across chunks" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let found = fan(601)?.search([
+            along_first_axis(3, .None)
+            along_first_axis(2, .Some("odd"))
+            along_first_axis(5, .Some("neither"))
+            along_first_axis(256, .None)
+        ])
+        assert ids(found[0]) == "d1000 d1001 d1002"
+        assert found[0][0].score > 0.999999 && found[0][1].score < found[0][0].score
+        assert ids(found[1]) == "d1001 d1003"
+        assert found[2].is_empty()
+        assert found[3].len() == 256 && found[3][255].id == "d1255"
+    }
+}
+
+test "vectors of any length can be searched" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let index = Index.new(3)?
+        index.put("x", "", [1.0, 0.0, 0.1])
+        index.put("y", "", [0.0, 1.0, 0.1])
+        index.put("z", "", [0.0, 0.0, 9.0])
+        let found = index.search([Search { vector: [0.0, 0.1, 5.0], limit: 2, tag: .None }])
+        assert ids(found[0]) == "z y" && found[0][0].score > 0.999
+    }
+}
+
+test "equal scores come in order of id, and an empty index finds nothing" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let index = Index.new(16)?
+        assert index.search([along_first_axis(3, .None)])[0].is_empty()
+        let v: Vec<f32> = [1.0]
+        while v.len() < 16 { v.push(0.0) }
+        for id in ["c", "a", "d", "b", "e"] { index.put(id, "x", v.view_of()) }
+        assert ids(index.search([along_first_axis(3, .None)])[0]) == "a b c"
+    }
+}
+
+test "a document can be changed and removed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let index = fan(1030)?
+        for gone in ["d1000", "d1512", "d2029", "d1002", "d9999"] { index.remove(gone) }
+        assert index.len() == 1026
+        assert ids(index.search([along_first_axis(4, .None)])[0]) == "d1001 d1003 d1004 d1005"
+        assert ids(index.search([along_first_axis(1026, .None)])[0]).split(" ").len() == 1026
+        let away: Vec<f32> = [0.0, 1.0]
+        while away.len() < 16 { away.push(0.0) }
+        index.put("d1001", "odd", away.view_of())
+        index.put("d1003", "even", along_first_axis(1, .None).vector.view_of())
+        assert ids(index.search([along_first_axis(3, .None)])[0]) == "d1003 d1004 d1005"
+        assert ids(index.search([along_first_axis(2, .Some("even"))])[0]) == "d1003 d1004"
+        // Until there are none left.
+        for i in 0..1030 { index.remove("d${1000 + i}") }
+        assert index.len() == 0 && index.search([along_first_axis(3, .None)])[0].is_empty()
+        index.put("back", "", away.view_of())
+        assert ids(index.search([along_first_axis(3, .None)])[0]) == "back"
+    }
+}

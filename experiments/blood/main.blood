@@ -1,0 +1,150 @@
+namespace onebase
+
+const USAGE: str = "Usage: onebase_blood <app bundle> [port] [database file] [address] [folder of files to serve]
+Database: a SQLite file, or a postgres:// URL. Without one, ONEBASE_DB says which; with Postgres, files are kept in ONEBASE_DATA.
+Address: 127.0.0.1 (the default) or 0.0.0.0. The app sees this program's environment variables;
+ONEBASE_SITE_URL is where people reach it, and ONEBASE_ADMIN_KEY the key for the dashboard at /_admin.
+ONEBASE_RATE_LIMIT, like 100/10s or 600/m, is how often one client may call functions. Behind a proxy that sets
+X-Forwarded-For, ONEBASE_TRUST_PROXY=1 says so (or how many proxies there are)."
+
+/// What one call may take.
+const MS: u64 = 5000
+const MOST_MEMORY: u64 = 268_435_456
+/// ...and while it's on the event loop: see onebase.app.QUICK_MS.
+const QUICK_MEMORY: u64 = 50_331_648
+const LEAST_MEMORY: u64 = 33_554_432
+
+/// Connections to a Postgres server: see PostgresDriver in onebase's driver.ts.
+const POOL: u64 = 10
+/// How many MB of results to keep for whoever asks once, as in onebase, but no more than this part of the memory there is.
+const CACHE_MB: u64 = 64
+const CACHE_SHARE: u64 = 8
+
+/// A small server allows less: calls in every engine at once mustn't bring it down. There's one engine that writes, two for
+/// slow queries, and on the event loop one for each core.
+priv fn limits(cores: u64) -> onebase.engine.Limits needs { onebase.engine.Js } {
+    let all = onebase.engine.Js.memory_limit() / 4 * 3
+    let loop_takes = cores * QUICK_MEMORY
+    let share = if all > loop_takes { (all - loop_takes) / 3 } else { 0 }
+    onebase.engine.Limits { ms: MS, memory: std.num.max(LEAST_MEMORY, std.num.min(MOST_MEMORY, share)) }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let port = std.num.parse_u64(args.get(1) ?? "8090") ?? 0
+        let path = args.get(2) ?? (try std.os.env("ONEBASE_DB")).ok() ?? "onebase.sqlite"
+        if args.is_empty() || port == 0 || port > 65_535 {
+            std.sys.Stdio.eprintln(USAGE)
+            return 2
+        }
+        let every = env("ONEBASE_RATE_LIMIT")
+        let rate = onebase.limit.parse(every)
+        if !every.is_empty() && rate is .None {
+            std.sys.Stdio.eprintln("Invalid rate limit \"$every\": use requests/window, e.g. 100/10s or 600/m.")
+            return 2
+        }
+        let trust = env("ONEBASE_TRUST_PROXY")
+        let trusted = trust == "true" || trust == "yes" || trust == "on"
+        let hops = if trusted { 1 } else { std.num.parse_u64(trust) ?? 0 }
+        if hops > 16 || (hops == 0 && !(trust.is_empty() || trust == "0" || trust == "false" || trust == "no" || trust == "off")) {
+            std.sys.Stdio.eprintln("ONEBASE_TRUST_PROXY=$trust isn't understood: use on, off or the number of proxies, from 1 to 16.")
+            return 2
+        }
+        let doors = onebase.server.Doors { rate, hops, fly: !env("FLY_APP_NAME").is_empty() }
+        let everywhere = (args.get(3) ?? "") == "0.0.0.0"
+        let address = std.sys.Ipv4Addr.from_bits(if everywhere { 0 } else { 0x7f00_0001 })
+        let site = (try std.os.env("ONEBASE_SITE_URL")).ok() ?? (if everywhere { "http://localhost:$port" } else { "http://127.0.0.1:$port" })
+        provide { onebase.engine.Js, onebase.sqlite.C, std.tasks.PoolTasks } {
+            if onebase.store.is_postgres(path) { onebase.engine.Js.use_postgres(std.bytes.of_str("$path\0").view_of()) }
+            let failed: Option<str> = try {
+                let remote = onebase.store.is_postgres(path)
+                let pool = std.num.parse_u64((try std.os.env("ONEBASE_DB_POOL")).ok() ?? "") ?? POOL
+                let limits = limits(if remote { 0 } else { cores() })
+                let plan = onebase.app.Plan {
+                    script: std.sys.Fs.read_text(args[0])?, limits, quick: std.num.min(QUICK_MEMORY, limits.memory),
+                    boot: boot_message(path, site, args.get(4) ?? "", hops, false, limits), boot_reader: boot_message(path, site, "", hops, true, limits),
+                }
+                let megabytes = std.num.parse_u64((try std.os.env("ONEBASE_QUERY_CACHE_MB")).ok() ?? "") ?? CACHE_MB
+                let cache = std.num.min(megabytes << 20, onebase.engine.Js.memory_limit() / CACHE_SHARE)
+                run(std.sys.SocketAddr.v4(address, port.to_u16()), path, plan, cache, move doors, if remote { .Some(std.num.max(2, pool)) } else { .None }, "Listening on port $port")?
+                .Some("The server stopped.")
+            } catch {
+                std.sys.IoError { path, kind } => .Some("Can't be opened: $path ($kind)")
+                onebase.engine.Thrown { message } => .Some("The app can't start: $message")
+                std.Malformed { .. } => .Some("The app bundle isn't UTF-8.")
+                onebase.sqlite.Failed { message } => .Some("Database error: $message")
+            }
+            if failed is .Some(why) { std.sys.Stdio.eprintln(why) }
+        }
+        1
+    }
+}
+
+/// A variable of this program's environment; empty if it isn't set.
+priv fn env(name: str) -> str needs { std.sys.Env } { ((try std.os.env(name)).ok() ?? "").trim().clone() }
+
+/// Runs the server, and next to it the tasks for what would hold it up.
+priv fn run(address: std.sys.SocketAddr, path: str, plan: onebase.app.Plan, cache: u64, move doors: onebase.server.Doors, remote: Option<u64>, ready: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, onebase.engine.Js, onebase.sqlite.C }
+    fails { std.sys.IoError, onebase.engine.Thrown, onebase.sqlite.Failed }
+{
+    let lines = onebase.app.Lines.new()
+    defer onebase.app.Lines.release(move lines)
+    onebase.engine.Js.give_back()
+    let _ = onebase.engine.Js.loop_fd()
+    scope {
+        let helper = fork { onebase.background.work(lines.orders, lines.engines, path, plan) }
+        defer {
+            lines.orders.close()
+            std.tasks.Task.join_ok(move helper)
+        }
+        let trying = fork { onebase.trial.work(lines.trials, lines.tried, path, plan, remote is .Some(_)) }
+        defer {
+            lines.trials.close()
+            std.tasks.Task.join_ok(move trying)
+        }
+        let (app, js) = onebase.app.load(path, plan, cores(), remote, lines)?
+        let limits = plan.limits
+        let writing = fork { onebase.writer.work(js, limits, lines) }
+        let one = fork { onebase.slow.work(lines.slow, lines.from_slow, path, plan) }
+        let two = fork { onebase.slow.work(lines.slow, lines.from_slow, path, plan) }
+        defer {
+            lines.slow.close()
+            let _ = lines.to_writer.try_send(onebase.writer.Message.Stop)
+            onebase.engine.Js.wake_writer()
+            std.tasks.Task.join_ok(move writing)
+            std.tasks.Task.join_ok(move one)
+            std.tasks.Task.join_ok(move two)
+        }
+        onebase.server.serve(address, move app, ready, cache, move doors, lines)?
+    }
+}
+
+priv fn boot_message(path: str, site: str, folder: str, hops: u64, reader: bool, limits: onebase.engine.Limits) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"boot\":{\"path\":")
+    std.json.push_str(mut out, path)
+    out.push_str(",\"site\":")
+    std.json.push_str(mut out, site)
+    out.push_str(",\"public\":")
+    std.json.push_str(mut out, folder)
+    out.push_str(",\"hops\":$hops,\"reader\":$reader,\"ms\":${limits.ms},\"mb\":${limits.memory / 1_048_576}}}")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// How many cores this may use: a container may have a share of the computer's.
+priv fn cores() -> u64 needs { std.sys.Fs, onebase.engine.Js } {
+    let all = onebase.engine.Js.cores()
+    let text: Option<str> = try std.sys.Fs.read_text("/sys/fs/cgroup/cpu.max")
+    if text is .Some(line) {
+        let parts = line.trim().split(" ")
+        if parts.len() == 2 {
+            // "max" if there's no limit.
+            let quota = std.num.parse_u64(parts[0]) ?? 0
+            let period = std.num.parse_u64(parts[1]) ?? 0
+            if quota > 0 && period > 0 { return std.num.max(1, std.num.min(all, (quota + period - 1) / period)) }
+        }
+    }
+    all
+}

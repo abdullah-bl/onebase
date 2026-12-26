@@ -1,0 +1,919 @@
+/* Network requests, passwords and signatures. The work is done by libraries people trust: libcurl, libcrypto
+   and libargon2. Each is loaded the first time an app needs it, so a server that doesn't has neither the
+   memory nor the dependency. Requests share one thread; a password gets one of its own. */
+#define _GNU_SOURCE
+#include "services.h"
+#include <arpa/inet.h>
+#include <sys/socket.h>
+#include <dlfcn.h>
+#include <malloc.h>
+#include <poll.h>
+#include <pthread.h>
+#include <sched.h>
+#include <stdatomic.h>
+#include <sqlite3.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/eventfd.h>
+#include <sys/random.h>
+#include <time.h>
+#include <unistd.h>
+
+#define MAX_BODY (64 << 20)
+
+/* ---------- What has finished ---------- */
+
+static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+static ObDone *first_done, **last_done = &first_done;
+static int wake = -1;
+
+/* Readable when something has finished. */
+int ob_wake_fd(void) {
+    pthread_mutex_lock(&lock);
+    if (wake < 0) wake = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    pthread_mutex_unlock(&lock);
+    return wake;
+}
+
+/* Whose it is: see OB_OWN in services.h. */
+static ObDone **first_of(int64_t owner) {
+    ObDone **at = &first_done;
+    while (*at && (*at)->id >> OB_OWN != owner) at = &(*at)->next;
+    return at;
+}
+
+int ob_done_waiting(int64_t owner) {
+    pthread_mutex_lock(&lock);
+    int waiting = *first_of(owner) != NULL;
+    pthread_mutex_unlock(&lock);
+    return waiting;
+}
+
+ObDone *ob_done(int64_t owner) {
+    uint64_t n;
+    pthread_mutex_lock(&lock);
+    ObDone **at = first_of(owner), *d = *at;
+    if (d && !(*at = d->next)) last_done = at;
+    if (!first_done && wake >= 0 && read(wake, &n, sizeof n) < 0) {} /* nothing was written: fine */
+    pthread_mutex_unlock(&lock);
+    return d;
+}
+
+/* The two threads that wait for each other: the first engine's, on ob_wake_fd, and the event loop's, on this. */
+static int loop_wake = -1;
+int ob_loop_fd(void) {
+    if (loop_wake < 0) loop_wake = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    return loop_wake;
+}
+static void wake_up(int fd) {
+    uint64_t one = 1;
+    if (write(fd, &one, sizeof one) < 0) {} /* it has been woken often enough */
+}
+static void slept(int fd) {
+    uint64_t n;
+    if (read(fd, &n, sizeof n) < 0) {}
+}
+void ob_loop_wake(void) { wake_up(loop_wake); }
+/* Whether the event loop has nothing to do, on a core of its own: then it can go on with what's finished right away. */
+static atomic_int loop_waits;
+void ob_loop_rests(int waits) { atomic_store_explicit(&loop_waits, waits, memory_order_relaxed); }
+int ob_loop_idle(void) {
+    static uint64_t cores;
+    if (!cores) cores = ob_cores();
+    return cores > 1 && atomic_load_explicit(&loop_waits, memory_order_relaxed);
+}
+void ob_loop_woken(void) { slept(loop_wake); }
+void ob_writer_wake(void) { wake_up(ob_wake_fd()); }
+void ob_writer_rest(int64_t ms) {
+    struct pollfd p = {.fd = ob_wake_fd(), .events = POLLIN};
+    if (poll(&p, 1, ms < 0 || ms > 60000 ? 60000 : (int)ms) > 0) slept(p.fd);
+}
+
+void ob_done_free(ObDone *d) { free(d->head), free(d->body), free(d); }
+
+/* ---------- Memory ---------- */
+
+/* The first number in a file of the kernel's, or -1. With `name`, the one on the line that starts so. */
+static int64_t number_in(const char *folder, const char *file, const char *name) {
+    char path[600], line[300];
+    int64_t found = -1;
+    snprintf(path, sizeof path, "%s/%s", folder, file);
+    FILE *f = fopen(path, "re");
+    if (!f) return -1;
+    size_t n = name ? strlen(name) : 0;
+    while (found < 0 && fgets(line, sizeof line, f)) {
+        if (!name) {
+            if (line[0] >= '0' && line[0] <= '9') found = atoll(line); /* or "max" */
+            break;
+        }
+        if (!strncmp(line, name, n) && line[n] == ' ') found = atoll(line + n + 1);
+    }
+    fclose(f);
+    return found;
+}
+
+/* Where the kernel says how much memory the server may have: the nearest limit that Docker, Kubernetes or systemd
+   set (cgroup v2). Empty if there's none. */
+static const char *limited_in(void) {
+    static char folder[500];
+    static int looked;
+    if (!looked) {
+        looked = 1;
+        const char *guard = getenv("ONEBASE_MEMORY_GUARD");
+        char line[300], group[300] = "";
+        FILE *f = guard && (!strcmp(guard, "off") || !strcmp(guard, "0")) ? NULL : fopen("/proc/self/cgroup", "re");
+        while (f && fgets(line, sizeof line, f)) {
+            if (!strncmp(line, "0::/", 4)) snprintf(group, sizeof group, "%.*s", (int)strcspn(line + 3, "\n"), line + 3);
+        }
+        if (f) fclose(f);
+        while (*group) {
+            snprintf(folder, sizeof folder, "/sys/fs/cgroup%s", group);
+            if (number_in(folder, "memory.max", NULL) > 0) break;
+            folder[0] = 0;
+            if (!strcmp(group, "/")) break;
+            char *slash = strrchr(group, '/');
+            slash[slash == group] = 0;
+        }
+    }
+    return folder;
+}
+
+/* The most memory the server can have, in bytes. */
+uint64_t ob_memory_limit(void) {
+    const char *folder = limited_in();
+    int64_t most = *folder ? number_in(folder, "memory.max", NULL) : -1;
+    int64_t all = (int64_t)sysconf(_SC_PHYS_PAGES) * sysconf(_SC_PAGESIZE);
+    return most > 0 && most < all ? most : all;
+}
+
+/* How full that is, in percent, or -1 if nothing limits it. As onebase counts it: without the cached files the kernel
+   can take back. Above `trim_above` it first gives back what has been freed, at most once a second: that has to happen
+   well before the server turns anyone away, or it could go on doing so with memory that nobody uses. */
+int ob_memory_used(int trim_above) {
+    static time_t trimmed;
+    const char *folder = limited_in();
+    if (!*folder) return -1;
+    for (;;) {
+        int64_t most = number_in(folder, "memory.max", NULL), now = number_in(folder, "memory.current", NULL);
+        if (most <= 0 || now < 0) return -1;
+        int64_t files = number_in(folder, "memory.stat", "active_file") + number_in(folder, "memory.stat", "inactive_file");
+        int used = now > files ? (int)((now - files) * 100 / most) : 0;
+        time_t at = time(NULL);
+        if (used < trim_above || at == trimmed) return used;
+        trimmed = at;
+        malloc_trim(0);
+    }
+}
+
+/* How many cores the server may run on. */
+uint64_t ob_resident_mb(void) {
+    unsigned long all = 0, resident = 0;
+    FILE *f = fopen("/proc/self/statm", "r");
+    if (!f) return 0;
+    if (fscanf(f, "%lu %lu", &all, &resident) != 2) resident = 0;
+    fclose(f);
+    return (uint64_t)resident * (uint64_t)sysconf(_SC_PAGESIZE) >> 20;
+}
+
+/* The IPv4 address at the other end of a connection; 0 if it's gone already. */
+uint32_t ob_peer(int fd) {
+    struct sockaddr_in a;
+    socklen_t n = sizeof a;
+    return getpeername(fd, (struct sockaddr *)&a, &n) || a.sin_family != AF_INET ? 0 : ntohl(a.sin_addr.s_addr);
+}
+
+uint64_t ob_cores(void) {
+    cpu_set_t cores;
+    return sched_getaffinity(0, sizeof cores, &cores) ? 1 : (uint64_t)CPU_COUNT(&cores);
+}
+
+/* Five tasks mostly wait: the first engine's, the background's, the one for pushed code and the two for slow queries.
+   Each keeps a thread, so there have to be that many more than there are cores. Blood reads this before main(). */
+__attribute__((constructor)) static void enough_threads(void) {
+    char n[24];
+    snprintf(n, sizeof n, "%d", (int)ob_cores() + 5);
+    setenv("BLOOD_THREADS", n, 1);
+}
+
+/* Large blocks go back to the system as soon as they're freed. Left alone, malloc stops doing that after the first
+   few, and then the server looks full long after it has sent its large answers. Call it from main(): what's set before
+   that doesn't last. */
+void ob_give_back(void) { mallopt(M_MMAP_THRESHOLD, 1 << 20); }
+
+/* The engines besides the first that wait for something: only while they start. */
+static int64_t owners[16];
+int64_t ob_own(void) {
+    static int64_t last;
+    int64_t mine = 0;
+    pthread_mutex_lock(&lock);
+    for (size_t i = 0; i < sizeof owners / sizeof *owners && !mine; i++)
+        if (!owners[i]) mine = owners[i] = ++last;
+    pthread_mutex_unlock(&lock);
+    return mine;
+}
+void ob_disown(int64_t owner) {
+    if (!owner) return;
+    pthread_mutex_lock(&lock);
+    for (size_t i = 0; i < sizeof owners / sizeof *owners; i++)
+        if (owners[i] == owner) owners[i] = 0;
+    pthread_mutex_unlock(&lock);
+    for (ObDone *d; (d = ob_done(owner));) ob_done_free(d);
+}
+static int is_owned(int64_t owner) {
+    if (!owner) return 1;
+    for (size_t i = 0; i < sizeof owners / sizeof *owners; i++)
+        if (owners[i] == owner) return 1;
+    return 0;
+}
+
+/* Takes over `head` and `body`. */
+static void finish(int64_t id, int status, char *head, size_t head_len, char *body, size_t body_len) {
+    ObDone *d = calloc(1, sizeof *d);
+    if (!d) abort();
+    *d = (ObDone){.id = id, .status = status, .head = head, .head_len = head_len, .body = body, .body_len = body_len};
+    uint64_t one = 1;
+    pthread_mutex_lock(&lock);
+    if (!is_owned(id >> OB_OWN)) {
+        pthread_mutex_unlock(&lock);
+        return ob_done_free(d);
+    }
+    *last_done = d;
+    last_done = &d->next;
+    if (wake >= 0 && write(wake, &one, sizeof one) < 0) {} /* it's readable already */
+    pthread_mutex_unlock(&lock);
+}
+static void finish_failed(int64_t id, const char *why) {
+    char *body = strdup(why);
+    finish(id, -1, NULL, 0, body, body ? strlen(body) : 0);
+}
+
+static int spawn(void *(*run)(void *), void *with) {
+    pthread_t t;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    pthread_attr_setstacksize(&attr, 512 << 10);
+    int failed = pthread_create(&t, &attr, run, with);
+    pthread_attr_destroy(&attr);
+    return failed;
+}
+
+/* ---------- Writing the WAL ----------
+
+   A commit appends each page it changed to the WAL with two calls to the system, one for 24 bytes that say which page
+   it is and one for the page. That was a fifth of what a small write cost. Here what one COMMIT appends is joined and
+   goes in few calls.
+
+   SQLite tells other connections of a commit once its last page is written, so nothing may be held back after that
+   one, and that call has to say if any of it couldn't be written. The 24 bytes of the last page are the only ones
+   with a number after the page's: see "WAL File Format" in SQLite's documentation. Only such pairs of calls, one after
+   another, are joined. The first call that's anything else ends it for this commit, and goes straight through as
+   everything does at any other time. */
+
+#define GATHER (128 << 10)
+#define HEAD 24
+#define MAX_PAGE (64 << 10)
+
+typedef struct {
+    sqlite3_file file;
+    sqlite3_file *real; /* right behind this */
+    char *held;
+    int len;
+    int page; /* 1: what's held ends in the 24 bytes before a page; 2: before the last one */
+    sqlite3_int64 at;
+} WalFile;
+
+static sqlite3_vfs *system_vfs, wal_vfs;
+static _Thread_local int gathering;
+static _Thread_local WalFile *gathered;
+
+static int wal_flush(WalFile *f) {
+    int n = f->len;
+    f->len = f->page = 0;
+    return n ? f->real->pMethods->xWrite(f->real, f->held, n, f->at) : SQLITE_OK;
+}
+/* Nothing more is held back. */
+static int wal_end(WalFile *f) {
+    if (gathered != f) return SQLITE_OK;
+    gathering = 0;
+    return wal_flush(f);
+}
+static void wal_hold(WalFile *f, const void *from, int n) {
+    memcpy(f->held + f->len, from, n);
+    f->len += n;
+}
+static int wal_write(sqlite3_file *file, const void *from, int n, sqlite3_int64 at) {
+    WalFile *f = (WalFile *)file;
+    const unsigned char *b = from;
+    int bad, next = f->len && at == f->at + f->len;
+    if (gathering && n == HEAD && !f->page && (next || !f->len)) {
+        if (f->len + HEAD + MAX_PAGE > GATHER && (bad = wal_flush(f))) return bad;
+        if (f->held || (f->held = malloc(GATHER))) {
+            if (!f->len) f->at = at;
+            wal_hold(f, from, n);
+            f->page = b[4] || b[5] || b[6] || b[7] ? 2 : 1;
+            gathered = f;
+            return SQLITE_OK;
+        }
+    } else if (gathering && f->page && next && n <= MAX_PAGE) {
+        int last = f->page == 2;
+        wal_hold(f, from, n);
+        f->page = 0;
+        return last ? wal_end(f) : SQLITE_OK;
+    }
+    if ((bad = wal_end(f))) return bad;
+    return f->real->pMethods->xWrite(f->real, from, n, at);
+}
+static int wal_read(sqlite3_file *file, void *to, int n, sqlite3_int64 at) {
+    WalFile *f = (WalFile *)file;
+    int bad = wal_end(f);
+    return bad ? bad : f->real->pMethods->xRead(f->real, to, n, at);
+}
+static int wal_truncate(sqlite3_file *file, sqlite3_int64 size) {
+    WalFile *f = (WalFile *)file;
+    int bad = wal_end(f);
+    return bad ? bad : f->real->pMethods->xTruncate(f->real, size);
+}
+static int wal_sync(sqlite3_file *file, int flags) {
+    WalFile *f = (WalFile *)file;
+    int bad = wal_end(f);
+    return bad ? bad : f->real->pMethods->xSync(f->real, flags);
+}
+static int wal_size(sqlite3_file *file, sqlite3_int64 *size) {
+    WalFile *f = (WalFile *)file;
+    int bad = wal_end(f);
+    return bad ? bad : f->real->pMethods->xFileSize(f->real, size);
+}
+static int wal_close(sqlite3_file *file) {
+    WalFile *f = (WalFile *)file;
+    if (gathered == f) gathered = NULL;
+    free(f->held);
+    return f->real->pMethods->xClose(f->real);
+}
+static int wal_control(sqlite3_file *file, int op, void *arg) { return ((WalFile *)file)->real->pMethods->xFileControl(((WalFile *)file)->real, op, arg); }
+static int wal_sector(sqlite3_file *file) { return ((WalFile *)file)->real->pMethods->xSectorSize(((WalFile *)file)->real); }
+static int wal_device(sqlite3_file *file) { return ((WalFile *)file)->real->pMethods->xDeviceCharacteristics(((WalFile *)file)->real); }
+/* A WAL needs no locks: those are on the database file. */
+static sqlite3_io_methods wal_methods = {
+    .iVersion = 1, .xClose = wal_close, .xRead = wal_read, .xWrite = wal_write, .xTruncate = wal_truncate, .xSync = wal_sync,
+    .xFileSize = wal_size, .xFileControl = wal_control, .xSectorSize = wal_sector, .xDeviceCharacteristics = wal_device,
+};
+
+static int wal_open(sqlite3_vfs *vfs, const char *name, sqlite3_file *file, int flags, int *got) {
+    if (!(flags & SQLITE_OPEN_WAL)) return system_vfs->xOpen(system_vfs, name, file, flags, got);
+    WalFile *f = (WalFile *)file;
+    memset(f, 0, sizeof *f);
+    f->real = (sqlite3_file *)(f + 1);
+    int bad = system_vfs->xOpen(system_vfs, name, f->real, flags, got);
+    if (f->real->pMethods) f->file.pMethods = &wal_methods;
+    return bad;
+}
+/* Every connection opened after this uses it. */
+__attribute__((constructor)) static void use_wal_vfs(void) {
+    if (sqlite3_initialize() || !(system_vfs = sqlite3_vfs_find(NULL))) return;
+    wal_vfs = *system_vfs;
+    wal_vfs.zName = "onebase";
+    wal_vfs.szOsFile = sizeof(WalFile) + system_vfs->szOsFile;
+    wal_vfs.xOpen = wal_open;
+    sqlite3_vfs_register(&wal_vfs, 1);
+}
+
+/* `on`: a COMMIT begins on this thread. 0: it's over. If it failed something may be left: it doesn't count, and by the
+   next commit another's may be in its place. */
+void ob_wal_gather(int on) {
+    gathering = on;
+    if (gathered) gathered->len = gathered->page = 0;
+    gathered = NULL;
+}
+
+/* ---------- Checkpoints ---------- */
+
+/* What's written goes to SQLite's WAL, and from there to the database file: a checkpoint, which waits for the disk
+   several times. Left alone, SQLite does one after every 1000 pages, on the thread that commits. Here another thread
+   does them, while writes go on. But the WAL only starts from the front again when a checkpoint has reached its end,
+   which that one never does while there's always more. So when the WAL is full, the writer does the last bit itself. */
+#define COPY_EVERY 5000 /* pages. A page that has changed several times by then is copied once. */
+#define COPY_LAST 1000  /* one more when so many are left until the WAL is full, so that little is left for the writer */
+#define WAL_FULL 16384  /* 64 MB, as onebase's journal_size_limit */
+/* The WAL file is cut back after nothing much was written for this long. */
+#define QUIET_S 300
+
+static sqlite3 *writer_db;
+static int wal_pages, wal_full = WAL_FULL;
+/* Held during a checkpoint. It guards `copied`, how much of the WAL is in the database, and `more`: there's more to do. */
+static pthread_mutex_t copying = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t wake_copier = PTHREAD_COND_INITIALIZER;
+static int copied, more, has_copier;
+
+static int committed(void *with, sqlite3 *db, const char *name, int pages) {
+    wal_pages = pages;
+    return SQLITE_OK;
+}
+
+static void *copier(void *with) {
+    sqlite3 *db;
+    int broken = sqlite3_open_v2(sqlite3_db_filename(writer_db, "main"), &db, SQLITE_OPEN_READWRITE, NULL);
+    if (!broken) sqlite3_exec(db, "PRAGMA synchronous = NORMAL", NULL, NULL, NULL);
+    pthread_mutex_lock(&copying);
+    while (!broken) {
+        struct timespec until;
+        clock_gettime(CLOCK_REALTIME, &until);
+        until.tv_sec += QUIET_S;
+        int quiet = 0;
+        while (!more && !quiet) quiet = pthread_cond_timedwait(&wake_copier, &copying, &until);
+        more = 0;
+        /* One that fails is tried again after the next commit. */
+        sqlite3_wal_checkpoint_v2(db, NULL, quiet ? SQLITE_CHECKPOINT_TRUNCATE : SQLITE_CHECKPOINT_PASSIVE, NULL, &copied);
+    }
+    has_copier = 0;
+    pthread_mutex_unlock(&copying);
+    sqlite3_close(db);
+    return NULL;
+}
+
+/* Takes over the checkpoints of the connection that writes. */
+void ob_wal_watch(sqlite3 *db) {
+    writer_db = db;
+    sqlite3_wal_hook(db, committed, NULL);
+}
+
+/* For the writer's thread, between transactions. */
+void ob_wal_tend(void) {
+    static int seen;
+    if (wal_pages == seen || !sqlite3_get_autocommit(writer_db)) return;
+    int again = wal_pages < seen;
+    seen = wal_pages;
+    if (again) wal_full = WAL_FULL;
+    if (seen >= wal_full) {
+        pthread_mutex_lock(&copying);
+        /* Whoever still reads an old part of the WAL keeps it from starting again. The larger it is, the longer it's
+           worth waiting for them: 10 ms at first, 500 at most. If it's no use, it's tried again after another 64 MB. */
+        int ms = seen / (WAL_FULL / 10);
+        sqlite3_busy_timeout(writer_db, ms < 500 ? ms : 500);
+        sqlite3_wal_checkpoint_v2(writer_db, NULL, SQLITE_CHECKPOINT_RESTART, NULL, &copied);
+        sqlite3_busy_timeout(writer_db, 5000);
+        pthread_mutex_unlock(&copying);
+        wal_full = seen + WAL_FULL;
+        return;
+    }
+    /* If it's at work, the next commit will do. */
+    if (pthread_mutex_trylock(&copying)) return;
+    if (again) copied = 0;
+    if (seen - copied >= COPY_EVERY || (seen >= wal_full - COPY_LAST && copied < wal_full - COPY_LAST)) {
+        if (!has_copier) has_copier = !spawn(copier, NULL);
+        more = 1;
+        pthread_cond_signal(&wake_copier);
+    }
+    pthread_mutex_unlock(&copying);
+}
+
+/* For work done in Blood: `text` is the answer, or if `fine` is 0, what went wrong. */
+void ob_done_say(int64_t id, int fine, const char *text, size_t len) {
+    char *head = malloc(len + 1);
+    if (!head) abort();
+    memcpy(head, text, len);
+    head[len] = 0;
+    finish(id, fine, head, len, NULL, 0);
+}
+
+/* ---------- Requests ---------- */
+
+/* From curl/curl.h, so that building this doesn't need it. */
+enum {
+    OPT_NOBODY = 44, OPT_FOLLOWLOCATION = 52, OPT_MAXREDIRS = 68, OPT_NOSIGNAL = 99, OPT_CONNECTTIMEOUT_MS = 156,
+    OPT_WRITEDATA = 10001, OPT_URL = 10002, OPT_ERRORBUFFER = 10010, OPT_HTTPHEADER = 10023, OPT_HEADERDATA = 10029,
+    OPT_CUSTOMREQUEST = 10036, OPT_ACCEPT_ENCODING = 10102, OPT_COPYPOSTFIELDS = 10165,
+    OPT_PROTOCOLS_STR = 10318, OPT_REDIR_PROTOCOLS_STR = 10319, OPT_WRITEFUNCTION = 20011, OPT_HEADERFUNCTION = 20079,
+    OPT_POSTFIELDSIZE_LARGE = 30120, INFO_RESPONSE_CODE = 0x200002, INFO_EFFECTIVE_URL = 0x100001, MSG_DONE = 1,
+};
+typedef struct {
+    int msg;
+    void *easy;
+    union { void *whatever; int result; } data;
+} CurlMsg;
+
+static struct {
+    int (*global_init)(long);
+    void *(*easy_init)(void);
+    int (*easy_setopt)(void *, int, ...);
+    int (*easy_getinfo)(void *, int, ...);
+    void (*easy_cleanup)(void *);
+    const char *(*easy_strerror)(int);
+    void *(*slist_append)(void *, const char *);
+    void (*slist_free_all)(void *);
+    void *(*multi_init)(void);
+    int (*multi_add_handle)(void *, void *);
+    int (*multi_remove_handle)(void *, void *);
+    int (*multi_perform)(void *, int *);
+    int (*multi_poll)(void *, void *, unsigned, int, int *);
+    int (*multi_wakeup)(void *);
+    CurlMsg *(*multi_info_read)(void *, int *);
+    void *multi;
+} curl;
+
+typedef struct Request {
+    struct Request *next;
+    int64_t id;
+    void *easy, *headers;
+    int stop, too_big;
+    char *head, *body;
+    size_t head_len, body_len, body_room;
+    char error[256];
+} Request;
+
+/* Under `lock`: requests the thread hasn't seen, and ids of those to stop. */
+static Request *fresh;
+static struct Stop { struct Stop *next; int64_t id; } *stops;
+
+static int load(void *lib, const char *prefix, const char *const *names, void **into, int n) {
+    char name[64];
+    for (int i = 0; i < n; i++) {
+        snprintf(name, sizeof name, "%s%s", prefix, names[i]);
+        if (!(into[i] = dlsym(lib, name))) return 0;
+    }
+    return 1;
+}
+
+static size_t on_body(char *data, size_t size, size_t n, void *of) {
+    Request *r = of;
+    n *= size;
+    if (r->body_len + n > MAX_BODY) return r->too_big = 1, 0;
+    if (r->body_len + n > r->body_room) {
+        size_t room = (r->body_len + n) * 2;
+        char *body = realloc(r->body, room);
+        if (!body) return 0;
+        r->body = body, r->body_room = room;
+    }
+    memcpy(r->body + r->body_len, data, n);
+    r->body_len += n;
+    return n;
+}
+static size_t on_header(char *data, size_t size, size_t n, void *of) {
+    Request *r = of;
+    n *= size;
+    /* Only the last answer's: there's one for each redirect. */
+    if (n > 5 && !memcmp(data, "HTTP/", 5)) r->head_len = 0;
+    char *head = realloc(r->head, r->head_len + n);
+    if (!head || r->head_len + n > 1 << 20) return 0;
+    r->head = head;
+    memcpy(head + r->head_len, data, n);
+    r->head_len += n;
+    return n;
+}
+
+static void request_end(Request *r, int result) {
+    long status = 0;
+    curl.easy_getinfo(r->easy, INFO_RESPONSE_CODE, &status);
+    char *url = NULL; /* where it ended up; it goes with the handle */
+    curl.easy_getinfo(r->easy, INFO_EFFECTIVE_URL, &url);
+    url = strdup(url ? url : "");
+    if (!url) abort();
+    curl.multi_remove_handle(curl.multi, r->easy);
+    curl.easy_cleanup(r->easy);
+    curl.slist_free_all(r->headers);
+    if (r->stop) {
+        free(r->head), free(r->body); /* nobody waits for it */
+    } else if (result) {
+        finish_failed(r->id, r->too_big ? "the answer is larger than 64 MB" : r->error[0] ? r->error : curl.easy_strerror(result));
+        free(r->head), free(r->body);
+    } else {
+        /* The URL goes on a line of its own before the headers. */
+        size_t n = strlen(url);
+        char *head = malloc(n + 2 + r->head_len + 1);
+        if (!head) abort();
+        memcpy(head, url, n);
+        memcpy(head + n, "\r\n", 2);
+        if (r->head_len) memcpy(head + n + 2, r->head, r->head_len);
+        free(r->head);
+        finish(r->id, (int)status, head, n + 2 + r->head_len, r->body, r->body_len);
+    }
+    free(url), free(r);
+}
+
+static void *requests_thread(void *unused) {
+    Request *all = NULL;
+    for (;;) {
+        pthread_mutex_lock(&lock);
+        Request *new = fresh;
+        struct Stop *stop = stops;
+        fresh = NULL, stops = NULL;
+        pthread_mutex_unlock(&lock);
+        while (new) {
+            Request *r = new;
+            new = r->next;
+            r->next = all, all = r;
+            curl.multi_add_handle(curl.multi, r->easy);
+        }
+        while (stop) {
+            struct Stop *s = stop;
+            stop = s->next;
+            for (Request *r = all; r; r = r->next)
+                if (r->id == s->id) r->stop = 1;
+            free(s);
+        }
+        int running, left;
+        curl.multi_perform(curl.multi, &running);
+        for (CurlMsg *m; (m = curl.multi_info_read(curl.multi, &left));) {
+            if (m->msg != MSG_DONE) continue;
+            void *easy = m->easy;
+            int result = m->data.result;
+            for (Request **at = &all; *at; at = &(*at)->next) {
+                if ((*at)->easy != easy) continue;
+                Request *r = *at;
+                *at = r->next;
+                request_end(r, result);
+                break;
+            }
+        }
+        for (Request **at = &all; *at;) {
+            Request *r = *at;
+            if (!r->stop) {
+                at = &r->next;
+                continue;
+            }
+            *at = r->next;
+            request_end(r, 1);
+        }
+        curl.multi_poll(curl.multi, NULL, 0, all ? 1000 : 60000, NULL);
+    }
+    return unused;
+}
+
+static int curl_ready(void) {
+    static const char *const names[] = {
+        "global_init", "easy_init", "easy_setopt", "easy_getinfo", "easy_cleanup", "easy_strerror", "slist_append", "slist_free_all",
+        "multi_init", "multi_add_handle", "multi_remove_handle", "multi_perform", "multi_poll", "multi_wakeup", "multi_info_read",
+    };
+    static int state; /* 1, ready; -1, it isn't there */
+    if (state) return state > 0;
+    state = -1;
+    void *lib = dlopen("libcurl.so.4", RTLD_NOW);
+    if (!lib) lib = dlopen("libcurl-gnutls.so.4", RTLD_NOW);
+    if (!lib || !load(lib, "curl_", names, (void **)&curl, sizeof names / sizeof *names)) return 0;
+    if (curl.global_init(3) || !(curl.multi = curl.multi_init()) || spawn(requests_thread, NULL)) return 0;
+    return state = 1;
+}
+
+/* `headers`: one to a line. */
+void ob_fetch(int64_t id, const char *method, const char *url, const char *headers, const void *body, size_t len, int redirects) {
+    if (!curl_ready()) return finish_failed(id, "fetch() needs libcurl on this server (libcurl4 in Debian and Ubuntu)");
+    Request *r = calloc(1, sizeof *r);
+    if (!r || !(r->easy = curl.easy_init())) abort();
+    r->id = id;
+    char *lines = strdup(headers), *rest = lines, *line;
+    while ((line = strsep(&rest, "\n")))
+        if (*line) r->headers = curl.slist_append(r->headers, line);
+    free(lines);
+    r->headers = curl.slist_append(r->headers, "Expect:"); /* or a big body waits a second for permission */
+    void *c = r->easy;
+    curl.easy_setopt(c, OPT_URL, url);
+    curl.easy_setopt(c, OPT_PROTOCOLS_STR, "http,https");
+    curl.easy_setopt(c, OPT_REDIR_PROTOCOLS_STR, "http,https");
+    curl.easy_setopt(c, OPT_NOSIGNAL, 1L);
+    curl.easy_setopt(c, OPT_CONNECTTIMEOUT_MS, 30000L);
+    curl.easy_setopt(c, OPT_ACCEPT_ENCODING, "");
+    curl.easy_setopt(c, OPT_HTTPHEADER, r->headers);
+    curl.easy_setopt(c, OPT_ERRORBUFFER, r->error);
+    curl.easy_setopt(c, OPT_WRITEFUNCTION, on_body);
+    curl.easy_setopt(c, OPT_WRITEDATA, r);
+    curl.easy_setopt(c, OPT_HEADERFUNCTION, on_header);
+    curl.easy_setopt(c, OPT_HEADERDATA, r);
+    curl.easy_setopt(c, OPT_FOLLOWLOCATION, (long)redirects);
+    curl.easy_setopt(c, OPT_MAXREDIRS, 20L);
+    if (body) {
+        curl.easy_setopt(c, OPT_POSTFIELDSIZE_LARGE, (int64_t)len);
+        curl.easy_setopt(c, OPT_COPYPOSTFIELDS, body);
+    }
+    if (!strcmp(method, "HEAD")) curl.easy_setopt(c, OPT_NOBODY, 1L);
+    /* A POST that's sent on becomes a GET, unless curl is told the method. */
+    else if (strcmp(method, body ? "POST" : "GET")) curl.easy_setopt(c, OPT_CUSTOMREQUEST, method);
+    pthread_mutex_lock(&lock);
+    r->next = fresh, fresh = r;
+    pthread_mutex_unlock(&lock);
+    curl.multi_wakeup(curl.multi);
+}
+
+void ob_fetch_stop(int64_t id) {
+    struct Stop *s = malloc(sizeof *s);
+    if (!s || !curl.multi) return free(s);
+    s->id = id;
+    pthread_mutex_lock(&lock);
+    s->next = stops, stops = s;
+    pthread_mutex_unlock(&lock);
+    curl.multi_wakeup(curl.multi);
+}
+
+/* ---------- Passwords: Argon2id, with the settings Bun uses ---------- */
+
+static struct {
+    int (*hash_encoded)(uint32_t, uint32_t, uint32_t, const void *, size_t, const void *, size_t, size_t, char *, size_t);
+    int (*verify)(const char *, const void *, size_t);
+    const char *(*error_message)(int);
+} argon2;
+
+typedef struct {
+    int64_t id;
+    char *hash; /* to compare with, or NULL to make one */
+    size_t len;
+    char password[];
+} Password;
+
+static void *password_thread(void *with) {
+    Password *p = with;
+    int bad;
+    if (p->hash) {
+        bad = argon2.verify(p->hash, p->password, p->len);
+        finish(p->id, !bad, NULL, 0, NULL, 0);
+    } else {
+        uint8_t salt[32];
+        char *out = calloc(1, 256);
+        if (!out || getrandom(salt, sizeof salt, 0) != sizeof salt) abort();
+        bad = argon2.hash_encoded(2, 65536, 1, p->password, p->len, salt, sizeof salt, 32, out, 256);
+        if (bad) {
+            finish_failed(p->id, argon2.error_message(bad));
+            free(out);
+        } else {
+            finish(p->id, 1, NULL, 0, out, strlen(out));
+        }
+    }
+    explicit_bzero(p->password, p->len);
+    free(p->hash), free(p);
+    return NULL;
+}
+
+static void password_start(int64_t id, const void *password, size_t len, const char *hash) {
+    static int state;
+    if (!state) {
+        void *lib = dlopen("libargon2.so.1", RTLD_NOW);
+        state = lib && (argon2.hash_encoded = dlsym(lib, "argon2id_hash_encoded")) && (argon2.verify = dlsym(lib, "argon2id_verify")) &&
+                        (argon2.error_message = dlsym(lib, "argon2_error_message"))
+                    ? 1
+                    : -1;
+    }
+    if (state < 0) return finish_failed(id, "Passwords need libargon2 on this server (libargon2-1 in Debian and Ubuntu)");
+    Password *p = malloc(sizeof *p + len);
+    if (!p) abort();
+    p->id = id, p->len = len, p->hash = hash ? strdup(hash) : NULL;
+    memcpy(p->password, password, len);
+    if (spawn(password_thread, p)) {
+        finish_failed(id, "no thread to check the password on");
+        free(p->hash), free(p);
+    }
+}
+void ob_password_hash(int64_t id, const void *password, size_t len) { password_start(id, password, len, NULL); }
+void ob_password_verify(int64_t id, const void *password, size_t len, const char *hash) { password_start(id, password, len, hash); }
+
+/* ---------- SHA-256, which signs function handles and names long indexes: used without libcrypto ---------- */
+
+static uint32_t turn(uint32_t x, int n) { return x >> n | x << (32 - n); }
+
+static void sha256_block(uint32_t h[8], const uint8_t *p) {
+    static const uint32_t k[64] = {
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74,
+        0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d,
+        0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e,
+        0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5,
+        0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    };
+    uint32_t w[64], s[8];
+    for (int i = 0; i < 16; i++) w[i] = (uint32_t)p[i * 4] << 24 | p[i * 4 + 1] << 16 | p[i * 4 + 2] << 8 | p[i * 4 + 3];
+    for (int i = 16; i < 64; i++)
+        w[i] = w[i - 16] + w[i - 7] + (turn(w[i - 15], 7) ^ turn(w[i - 15], 18) ^ w[i - 15] >> 3) + (turn(w[i - 2], 17) ^ turn(w[i - 2], 19) ^ w[i - 2] >> 10);
+    memcpy(s, h, sizeof s);
+    for (int i = 0; i < 64; i++) {
+        uint32_t a = s[7] + (turn(s[4], 6) ^ turn(s[4], 11) ^ turn(s[4], 25)) + ((s[4] & s[5]) ^ (~s[4] & s[6])) + k[i] + w[i];
+        uint32_t b = (turn(s[0], 2) ^ turn(s[0], 13) ^ turn(s[0], 22)) + ((s[0] & s[1]) ^ (s[0] & s[2]) ^ (s[1] & s[2]));
+        memmove(s + 1, s, 28);
+        s[4] += a, s[0] = a + b;
+    }
+    for (int i = 0; i < 8; i++) h[i] += s[i];
+}
+
+/* Of two pieces, one after the other. */
+static void sha256_two(const uint8_t *a, size_t an, const uint8_t *b, size_t bn, uint8_t out[32]) {
+    uint32_t h[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
+    uint8_t block[64];
+    size_t used = 0, total = an + bn;
+    for (int piece = 0; piece < 2; piece++) {
+        const uint8_t *p = piece ? b : a;
+        size_t n = piece ? bn : an;
+        while (n) {
+            if (!used && n >= 64) {
+                sha256_block(h, p);
+                p += 64, n -= 64;
+                continue;
+            }
+            size_t take = 64 - used < n ? 64 - used : n;
+            memcpy(block + used, p, take);
+            used += take, p += take, n -= take;
+            if (used == 64) sha256_block(h, block), used = 0;
+        }
+    }
+    block[used++] = 0x80;
+    if (used > 56) {
+        memset(block + used, 0, 64 - used);
+        sha256_block(h, block), used = 0;
+    }
+    memset(block + used, 0, 56 - used);
+    for (int i = 0; i < 8; i++) block[56 + i] = (uint64_t)total * 8 >> (56 - i * 8);
+    sha256_block(h, block);
+    for (int i = 0; i < 32; i++) out[i] = h[i / 4] >> (24 - i % 4 * 8);
+}
+void ob_sha256(const void *data, size_t len, uint8_t out[32]) { sha256_two(data, len, NULL, 0, out); }
+
+void ob_hmac_sha256(const void *key, size_t key_len, const void *data, size_t len, uint8_t out[32]) {
+    uint8_t inner[64] = {0}, outer[64], hash[32];
+    if (key_len > 64) ob_sha256(key, key_len, inner);
+    else memcpy(inner, key, key_len);
+    for (int i = 0; i < 64; i++) outer[i] = inner[i] ^ 0x5c, inner[i] ^= 0x36;
+    sha256_two(inner, 64, data, len, hash);
+    sha256_two(outer, 64, hash, 32, out);
+}
+
+/* ---------- libcrypto ---------- */
+
+static struct {
+    void *(*get_digestbyname)(const char *);
+    int (*Digest)(const void *, size_t, uint8_t *, unsigned *, const void *, void *);
+    void *(*MD_CTX_new)(void);
+    void (*MD_CTX_free)(void *);
+    int (*DigestVerifyInit)(void *, void **, const void *, void *, void *);
+    int (*DigestVerify)(void *, const uint8_t *, size_t, const uint8_t *, size_t);
+    int (*DigestSignInit)(void *, void **, const void *, void *, void *);
+    int (*DigestSign)(void *, uint8_t *, size_t *, const uint8_t *, size_t);
+    int (*PKEY_CTX_ctrl_str)(void *, const char *, const char *);
+    void (*PKEY_free)(void *);
+    void *(*CIPHER_CTX_new)(void);
+    void (*CIPHER_CTX_free)(void *);
+    int (*CIPHER_CTX_ctrl)(void *, int, int, void *);
+    void *(*aes_256_gcm)(void);
+    int (*CipherInit_ex)(void *, const void *, void *, const uint8_t *, const uint8_t *, int);
+    int (*CipherUpdate)(void *, uint8_t *, int *, const uint8_t *, int);
+    int (*CipherFinal_ex)(void *, uint8_t *, int *);
+} evp;
+static void *(*d2i_public)(void **, const uint8_t **, long);
+static void *(*d2i_private)(void **, const uint8_t **, long);
+
+static const char no_crypto[] = "this needs libcrypto on this server (libssl3 in Debian and Ubuntu)";
+
+static int crypto_ready(void) {
+    static const char *const names[] = {
+        "get_digestbyname", "Digest", "MD_CTX_new", "MD_CTX_free", "DigestVerifyInit", "DigestVerify", "DigestSignInit", "DigestSign", "PKEY_CTX_ctrl_str",
+        "PKEY_free", "CIPHER_CTX_new", "CIPHER_CTX_free", "CIPHER_CTX_ctrl", "aes_256_gcm", "CipherInit_ex", "CipherUpdate", "CipherFinal_ex",
+    };
+    static int state;
+    if (state) return state > 0;
+    void *lib = dlopen("libcrypto.so.3", RTLD_NOW);
+    int fine = lib && load(lib, "EVP_", names, (void **)&evp, sizeof names / sizeof *names);
+    if (fine) fine = (d2i_public = dlsym(lib, "d2i_PUBKEY")) && (d2i_private = dlsym(lib, "d2i_AutoPrivateKey"));
+    return (state = fine ? 1 : -1) > 0;
+}
+
+const char *ob_digest(const char *name, const void *data, size_t len, uint8_t out[64], unsigned *out_len) {
+    if (!crypto_ready()) return no_crypto;
+    void *md = evp.get_digestbyname(name);
+    return md && evp.Digest(data, len, out, out_len, md, NULL) ? NULL : "the hash can't be worked out";
+}
+
+/* `key`: DER, as SubjectPublicKeyInfo. `digest`: none for Ed25519. */
+const char *ob_verify(const char *digest, int pss, const void *key, size_t key_len, const void *sig, size_t sig_len, const void *data, size_t len, int *valid) {
+    if (!crypto_ready()) return no_crypto;
+    const uint8_t *der = key;
+    void *pkey = d2i_public(NULL, &der, (long)key_len), *ctx = evp.MD_CTX_new(), *with = NULL;
+    *valid = 0;
+    int fine = pkey && ctx && evp.DigestVerifyInit(ctx, &with, digest ? evp.get_digestbyname(digest) : NULL, NULL, pkey) == 1;
+    if (fine && pss) fine = evp.PKEY_CTX_ctrl_str(with, "rsa_padding_mode", "pss") > 0 && evp.PKEY_CTX_ctrl_str(with, "rsa_pss_saltlen", "digest") > 0;
+    if (fine) *valid = evp.DigestVerify(ctx, sig, sig_len, data, len) == 1;
+    evp.MD_CTX_free(ctx);
+    evp.PKEY_free(pkey);
+    return fine ? NULL : "the key can't be used";
+}
+
+/* `key`: DER, as PKCS #8. `out_len`: how much room there is, and then how much was used. */
+const char *ob_sign(const char *digest, const void *key, size_t key_len, const void *data, size_t len, uint8_t *out, size_t *out_len) {
+    if (!crypto_ready()) return no_crypto;
+    const uint8_t *der = key;
+    void *pkey = d2i_private(NULL, &der, (long)key_len), *ctx = evp.MD_CTX_new();
+    int fine = pkey && ctx && evp.DigestSignInit(ctx, NULL, digest ? evp.get_digestbyname(digest) : NULL, NULL, pkey) == 1 && evp.DigestSign(ctx, out, out_len, data, len) == 1;
+    evp.MD_CTX_free(ctx);
+    evp.PKEY_free(pkey);
+    return fine ? NULL : "the key can't be used";
+}
+
+const char *ob_aes_gcm(int seal, const uint8_t key[32], const uint8_t iv[12], const void *more, size_t more_len, const uint8_t *in, size_t len, uint8_t *out, int *valid) {
+    if (!crypto_ready()) return no_crypto;
+    if (!seal && len < 16) return *valid = 0, NULL;
+    if (!seal) len -= 16;
+    if (len > MAX_BODY || more_len > MAX_BODY) return "it's too long";
+    void *c = evp.CIPHER_CTX_new();
+    int n, fine = c && evp.CipherInit_ex(c, evp.aes_256_gcm(), NULL, key, iv, seal) == 1;
+    if (fine && !seal) fine = evp.CIPHER_CTX_ctrl(c, 0x11, 16, (void *)(in + len)) == 1; /* the tag */
+    if (fine && more_len) fine = evp.CipherUpdate(c, NULL, &n, more, (int)more_len) == 1;
+    if (fine && len) fine = evp.CipherUpdate(c, out, &n, in, (int)len) == 1;
+    uint8_t rest[16];
+    *valid = fine && evp.CipherFinal_ex(c, rest, &n) == 1;
+    if (*valid && seal) fine = evp.CIPHER_CTX_ctrl(c, 0x10, 16, out + len) == 1;
+    evp.CIPHER_CTX_free(c);
+    return fine ? NULL : "the key can't be used";
+}

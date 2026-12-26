@@ -1,0 +1,403 @@
+/// The app: onebase's own Runtime and the app's functions, in JavaScript engines. One engine does
+/// everything that writes, and all that may take a while: a turn at a time, so none waits for another. Queries
+/// that came at the same time are spread over several more engines, on as many cores.
+namespace onebase.app
+
+pub enum Kind { Query, Mutation, Action }
+
+/// What it takes to start an engine.
+pub struct Plan {
+    pub script: str
+    pub limits: onebase.engine.Limits
+    /// The memory of an engine on the event loop.
+    pub quick: u64
+    /// The `boot` message for the first engine, and for the others: see runtime.ts.
+    pub boot: str
+    pub boot_reader: str
+}
+
+/// What the event loop knows of the app, and the engines it runs queries in. The first of them is the loop's own.
+pub struct App {
+    priv engines: Vec<onebase.engine.Engine>
+    /// How many there may be. The others are started when there's first something for them to do.
+    priv most: u64
+    /// One is being started.
+    priv starting: bool
+    /// ...with code that has been replaced since.
+    priv outdated: bool
+    priv path: str
+    priv plan: Plan
+    priv functions: std.SecureMap<str, Kind>
+    /// Whose code it is, if it was pushed; and the number of the code, which goes up with each.
+    pub deployment: Option<str>
+    pub code: u64
+    /// Engines that have loaded pushed code, which isn't in place yet.
+    priv tried: Vec<onebase.trial.Tried>
+    priv calls: u64
+    /// The database is a Postgres server: queries wait for its answers, so they all run in the first engine and none here. This
+    /// many at once.
+    pub remote: Option<u64>
+}
+
+/// Everything that goes between the event loop and the other threads.
+pub struct Lines {
+    pub to_writer: std.sync.Channel<onebase.writer.Message>
+    pub from_writer: std.sync.Channel<onebase.writer.News>
+    pub orders: std.sync.Channel<onebase.background.Order>
+    pub engines: std.sync.Channel<Option<onebase.engine.Engine>>
+    pub slow: std.sync.Channel<onebase.slow.Asked>
+    pub from_slow: std.sync.Channel<onebase.slow.Found>
+    pub trials: std.sync.Channel<onebase.trial.Order>
+    pub tried: std.sync.Channel<onebase.trial.Tried>
+}
+
+pub fn Lines.new() -> Lines {
+    Lines {
+        to_writer: std.sync.Channel.unbounded<onebase.writer.Message>(), from_writer: std.sync.Channel.unbounded<onebase.writer.News>(),
+        orders: std.sync.Channel.unbounded<onebase.background.Order>(), engines: std.sync.Channel.unbounded<Option<onebase.engine.Engine>>(),
+        slow: std.sync.Channel.unbounded<onebase.slow.Asked>(), from_slow: std.sync.Channel.unbounded<onebase.slow.Found>(),
+        trials: std.sync.Channel.unbounded<onebase.trial.Order>(), tried: std.sync.Channel.unbounded<onebase.trial.Tried>(),
+    }
+}
+
+pub fn Lines.release(move l: Lines) {
+    let Lines { to_writer, from_writer, orders, engines, slow, from_slow, trials, tried } = move l
+    std.sync.Channel.release(move to_writer)
+    std.sync.Channel.release(move from_writer)
+    std.sync.Channel.release(move orders)
+    std.sync.Channel.release(move engines)
+    std.sync.Channel.release(move slow)
+    std.sync.Channel.release(move from_slow)
+    std.sync.Channel.release(move trials)
+    std.sync.Channel.release(move tried)
+}
+
+/// How a call ended.
+pub struct Answer {
+    /// The end of the message to the client, from `"ok"` on: the value or the error.
+    pub tail: str
+    /// What a query read, as keys.
+    pub reads: Vec<str>
+    /// It ran out of time, or of memory.
+    pub late: bool = false
+    /// The database couldn't be reached: this is no answer to the query.
+    pub lost: bool = false
+}
+
+/// A query to run. `kind`: what the caller takes it for, `args` and `who` is calling: as JSON.
+pub struct Ask { pub path: str, pub kind: str, pub args: str, pub who: str }
+
+pub const OK_START: str = "\"ok\":true,\"value\":"
+pub const ERROR_START: str = "\"ok\":false,\"error\":"
+/// The answer to a read there's no memory for.
+pub const NO_ROOM: str = "\"ok\":false,\"error\":\"The server is short of memory right now. Try again in a moment.\"}"
+
+/// ...to one that waited too long for its turn at a Postgres database,
+pub const NO_ANSWER: str = "\"ok\":false,\"error\":\"The database didn't answer in time. Try again in a moment.\"}"
+
+/// ...and to one there's no time for.
+pub const BUSY: str = "\"ok\":false,\"error\":\"Too many slow queries are waiting. Try again in a moment.\"}"
+
+/// The end of the answer to a call that failed. `data`: more about it for the client, as JSON.
+pub fn failure(message: str, data: Option<str>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str(ERROR_START)
+    std.json.push_str(mut out, message)
+    if data is .Some(json) {
+        out.push_str(",\"data\":")
+        out.push_str(json)
+    }
+    out.push_byte('}')
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// The end of the answer to the client, from what an engine said.
+pub fn tail_of(about: str, value: [u8]) -> str {
+    let c = std.json.Cursor.new(about)
+    let failed: Option<str> = try {
+        let why: Option<str> = if c.opt_field("failed")? is .Some(message) {
+            let data: Option<str> = if c.opt_field("data")? is .Some(d) { .Some(std.bytes.to_str(d.raw()?) ?? "null") } else { .None }
+            .Some(failure(message.as_str()?, data))
+        } else { .None }
+        why
+    } catch { std.json.Bad { .. } => .Some(failure("Server Error", .None)) }
+    if failed is .Some(tail) { return tail }
+    let out = std.bytes.Bytes.with_capacity(value.len() + OK_START.len() + 1)
+    out.push_str(OK_START)
+    out.push_bytes(value)
+    out.push_byte('}')
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn copied(bytes: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    out.push_bytes(bytes)
+    out
+}
+
+/// A text in the JSON an engine said, or "" if it isn't there.
+pub fn text_of(about: str, name: str) -> str {
+    let c = std.json.Cursor.new(about)
+    try { if c.opt_field(name)? is .Some(v) { if v.kind()? == std.json.Kind.Str { v.as_str()? } else { "" } } else { "" } } catch { std.json.Bad { .. } => "" }
+}
+
+/// A field's JSON, or "null" if it isn't there.
+pub fn raw_of(about: str, name: str) -> str {
+    let c = std.json.Cursor.new(about)
+    try { if c.opt_field(name)? is .Some(v) { std.bytes.to_str(v.raw()?) ?? "null" } else { "null" } } catch { std.json.Bad { .. } => "null" }
+}
+
+pub fn has(about: str, name: str) -> bool {
+    let c = std.json.Cursor.new(about)
+    try { c.opt_field(name)? is .Some(_) } catch { std.json.Bad { .. } => false }
+}
+
+/// The texts in a list that may not be there.
+pub fn texts_of(about: str, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let read = try {
+        let c = std.json.Cursor.new(about)
+        if c.opt_field(name)? is .Some(list) {
+            let items = list
+            let more = true
+            while more {
+                if items.next_elem()? is .Some(t) { out.push(t.as_str()?) } else { more = false }
+            }
+        }
+        true
+    } catch { std.json.Bad { .. } => false }
+    if !read { out.clear() }
+    out
+}
+
+/// Starts the first engine with an app's bundle in it, and brings the database up to date with its schema.
+/// `cores`: how many queries may run at once here; `remote`: see App. Returns the engine too: writer.blood goes on with it.
+pub fn load(path: str, plan: Plan, cores: u64, remote: Option<u64>, lines: Lines) -> (App, onebase.engine.Engine)
+    needs { onebase.engine.Js, onebase.sqlite.C, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { onebase.engine.Thrown, onebase.sqlite.Failed, std.sys.IoError }
+{
+    let db = onebase.store.open(path)?
+    let js = onebase.engine.start(plan.script, db, onebase.store.reader(path)?, plan.limits)?
+    // It may take as long as it needs: a new index has to read every document.
+    let w = onebase.writer.Writer.new(js, onebase.engine.Limits { ms: 0, memory: plan.limits.memory })
+    let _ = w.step(plan.boot, b"", lines)
+    let started = std.sys.Clock.now()
+    let functions: Option<str> = .None
+    let broken: Option<str> = .None
+    while functions is .None && broken is .None {
+        let did = w.work(1, lines)
+        onebase.engine.Js.tend_wal()
+        let news = w.news()
+        functions = news.functions
+        broken = news.broken
+        if did == 0 && functions is .None && broken is .None {
+            // A Postgres database answers later, and may have a lot to do for a new index.
+            let stuck = if remote is .Some(_) { std.sys.Clock.now() - started > 3_600_000_000_000 } else { w.idle() || std.sys.Clock.now() - started > 60_000_000_000 }
+            if stuck { broken = .Some("The app never finished starting.") }
+            else { let _ = try std.tasks.sleep(std.time.millis(1)) }
+        }
+    }
+    if broken is .Some(message) { fail onebase.engine.Thrown { message: message.clone() } }
+    let a = App { engines: [], most: cores, starting: false, outdated: false, path: path.clone(), plan: plan.clone(), functions: std.SecureMap.new()?, deployment: .None, code: 0, tried: [], calls: 0, remote }
+    a.learn_functions(functions ?? "")
+    if remote is .Some(_) { return (move a, js) }
+    let .Some(first) = a.engine_for(functions ?? "", lines) else { fail onebase.engine.Thrown { message: "There's no second engine to be had." } }
+    a.engines.push(first)
+    (move a, js)
+}
+
+/// Takes the names of the app's functions, as an engine tells them.
+priv fn App.learn_functions(mut a: App, about: str) {
+    a.functions.clear()
+    a.read_functions(about)
+    let id = text_of(about, "deployment")
+    a.deployment = if id.is_empty() { .None } else { .Some(id) }
+    if !has(about, "same") { a.code += 1 }
+}
+
+/// The engine that has loaded the code the first engine now runs, or a new one.
+priv fn App.engine_for(mut a: App, about: str, lines: Lines) -> Option<onebase.engine.Engine>
+    needs { onebase.engine.Js, onebase.sqlite.C, std.sys.Clock, std.tasks.Tasks }
+{
+    let number = std.num.parse_u64(raw_of(about, "engine")) ?? 0
+    let _ = lines.tried.drain(mut a.tried)
+    for i in 0..a.tried.len() {
+        if a.tried[i].number == number {
+            if (try a.tried.remove(i)) is .Ok(t) { return .Some(t.engine) }
+        }
+    }
+    another(a.path, a.plan, a.plan.quick, a.deployment)
+}
+
+/// The deploy that this engine loaded the code for has failed.
+pub fn App.drop_tried(mut a: App, number: u64, lines: Lines) {
+    let _ = lines.tried.drain(mut a.tried)
+    for t in a.tried {
+        if t.number == number { let _ = lines.trials.try_send(onebase.trial.Order.End(t.engine)) }
+    }
+    a.tried.retain { t => t.number != number }
+}
+
+/// The code, or the variables it sees, are others now. Every query from here on runs with them.
+pub fn App.renew(mut a: App, about: str, lines: Lines) needs { onebase.engine.Js, onebase.sqlite.C, std.sys.Clock, std.tasks.Tasks } {
+    a.learn_functions(about)
+    if a.remote is .Some(_) { return }
+    if a.engine_for(about, lines) is .Some(fresh) {
+        for e in a.engines { let _ = lines.trials.try_send(onebase.trial.Order.End(e)) }
+        a.engines.clear()
+        a.engines.push(fresh)
+        a.outdated = a.starting
+    }
+}
+
+/// A number for a call, that its answer comes back with.
+pub fn App.number(mut a: App) -> u64 {
+    a.calls += 1
+    a.calls
+}
+
+/// Another engine, which only answers queries, with this much memory and a deployment's code. None if it can't start.
+pub fn another(path: str, plan: Plan, memory: u64, deployment: Option<str>) -> Option<onebase.engine.Engine>
+    needs { onebase.engine.Js, onebase.sqlite.C, std.sys.Clock, std.tasks.Tasks }
+{
+    match onebase.trial.start(path, plan, memory, deployment, b"") {
+        .Ready(e) => .Some(e)
+        .Broken(_) => .None
+    }
+}
+
+pub fn App.count(a: App) -> u64 { a.functions.len() }
+pub fn App.is_mutation(a: App, path: str) -> bool { a.functions.get_view(path) is .Some(Kind.Mutation) }
+pub fn App.is_query(a: App, path: str) -> bool { a.functions.get_view(path) is .Some(Kind.Query) }
+pub fn App.is_action(a: App, path: str) -> bool { a.functions.get_view(path) is .Some(Kind.Action) }
+
+priv fn App.read_functions(mut a: App, about: str) {
+    let _ = try {
+        let c = std.json.Cursor.new(about)
+        let list = c.field("functions")?
+        let more = true
+        while more {
+            if list.next_field()? is .Some(f) {
+                let kind = f.value.as_str()?
+                a.functions.insert(f.key_str()?, if kind == "query" { .Query } else if kind == "mutation" { .Mutation } else { .Action })
+            } else {
+                more = false
+            }
+        }
+        true
+    } catch { std.json.Bad { .. } => false }
+}
+
+// ---------- Queries ----------
+
+pub fn query_message(id: u64, ask: Ask) -> str {
+    let out = std.bytes.Bytes.with_capacity(ask.path.len() + ask.args.len() + ask.who.len() + 80)
+    out.push_str("{\"id\":")
+    out.push_u64(id)
+    out.push_str(",\"query\":")
+    std.json.push_str(mut out, ask.path)
+    out.push_str(",\"as\":")
+    out.push_str(ask.kind)
+    out.push_str(",\"who\":")
+    out.push_str(ask.who)
+    out.push_str(",\"args\":")
+    out.push_str(ask.args)
+    out.push_byte('}')
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// A query never waits for anything: it's over when the turn is.
+pub fn run(js: onebase.engine.Engine, id: u64, ask: Ask, ms: u64) -> Answer needs { onebase.engine.Js } {
+    let said = js.step(query_message(id, ask), b"", ms)
+    while said.next() is .Some(event) {
+        if event.about.starts_with("{\"id\":") { return Answer { tail: tail_of(event.about, said.value(event)), reads: texts_of(event.about, "reads"), late: said.ended is .Late || said.ended is .Full } }
+    }
+    Answer { tail: failure("Server Error", .None), reads: [], late: said.ended is .Late || said.ended is .Full }
+}
+
+/// How long a query may take on the event loop, where everyone waits for it. After that, or if it needs more memory than
+/// Plan.quick, it starts again in an engine of its own: see slow.blood.
+const QUICK_MS: u64 = 50
+
+/// Runs one query, in the event loop's own engine.
+pub fn App.run_one(mut a: App, ask: Ask) -> Answer needs { onebase.engine.Js } {
+    a.calls += 1
+    run(a.engines[0], a.calls, ask, QUICK_MS)
+}
+
+/// Takes in an engine that has been started meanwhile.
+priv fn App.take_engines(mut a: App, lines: Lines, wanted: u64) needs { onebase.engine.Js } {
+    if a.starting {
+        match lines.engines.try_recv() {
+            .Ok(made) => {
+                a.starting = false
+                if made is .Some(e) {
+                    if a.outdated { let _ = lines.trials.try_send(onebase.trial.Order.End(e)) } else { a.engines.push(e) }
+                } else if !a.outdated {
+                    a.most = a.engines.len()
+                }
+                a.outdated = false
+            }
+            .Err(_) => {}
+        }
+    }
+    if !a.starting && a.engines.len() < a.most && wanted > a.engines.len() {
+        a.starting = true
+        let _ = lines.orders.try_send(onebase.background.Order.Engine { deployment: a.deployment.clone() })
+    }
+}
+
+/// How much the queries that run at once may answer before it's looked at whether there's room for more.
+const MAX_MADE: u64 = 8_388_608
+
+/// One that took too long is as good as MAX_MADE: the next ones may be the same query, and everyone else waits.
+priv fn weight(a: Answer) -> u64 { if a.late { MAX_MADE + 1 } else { a.tail.len() } }
+
+/// Runs queries side by side. Returns their answers in the same order: at least one, but not all of them if
+/// they've come to more than MAX_MADE bytes, or one of them took too long. The caller then sends those first, or asks for
+/// the rest at once.
+pub fn App.run_all(mut a: App, asks: [Ask], lines: Lines) -> Vec<Answer>
+    needs { onebase.engine.Js, std.tasks.Tasks }
+{
+    // With one or two at a time, the first is quick enough.
+    a.take_engines(lines, if asks.len() > 1 { asks.len() } else { 0 })
+    let first = a.calls + 1
+    a.calls += asks.len()
+    let out: Vec<Answer> = []
+    if a.engines.len() == 1 || asks.len() < 2 {
+        let made: u64 = 0
+        for i in 0..asks.len() {
+            if made > MAX_MADE { break }
+            out.push(run(a.engines[0], first + i, asks[i], QUICK_MS))
+            made += weight(out[i])
+        }
+        return move out
+    }
+    let all = a.engines.view_of()
+    let lanes = std.num.min(std.num.min(all.len(), a.most), asks.len())
+    let next = std.sync.Atomic.new(0u64)
+    let made = std.sync.Atomic.new(0u64)
+    let done = std.tasks.run_workers(lanes, { lane =>
+        let mine: Vec<(u64, Answer)> = []
+        // The queries are taken in order, so the ones that are answered are always the first ones.
+        while std.sync.Atomic.load(made, .Relaxed) <= MAX_MADE {
+            let at = std.sync.Atomic.fetch_add(next, 1, .Relaxed)
+            if at >= asks.len() { break }
+            let answer = run(all[lane], first + at, asks[at], QUICK_MS)
+            let _ = std.sync.Atomic.fetch_add(made, weight(answer), .Relaxed)
+            mine.push((at, move answer))
+        }
+        mine
+    })
+    let placed: Vec<Option<Answer>> = []
+    for _ in asks { placed.push(.None) }
+    Vec.drain_with<Vec<(u64, Answer)>>(move done) { move some =>
+        Vec.drain_with<(u64, Answer)>(move some) { move one =>
+            let (at, answer) = move one
+            placed[at] = .Some(move answer)
+        }
+    }
+    Vec.drain_with<Option<Answer>>(move placed) { move one =>
+        if move one is .Some(answer) { out.push(move answer) }
+    }
+    out
+}

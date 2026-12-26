@@ -1,0 +1,94 @@
+/** What engines/quickjs.c does for the script. The names are explained there. */
+export type Native = {
+  /** `kind`: 0 changes something, 1 gets a row, 2 all of them. With 4 added, it reads what has been committed. */
+  sql(kind: number, statement: number, sql: string | null, params: unknown[]): any;
+  /** The `doc` in each row. */
+  documents(rows: any[]): any[];
+  /** A message to the Blood half: `about` is JSON, `value` anything, or bytes that go as they are. */
+  emit(about: string, value: unknown): void;
+  /** newId() in ids.ts. */
+  id(table?: string): string;
+  /** Whether validate() in values.ts finds nothing wrong. false: it does, or it has to look. `tables`: its idTable, or null if a table's name is its own. */
+  fits(validator: unknown, value: unknown, tables: ((table: string) => string) | null | undefined): boolean;
+  /** The text a document is stored as. undefined: onebase's own code has to look at it. */
+  stored(document: unknown): string | undefined;
+  /** The same properties again, getters included, but `value` in the last one. */
+  copy<T extends object>(object: T, value: unknown): T;
+  /**
+   * A promise for the value, after as many rounds of the queue of jobs as onebase's functions would have taken. What runs side by
+   * side in an app depends on that.
+   */
+  soon<T>(rounds: number, value: T): Promise<T>;
+  /** The same, but it calls `over` after those rounds, and answers `left` rounds later. `failed`: the value is an error. */
+  soon<T>(rounds: number, value: T, over: () => void, left: number, failed?: boolean): Promise<T>;
+  /** Calls `fn` after some rounds, and answers with what it returned after some more. `over` is called just before the answer. */
+  after<T>(rounds: number, fn: () => T, more: number, over?: () => void): Promise<T>;
+  /** The errors that nobody has handled, each followed by what native.context() was then. undefined: there are none. */
+  strays(): unknown[] | undefined;
+  /** Calls `fn` after some rounds, or returns false: nothing else is queued, so there's nothing to wait for. */
+  wait(rounds: number, fn: () => void): boolean;
+  /** Calls `fn` once nothing else is queued, or returns false: that's now. */
+  last(fn: () => void): boolean;
+  /** promise.then(ok, failed). false: it isn't a promise. */
+  settled(promise: unknown, ok: (value: any) => void, failed: (err: unknown) => void): boolean;
+  /** Runs a module, whose import.meta is `meta`. `modules` returns the exports of what it imports. */
+  module(code: string, name: string, meta: object, modules: (name: string) => object): Promise<unknown>;
+  /** The exports of a module that has run, or undefined. The engine lets go of it. */
+  moduleOver(name: string): { default?: unknown } | undefined;
+  /** What runs now may go on for this many ms from now, or with 0 without end. Returns how long it could have before. */
+  patience(ms: number): number;
+  /** ctx.db.query() of a table by its number: see engines/hot.c. */
+  query(db: object, table: number): unknown;
+  /** The app's tables, as JSON, and what those queries need from fast.ts. false: the engine can't take queries of them. */
+  tables(json: string, limits: object, ...hosts: ((...args: any[]) => unknown)[]): boolean;
+  /** Whether it's a plain object without an id or a creation time. */
+  plain(value: unknown): boolean;
+  /**
+   * The text a write stores: 0, a new document; 1, `before` with the fields of `value`; 2, `value` in its place. null for 3, nothing any more.
+   * undefined: onebase's own code has to look at it.
+   */
+  change(how: 0 | 1 | 2 | 3, table: number, id: string, before: object | null, value: unknown, validator: unknown): string | null | undefined;
+  /** What that changes, as keys: see Change in fast.ts. */
+  written(): string;
+  /** CallBudget.write() for the document change() saw last. false: that has to be asked itself. */
+  spend(budget: object): boolean;
+  /** A document's row. undefined: it can't be read this way. `on`: as `kind` in sql(). */
+  row(on: number, id: string): any;
+  /** Inserts, updates or deletes a document: see PUTS in driver.ts. */
+  put(which: 1 | 2 | 3, params: unknown[]): void;
+  /** Rejects a promise of the engine's with an error, after some rounds. */
+  settle(rounds: number, promise: Promise<unknown>, err: unknown): void;
+  random<T extends ArrayBufferView>(into: T): T;
+  byteLength(text: string): number;
+  /** What AsyncLocalStorage holds. With a value, sets it and returns the old one. */
+  context(value?: unknown): any;
+  /** When the next timer is due, by `now()`. */
+  wakeAt(ms: number): void;
+  now(): number;
+  encode(text: string): Uint8Array<ArrayBuffer>;
+  decode(bytes: ArrayBufferView): string;
+  writeFile(path: string, bytes: ArrayBufferView, mode?: number): void;
+  readFile(path: string): Uint8Array<ArrayBuffer>;
+  /** 0: its size, or -1. 1: remove it. 2: make a folder. 3, 4: how much the disk has left, and in all. */
+  file(path: string, what: 0 | 1 | 2 | 3 | 4): number;
+  env(): Record<string, string>;
+  log(line: string, isError: boolean): void;
+  fetch(id: number, method?: string, url?: string, headers?: string, body?: Uint8Array | null, redirects?: boolean): void;
+  password(id: number, password: Uint8Array, hash?: string): void;
+  /**
+   * 0: another connection, whose number it returns. 1: a query. 2: the next notification. 3: closes it. The answers come from finished().
+   * `seconds`: how long the database may take, 0 for as long as it needs.
+   */
+  postgres(id: number, what: 0 | 1 | 2 | 3, conn: number, sql?: string, name?: number, fresh?: boolean, params?: (string | null)[], seconds?: number): number;
+  /** Waits for the answer, as JSON. null: this server has no Postgres database. undefined: it didn't work. */
+  postgresNow(sql: string): string | null | undefined;
+  finished(): [id: number, status: number, head: string, body: Uint8Array<ArrayBuffer>] | undefined;
+  digest(name: string, data: ArrayBufferView): Uint8Array<ArrayBuffer>;
+  hmac(key: ArrayBufferView, data: ArrayBufferView): Uint8Array<ArrayBuffer>;
+  verify(digest: string | null, pss: boolean, key: Uint8Array, signature: Uint8Array, data: Uint8Array): boolean;
+  sign(digest: string | null, key: Uint8Array, data: Uint8Array): Uint8Array<ArrayBuffer>;
+  aes(seal: boolean, key: Uint8Array, iv: Uint8Array, more: Uint8Array, data: Uint8Array): Uint8Array<ArrayBuffer> | null;
+};
+
+export const native: Native = (globalThis as any).onebaseNative;
+delete (globalThis as any).onebaseNative; // not for the app

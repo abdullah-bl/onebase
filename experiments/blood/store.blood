@@ -1,0 +1,29 @@
+/// The database file. The SQL that onebase's own code asks for runs inside the JavaScript engine.
+namespace onebase.store
+
+const SETTINGS: str = "PRAGMA auto_vacuum = INCREMENTAL;
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL; -- as onebase: a power cut can lose the last few commits, a crash can't
+PRAGMA mmap_size = 268435456;
+PRAGMA journal_size_limit = 67108864;" // the WAL file is cut back to this when it starts from the front again
+
+/// Whether a database is given as the address of a Postgres server.
+pub fn is_postgres(path: str) -> bool { path.starts_with("postgres://") || path.starts_with("postgresql://") }
+
+/// With Postgres, the engines still get a SQLite connection each. Nothing is kept in it.
+priv fn file(path: str) -> str { if is_postgres(path) { ":memory:" } else { path.clone() } }
+
+/// The one connection that writes.
+pub fn open(path: str) -> onebase.sqlite.Db needs { onebase.sqlite.C } fails { onebase.sqlite.Failed } {
+    let db = onebase.sqlite.open(file(path))?
+    db.exec(SETTINGS)?
+    db.watch_wal()
+    db
+}
+
+/// Another connection to the same database, that sees what has been committed.
+pub fn reader(path: str) -> onebase.sqlite.Db needs { onebase.sqlite.C } fails { onebase.sqlite.Failed } {
+    let db = onebase.sqlite.open(file(path))?
+    db.exec("PRAGMA query_only = 1; PRAGMA mmap_size = 268435456;")?
+    db
+}

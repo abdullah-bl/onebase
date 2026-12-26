@@ -1,0 +1,166 @@
+/// How often one client may call functions, by onebase's rules (src/engine/http.ts), and which client that is.
+namespace onebase.limit
+
+/// `most` calls in `ms` milliseconds, which come back little by little.
+@derive(Copy)
+pub struct Rate { pub most: u64, pub ms: u64 }
+
+@derive(Copy)
+priv struct Bucket { left: f64, at_ms: f64 }
+
+pub struct Limiter {
+    pub rate: Rate
+    priv buckets: std.SecureMap<str, Bucket>
+    priv swept_ms: f64 = 0.0
+}
+
+const UNITS: [(str, str, u64); 3] = [("hour", "h", 3_600_000), ("minute", "m", 60_000), ("second", "s", 1000)]
+
+/// Reads "100/10s", "600/m" or "5000/h".
+pub fn parse(text: str) -> Option<Rate> {
+    let parts = text.trim().split("/")
+    if parts.len() != 2 || parts[1].is_empty() { return .None }
+    let most = digits(parts[0]) ?? 0
+    let end = parts[1].len() - 1
+    let times = if end == 0 { 1 } else { digits(parts[1][0..end]) ?? 0 }
+    for (_, short, ms) in UNITS {
+        if parts[1][end..] == short && most > 0 && times > 0 && times < 1_000_000 { return .Some(Rate { most, ms: times * ms }) }
+    }
+    .None
+}
+
+/// Only digits: `parse_u64` may allow more.
+priv fn digits(text: str) -> Option<u64> {
+    if text.is_empty() || text.len() > 12 { return .None }
+    for i in 0..text.len() {
+        if text.byte(i) < '0' || text.byte(i) > '9' { return .None }
+    }
+    (try std.num.parse_u64(text)).ok()
+}
+
+pub fn Rate.describe(r: Rate) -> str {
+    for (long, short, ms) in UNITS {
+        if r.ms == ms { return "${r.most} per $long" }
+        if r.ms % ms == 0 { return "${r.most} per ${r.ms / ms}$short" }
+    }
+    "${r.most} per ${r.ms}ms"
+}
+
+pub fn Limiter.new(rate: Rate) -> Limiter needs { std.sys.Random } fails { std.sys.IoError } { Limiter { rate, buckets: std.SecureMap.new()? } }
+
+/// Counts a call. Returns 0 if it's allowed, otherwise in how many milliseconds the next one is.
+pub fn Limiter.take(mut l: Limiter, client: str, now_ns: u64) -> u64 {
+    let now = (now_ns / 1000).to_f64() / 1000.0
+    let most = l.rate.most.to_f64()
+    let each = most / l.rate.ms.to_f64()
+    if now - l.swept_ms > l.rate.ms.to_f64() * 2.0 {
+        // Who has everything back needn't be remembered.
+        let full: Vec<str> = []
+        l.buckets.for_each { client, b => if b.left + (now - b.at_ms) * each >= most { full.push(client.clone()) } }
+        for client in full { let _ = l.buckets.remove(client) }
+        l.swept_ms = now
+    }
+    let known = l.buckets.get_view(client) ?? Bucket { left: most, at_ms: now }
+    let left = std.num.min(most, known.left + (now - known.at_ms) * each)
+    let allowed = left >= 1.0
+    let _ = l.buckets.put(client.clone(), Bucket { left: if allowed { left - 1.0 } else { left }, at_ms: now })
+    if allowed { 0 } else { ((1.0 - left) / each).to_u64() + 1 }
+}
+
+/// What to say to a client that has to wait.
+pub fn Limiter.why(l: Limiter, ms: u64) -> str { "Too many requests (limit: ${l.rate.describe()}). Try again in ${seconds(ms)}s." }
+
+pub fn seconds(ms: u64) -> u64 { (ms + 999) / 1000 }
+
+/// An IPv4 address, from its bits.
+pub fn address(bits: u32) -> str {
+    let n = bits.to_u64()
+    "${n >> 24}.${(n >> 16) & 255}.${(n >> 8) & 255}.${n & 255}"
+}
+
+/// The client in an X-Forwarded-For header, when `hops` proxies in front of this server add to it. What's further left was
+/// written by the client itself.
+pub fn forwarded(header: str, hops: u64) -> Option<str> {
+    let entries: Vec<str> = []
+    for e in header.split(",") {
+        if !e.trim().is_empty() { entries.push(e.trim().clone()) }
+    }
+    if entries.is_empty() { return .None }
+    .Some(entries[if entries.len() > hops { entries.len() - hops } else { 0 }].clone())
+}
+
+/// What a client's address is counted under: an IPv6 user has a whole /64 to choose addresses from.
+pub fn network(address: str) -> str {
+    let given = address.trim()
+    let whole = lowered(given)
+    // [address]:port, address%zone
+    let (from, to): (u64, u64) = (if whole.starts_with("[") { 1 } else { 0 }, whole.len())
+    for i in from..whole.len() {
+        if whole.byte(i) == '%' || (from == 1 && whole.byte(i) == ']') {
+            to = i
+            break
+        }
+    }
+    let ip = whole[from..to].clone()
+    let halves = ip.split("::")
+    if ip.split(":").len() < 2 || halves.len() > 2 { return given.clone() }
+    let head = groups(halves[0])
+    let tail = if halves.len() == 2 { groups(halves[1]) } else { [] }
+    let last = ip.split(":").len() - 1
+    let v4 = ip.split(":")[last].clone()
+    if v4.split(".").len() == 4 {
+        let all = head.clone()
+        for g in tail { all.push(g.clone()) }
+        let zeros = true
+        for i in 0..all.len() - 1 {
+            if digits(all[i]) != .Some(0) && !(i + 2 == all.len() && all[i] == "ffff") { zeros = false }
+        }
+        if zeros && (halves.len() == 2 || all.len() == 7) { return v4 }
+        // It takes the place of two.
+        if tail.is_empty() { split_last(mut head) } else { split_last(mut tail) }
+    }
+    let there = head.len() + tail.len()
+    if there > 8 || (halves.len() == 1 && there != 8) { return given.clone() }
+    for _ in there..8 { head.push("0") }
+    for g in tail { head.push(g.clone()) }
+    let out = ""
+    for i in 0..8 {
+        let .Some(short) = hex(head[i]) else { return given.clone() }
+        if i < 4 { out.push("$short:") }
+    }
+    "$out:/64"
+}
+
+priv fn lowered(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn groups(text: str) -> Vec<str> {
+    let all: Vec<str> = []
+    if text.is_empty() { return all }
+    for g in text.split(":") { all.push(g.clone()) }
+    all
+}
+
+priv fn split_last(mut list: Vec<str>) {
+    let _ = try list.pop()
+    list.push("0")
+    list.push("0")
+}
+
+/// Up to four hexadecimal digits, without the zeros in front.
+priv fn hex(text: str) -> Option<str> {
+    if text.is_empty() || text.len() > 4 { return .None }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return .None }
+    }
+    let at: u64 = 0
+    while at + 1 < text.len() && text.byte(at) == '0' { at += 1 }
+    .Some(text[at..].clone())
+}

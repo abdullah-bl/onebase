@@ -1,0 +1,60 @@
+// Starts the servers being compared, each on its own port and an empty data folder.
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+export type Server = { name: string; url: string; pid: number; data: string; stop(): Promise<void>; crash(): Promise<void> };
+
+export type Which = "onebase" | "blood" | "rust";
+/** The app's bundle (see blood/js/build.ts), for a Blood server that runs it. One with the functions ported by hand takes none. */
+const APP = process.env.BLOOD_APP;
+const binaryOf = (which: Which) => process.env[`${which.toUpperCase()}_SERVER`];
+
+/** The servers to compare: those whose executable is given in `ONEBASE_SERVER`, `BLOOD_SERVER` or `RUST_SERVER`. */
+export const SERVERS = (["onebase", "blood", "rust"] as const).filter(binaryOf);
+
+/** `COMPARE_DB`: where the servers find an empty Postgres database each, as a URL with WHICH in place of the server's name. */
+const databaseOf = (which: Which) => process.env.COMPARE_DB?.replace("WHICH", which);
+
+/** Pass `data` to start on a crashed server's folder. `app`: which app onebase runs; Blood runs `bundle`. */
+export async function start(which: Which, port: number, data = mkdtempSync(join(tmpdir(), `compare-${which}-`)), app = "onebase", bundle = APP): Promise<Server> {
+  const binary = binaryOf(which);
+  if (!binary) throw new Error(`Set ${which.toUpperCase()}_SERVER to its executable.`);
+  const database = databaseOf(which);
+  const args =
+    which === "onebase"
+      ? ["serve", "--host", "127.0.0.1", "--port", String(port), "--data", data, "--dir", join(import.meta.dir, app), ...(database ? ["--db", database] : [])]
+      : [...(which === "blood" && bundle ? [bundle] : []), String(port), database ?? join(data, "db.sqlite")];
+  const url = `http://127.0.0.1:${port}`;
+  // A server left over from another run would answer in place of the new one.
+  if (await fetch(url).then(() => true, () => false)) throw new Error(`Something already listens on port ${port}.`);
+  const proc = Bun.spawn([binary, ...args], { cwd: import.meta.dir, env: { ...process.env, ONEBASE_DATA: data }, stdout: "ignore", stderr: process.env.QUIET ? "ignore" : "inherit" });
+  process.once("exit", () => proc.kill());
+  const until = Date.now() + 10_000;
+  while (!(await fetch(`${url}/api/health`).then((r) => r.ok, () => false))) {
+    if (Date.now() > until || proc.exitCode !== null) throw new Error(`${which} didn't start`);
+    await Bun.sleep(5);
+  }
+  return {
+    name: which,
+    url,
+    pid: proc.pid,
+    data,
+    async crash() {
+      proc.kill("SIGKILL");
+      await proc.exited;
+    },
+    async stop() {
+      proc.kill();
+      await proc.exited;
+      rmSync(data, { recursive: true, force: true });
+    },
+  };
+}
+
+export async function call(url: string, path: string, args: unknown = {}): Promise<any> {
+  const res = await fetch(`${url}/api/run`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ path, args }) });
+  const body: any = await res.json();
+  if (body.status !== "success") throw new Error(body.errorMessage);
+  return body.value;
+}

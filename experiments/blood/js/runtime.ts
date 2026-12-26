@@ -595,7 +595,7 @@ function step(m: Message, body?: Uint8Array<ArrayBuffer>) {
     if (m.kind === "mutation" && driver instanceof HostDriver && mutate(m.call, m, m.from)) return;
     if (m.kind === "mutation") return whole(m.id, m.call, m.args, m.who, m.from);
     const scope = begin(m.id, m.call, m.kind);
-    runtime.runAction(m.call, m.args, { identity: m.who, source: m.from, settle: "none" }).then((value) => done(scope, value), (err) => failed(scope, err));
+    runtime.runAction(m.call, m.args, { identity: m.who, source: m.from }).then((value) => done(scope, value), (err) => failed(scope, err));
   } else if ("commit" in m) {
     beginTurn();
     driver.commit();

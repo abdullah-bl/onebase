@@ -53,8 +53,9 @@ let path = "";
 
 /** What the open transaction has done: a kind, a statement and its parameters, one after another. null: its writes have savepoints. */
 let redo: unknown[] | null = null;
-/** Once it's this long, the writes after that get savepoints. */
-const MANY = 3 * 1000;
+/** How much more may be noted: characters, and 1000 for each statement. Once it's used up nothing more is noted, and the writes after the running one get savepoints. */
+let room = 0;
+const ROOM = 4_000_000;
 /** So many writes have savepoints after one that failed. */
 const CAREFUL = 1000;
 /** Why there's no transaction any more: SQLite gave up on all of it, as when the disk is full. */
@@ -81,7 +82,15 @@ export class Tx implements Exec {
     if (this.on) return perform(kind | READER, sql, params);
     if (gone) throw gone;
     const result = perform(kind, sql, params);
-    if (redo && (kind === RUN || !sql.startsWith("SELECT"))) redo.push(kind, sql, params);
+    // Undoing the running write takes only what was noted before it, so it doesn't matter if its own don't fit.
+    if (redo && room > 0 && (kind === RUN || !sql.startsWith("SELECT"))) {
+      redo.push(kind, sql, params);
+      room -= 1000;
+      for (let i = 0; i < params.length; i++) {
+        const value = params[i] as string | Uint8Array | number | null;
+        if (typeof value === "string" || value instanceof Uint8Array) room -= value.length;
+      }
+    }
     return result;
   }
   private refusal() {
@@ -241,10 +250,13 @@ export class HostDriver implements Driver {
         gone = redo = null;
         perform(RUN, "BEGIN IMMEDIATE", NOTHING);
         this.open = true;
-        if (!this.careful) redo = [];
+        if (!this.careful) {
+          redo = [];
+          room = ROOM;
+        }
       }
       if (this.careful) this.careful--;
-      if (redo && w.light && redo.length < MANY) {
+      if (redo && w.light && room > 0) {
         this.mark = redo.length;
       } else {
         this.mark = -1;

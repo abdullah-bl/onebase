@@ -1,7 +1,7 @@
 #!/bin/sh
 # Compiles the JavaScript engine and SQLite to vendor/lib/libengine.a, which package.blood links. First with counters in
 # them, to run an app and see which paths matter, then for real: every call takes 10 to 20% less than with -O3 alone.
-# Run it once, and again when quickjs.c, hot.c, src/hot.blood, quickjs.patch or vendor/ has changed. Needs clang and its
+# Run it once, and again when quickjs.c, hot.c, web.c, src/hot.blood, quickjs.patch or vendor/ has changed. Needs clang and its
 # llvm-profdata, patch, bun and blood.
 set -e
 cd "$(dirname "$0")/.."

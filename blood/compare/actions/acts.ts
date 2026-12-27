@@ -45,7 +45,7 @@ export const add = mutation({ ...any, handler: async (ctx: any, { text, fail }: 
 export const count = query({ ...any, handler: async (ctx: any, { text }: any) => (await ctx.db.query("notes").collect()).filter((n: any) => n.text === text).length });
 export const all = query({ ...any, handler: async (ctx: any) => (await ctx.db.query("notes").collect()).map(({ text }: any) => text).sort() });
 
-const message = (p: Promise<unknown>) => p.then((x) => ["fine", x], (err: any) => [err instanceof OneBaseError, err.message.replace(/.*not a function.*/, "not a function"), err.data === undefined ? null : say(err.data)]);
+const message = (p: Promise<unknown>) => p.then((x) => ["fine", x], (err: any) => [err instanceof OneBaseError, err.message.replace(/.*(not a function|BigInt).*/, "$1").replace(/.*(copied to another thread|which can't be stored).*/, "can't go there"), err.data === undefined ? null : say(err.data)]);
 export const writes = action({
   ...any,
   handler: async (ctx: any) => {
@@ -99,5 +99,50 @@ export const asks = action({ ...any, handler: async (ctx: any) => ctx.runQuery(a
 export const puts = action({ ...any, handler: async (ctx: any) => ctx.runMutation(acts.add, { text: "put" }) });
 /** Takes all memory, at once or bit by bit. */
 export const hungry = action({ ...any, handler: async (_ctx: any, { bits }: any) => { const all: unknown[] = []; for (;;) { all.push(new Array(100_000).fill(1)); if (bits && all.length % 50 === 0) await new Promise((r) => setTimeout(r, 1)); } } });
+export const spins = query({ ...any, handler: async (_ctx: any, { ms }: any) => compute(ms) });
+export const spinsWriting = mutation({ ...any, handler: async (ctx: any, { ms }: any) => { await ctx.db.insert("notes", { text: "spins" }); return compute(ms); } });
+export const leads = action({ ...any, handler: async (ctx: any, { what, ms }: any) => { await (what === "query" ? ctx.runQuery(acts.spins, { ms }) : what === "mutation" ? ctx.runMutation(acts.spinsWriting, { ms }) : ctx.runAction(acts.computes, { ms })); return "done"; } });
 let calls = 0;
 export const counts = action({ ...any, handler: async () => ++calls });
+
+/** Calls other functions in every way there is to name one, rightly and wrongly. */
+export const every = action({
+  ...any,
+  handler: async (ctx: any) => {
+    const tries: [string, () => Promise<unknown>][] = [
+      ["reference", () => ctx.runQuery(acts.ping)], ["name", () => ctx.runQuery("acts:ping")], ["dots", () => ctx.runQuery("acts.ping", {})], ["file", () => ctx.runQuery("acts.ts:ping", {})],
+      ["internal", () => ctx.runMutation(acts.secret, { text: "by calls" })], ["handle", async () => ctx.runQuery(await createFunctionHandle(acts.ping), {})],
+      ["nowhere", () => ctx.runQuery("acts:nowhere", {})], ["no module", () => ctx.runMutation("nowhere:x", {})], ["wrong kind", () => ctx.runMutation(acts.ping, {})], ["an action as a query", () => ctx.runQuery(acts.inner, { n: 1 })],
+      ["no name", () => ctx.runQuery(undefined)], ["a number", () => ctx.runQuery(5)], ["a module", () => ctx.runQuery((anyApi as any).acts)], ["itself", () => ctx.runQuery(ping, {})],
+      ["wrong arguments", () => ctx.runQuery(acts.strict, { n: "one" })], ["right arguments", () => ctx.runQuery(acts.strict, { n: 2 })], ["more arguments", () => ctx.runQuery(acts.strict, { n: 2, m: 1 })], ["no object", () => ctx.runQuery(acts.strict, 7)], ["wrong result", () => ctx.runQuery(acts.strict, { n: -1 })],
+      ["wrong arguments to an action", () => ctx.runAction(acts.strictly, {})], ["wrong result of an action", () => ctx.runAction(acts.strictly, { n: -1 })], ["right result of an action", () => ctx.runAction(acts.strictly, { n: 1 })],
+      ["fails", () => ctx.runMutation(acts.add, { text: "undone", fail: true })], ["an action that fails", () => ctx.runAction(acts.fails, { how: "own" })],
+      ["writes in a query", () => ctx.runQuery(acts.writesWrongly, {})], ["fetches in a mutation", () => ctx.runMutation(acts.fetchesWrongly, {})],
+      ["a mutation in a mutation", () => ctx.runMutation(acts.within, { fail: false })], ["one that fails there", () => ctx.runMutation(acts.within, { fail: true })],
+    ];
+    const all: unknown[] = [];
+    for (const [name, call] of tries) all.push([name, await message((async () => call())())]);
+    all.push(["ctx.db", (() => { try { return String(ctx.db); } catch (err: any) { return err.message; } })()]);
+    all.push(["ctx", Object.keys(ctx), Object.keys({ ...ctx }), Object.keys(ctx.auth).sort(), Object.keys(ctx.storage).sort(), Object.keys(ctx.scheduler).sort(), "db" in ctx]);
+    console.info("all called");
+    return all;
+  },
+});
+export const strict = query({ args: { n: v.number() }, returns: v.number(), handler: async (_ctx: any, { n }: any) => (n < 0 ? "wrong" : n + 1) as any });
+export const strictly = action({ args: { n: v.number() }, returns: v.number(), handler: async (_ctx: any, { n }: any) => (n < 0 ? "wrong" : n + 1) as any });
+export const writesWrongly = query({ ...any, handler: async (ctx: any) => ctx.db.insert("notes", { text: "never" }) });
+export const fetchesWrongly = mutation({ ...any, handler: async () => { await fetch("http://127.0.0.1:1/"); } });
+export const within = mutation({ ...any, handler: async (ctx: any, { fail }: any) => { await ctx.runMutation(acts.add, { text: "within" }); const n = await ctx.runQuery(acts.count, { text: "within" }); if (fail) throw new OneBaseError({ n }); return n; } });
+/** In turns, and one after another. */
+export const inOrder = action({
+  ...any,
+  handler: async (ctx: any) => {
+    const seen: string[] = [];
+    await Promise.all(["a", "b", "c"].map(async (x) => { for (let i = 0; i < 3; i++) await ctx.runMutation(acts.add, { text: `${x}${i} in order` }), seen.push(x + i); }));
+    const texts = (await ctx.runQuery(acts.all, {})).filter((t: string) => t.endsWith("in order"));
+    await ctx.runMutation(acts.add, { text: "seen at once" });
+    return [seen.length, texts, await ctx.runQuery(acts.count, { text: "seen at once" })];
+  },
+});
+/** What it had for this call only, once others run beside it. */
+export const beside = action({ ...any, handler: async (ctx: any, { n }: any) => { console.log("begins", n); const got = await ctx.runQuery(acts.strict, { n }); await ctx.runMutation(acts.add, { text: `beside ${n}` }); console.log("ends", n); return got; } });

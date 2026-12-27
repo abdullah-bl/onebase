@@ -1,4 +1,4 @@
-// Requests as bytes: bodies in chunks, however they're cut, and IPv6. The same ones to both servers.
+// Requests as bytes: bodies in chunks, however they're cut, connections that end after one, and IPv6. The same ones to both servers.
 // bun compare/http.ts, with BLOOD_APP a bundle of compare/platform.
 import { connect } from "node:net";
 process.env.COMPARE_HOST = "::";
@@ -75,6 +75,12 @@ async function ask(s: Server) {
     const res = await fetch(`${s.url}/echo`, { method: "PUT", body: parts() as any, headers: { "Content-Type": "application/octet-stream" } });
     return [res.status, Bun.hash(await res.arrayBuffer()).toString()];
   })());
+  // Whoever asks for that waits for the end of the connection, not for the length.
+  for (const [what, line, body] of [["the health", "GET /api/health", ""], ["a call", "POST /api/run", call], ["a route", "PUT /echo", "text"]] as const) {
+    const from = Date.now();
+    const got = await raw(s, [`${line} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: ${body.length}\r\n\r\n${body}`], { answers: 2 });
+    await say(`${what}, and then the end`, Promise.resolve([Array.isArray(got) && got.map((g) => (what === "the health" ? g.status : g)), Date.now() - from < 3000]));
+  }
   // IPv6, and IPv4 to the same socket.
   await say("over IPv6", raw(s, [`POST /api/run HTTP/1.1\r\nHost: [::1]\r\nContent-Type: application/json\r\nContent-Length: ${call.length}\r\n\r\n${call}`], { host: "::1" }));
   await say("the health over IPv6", fetch(`${s.url.replace("127.0.0.1", "[::1]")}/api/health`).then((r) => r.status));

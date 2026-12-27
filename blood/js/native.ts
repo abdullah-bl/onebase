@@ -62,6 +62,13 @@ export type Native = {
   rewrite(how: 1 | 2, table: number, id: string, before: object, value: unknown, validator: unknown, budget: object): string | undefined;
   /** Rejects a promise of the engine's with an error, after some rounds. */
   settle(rounds: number, promise: Promise<unknown>, err: unknown): void;
+  /** A promise that fulfil() settles, right away. `failed`: with an error. */
+  promise(): Promise<any>;
+  fulfil(promise: Promise<unknown>, value: unknown, failed: boolean): void;
+  /** A header's name in small letters. undefined: the name or the value is out of the ordinary. */
+  header(name: string, value: string): string | undefined;
+  /** What a URL is made of, if it's for http or https and reads as it would be printed. undefined: only the script can tell. */
+  url(text: string): [scheme: string, host: string, port: string, path: string, query: string] | undefined;
   random<T extends ArrayBufferView>(into: T): T;
   byteLength(text: string): number;
   /** What AsyncLocalStorage holds. With a value, sets it and returns the old one. */

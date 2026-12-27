@@ -55,7 +55,8 @@ The server remembers which functions needed this and tries them first from then 
 onebase runs actions and HTTP routes on threads, and so does this server, with onebase's own code for it (`action-pool.ts` and `action-thread.ts`). Each thread has an engine of its own, and what they tell each other goes straight from one to the other, without passing through the event loop.
 
 - **How many:** one per core, but at least 2 and at most 8, or `ONEBASE_ACTION_WORKERS`. They start when they're needed. With 0, everything runs in the first engine.
-- **Quick ones stay in the first engine.** Going to another engine and back makes a short action take about twice as long. So a function that has ended 20 times without computing for 50 ms in one go runs in the first engine from then on. If it ever takes that long there, others wait for that one time, and it moves out again. One that has computed for a second stays out until the next deploy.
+- **Quick ones stay in the first engine.** Going to another engine and back costs more than a short action itself. So a function that has ended 20 times without computing for 50 ms in one go runs in the first engine from then on. If it ever takes that long there, others wait for that one time, and it moves out again. One that has computed for a second stays out until the next deploy.
+- **There they take a short way** (`js/acts.ts`), as queries and mutations do, and so does what they call: see [How actions and routes got faster](#how-actions-and-routes-got-faster).
 - **Variables outside a function** have a value for each engine, so an action can't count on seeing what another one left there. It's the same with onebase's threads.
 
 Next to endless actions and routes, other writes took up to 31 ms.
@@ -92,7 +93,7 @@ These were measured before results were [kept for every kind of read](#what-the-
 
 A message sent took 70 µs in the first engine: 43 µs of JavaScript, 22 µs of waiting for the disk and 4 µs in SQLite. Three changes brought it to about 20:
 
-- **A short way for ordinary calls** (`js/fast.ts`). onebase takes a call through a dozen functions that wait for each other, and makes everything the function might use. This does the same in one go and makes things when they're asked for. Anything unusual still goes through onebase's code. Since this and what's in Blood repeat about 90 functions and constants of onebase, the build stops if one of them changes.
+- **A short way for ordinary calls** (`js/fast.ts`). onebase takes a call through a dozen functions that wait for each other, and makes everything the function might use. This does the same in one go and makes things when they're asked for. Anything unusual still goes through onebase's code. Since this, `js/acts.ts` and what's in Blood repeat about 100 functions and constants of onebase, the build stops if one of them changes.
 - **No waiting for the disk.** SQLite moves what was written from its log into the database now and then, which takes several milliseconds. That's now done on a thread of its own (`engines/services.c`). The log takes up to 64 MB for it, and a start after a crash up to half a second.
 - **A quicker QuickJS** (`engines/quickjs.patch`). Waiting for a promise, making objects and functions, and reading properties cost less. It takes 10 to 20% off every call. At about 800 changed lines in an engine that isn't memory-safe, it's also the riskiest of the three.
 
@@ -131,9 +132,28 @@ On one core, a read of 50 messages went from 5,408 a second to 18,883:
 - The short way and the quicker engine help here too.
 - `ctx.db.query()` is [in Blood](#whats-in-blood-and-what-isnt). Ten documents by an index took 27.5 µs in the engine and now take about 8.
 
+### How actions and routes got faster
+
+Calls per second from 50 clients, each time the median of three to five runs of two seconds, by turns with onebase:
+
+| | onebase, 2 cores | **Blood, 2 cores** | onebase, 1 core | **Blood, 1 core** |
+|---|---|---|---|---|
+| An action that does nothing | 58,775 | **134,115** | 42,852 | **82,756** |
+| An action with a query | 41,427 | **89,793** | 28,713 | **56,901** |
+| An action with a mutation | 17,173 | **39,790** | 13,787 | **30,575** |
+| A route that returns a text | 21,791 | **90,560** | 16,757 | **54,316** |
+| A route with a query | 18,517 | **63,632** | 14,000 | **40,096** |
+| A route with a query and an action | 14,945 | **44,547** | 10,613 | **29,160** |
+
+On one core the first two are 1.93 and 1.98 times as fast, the others more than twice. These are quick ones, in the first engine. Before, this server was slower than onebase in all six on two cores: an action that does nothing ran about 43,000 times a second, and the last route 8,700.
+
+- **A short way for them too** (`js/acts.ts`). What `ctx` offers is made when a function asks for it, and a query or mutation it calls takes the same short way as one from a client. Before, each went through onebase's code for calls between functions. Mounted components, and whatever else is out of the ordinary, still do.
+- **Requests and answers** (`js/web.ts`, `engines/web.c`). A request's headers stay one text until somebody asks for one, a usual URL is taken apart in C, and the signal that a client has left is made when it's asked for.
+- **Answers while others still run** (`writer.blood`). What an action answers used to wait until all that had arrived with it was done, unless something had to be saved. While the first engine worked, the event loop had nothing to do, and the other way round. Now answers are passed on after 16, as with mutations. On two cores that's 20% more from one group of clients, and up to 50% from several.
+
 ### What's in Blood and what isn't
 
-QuickJS interprets JavaScript, so what every call does was moved out of it, the most expensive first (`hot.blood`). A call from the engine into Blood takes about a nanosecond. `engines/hot.c` only hands JavaScript's values over.
+QuickJS interprets JavaScript, so what every call does was moved out of it, the most expensive first (`hot.blood`). A call from the engine into Blood takes about a nanosecond. `engines/hot.c` only hands JavaScript's values over. `engines/web.c` does the same work for URLs and headers, in C.
 
 - **Queries by an index:** which index and range are meant, whether they're allowed, the SQL and its prepared statement, reading the rows, and naming what was read, so that live queries hear of changes.
 - **Writes:** what a document's indexes say before and after, which live queries that concerns, and what one call may write. Putting the document together and checking it against the schema is C, since it's all about JavaScript's objects.
@@ -296,7 +316,6 @@ Bodies for an app's own HTTP routes pass through in pieces too, if they're large
 ## What's missing
 
 - **The dashboard** doesn't say when a newer onebase is out. Queries appear in its logs up to a quarter of a second late, and when there are very many, only the first 250 of each quarter of a second from each engine. The counts have them all.
-- **Actions and HTTP routes aren't faster than in onebase.** On two cores, calls per second, here and there: an action that does nothing 40,200 and 37,600, one with a query 27,500 and 24,900, one with a mutation 10,800 and 12,300. A route that returns a text gets 13,500 and 16,700, one with a query about 10,600 in both, and one with a query and an action 8,300 and 14,700.
 - **Many large answers at once, on many cores with little memory,** can still end the server: 200 clients that all read the same 5 MB, on ten cores with 512 MB. On two cores it turns some away and stays up.
 - **Live queries** run again a little more often than in onebase. Clients don't notice: an answer that didn't change isn't sent.
 - MySQL and libSQL.
@@ -317,14 +336,14 @@ Each of these makes the same calls to onebase and to this server and compares ev
 - [`compare/writes.ts`](compare/writes.ts), 1,957 answers: odd values, every form of query right and wrong, 60 live queries while documents change, the call log and its counts, what an app can do with `ctx`, how many steps each call takes, and hundreds of made-up mutations that write side by side, also after they have returned or failed. 6,000 more of those didn't differ either. On Postgres the made-up ones are left out: what comes back first depends on the network, and there onebase differs from itself just as often.
 - [`compare/calls.ts`](compare/calls.ts), 19 answers: queries in the dashboard's logs and counts, over HTTP and sockets, live, from the cache, and failing in every way.
 - [`compare/endless.ts`](compare/endless.ts): endless mutations next to other writes, called by clients, actions, jobs and other mutations. No confirmed write was lost, and nothing of a mutation that was only tried was saved.
-- [`compare/actions.ts`](compare/actions.ts), 114 answers: actions and HTTP routes, every kind of value they can get and give, their errors and what they log. Then endless and greedy ones next to other calls, also one that used to be quick. After 60,000 short ones memory is where it was: each used to leave its time limit's timer behind for up to ten minutes.
+- [`compare/actions.ts`](compare/actions.ts), 159 answers: actions and HTTP routes, every kind of value they can get and give, URLs and headers, what they call, their errors and what they log. Once on threads of their own and once in the first engine, and on SQLite and Postgres. In the first engine a function, a symbol or an object of the app's own class may pass between functions, which threads refuse: those nine cases are left out there. Then endless and greedy ones next to other calls, also one that used to be quick and one that calls something endless. After 60,000 short ones memory is where it was.
 - [`compare/bodies.ts`](compare/bodies.ts), 81 answers: large bodies for an app's own routes, with and without a length, read whole, bit by bit, halfway or not at all, sent back while they arrive, and clients that leave. Then memory, and how long others wait.
 - [`compare/platform.ts`](compare/platform.ts), 91 answers: scheduler, crons, HTTP routes, variables, `fetch`, timers, components, accounts over HTTP and sockets, files, `kill -9`, and a new schema.
 - [`compare/files.ts`](compare/files.ts), 363 answers: files in S3-compatible storage, here SeaweedFS, also in parts, 24 at once, and when it's down, silent or cut off halfway. 41 signed links are the same as those of Bun's own client. AWS and R2 themselves weren't tested.
 - [`compare/large.ts`](compare/large.ts), 29 answers: files of 60 MB up and down, parts of files, bodies without a length or over the limit, clients that leave halfway, files missing on the disk. Then memory, and how long others wait.
 - [`compare/check.ts`](compare/check.ts), 67 checks: the protocol, limits on what one call may read and write, concurrent writes, `kill -9` during writes, a database passed from onebase to this server and back, and vector search against a plain comparison of every vector. No answered write was lost, also not in 200 more kills while the log was being moved. A power cut wasn't tested.
 - [`compare/undo.ts`](compare/undo.ts): 20,000 mutations, of which a quarter fail in one of nine ways, most after they have written, next to others in the same transaction. Then `kill -9`. Everything answered was there and nothing of the others. It was also run with a disk that refuses some writes or does half of them, and with 38 deploys meanwhile (`DEPLOYS=1`).
-- [`compare/http.ts`](compare/http.ts), 20 answers: bodies in chunks, however they're cut and with other requests behind them, and IPv6. Then 11 broken ones that a proxy in front could take for something else: each is refused and the connection closed.
+- [`compare/http.ts`](compare/http.ts), 23 answers: bodies in chunks, however they're cut and with other requests behind them, connections that end after one request, and IPv6. Then 11 broken ones that a proxy in front could take for something else: each is refused and the connection closed.
 - [`compare/doors.ts`](compare/doors.ts), 59 answers: calls over the limit on every route, addresses made up by the client, live queries that have to wait, and the dashboard's files.
 - [`compare/streams.ts`](compare/streams.ts), 13 checks: parts that arrive as they're made, answers that break off, clients that leave or don't read, 200 MB, and the dashboard's live events.
 - [`compare/deploy.ts`](compare/deploy.ts), 185 answers: pushes by onebase's CLI, 20 that are refused, rollbacks, restarts, variables, and a database passed on to the other server and back. Then 30 deploys while 30 clients read, write and watch, about 900,000 calls each time. No answer came from old code after a deploy was confirmed, and no confirmed write or index entry was lost. After 110 deploys memory was where it was after 10. And 17 deploys while 120 mutations at a time wait (`waiting`): none ran old code after a deploy, and none was missing from a new search index.

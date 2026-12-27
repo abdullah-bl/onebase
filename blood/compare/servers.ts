@@ -16,13 +16,13 @@ const binaryOf = (which: Which) => process.env[`${which.toUpperCase()}_SERVER`];
 export const SERVERS = (["onebase", "blood", "rust"] as const).filter(binaryOf);
 
 /** `COMPARE_DB`: where the servers find an empty Postgres database each, as a URL with WHICH in place of the server's name. */
-const databaseOf = (which: Which) => process.env.COMPARE_DB?.replace("WHICH", which);
+const databaseOf = (which: Which, url = process.env.COMPARE_DB) => url?.replace("WHICH", which);
 
 /** Pass `data` to start on a crashed server's folder. `app`: which app onebase runs; Blood runs `bundle`. */
-export async function start(which: Which, port: number, data = mkdtempSync(join(tmpdir(), `compare-${which}-`)), app = "onebase", bundle = APP): Promise<Server> {
+export async function start(which: Which, port: number, data = mkdtempSync(join(tmpdir(), `compare-${which}-`)), app = "onebase", bundle = APP, env: Record<string, string> = {}): Promise<Server> {
   const binary = binaryOf(which);
   if (!binary) throw new Error(`Set ${which.toUpperCase()}_SERVER to its executable.`);
-  const database = databaseOf(which);
+  const database = databaseOf(which, env.COMPARE_DB);
   const args =
     which === "onebase"
       ? ["serve", "--host", HOST, "--port", String(port), "--data", data, "--dir", join(import.meta.dir, app), ...(database ? ["--db", database] : [])]
@@ -30,7 +30,7 @@ export async function start(which: Which, port: number, data = mkdtempSync(join(
   const url = `http://127.0.0.1:${port}`;
   // A server left over from another run would answer in place of the new one.
   if (await fetch(url).then(() => true, () => false)) throw new Error(`Something already listens on port ${port}.`);
-  const proc = Bun.spawn([binary, ...args], { cwd: import.meta.dir, env: { ...process.env, ONEBASE_DATA: data }, stdout: "ignore", stderr: process.env.QUIET ? "ignore" : "inherit" });
+  const proc = Bun.spawn([binary, ...args], { cwd: import.meta.dir, env: { ...process.env, ...env, ONEBASE_DATA: data }, stdout: "ignore", stderr: process.env.QUIET ? "ignore" : "inherit" });
   process.once("exit", () => proc.kill());
   const until = Date.now() + 10_000;
   while (!(await fetch(`${url}/api/health`).then((r) => r.ok, () => false))) {

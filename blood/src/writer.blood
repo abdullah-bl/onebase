@@ -46,7 +46,7 @@ const TASKS: u64 = 64
 /// It saves at least after this many messages. All that isn't saved yet is in the engine's memory.
 const GROUP: u64 = 256
 /// ...and after this many if the event loop has nothing to do: it can answer these while the next ones run. Saving
-/// costs about as much as half a small write.
+/// costs about as much as half a small write. What needn't be saved is passed on after as many.
 const FEW: u64 = 16
 /// How long to wait, in ms, before trying again to save.
 const AGAIN_MS: i64 = 10
@@ -98,7 +98,7 @@ pub fn work(js: onebase.engine.Engine, limits: onebase.engine.Limits, lines: one
                 since = 0
             }
             // What's done and isn't part of the open transaction needn't wait for a slow one after it.
-            if std.sys.Clock.now() - from > HOLD_NS {
+            if (!w.opened && since % FEW == 0 && onebase.engine.Js.loop_idle() == 1) || std.sys.Clock.now() - from > HOLD_NS {
                 w.tell(lines.from_writer)
                 from = std.sys.Clock.now()
             }
@@ -119,6 +119,7 @@ pub fn work(js: onebase.engine.Engine, limits: onebase.engine.Limits, lines: one
                 n += 1
             }
             if w.opened && n >= TASKS + FEW { break }
+            if !w.opened && n % FEW == 0 && onebase.engine.Js.loop_idle() == 1 { w.tell(lines.from_writer) }
             if running && (lines.to_writer.len() > 0 || onebase.engine.Js.due(w.js) == 0) && std.sys.Clock.now() > until { break }
         }
         // Some of those may have written already.

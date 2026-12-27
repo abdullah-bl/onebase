@@ -65,7 +65,7 @@ const HASH = /[!#-;=?-_a-~]/;
 const USER = /[!$-.0-9A-Z_a-z~%]/;
 const plus = (text: string) => encoded(text, /[*\-.0-9A-Z_a-z ]/).replaceAll(" ", "+");
 const unplus = (text: string) => {
-  const spaced = text.replaceAll("+", " ");
+  const spaced = text.includes("+") ? text.replaceAll("+", " ") : text;
   if (!spaced.includes("%")) return spaced;
   const bytes: Uint8Array[] = [];
   for (const [part, hex] of spaced.matchAll(/%([0-9a-fA-F]{2})|[^%]+|%/g)) bytes.push(hex ? Uint8Array.of(parseInt(hex, 16)) : utf8(part));
@@ -84,10 +84,14 @@ export class URLSearchParams {
   }
   /** @internal */
   read(text: string) {
-    this.pairs = text.replace(/^\?/, "").split("&").filter(Boolean).map((part) => {
+    this.pairs = [];
+    if (text[0] === "?") text = text.slice(1);
+    if (!text) return;
+    for (const part of text.split("&")) {
+      if (!part) continue;
       const at = part.indexOf("=");
-      return at < 0 ? [unplus(part), ""] : [unplus(part.slice(0, at)), unplus(part.slice(at + 1))];
-    });
+      this.pairs.push(at < 0 ? [unplus(part), ""] : [unplus(part.slice(0, at)), unplus(part.slice(at + 1))]);
+    }
   }
   private set_(pairs: [string, string][]) {
     this.pairs = pairs;
@@ -151,19 +155,34 @@ function pathOf(path: string, special: boolean): string {
 const URL_PARTS = /^([a-zA-Z][a-zA-Z0-9+.-]*:)?([^?#]*)(\?[^#]*)?(#[^]*)?$/;
 
 export class URL {
-  protocol = "";
-  username = "";
-  password = "";
-  hostname = "";
-  private port_ = "";
-  private path = "";
-  private query = "";
-  private fragment = "";
+  declare protocol: string;
+  declare username: string;
+  declare password: string;
+  declare hostname: string;
+  declare private port_: string;
+  declare private path: string;
+  declare private query: string;
+  declare private fragment: string;
   /** Whether it has a host, as `mailto:a@b` doesn't. */
-  private hasHost = false;
-  readonly searchParams = new URLSearchParams();
+  declare private hasHost: boolean;
+  /** Only made when somebody asks for them. */
+  declare private params: URLSearchParams | null;
 
   constructor(input: string | URL, base?: string | URL) {
+    this.username = this.password = this.fragment = "";
+    this.params = null;
+    const usual = typeof input === "string" ? native.url(input) : undefined;
+    if (usual && base === undefined) {
+      this.protocol = usual[0];
+      this.hostname = usual[1];
+      this.port_ = usual[2];
+      this.path = usual[3];
+      this.query = usual[4];
+      this.hasHost = true;
+      return;
+    }
+    this.protocol = this.hostname = this.port_ = this.path = this.query = "";
+    this.hasHost = false;
     try {
       this.parse(String(input).replace(/^[\0- ]+|[\0- ]+$/g, "").replace(/[\t\n\r]/g, ""), base === undefined ? null : new URL(base));
     } catch {
@@ -171,10 +190,16 @@ export class URL {
       err.code = "ERR_INVALID_URL";
       throw err;
     }
-    this.searchParams.changed = () => {
-      const text = this.searchParams.toString();
+  }
+
+  get searchParams(): URLSearchParams {
+    if (this.params) return this.params;
+    const params = (this.params = new URLSearchParams(this.query));
+    params.changed = () => {
+      const text = params.toString();
       this.query = text && `?${text}`;
     };
+    return params;
   }
 
   static canParse(input: string, base?: string) { return URL.parse(input, base) !== null; }
@@ -253,7 +278,7 @@ export class URL {
   set search(value: string) {
     const text = String(value).replace(/^\?/, "").replaceAll("#", "%23");
     this.query = value ? `?${encoded(text, this.protocol in PORTS ? QUERY : /[!$-;=?-~]/)}` : "";
-    this.searchParams.read(this.query);
+    this.params?.read(this.query);
   }
   get hash() { return this.fragment === "#" ? "" : this.fragment; }
   set hash(value: string) { this.fragment = value ? `#${encoded(String(value).replace(/^#/, ""), HASH)}` : ""; }
@@ -537,12 +562,46 @@ const oneChunk = (bytes: () => Uint8Array) =>
   });
 
 type HeadersFrom = Headers | Iterable<[string, string]> | Record<string, string> | undefined | null;
+const together = (name: string, values: string[]) => (values.length === 1 ? values[0]! : values.join(name === "cookie" ? "; " : ", "));
+
 export class Headers {
-  private readonly all = new Map<string, string[]>();
+  /** As they came with a request, until somebody changes them or goes through them all: see received(). */
+  declare private came: string | null;
+  declare private made: Map<string, string[]> | null;
+
   constructor(from?: HeadersFrom) {
+    this.came = this.made = null;
     if (!from) return;
-    const pairs = from instanceof Headers ? from.lines() : typeof (from as any)[Symbol.iterator] === "function" ? (from as Iterable<[string, string]>) : Object.entries(from);
-    for (const [name, value] of pairs) this.append(name, value);
+    if (from instanceof Headers) {
+      this.came = from.came;
+      if (from.made) {
+        this.made = new Map();
+        for (const [name, values] of from.made) this.made.set(name, values.slice());
+      }
+    } else if (typeof (from as any)[Symbol.iterator] === "function") {
+      for (const [name, value] of from as Iterable<[string, string]>) this.append(name, value);
+    } else {
+      for (const name of Object.keys(from)) this.append(name, (from as Record<string, string>)[name]);
+    }
+  }
+  /** @internal Those of a request, each as `\nname:value` with the name in small letters. The Blood half has looked at them. */
+  static received(text: string): Headers {
+    const headers = new Headers();
+    headers.came = text;
+    return headers;
+  }
+  private get all(): Map<string, string[]> {
+    if (this.made) return this.made;
+    const all = (this.made = new Map<string, string[]>());
+    if (this.came) {
+      for (const line of this.came.slice(1).split("\n")) {
+        const at = line.indexOf(":");
+        const name = line.slice(0, at), before = all.get(name);
+        before ? before.push(line.slice(at + 1)) : all.set(name, [line.slice(at + 1)]);
+      }
+    }
+    this.came = null;
+    return all;
   }
   private static checked(name: string, value: unknown): [string, string] {
     const text = String(value).replace(/^[\t\n\r ]+|[\t\n\r ]+$/g, "");
@@ -551,29 +610,51 @@ export class Headers {
     return [name.toLowerCase(), text];
   }
   append(name: string, value: unknown) {
-    const [key, text] = Headers.checked(name, value);
-    this.all.set(key, [...(this.all.get(key) ?? []), text]);
+    let key = native.header(name, value as string), text = value as string;
+    if (key === undefined) [key, text] = Headers.checked(name, value);
+    const { all } = this;
+    const before = all.get(key);
+    all.set(key, before ? [...before, text] : [text]);
   }
   set(name: string, value: unknown) {
-    const [key, text] = Headers.checked(name, value);
+    let key = native.header(name, value as string), text = value as string;
+    if (key === undefined) [key, text] = Headers.checked(name, value);
     this.all.set(key, [text]);
   }
-  get(name: string) { return this.all.get(name.toLowerCase())?.join(", ") ?? null; }
-  has(name: string) { return this.all.has(name.toLowerCase()); }
+  get(name: string): string | null {
+    const key = name.toLowerCase(), { came } = this;
+    if (came !== null && !key.includes(":") && !key.includes("\n")) {
+      const line = `\n${key}:`;
+      const at = came.indexOf(line);
+      if (at < 0) return null;
+      const from = at + line.length, end = came.indexOf("\n", from);
+      if (end < 0) return came.slice(from);
+      if (came.indexOf(line, end) < 0) return came.slice(from, end);
+    }
+    const values = this.all.get(key);
+    return values ? together(key, values) : null;
+  }
+  has(name: string) { return this.get(name) !== null; }
   delete(name: string) { this.all.delete(name.toLowerCase()); }
   getSetCookie() { return this.all.get("set-cookie") ?? []; }
   forEach(fn: (value: string, name: string, all: Headers) => void) { for (const [k, v] of this) fn(v, k, this); }
   /** @internal One for each line: cookies can't share one. */
-  *lines(): Generator<[string, string]> {
-    for (const k of [...this.all.keys()].sort()) {
-      if (k === "set-cookie") for (const v of this.all.get(k)!) yield [k, v];
-      else yield [k, this.get(k)!];
+  lines(): [string, string][] {
+    const { all } = this;
+    const names = [...all.keys()];
+    if (names.length > 1) names.sort();
+    const lines: [string, string][] = [];
+    for (const name of names) {
+      const values = all.get(name)!;
+      if (name === "set-cookie") for (const value of values) lines.push([name, value]);
+      else lines.push([name, together(name, values)]);
     }
+    return lines;
   }
-  entries() { return this.lines(); }
+  *entries() { yield* this.lines(); }
   *keys() { for (const [k] of this.lines()) yield k; }
   *values() { for (const [, v] of this.lines()) yield v; }
-  [Symbol.iterator]() { return this.lines(); }
+  [Symbol.iterator]() { return this.entries(); }
   toJSON() { return Object.fromEntries(this.lines()); }
 }
 
@@ -655,16 +736,22 @@ WRITTEN["application/javascript"] = WRITTEN["text/javascript"]!;
 
 /** What requests and responses share. */
 class Body {
-  bodyUsed = false;
+  declare bodyUsed: boolean;
   /** Bytes, a file that hasn't been read, or a stream. */
-  private held: Uint8Array<ArrayBuffer> | Blob | ReadableStream<Uint8Array> | null = null;
-  readonly headers: Headers;
+  declare protected held: Uint8Array<ArrayBuffer> | Blob | ReadableStream<Uint8Array> | null;
+  declare readonly headers: Headers;
 
-  constructor(body: BodyFrom, headers: HeadersFrom) {
-    this.headers = new Headers(headers);
+  /** `written`: the type of a text. */
+  constructor(body: BodyFrom, headers: HeadersFrom, written = "text/plain;charset=utf-8") {
+    this.bodyUsed = false;
+    this.held = null;
+    (this as { headers: Headers }).headers = new Headers(headers);
     if (body === null || body === undefined) return;
     let type: string | null = null;
-    if (body instanceof ReadableStream || body instanceof Blob) {
+    if (typeof body === "string") {
+      this.held = utf8(body);
+      type = written;
+    } else if (body instanceof ReadableStream || body instanceof Blob) {
       this.held = body;
       type = body instanceof Blob ? (WRITTEN[body.type] ?? body.type) : null;
     } else if (body instanceof FormData) {
@@ -674,7 +761,7 @@ class Body {
     } else if (body instanceof ArrayBuffer || ArrayBuffer.isView(body)) this.held = toBytes(body).slice();
     else {
       this.held = utf8(String(body));
-      type = body instanceof URLSearchParams ? "application/x-www-form-urlencoded;charset=UTF-8" : "text/plain;charset=utf-8";
+      type = body instanceof URLSearchParams ? "application/x-www-form-urlencoded;charset=UTF-8" : written;
     }
     if (type && !this.headers.has("content-type")) this.headers.set("Content-Type", type);
   }
@@ -706,7 +793,10 @@ class Body {
     // What was put together here is nobody else's.
     return streams && bytes.length === bytes.buffer.byteLength ? bytes.buffer : bytes.slice().buffer;
   }
-  async text() { return native.decode(await this.bytes()).replace(/^\ufeff/, ""); }
+  async text() {
+    const text = native.decode(await this.bytes());
+    return text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+  }
   async json() { return JSON.parse(await this.text()); }
   async blob() { return new Blob([await this.bytes()], { type: this.headers.get("content-type") ?? "" }); }
   async formData() { return FormData.decode(await this.bytes(), this.headers.get("content-type") ?? ""); }
@@ -723,43 +813,69 @@ class Body {
 export type RequestOptions = { method?: string; headers?: HeadersFrom; body?: BodyFrom; signal?: AbortSignal | null; redirect?: "follow" | "manual" | "error" };
 
 export class Request extends Body {
-  readonly url: string;
-  readonly method: string;
-  readonly signal: AbortSignal;
-  readonly redirect: "follow" | "manual" | "error";
+  declare readonly url: string;
+  declare readonly method: string;
+  declare readonly redirect: "follow" | "manual" | "error";
+  /** Or what makes it, when somebody asks for it. */
+  declare private signal_: AbortSignal | (() => AbortSignal) | null;
   constructor(input: string | URL | Request, options: RequestOptions = {}) {
     const from = input instanceof Request ? input : null;
     super(options.body !== undefined ? options.body : from?.split(), options.headers ?? from?.headers);
-    this.url = from?.url ?? new URL(input as string).href;
+    const mine = this as { -readonly [K in "url" | "method" | "redirect"]: Request[K] };
+    mine.url = from?.url ?? new URL(input as string).href;
     const method = options.method ?? from?.method ?? "GET";
-    this.method = /^(get|post|put|delete|head|options|patch)$/i.test(method) ? method.toUpperCase() : method;
-    this.signal = options.signal ?? from?.signal ?? new AbortSignal();
-    this.redirect = options.redirect ?? from?.redirect ?? "follow";
+    mine.method = /^(get|post|put|delete|head|options|patch)$/i.test(method) ? method.toUpperCase() : method;
+    this.signal_ = options.signal ?? from?.signal_ ?? null;
+    mine.redirect = options.redirect ?? from?.redirect ?? "follow";
     if (options.body != null && (this.method === "GET" || this.method === "HEAD")) throw new TypeError("A GET or HEAD request can't have a body.");
+  }
+  /** @internal One that a client sent, whose URL and method need no other look. */
+  static received(url: string, method: string, headers: Headers, body: Uint8Array<ArrayBuffer> | null, signal: () => AbortSignal): Request {
+    const req = Object.create(Request.prototype);
+    req.bodyUsed = false;
+    req.held = body;
+    req.headers = headers;
+    req.url = url;
+    req.method = method;
+    req.redirect = "follow";
+    req.signal_ = signal;
+    return req;
+  }
+  get signal(): AbortSignal {
+    const signal = this.signal_;
+    return typeof signal === "object" && signal ? signal : (this.signal_ = signal ? (signal as () => AbortSignal)() : new AbortSignal());
   }
   clone() { return new Request(this); }
 }
 
+const JSON_TYPE = "application/json;charset=utf-8";
+
 export class Response extends Body {
-  readonly status: number;
-  readonly statusText: string;
+  declare readonly status: number;
+  declare readonly statusText: string;
   /** @internal */
-  url_ = "";
-  redirected = false;
-  readonly type = "default";
-  constructor(body?: BodyFrom, { status = 200, statusText = "", headers }: { status?: number; statusText?: string; headers?: HeadersFrom } = {}) {
-    super(body, headers);
+  declare url_: string;
+  declare redirected: boolean;
+  declare readonly type: "default";
+  constructor(body?: BodyFrom, { status = 200, statusText = "", headers }: { status?: number; statusText?: string; headers?: HeadersFrom } = {}, written?: string) {
+    super(body, headers, written);
     if (status !== 0 && !(status >= 200 && status <= 599)) throw new RangeError(`Invalid status ${status}.`);
-    this.status = status;
-    this.statusText = statusText;
+    const mine = this as { -readonly [K in keyof Response]: Response[K] };
+    mine.status = status;
+    mine.statusText = statusText;
+    this.url_ = "";
+    this.redirected = false;
+    mine.type = "default";
   }
   get url() { return this.url_; }
   get ok() { return this.status >= 200 && this.status < 300; }
   clone() { return new Response(this.split(), this); }
   static json(value: unknown, options: { status?: number; statusText?: string; headers?: HeadersFrom } = {}) {
+    const text = JSON.stringify(value) as string | undefined;
+    if (text !== undefined) return new Response(text, options, JSON_TYPE);
     const headers = new Headers(options.headers);
-    if (!headers.has("content-type")) headers.set("Content-Type", "application/json;charset=utf-8");
-    return new Response(JSON.stringify(value), { ...options, headers });
+    if (!headers.has("content-type")) headers.set("Content-Type", JSON_TYPE);
+    return new Response(undefined, { ...options, headers });
   }
   static redirect(url: string, status: number | { status?: number; headers?: HeadersFrom } = 302) {
     const options = typeof status === "number" ? { status } : status;

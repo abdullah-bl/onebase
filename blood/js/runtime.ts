@@ -13,11 +13,12 @@ import { EnvVars } from "../../src/engine/env-vars";
 import { LocalBlobs, parseS3Url, S3Blobs, type BlobBackend } from "../../src/engine/files";
 import { currentFunction } from "../../src/engine/guard";
 import { CALL_LIMIT_ENV } from "../../src/engine/limits";
-import { parseSize, serve as serveHttp } from "../../src/engine/http";
+import { DEFAULT_MAX_BODY_BYTES, parseSize, serve as serveHttp } from "../../src/engine/http";
 import { TokenRejected } from "../../src/engine/jwt";
 import { formatMs, Runtime, type ProjectCode } from "../../src/engine/runtime";
 import type { UserIdentity } from "../../src/server";
 import { VERSION } from "../../src/version";
+import { action, answer, type Answer, type Asking } from "./acts";
 import { AsyncLocalStorage } from "./async_hooks";
 import { checkImports, load } from "./deploy";
 import { HostDriver, HURRY_MS, PUT_OFF, type Tx } from "./driver";
@@ -29,7 +30,7 @@ import { basename, extname, join } from "./node/path";
 import { format } from "./node/util";
 import { hooks } from "./postgres";
 import { beginTurn, clearTimeout, enqueue, here, later, resumes, runNext, sayWhen, setInterval, setTimeout, since, turn, whenFinished } from "./tasks";
-import { ReadableStream, Request, Response } from "./web";
+import { AbortController, type AbortSignal, Headers, ReadableStream, Request, Response } from "./web";
 import { act, isQuick, LONG_MS, tellLong, tellVariables, tookLong, turns } from "./workers";
 
 /** build.ts exports these. */
@@ -57,7 +58,8 @@ type Message =
   | { id: number; call: string; kind: "mutation" | "action"; args: unknown; who: Identity; from: "client" | "http" }
   | { id: number; token: string }
   /** `arrives`: its body comes later, in pieces. */
-  | { id: number; method: string; url: string; ip: string; headers: [string, string][]; arrives?: 1 }
+  /** `headers`: one after another as for Headers.received(), or in pairs if something is wrong with one. */
+  | { id: number; method: string; url: string; ip: string; headers: string | [string, string][]; arrives?: 1 }
   | { piece: number; last?: 1 }
   | { more: number; bytes: number }
   | { gone: number }
@@ -72,6 +74,8 @@ let driver: HostDriver | HostPostgres;
 /** Whether calls may take the way of fast.ts, which needs SQLite. */
 let short = false;
 let options: Options;
+/** How large a request's body may be. */
+let maxBody = 0;
 /** This engine is for rehearsal.blood: it only tries mutations. */
 let rehearses = false;
 /** This one runs actions, and where the first engine listens for it. */
@@ -525,6 +529,7 @@ async function boot(deployment: string | null, pushed?: Uint8Array) {
   let first = true;
   const envVars = new EnvVars(() => (first ? ((first = false), startupEnv) : env));
   const maxUpload = startupEnv.ONEBASE_MAX_UPLOAD?.trim() ? parseSize(startupEnv.ONEBASE_MAX_UPLOAD) : undefined;
+  maxBody = maxUpload ?? DEFAULT_MAX_BODY_BYTES;
   runtime = new Runtime({
     driver, ...code, blobs, envVars, siteUrl: options.site, loadCode: off(startupEnv.ONEBASE_DEPLOY) ? null : loadCode, actionWorkers: options.reader ? 0 : Math.min(callLimit("ONEBASE_ACTION_WORKERS", false) ?? Math.max(2, options.cores), MOST_WORKERS), queryWorkers: 0, timeLimits: { queryMs: 0, mutationMs: 0 },
     maxUploadBytes: maxUpload,
@@ -542,8 +547,9 @@ async function boot(deployment: string | null, pushed?: Uint8Array) {
     scope.fn = fn;
     return null;
   };
-  if (driver instanceof HostDriver) setUp({ runtime, driver, scopes, running, done, failed, wrote, readKeys, whole, putOff });
+  const isHere = (fn: object, scope: Scope) => (isQuick(fn) ? ((scope.fn = fn), true) : !runtime.actionPool);
   short = driver instanceof HostDriver && !options.long;
+  setUp({ runtime, driver: driver as HostDriver, short, scopes, running, done, failed, wrote, readKeys, whole, putOff, slow, isHere });
   if (options.reader) {
     if (postgres && pushed) return;
     const key = await driver.read((tx) => tx.get(`SELECT value FROM _meta WHERE "key" = 'handles'`));
@@ -574,7 +580,7 @@ async function boot(deployment: string | null, pushed?: Uint8Array) {
   const admin = off(startupEnv.ONEBASE_DASHBOARD) ? null : loadAdminKey(dir, { dev: false });
   serveHttp({
     runtime,
-    maxBodyBytes: maxUpload,
+    maxBodyBytes: maxBody,
     memoryUse: null, // the Blood half looks after that
     clientBundle: clientBundle(),
     assets: (path) => (runtime.deployment?.assets ? deployments.serveAsset(runtime.deployment.assets, path) : (folder?.(path) ?? null)),
@@ -757,25 +763,44 @@ function arrivingBody(id: number, gone: AbortSignal) {
 
 // ---------- Answers in parts ----------
 
-/** The requests being answered, for when their client leaves. */
-const answering = new Map<number, { gone: AbortController; sent: number; go?: () => void }>();
+/** A request being answered. */
+class Waits {
+  /** What's on its way to the client, in bytes, and who waits until that's less. */
+  sent = 0;
+  go: (() => void) | undefined = undefined;
+  private left = false;
+  private gone: AbortController | null = null;
+  /** Says that the client has left. */
+  get signal(): AbortSignal {
+    if (!this.gone) {
+      this.gone = new AbortController();
+      if (this.left) this.gone.abort();
+    }
+    return this.gone.signal;
+  }
+  leave() {
+    this.left = true;
+    this.gone?.abort();
+  }
+}
+const answering = new Map<number, Waits>();
 /** This much may be on its way to a client before the next part waits. The Blood half says what has arrived. */
 const WINDOW = 262_144;
 /** A part that's larger goes in several. */
 const PART = 65_536;
 
 /** Sends what a stream gives as it comes. Whoever reads it finds out from the connection's end if it breaks off. */
-async function sendParts(scope: Scope, answer: { gone: AbortController; sent: number; go?: () => void }, about: object, body: ReadableStream<Uint8Array | string>) {
+async function sendParts(scope: Scope, answer: Waits, about: object, body: ReadableStream<Uint8Array | string>) {
   const reader = body.getReader();
   const leave = () => {
     if (scope.over) return;
     scope.over = true;
     emit({ id: scope.id, part: "end" });
-    reader.cancel(answer.gone.signal.reason).catch(() => {});
+    reader.cancel(answer.signal.reason).catch(() => {});
     answer.go?.();
   };
-  if (answer.gone.signal.aborted) return leave();
-  answer.gone.signal.addEventListener("abort", leave);
+  if (answer.signal.aborted) return leave();
+  answer.signal.addEventListener("abort", leave);
   emit({ id: scope.id, part: "head", ...about });
   while (true) {
     const { done: last, value } = await reader.read();
@@ -792,6 +817,58 @@ async function sendParts(scope: Scope, answer: { gone: AbortController; sent: nu
   }
   scope.over = true;
   emit({ id: scope.id, part: "end" });
+}
+
+type Asks = { id: number; method: string; url: string };
+/** Sends an answer. */
+function send(m: Asks, scope: Scope, waits: Waits, req: Request, res: Response): void | Promise<void> {
+  const headers = res.headers.lines();
+  if (res.streams) {
+    const about = { status: res.status, headers };
+    if (req.method !== "HEAD" && res.status !== 204 && res.status !== 304) return sendParts(scope, waits, about, res.body as any);
+    res.body!.cancel().catch(() => {});
+    return done(scope, new Uint8Array(0), about);
+  }
+  const { whole } = res;
+  // Nearly always it's all here.
+  if (whole === null || whole instanceof Uint8Array) return done(scope, whole ?? new Uint8Array(0), { status: res.status, headers });
+  return sendFile(m, scope, req, res, headers);
+}
+async function sendFile(m: Asks, scope: Scope, req: Request, res: Response, headers: [string, string][]) {
+  const file = req.method === "GET" && res.status === 200 && res.file instanceof FileBlob ? res.file : null;
+  if (file && native.file(file.name, 0) < 0) {
+    native.log(`${m.url.replace(/\?.*/, "")}: ${file.name} is missing on the disk.`, true);
+    return done(scope, new Uint8Array(0), { status: 404, headers: [] });
+  }
+  const size = file?.size ?? 0;
+  const part = file && partOf(size, req.headers.get("range"));
+  const about = part ? { status: part.end ? 206 : 416, headers: [...headers, ["content-range", part.range]] } : { status: res.status, headers };
+  const { start, end } = part ?? { start: 0, end: size };
+  if (file && end - start > SMALL_FILE) return done(scope, new Uint8Array(0), { ...about, file: file.name, from: file.from + start, length: end - start });
+  done(scope, part ? await file!.slice(start, end).bytes() : await res.bytes(), about);
+}
+
+/** For a route that runs in acts.ts. What goes wrong with one is answered as onebase does in http.ts. */
+function askedHere(m: Asks, waits: Waits): Answer {
+  const ok = (scope: Scope, req: Request, res: Response) => {
+    let sending: void | Promise<void> = undefined;
+    try {
+      sending = send(m, scope, waits, req, res);
+    } catch (err) {
+      failed(scope, err);
+    }
+    if (!sending) return void answering.delete(m.id);
+    sending.catch((err) => failed(scope, err)).finally(() => answering.delete(m.id));
+  };
+  return {
+    signal: () => waits.signal,
+    ok,
+    failed(scope, req, path, err) {
+      if (err instanceof AuthError) return ok(scope, req, new Response(err.message, { status: err.status }));
+      runtime.logFailure(`HTTP ${m.method} ${path}`, err);
+      ok(scope, req, new Response(runtime.toClientError(err).message, { status: 500 }));
+    },
+  };
 }
 
 // ---------- One turn ----------
@@ -846,6 +923,7 @@ function step(m: Message, body?: Uint8Array<ArrayBuffer>) {
     if (m.kind === "mutation" && slow.size && slow.has(m.call)) return runLater({ id: m.id, name: m.call, args: m.args, who: m.who, source: m.from });
     if (m.kind === "mutation" && short && mutate(m.call, m, m.from)) return;
     if (m.kind === "mutation") return whole(m.id, m.call, m.args, m.who, m.from);
+    if (!options.long && action(m.call, m, m.from)) return;
     const scope = begin(m.id, m.call, m.kind);
     runtime.runAction(m.call, m.args, { identity: m.who, source: m.from }).then((value) => done(scope, value), (err) => failed(scope, err));
   } else if ("rehearse" in m) {
@@ -874,31 +952,15 @@ function step(m: Message, body?: Uint8Array<ArrayBuffer>) {
       (err) => !scope.over && ((scope.over = true), emit({ id: m.id, failed: runtime.toClientError(err).message, ended: endsSession(err) })),
     );
   } else if ("method" in m) {
+    const waits = new Waits();
+    answering.set(m.id, waits);
+    if (typeof m.headers === "string" && !m.arrives && !options.long && answer(m as Asking, body ?? null, maxBody, askedHere(m, waits))) return;
     const scope = begin(m.id, `HTTP ${m.method} ${m.url}`, "other");
-    const answer = { gone: new AbortController(), sent: 0 };
-    answering.set(m.id, answer);
     const respond = async () => {
-      const req = new Request(m.url, { method: m.method, headers: m.headers, body: m.arrives ? (arrivingBody(m.id, answer.gone.signal as any) as any) : (body ?? null), signal: answer.gone.signal as any });
+      const headers = typeof m.headers === "string" ? Headers.received(m.headers) : m.headers;
+      const req = new Request(m.url, { method: m.method, headers, body: m.arrives ? (arrivingBody(m.id, waits.signal) as any) : (body ?? null), signal: waits.signal });
       const server = { requestIP: () => ({ address: m.ip }), timeout() {}, upgrade: () => false };
-      const res = (await served.fetch(req, server))!;
-      const headers = [...res.headers.lines()];
-      if ((res as any).streams) {
-        const about = { status: res.status, headers };
-        if (req.method !== "HEAD" && res.status !== 204 && res.status !== 304) return sendParts(scope, answer, about, res.body as any);
-        res.body!.cancel().catch(() => {});
-        return done(scope, new Uint8Array(0), about);
-      }
-      const file = req.method === "GET" && res.status === 200 && res.file instanceof FileBlob ? res.file : null;
-      if (file && native.file(file.name, 0) < 0) {
-        native.log(`${m.url.replace(/\?.*/, "")}: ${file.name} is missing on the disk.`, true);
-        return done(scope, new Uint8Array(0), { status: 404, headers: [] });
-      }
-      const size = file?.size ?? 0;
-      const part = file && partOf(size, req.headers.get("range"));
-      const about = part ? { status: part.end ? 206 : 416, headers: [...headers, ["content-range", part.range]] } : { status: res.status, headers };
-      const { start, end } = part ?? { start: 0, end: size };
-      if (file && end - start > SMALL_FILE) return done(scope, new Uint8Array(0), { ...about, file: file.name, from: file.from + start, length: end - start });
-      done(scope, part ? await file!.slice(start, end).bytes() : await res.bytes(), about);
+      await send(m, scope, waits, req, (await served.fetch(req, server))!);
     };
     respond().catch((err) => failed(scope, err)).finally(() => (answering.delete(m.id), arriving.delete(m.id)));
   } else if ("piece" in m) {
@@ -912,7 +974,7 @@ function step(m: Message, body?: Uint8Array<ArrayBuffer>) {
     memory.rss = m.mb * 2 ** 20;
   } else if ("gone" in m) {
     beginTurn();
-    answering.get(m.gone)?.gone.abort();
+    answering.get(m.gone)?.leave();
   } else {
     const scope = begin(0, "startup", "other");
     options = { ...m.boot, mb: m.mb ?? m.boot.mb };

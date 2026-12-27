@@ -27,8 +27,9 @@ const { wellFormed } = database_ as any;
 /** The clocks without onebase's guard, which only looks at what queries do. */
 const now = Date.now;
 
-type Scope = { id: number; name: string; kind: "query" | "mutation"; over: boolean; unlogged?: boolean };
-type Identity = UserIdentity | null;
+/** `kind`: "other", an HTTP route. */
+export type Scope = { id: number; name: string; kind: "query" | "mutation" | "action" | "other"; over: boolean; unlogged?: boolean; fn?: object };
+export type Identity = UserIdentity | null;
 export type Call = { id: number; args: unknown; who: Identity; from?: any };
 /** All that it takes to run a client's mutation once more. */
 export type Again = Call & { name: string; source: string };
@@ -37,6 +38,8 @@ export type Again = Call & { name: string; source: string };
 export type Host = {
   runtime: any;
   driver: HostDriver;
+  /** Whether queries and mutations may go this way: only with SQLite. Actions may in any case. */
+  short: boolean;
   scopes: AsyncLocalStorage<any>;
   running: Set<any>;
   done(scope: Scope, value: unknown, about?: object): void;
@@ -47,14 +50,35 @@ export type Host = {
   whole(id: number, name: string, args: unknown, who: Identity, source: string): void;
   /** Runs one that others had to wait for once more, when it's known that it ends. */
   putOff(call: Again): void;
+  /** Mutations that others had to wait for. */
+  slow: Set<string>;
+  /** Whether an action or HTTP route runs in this engine, and not on a thread of its own. */
+  isHere(fn: object, scope: Scope): boolean;
 };
-let host: Host;
-let runtime: any;
+export let host: Host;
+export let runtime: any;
+
+/** An action or HTTP route that called a function, and the promise it waits for. */
+export class Asked {
+  readonly promise = native.promise();
+  readonly context = native.context();
+  answer(value: unknown, failed: boolean) {
+    const before = native.context(this.context);
+    native.fulfil(this.promise, value, failed);
+    native.context(before);
+  }
+  /** In a turn of its own. */
+  later(fn: () => void) {
+    const before = native.context(this.context);
+    later(fn);
+    native.context(before);
+  }
+}
 
 // ---------- The code as it is now ----------
 
-/** One of the app's functions, and what's the same for all its calls. */
-type Known = { name: string; type: string; fn: RegisteredFunction; frame: FunctionFrame; budget: CallBudget; counts: any; countsUntil: number };
+/** One of the app's functions, and what's the same for all its calls. `inside`: clients can't call it. For HTTP routes see acts.ts. */
+export type Known = { name: string; type: "query" | "mutation" | "action" | "http"; inside: boolean; fn: RegisteredFunction; frame: FunctionFrame; budget: CallBudget | null; counts: any; countsUntil: number };
 /** Tables whose queries the engine takes (engines/hot.c and hot.blood), by their numbers there. */
 let queried: { name: string; indexes: string[] }[] = [];
 let numbers = new Map<string, number>();
@@ -73,6 +97,7 @@ function readCode() {
   generation = runtime.codeGeneration;
   known = new Map();
   tables = new Map();
+  if (!host.short) return;
   hooked = [...runtime.mounts.values()].some((m) => m.hooks.length > 0);
   const catalog = runtime.catalog as Catalog | null;
   for (const [name, def] of Object.entries((catalog?.tables ?? {}) as Record<string, any>)) {
@@ -147,17 +172,18 @@ function notUnique(table: number, docs: Doc[], promise: Promise<unknown>, rounds
   native.settled(query.unique(), () => {}, (err) => native.settle(rounds, promise, err));
 }
 
-/** The function a client means. null: onebase finds out what's wrong, or what to do. */
-function find(name: string, type: "query" | "mutation"): Known | null {
+/** The function a client means, or with `inside` another function. null: onebase finds out what's wrong, or what to do. */
+export function find(name: string, type: "query" | "mutation" | "action", inside = false): Known | null {
   if (generation !== runtime.codeGeneration) readCode();
   const k = known.get(name) ?? learn(name);
-  return k && k.type === type && !(hooked && type === "mutation") ? k : null;
+  return k && k.type === type && (inside || !k.inside) && !(hooked && type === "mutation") ? k : null;
 }
 function learn(name: string): Known | null {
   const fn = runtime.functions.get(name) as RegisteredFunction | undefined;
-  if (!fn || fn.type === "action" || fn.visibility === "internal" || runtime.componentFunctions.has(name) || /\.(ts|js):/.test(name)) return null;
+  if (!fn || runtime.componentFunctions.has(name) || /\.(ts|js):/.test(name)) return null;
   const frame = { type: fn.type, name, handle: (ref: unknown) => runtime.createHandle(ref, null) };
-  const k = { name, type: fn.type, fn, frame, budget: new CallBudget(name, fn.type as "query" | "mutation", runtime.callLimits), counts: null, countsUntil: 0 };
+  const budget = fn.type === "action" ? null : new CallBudget(name, fn.type, runtime.callLimits);
+  const k = { name, type: fn.type, inside: fn.visibility === "internal", fn, frame, budget, counts: null, countsUntil: 0 };
   known.set(name, k);
   return k;
 }
@@ -428,7 +454,7 @@ class Gate implements Exec {
 /** The database of one call. Making a DatabaseImpl costs more than this. */
 function database(of: Local, k: Known): any {
   const db = Object.create(of);
-  db.budget = Object.create(k.budget); // its counters are the call's own once they're counted
+  db.budget = Object.create(k.budget!); // its counters are the call's own once they're counted
   return db;
 }
 
@@ -437,7 +463,7 @@ function database(of: Local, k: Known): any {
 const of = Symbol("call");
 
 /** An object for each call to copy, whose `parts` are made when somebody asks for them. In every other way they're plain properties. */
-function template<C extends { made: Record<string, unknown> | null }>(plain: object, parts: Record<string, ((call: C) => unknown) | null>): any {
+export function template<C extends { made: Record<string, unknown> | null }>(plain: object, parts: Record<string, ((call: C) => unknown) | null>, more: PropertyDescriptorMap = {}): any {
   const object = {};
   for (const [name, make] of Object.entries(parts)) {
     if (!make) (object as any)[name] = (plain as any)[name];
@@ -455,7 +481,7 @@ function template<C extends { made: Record<string, unknown> | null }>(plain: obj
       });
     }
   }
-  return Object.defineProperty(object, of, { value: null, writable: true });
+  return Object.defineProperty(Object.defineProperties(object, more), of, { value: null, writable: true });
 }
 
 const bound = (name: string) => (call: { ctxDb: any; again?: () => any }) => {
@@ -488,7 +514,7 @@ const writerCtx = template<Mutation>({ db: null }, {
 // ---------- Calls ----------
 
 /** Sets what AsyncLocalStorage holds in a call: who waits for it, its console lines, and which function runs. */
-function enter(scope: Scope, lines: unknown[] | undefined, frame: FunctionFrame): unknown[] {
+export function enter(scope: Scope, lines: unknown[] | undefined, frame: FunctionFrame): unknown[] {
   const context: unknown[] = [undefined, undefined, undefined];
   context[host.scopes.place] = scope;
   context[capture.place] = lines;
@@ -498,20 +524,20 @@ function enter(scope: Scope, lines: unknown[] | undefined, frame: FunctionFrame)
 }
 
 /** Runs the handler, and calls one of these when it's done. */
-function handle({ name, fn }: Known, ctx: unknown, args: unknown, ok: (value: unknown) => void, failed: (err: unknown) => void) {
+export function handle({ name, fn }: Known, ctx: unknown, args: unknown, ok: (value: unknown) => void, failed: (err: unknown) => void) {
   const checked = fn.args?.kind === "object" && native.fits(fn.args, args, null) ? args : runtime.checkArgs(name, fn, args);
   const result = (fn.handler as any)(ctx, checked);
   if (!native.settled(result, ok, failed)) Promise.resolve(result).then(ok, failed);
 }
-const checkReturn = ({ name, fn }: Known, value: unknown) => (fn.returns ? runtime.checkReturn(name, fn, value) : value === undefined ? null : value);
+export const checkReturn = ({ name, fn }: Known, value: unknown) => (fn.returns ? runtime.checkReturn(name, fn, value) : value === undefined ? null : value);
 
 /** Where onebase's call log counts at the moment, and until when. `function`s have theirs in `Known`. */
 let second: any = null, minute: any = null, from = 0, until = 0;
 /**
- * As CallLog.add() for a mutation that went well, once add() has counted one in the same second. It has then made, or cleared, all that's
+ * As CallLog.add() for a call that went well, once add() has counted one in the same second. It has then made, or cleared, all that's
  * counted in, so only the numbers change.
  */
-function count(log: any, k: Known, record: { at: number; ms: number; [more: string]: unknown }) {
+function count(log: any, k: Known, record: { at: number; ms: number; type: Known["type"]; [more: string]: unknown }) {
   const { at, ms } = record;
   const time = at + ms;
   if (!(time >= from && time < until && k.counts && k.countsUntil > time) || log.max <= 0 || log.listeners.size) {
@@ -542,12 +568,21 @@ function count(log: any, k: Known, record: { at: number; ms: number; [more: stri
   c.lastAt = time;
   const { expectedMs } = k.fn;
   c.expectedMs = expectedMs;
-  if (ms > (expectedMs ?? SLOW_MS.mutation)) c.over++;
+  if (ms > (expectedMs ?? SLOW_MS[record.type])) c.over++;
   c.hist[b]++;
   if (ms > c.maxMs) c.maxMs = ms;
   log.records[log.head] = record;
   log.head = (log.head + 1) % log.max;
   if (log.count < log.max) log.count++;
+}
+
+/** Notes a call that's over in the call log, as its track() does. `start`: by native.now(). */
+export function record(k: Known, source: string, at: number, start: number, lines: unknown, failed: boolean, err?: unknown) {
+  const log = runtime.calls;
+  const { name, type } = k;
+  const ms = native.now() - start, id = log.nextId++;
+  if (!failed) count(log, k, { id, at, name, type, source, ms, ok: true, lines });
+  else log.add({ id, at, name, type, source, ms, ok: false, error: err instanceof Error ? err.message : String(err), reason: reasonOf(err, name, source), lines }, false, k.fn.expectedMs);
 }
 
 /** Why a mutation that waited behind a deploy ends here: with the new code it's one for onebase's own code, for example because tables have hooks now. */
@@ -580,8 +615,8 @@ class Mutation implements Write {
   declare private signedOut: string[] | null;
   declare private cursors: Map<string, number> | null;
 
-  /** `canWait`: see Write in driver.ts. */
-  constructor(private known: Known, readonly scope: Scope, readonly who: Identity, private readonly args: unknown, private readonly source: string, readonly canWait: boolean) {
+  /** `canWait`: see Write in driver.ts. `asked`: null for a client's. */
+  constructor(private known: Known, readonly scope: Scope, readonly who: Identity, private readonly args: unknown, private readonly source: string, readonly canWait: boolean, private readonly asked: Asked | null = null) {
     this.at = now();
     this.start = native.now();
     this.name = known.name;
@@ -652,14 +687,14 @@ class Mutation implements Write {
 
   /** A deploy went first while this waited: the new code runs, on the new tables. false: it doesn't run here. */
   private moves(): boolean {
-    const known = find(this.name, "mutation");
+    const known = find(this.name, "mutation", !!this.asked);
     if (known) {
       this.known = known;
       this.again();
       return true;
     }
     try {
-      runtime.resolve(this.name, "mutation", false);
+      runtime.resolve(this.name, "mutation", !!this.asked);
     } catch (err) {
       this.undo(err); // the new code doesn't have it
       return false;
@@ -738,8 +773,11 @@ class Mutation implements Write {
   }
 
   private answer() {
-    this.record(true);
-    host.done(this.scope, this.value);
+    this.record(false);
+    const { asked, value } = this;
+    // The app's code goes on after this, which may take long. There are others to answer.
+    if (asked) asked.later(() => native.fulfil(asked.promise, value, false));
+    else host.done(this.scope, value);
   }
   failed(err: unknown) {
     this.leave();
@@ -747,25 +785,20 @@ class Mutation implements Write {
       runtime.calls.active--;
       return host.putOff({ id: this.scope.id, name: this.name, args: this.args, who: this.who, source: this.source });
     }
+    const { asked } = this;
     if (err === MOVED) {
       runtime.calls.active--;
+      if (asked) return asked.later(() => runtime.runMutation(this.name, this.args, { identity: this.who, allowInternal: true, caller: null, settle: "none" }).then((value: unknown) => asked.answer(value, false), (err: unknown) => asked.answer(err, true)));
       return later(() => host.whole(this.scope.id, this.name, this.args, this.who, this.source));
     }
-    this.record(false, err instanceof Error ? err.message : String(err), reasonOf(err, this.name, this.source));
-    host.failed(this.scope, err);
+    this.record(true, err);
+    if (asked) asked.later(() => native.fulfil(asked.promise, err, true));
+    else host.failed(this.scope, err);
   }
 
-  /** In the call log, as its track() does. */
-  private record(ok: boolean, error?: string, reason?: string) {
-    const log = runtime.calls;
-    const { at, name, source } = this;
-    const ms = native.now() - this.start;
-    const lines = this.context[capture.place];
-    const id = log.nextId++;
-    const type = "mutation";
-    if (ok) count(log, this.known, { id, at, name, type, source, ms, ok, lines });
-    else log.add({ id, at, name, type, source, ms, ok, error, reason, lines }, false, this.known.fn.expectedMs);
-    log.active--;
+  private record(failed: boolean, err?: unknown) {
+    record(this.known, this.source, this.at, this.start, this.context[capture.place], failed, err);
+    runtime.calls.active--;
   }
 }
 
@@ -778,8 +811,10 @@ class Query {
   declare made: Record<string, unknown> | null;
   declare all: any;
   private readonly start = native.now();
+  private over = false;
 
-  constructor(private readonly known: Known, readonly scope: Scope, readonly who: Identity, private readonly source: any, readonly lines: any[]) {
+  /** `asked`: null for a client's. */
+  constructor(private readonly known: Known, readonly scope: Scope, readonly who: Identity, private readonly source: any, readonly lines: any[], private readonly asked: Asked | null = null) {
     this.name = known.name;
     this.reads = { ids: new Set(), ranges: [], keys: [] } as ReadSet;
     this.tx = new Tx(READER);
@@ -803,6 +838,7 @@ class Query {
     }
   }
   private finish(value: unknown) {
+    if (this.over) return;
     host.running.delete(this);
     try {
       value = checkReturn(this.known, value);
@@ -810,7 +846,9 @@ class Query {
     } catch (err) {
       return this.failed(err);
     }
+    this.over = true;
     this.tx.end();
+    if (this.asked) return this.answer(value, false);
     note(this.name, this.source, this.start, this.lines, this.known.fn.expectedMs, false);
     host.done(this.scope, value, { reads: host.readKeys(this.reads) });
   }
@@ -819,16 +857,25 @@ class Query {
     this.failed(err);
   }
   private failed(err: unknown) {
+    if (this.over) return;
+    this.over = true;
     this.tx.end();
     host.running.delete(this);
+    if (this.asked) return this.answer(err, true);
     if (!this.scope.unlogged) note(this.name, this.source, this.start, this.lines, this.known.fn.expectedMs, true, err);
     host.failed(this.scope, err, { reads: host.readKeys(this.reads) });
+  }
+  /** To the function that called it. */
+  private answer(value: unknown, failed: boolean) {
+    record(this.known, this.source, Math.round(now() - native.now() + this.start), this.start, this.lines, failed, value);
+    this.asked!.answer(value, failed);
   }
 }
 
 export function setUp(by: Host) {
   host = by;
   runtime = by.runtime;
+  if (!by.short) return;
   runtime.nextCreationTime = () => {
     const at = now();
     return (runtime.lastCreationTime = at > runtime.lastCreationTime ? at : runtime.lastCreationTime + 0.001);
@@ -852,4 +899,27 @@ export function query(name: string, call: Call): boolean {
   beginTurn(enter(q.scope, q.lines, { ...k.frame, reads: q.reads }));
   q.run(call.args ?? {});
   return true;
+}
+
+// The same for a function that another one calls. They return null if onebase has to do it.
+
+export function queryInside(name: string, args: unknown, scope: Scope, who: Identity): Promise<unknown> | null {
+  const k = host.short ? find(name, "query", true) : null;
+  if (!k) return null;
+  const asked = new Asked();
+  const q = new Query(k, scope, who, "function", [], asked);
+  enter(scope, q.lines, { ...k.frame, reads: q.reads });
+  q.run(args ?? {});
+  native.context(asked.context);
+  return asked.promise;
+}
+export function mutateInside(name: string, args: unknown, scope: Scope, who: Identity): Promise<unknown> | null {
+  const k = host.short && !(host.slow.size && host.slow.has(name)) ? find(name, "mutation", true) : null;
+  if (!k) return null;
+  runtime.calls.active++;
+  const asked = new Asked();
+  const m = new Mutation(k, scope, who, args ?? {}, "function", false, asked);
+  native.context(asked.context);
+  host.driver.add(m);
+  return asked.promise;
 }

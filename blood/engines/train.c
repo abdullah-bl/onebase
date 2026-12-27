@@ -84,7 +84,7 @@ int main(int count, char **args) {
     e = ob_js_new(db, reader, 256 << 20);
     if (ob_js_load(e, script, n) || !ob_js_ready(e)) return fprintf(stderr, "The bundle doesn't load.\n"), 1;
 
-    char message[2000], channel[100];
+    char message[2000], channel[100], sent[100];
     snprintf(message, sizeof message, "{\"boot\":{\"path\":\"%s\",\"site\":\"http://localhost:1\",\"public\":\"\",\"reader\":false,\"long\":%s,\"ms\":10000,\"mb\":256}}", args[2], count > 4 ? "true" : "false");
     step(message);
     settle();
@@ -93,8 +93,11 @@ int main(int count, char **args) {
     snprintf(channel, sizeof channel, "%s", last); /* with its quotes */
     snprintf(message, sizeof message, "{\"id\":1,\"call\":\"messages:send\",\"kind\":\"mutation\",\"args\":{\"channel\":%s,\"author\":\"ada\",\"body\":\"hello there, a message of ordinary length\"},\"who\":null,\"from\":\"client\"}", channel);
     many("send", message, times);
+    snprintf(sent, sizeof sent, "%s", last);
     snprintf(message, sizeof message, "{\"id\":2,\"query\":\"messages:list\",\"as\":\"query\",\"args\":{\"channel\":%s},\"who\":null}", channel);
     many("read", message, times);
+    snprintf(message, sizeof message, "{\"id\":4,\"call\":\"messages:like\",\"kind\":\"mutation\",\"args\":{\"id\":%s},\"who\":null,\"from\":\"client\"}", sent);
+    many("like", message, times);
     many("ping", "{\"id\":3,\"query\":\"bench:ping\",\"as\":\"query\",\"args\":{},\"who\":null}", times);
     return 0;
 }

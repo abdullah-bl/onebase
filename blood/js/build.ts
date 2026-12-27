@@ -160,7 +160,7 @@ const entry = [
 ].join("\n");
 
 /**
- * What fast.ts, acts.ts, hot.blood and native_* in engines/quickjs.c and hot.c do in place of onebase, as it was when they were written: every function between a
+ * What fast.ts, acts.ts, hot.blood and native_* in engines/quickjs.c, hot.c and call.c do in place of onebase, as it was when they were written: every function between a
  * client's call and its handler, and between ctx.db and the SQL. Also those that say whether that's right for a call (which function
  * and tables it means, what a document may be), and those with an `await` on the way: see `soon` in native.ts. Not what is only
  * called, or only says what's wrong.

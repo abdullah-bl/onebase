@@ -10,9 +10,9 @@ type Done = (status: number, head: string, body: Uint8Array<ArrayBuffer>) => voi
 export let turn: unknown;
 /** When it began, by native.now(). */
 export let since = 0;
-export const beginTurn = (context: unknown = native.context()) => {
+export const beginTurn = (context: unknown = native.context(), start = native.now()) => {
   turn = context;
-  since = native.now();
+  since = start;
 };
 
 /** Called when something goes on that a call waited for. */

@@ -39,6 +39,12 @@ typedef struct {
     Bound *bounds;
 } Query;
 
+/* call.c's, for a query of a call that the engine runs. */
+static int call_runs(ObEngine *e, JSValueConst db);           /* it does so now */
+static JSValue call_db(ObEngine *e, JSValueConst db);         /* from here on fast.ts does: its database */
+static int call_read(ObEngine *e, JSValueConst db, int n);    /* counts documents it has read, or 0: that isn't up to the engine */
+static double call_reads_left(ObEngine *e, JSValueConst db);  /* or -1, for the same reason */
+
 /* ---------- For hot.blood ---------- */
 
 uint32_t ob_hot_name(ObEngine *e, const uint8_t *text, size_t n) { return JS_NewAtomLen(e->ctx, (const char *)text, n); }
@@ -135,6 +141,9 @@ NATIVE(query) {
     return v;
 }
 
+/* The database a query belongs to, for fast.ts. A call that the engine runs goes on there. */
+static JSValue query_db(ObEngine *e, Query *q) { return call_of(e, q->db) ? call_db(e, q->db) : js_dup(q->db); }
+
 /* Hands over to onebase's query. Returns -1 if that threw: what's wrong with the range, for one. */
 static int query_whole(ObEngine *e, Query *q) {
     JSContext *ctx = e->ctx;
@@ -148,7 +157,9 @@ static int query_whole(ObEngine *e, Query *q) {
             return -1;
         }
     }
-    JSValue args[5] = {js_dup(q->db), js_int32(q->table), js_int32(q->index), bounds, js_bool(q->descending)};
+    JSValue db = query_db(e, q);
+    if (JS_IsException(db)) return JS_FreeValue(ctx, bounds), -1;
+    JSValue args[5] = {db, js_int32(q->table), js_int32(q->index), bounds, js_bool(q->descending)};
     JSValue whole = JS_Call(ctx, e->hosts[WHOLE], JS_UNDEFINED, 5, vc(args));
     for (int i = 0; i < 5; i++) JS_FreeValue(ctx, args[i]);
     if (JS_IsException(whole)) return -1;
@@ -295,9 +306,13 @@ static double reads_left(ObEngine *e, JSValueConst budget) {
     return !e->most_reads ? 1e15 : e->most_reads > reads ? e->most_reads - reads : 0;
 }
 /* Counts them, as CallBudget.read(). */
-static int count_reads(ObEngine *e, JSValueConst db, int n) {
+static int count_reads(ObEngine *e, Query *q, int n) {
     JSContext *ctx = e->ctx;
+    if (call_read(e, q->db, n)) return 0;
+    JSValue db = query_db(e, q);
+    if (JS_IsException(db)) return -1;
     JSValue budget = JS_GetProperty(ctx, db, e->atoms[BUDGET]);
+    JS_FreeValue(ctx, db);
     if (JS_IsException(budget)) return -1;
     int bad = 0;
     if (reads_left(e, budget) >= n) {
@@ -314,6 +329,7 @@ static int count_reads(ObEngine *e, JSValueConst db, int n) {
 /* What was read, for the call's list of that. */
 static int note_read(ObEngine *e, Query *q, uint64_t plan) {
     JSContext *ctx = e->ctx;
+    if (call_of(e, q->db)) return 0; /* a mutation's aren't noted */
     JSValue set = JS_GetProperty(ctx, q->db, e->atoms[READ_SET]);
     if (!JS_IsObject(set)) return JS_IsException(set) ? -1 : 0;
     JSValue values[MOST_BOUNDS], keys = JS_GetProperty(ctx, set, e->atoms[READ_KEYS]);
@@ -340,7 +356,7 @@ static JSValue query_done(ObEngine *e, Query *q, JSValueConst promise, int kind,
     JSContext *ctx = e->ctx;
     int n = e->used - mark, failed = 0;
     JSValue value;
-    if (count_reads(e, q->db, n) || note_read(e, q, plan)) {
+    if (count_reads(e, q, n) || note_read(e, q, plan)) {
         if (JS_IsUncatchableError(ctx->rt->current_exception)) return pop_to(e, mark), JS_EXCEPTION;
         pop_to(e, mark);
         value = JS_GetException(ctx);
@@ -433,7 +449,7 @@ static JSValue query_slow(ObEngine *e, Query *q, JSValueConst *data, uint64_t pl
         ob_blood_sql(e, TABLES, plan, by_name);
         args[1 + by_name] = text_string(ctx, &e->made);
     }
-    args[0] = js_dup(q->db);
+    args[0] = query_db(e, q);
     args[3] = list_bounds(ctx, q);
     args[4] = js_number(most);
     args[5] = JS_NewCFunctionData(ctx, query_rows, 1, 0, 5, data);
@@ -453,9 +469,13 @@ static JSValue query_job(JSContext *ctx, int argc, JSValueConst *argv) {
     double most;
     JS_ToFloat64(ctx, &most, argv[5]);
     /* Which connection, if it needn't wait. */
-    JSValue on = JS_Call(ctx, e->hosts[READY], JS_UNDEFINED, 1, vc(&q->db));
-    if (JS_IsException(on)) return on;
-    int kind = JS_VALUE_GET_INT(on);
+    int kind = 0;
+    if (!call_runs(e, q->db)) {
+        JSValue db = query_db(e, q), on = JS_IsException(db) ? JS_EXCEPTION : JS_Call(ctx, e->hosts[READY], JS_UNDEFINED, 1, vc(&db));
+        JS_FreeValue(ctx, db);
+        if (JS_IsException(on)) return on;
+        kind = JS_VALUE_GET_INT(on);
+    }
     if (kind < 0 || q->tables != e->tables) return query_slow(e, q, argv, plan, most);
     sqlite3 *db = kind & 4 ? e->reader : e->db;
     sqlite3_stmt **s = plan_statement(e, plan, kind >> 2);
@@ -487,10 +507,14 @@ static JSValue query_run(JSContext *ctx, JSValueConst this_val, int argc, JSValu
         if (JS_VALUE_GET_TAG(argv[0]) != JS_TAG_INT || JS_VALUE_GET_INT(argv[0]) < 0) goto whole;
         limit = JS_VALUE_GET_INT(argv[0]);
     } else if (kind != COLLECT) limit = kind - 1;
-    JSValue budget = JS_GetProperty(ctx, q->db, e->atoms[BUDGET]);
-    if (JS_IsException(budget)) return budget;
-    double left = JS_IsObject(budget) ? reads_left(e, budget) : -1;
-    JS_FreeValue(ctx, budget);
+    double left = call_reads_left(e, q->db);
+    if (left < 0) {
+        JSValue db = query_db(e, q), budget = JS_IsException(db) ? JS_EXCEPTION : JS_GetProperty(ctx, db, e->atoms[BUDGET]);
+        JS_FreeValue(ctx, db);
+        if (JS_IsException(budget)) return budget;
+        left = JS_IsObject(budget) ? reads_left(e, budget) : -1;
+        JS_FreeValue(ctx, budget);
+    }
     if (left < 0 || limit > left) goto whole;
     uint64_t plan = query_plan(e, q, limit);
     if (!plan) goto whole;
@@ -543,25 +567,25 @@ static int is_nameless(ObEngine *e, JSValueConst v) {
 }
 NATIVE(plain) { return js_bool(is_nameless(engine_of(ctx), argv[0])); }
 
-/* change(how, table, id, before, value, validator): what a write stores: 0, a new document; 1, `before` with the fields of `value`;
-   2, `value` in place of `before`; 3, nothing any more. Returns the text, and written() what changes by it. undefined: onebase's
-   own code has to do it. */
-NATIVE(change) {
-    ObEngine *e = engine_of(ctx);
-    int how = JS_VALUE_GET_INT(argv[0]);
-    JSString *id = plain_text(argv[2]);
-    JSValue next = JS_UNDEFINED, text = JS_UNDEFINED, docs[2];
+/* What a write stores: 0, a new document; 1, `before` with the fields of `value`; 2, `value` in place of `before`; 3, nothing any
+   more. The text goes to `text`, and what changes by it to e->made, as keys. Returns 0 if onebase's own code has to do it, and -1
+   if something was thrown. */
+static int changed(ObEngine *e, int how, int table, JSValueConst id_, JSValueConst before, JSValueConst value, JSValueConst validator, JSValue *text) {
+    JSContext *ctx = e->ctx;
+    JSString *id = plain_text(id_);
+    JSValue next = JS_UNDEFINED, docs[2];
     Text t = {0};
-    int n = 0;
-    if (!id) return JS_UNDEFINED;
-    if (how) docs[n++] = argv[3];
+    int n = 0, done = 0;
+    *text = JS_NULL;
+    if (!id) return 0;
+    if (how) docs[n++] = (JSValue)before;
     if (how < 3) {
-        next = how == 0 ? js_dup(argv[4]) : JS_NewObject(ctx);
-        if (JS_IsException(next)) return next;
-        if ((how == 1 && copy_fields(e, next, argv[3], 1)) || (how && copy_fields(e, next, argv[4], how == 2)) || !is_nameless(e, next)) goto no;
+        next = how == 0 ? js_dup(value) : JS_NewObject(ctx);
+        if (JS_IsException(next)) return -1;
+        if ((how == 1 && copy_fields(e, next, before, 1)) || (how && copy_fields(e, next, value, how == 2)) || !is_nameless(e, next)) goto no;
         if (!storable(e, next, 0)) goto no;
-        if (JS_IsObject(argv[5])) {
-            int fine = fits(e, argv[5], next, JS_UNDEFINED);
+        if (JS_IsObject(validator)) {
+            int fine = fits(e, validator, next, JS_UNDEFINED);
             if (fine < 0) JS_FreeValue(ctx, JS_GetException(ctx));
             if (fine <= 0) goto no;
         }
@@ -572,16 +596,29 @@ NATIVE(change) {
         docs[n++] = next;
     }
     text_clear(&e->made);
-    if (!ob_blood_write_keys(e, TABLES, JS_VALUE_GET_INT(argv[1]), str8(id), id->len, docs, n)) goto no;
-    JS_FreeValue(ctx, e->written);
-    e->written = text_string(ctx, &e->made);
+    if (!ob_blood_write_keys(e, TABLES, table, str8(id), id->len, docs, n)) goto no;
     e->bytes = t.len;
-    text = JS_IsException(e->written) ? JS_EXCEPTION : how < 3 ? text_string(ctx, &t) : JS_NULL;
-    if (JS_IsException(e->written)) e->written = JS_UNDEFINED;
+    if (how < 3) *text = text_string(ctx, &t);
+    done = JS_IsException(*text) ? -1 : 1;
 no:
     free(t.at);
     JS_FreeValue(ctx, next);
-    return text;
+    return done;
+}
+
+/* change(how, table, id, before, value, validator): the text a write stores, or null, and written() has what changes by it. undefined:
+   onebase's own code has to do it. */
+NATIVE(change) {
+    ObEngine *e = engine_of(ctx);
+    JSValue text;
+    int done = changed(e, JS_VALUE_GET_INT(argv[0]), JS_VALUE_GET_INT(argv[1]), argv[2], argv[3], argv[4], argv[5], &text);
+    if (done <= 0) return done ? JS_EXCEPTION : JS_UNDEFINED;
+    JS_FreeValue(ctx, e->written);
+    e->written = text_string(ctx, &e->made);
+    if (!JS_IsException(e->written)) return text;
+    e->written = JS_UNDEFINED;
+    JS_FreeValue(ctx, text);
+    return JS_EXCEPTION;
 }
 NATIVE(written) {
     ObEngine *e = engine_of(ctx);

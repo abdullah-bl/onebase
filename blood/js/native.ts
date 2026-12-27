@@ -65,6 +65,35 @@ export type Native = {
   /** A promise that fulfil() settles, right away. `failed`: with an error. */
   promise(): Promise<any>;
   fulfil(promise: Promise<unknown>, value: unknown, failed: boolean): void;
+  /**
+   * From now on the engine runs ordinary mutations of clients itself: see engines/call.c. With what it needs for that, in the order there.
+   * A `call` is such a mutation, for as long as nothing about it is out of the ordinary.
+   */
+  runs(needs: unknown[]): void;
+  /** The code is another, with these tables: for each its name, its number, whether its documents can be written there, and what they have to be. */
+  knows(none: null, generation: number, tables: unknown[]): void;
+  /** One of its mutations that can run there. `slow`: when it takes longer than that. */
+  knows(known: object, name: string, fn: object, handler: unknown, args: object, returns: boolean, slow: number): void;
+  /** What such a call is from now on: a Mutation. */
+  full(call: object): object;
+  /** The getter for a part of ctx.db, by its number there. */
+  part(which: number): () => unknown;
+  /** How much more may be noted of what the transaction has done, if the engine has written since the last time. If not, -1. It asks before it does so again. */
+  yields(): number;
+  /** How many statements it has noted. */
+  noted(): number;
+  /** Does those that it noted again, from one to before another. */
+  redo(from: number, to: number): void;
+  /** The transaction is over: it needn't know them any more. */
+  forget(): void;
+  /** Another write comes after those it has kept. The next ones it keeps are a batch of their own. */
+  cut(): void;
+  /** Answers a batch, which has been saved. Returns how many there were that nobody else has counted. */
+  answer(): number;
+  /** A batch, each as a Mutation. */
+  kept(): object[];
+  /** What it has counted for the call log: the second, functions, and the last calls. undefined: nothing. */
+  counts(): [second: number, functions: any[], calls: any[]] | undefined;
   /** A header's name in small letters. undefined: the name or the value is out of the ordinary. */
   header(name: string, value: string): string | undefined;
   /** What a URL is made of, if it's for http or https and reads as it would be printed. undefined: only the script can tell. */

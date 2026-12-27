@@ -92,7 +92,7 @@ A message sent took 70 µs in the first engine: 43 µs of JavaScript, 22 µs of 
 
 - **A short way for ordinary calls.** onebase takes a call through a dozen functions that wait for each other, and makes everything the function might use. This does the same in one go and makes things when they're asked for. Anything unusual still goes through onebase's code. At first this was JavaScript (`js/fast.ts`). Now [the engine does it](#whats-written-twice).
 - **No waiting for the disk.** SQLite moves what was written from its log into the database now and then, which takes several milliseconds. That's now done on a thread of its own (`engines/services.c`). The log takes up to 64 MB for it, and a start after a crash up to half a second.
-- **A quicker QuickJS** (`engines/quickjs.patch`). Waiting for a promise, making objects and functions, and reading properties cost less. It takes 10 to 20% off every call. At about 800 changed lines in an engine that isn't memory-safe, it's also the riskiest of the three.
+- **A quicker QuickJS** (`engines/quickjs.patch`). Waiting for a promise, making objects and functions, and reading properties cost less. It takes 10 to 20% off every call. At about 800 changed lines in an engine that isn't memory-safe, it's also the riskiest of the three. [How it was tested](#is-the-patched-quickjs-sound).
 
 Four more changes, all for SQLite, then brought sending from 44,902 to 56,684 a second on two cores and from 36,573 to 44,075 on one:
 
@@ -464,6 +464,23 @@ Each of these makes the same calls to onebase and to this server and compares ev
 - The engine alone, with the compiler's checks for wrong use of memory: 2,290 odd mutations and 882 odd queries of `writes.ts`, and memory running out at 284 points of a mutation and 516 of a query, after which the engine has to answer as before. Nothing was found that's still there, and nothing was left behind.
 - The `chat`, `jobs` and `notes-auth` examples run on it as they are. `chat` was used in a browser, the other two over HTTP.
 
+### Is the patched QuickJS sound?
+
+`engines/quickjs.patch` changes the engine that runs everybody's code, so it's tested on its own too, with the compiler's checks for wrong use of memory:
+
+- [`compare/test262.ts`](compare/test262.ts) runs QuickJS's own tests and test262, the test suite of the ECMAScript standard. Of 82,550 runs 64 fail. They fail in the same way without the patch, and QuickJS lists them as known. QuickJS's own tests also pass with a garbage collection before every allocation.
+- [`compare/memory.ts`](compare/memory.ts) lets each of 6,962 allocations fail in turn, once only that one and once all after it too, while six scripts are compiled and run. Afterwards the engine has to run the script as if nothing had happened, and nothing may be left behind. This matters because the server goes on with the engine after a function wanted too much memory.
+
+The first found nothing. The second found nothing that the patch had broken, but a lot in QuickJS itself: it goes wrong in at least 390 of these cases without the patch. The patch now fixes all that were found:
+
+- A built-in that was used for the first time just when memory ran out was `undefined` from then on, for every later call.
+- `Promise.all`, `Promise.any` and `Promise.allSettled` left functions behind, and QuickJS ends the whole program if there are any when an engine is freed.
+- Making an array of a new kind, compiling code and using a regular expression with named groups could read and write where they mustn't. Functions can compile code with `eval` and `new Function`.
+
+The server ends a call moments after its memory has run out, so there's little time for any of this. An attempt to cause the first one with an app's own functions, on the server without these fixes, failed.
+
+It's as fast as before. What isn't tested is what only happens in QuickJS after a long time or with much more memory. SQLite's test suite hasn't been run on `engines/sqlite.patch`.
+
 ## Older results
 
 The version ported by hand is compared with onebase and Rust in the [Rust experiment](../experiments/rust/README.md#results). [`limits/`](limits/README.md) has what happens on a small server.
@@ -510,6 +527,8 @@ bun js/build.ts compare/kinds kinds.js && export BLOOD_APP=$PWD/kinds.js
 bun compare/undo.ts
 SERVER_CPUS=5-6 LOAD_CPUS=15-19 bun compare/kinds.ts     # kinds of reads and writes
 bun js/build.ts compare/postgres postgres.js && BLOOD_APP=$PWD/postgres.js bun compare/tls.ts     # needs Docker and openssl
+bun compare/memory.ts     # QuickJS alone, when memory runs out; a minute
+bun compare/test262.ts quickjs     # QuickJS alone; the file says what to download
 ```
 
 Choose CPU numbers that suit your machine, or leave them out.

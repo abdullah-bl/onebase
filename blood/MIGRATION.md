@@ -8,7 +8,8 @@ Steps 1 to 5 work: a real onebase app runs on [the new server](README.md). What 
    - On Postgres, every query ends after 10 seconds and says why, as in onebase. Before, some that asked the database without end were never stopped: two next to each other, signed-in ones that took onebase's own way, and those of actions.
    - What an ordinary call needs is [written twice](README.md#whats-written-twice), in onebase and in the engine, and no longer a third time in `js/fast.ts`. The build stops if one of the 116 repeated functions and constants changes.
    - *Open:* `js/acts.ts` and `js/remote.ts` still repeat onebase's way around actions, routes and queries on Postgres.
-   - *Open:* `engines/quickjs.patch` needs QuickJS's own test suite (test262) run on it, and `engines/sqlite.patch` SQLite's, or their parts offered to the projects.
+   - `engines/quickjs.patch` [passes QuickJS's own tests and test262](README.md#is-the-patched-quickjs-sound). It also fixes what went wrong in QuickJS after a function ran out of memory: crashes, and built-ins that were gone for good.
+   - *Open:* `engines/sqlite.patch` needs SQLite's own test suite run on it. Its source and Tcl have to be downloaded for that. The fixes in both patches could be offered to the projects.
    - Actions and HTTP routes are [2.2 to 4.2 times as fast](README.md#how-actions-and-routes-got-faster) as in onebase on two cores and 1.9 to 3.2 times on one.
    - *Open:* functions that compute a lot are six to seven times slower. An app like that is better off with today's onebase.
 2. **Contain them.** Done: limits on time and memory for each call, and threads, so a stuck or greedy function doesn't stop the server.

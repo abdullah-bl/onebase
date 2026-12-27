@@ -1,0 +1,38 @@
+namespace onebase.people
+
+priv fn of(user: str, session: str, left: str) -> str { "{\"session\":\"$session\",\"user\":\"$user\",\"ms\":$left}" }
+
+test "somebody is remembered until the time is up, or anything about them changes" {
+    provide { std.sys.Host } {
+        let p = People.new()?
+        let ms: u64 = 1_000_000
+        p.note("one", of("ada", "s1", "5000"), "Ada", 0)
+        p.note("two", of("ada", "s2", "100000000"), "Ada", 0)
+        p.note("three", of("bob", "s3", "5000"), "Bob", 0)
+        assert p.find("one", 4999 * ms) == .Some("Ada")
+        assert p.find("one", 5000 * ms) is .None
+        // Nobody for longer than a minute.
+        assert p.find("two", 59_999 * ms) == .Some("Ada")
+        assert p.find("two", 60_000 * ms) is .None
+        // Another document, another session, then her own.
+        p.wrote(["i|carl", "t|users", "ada"])
+        p.over("s9")
+        assert p.find("one", 0) == .Some("Ada")
+        p.over("s1")
+        assert p.find("one", 0) is .None
+        assert p.find("two", 0) == .Some("Ada")
+        p.wrote(["i|ada"])
+        assert p.find("two", 0) is .None
+        assert p.find("three", 0) == .Some("Bob")
+        // Said anew, it's what was said last.
+        p.note("three", of("bob", "s3", "5000"), "Robert", 0)
+        assert p.find("three", 0) == .Some("Robert")
+        p.forget_all()
+        assert p.find("three", 0) is .None
+    }
+}
+
+test "only one kind of token is remembered" {
+    assert token_in("Bearer ob_s_abc") == .Some("ob_s_abc")
+    for other in ["", "Bearer ", "bearer ob_s_abc", "Bearer  ob_s_abc", "Basic ob_s_abc", "Bearer something", "ob_s_abc"] { assert token_in(other) is .None }
+}

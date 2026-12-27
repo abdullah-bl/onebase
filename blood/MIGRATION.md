@@ -3,8 +3,9 @@
 Steps 1 to 5 work: a real onebase app runs on [the new server](README.md). What each left open comes before step 6.
 
 1. **Run users' TypeScript.** Done, in QuickJS. onebase's own code runs in there. [What it costs](README.md#what-running-typescript-costs): every kind of mutation is [2.1 to 3.2 times as fast](README.md#how-writes-got-faster) as in onebase on one core and 2.9 to 3.7 times on two. Reading one document is [2.1 times as fast](README.md#how-reads-got-faster) on one core and on two, and finding ten by an index 3.4 and 4 times.
-   - *Open:* queries and mutations that use more of `ctx` than `db`, like the scheduler or accounts, still go through `js/fast.ts`.
-   - *Open:* `js/fast.ts`, `js/acts.ts`, `engines/call.c` and `hot.blood` repeat about 100 functions and constants of onebase. In the real next version, onebase's own code should take the short way, so that there's one of each.
+   - Calls that use accounts, the scheduler, files' URLs, the clock or other functions are [2.0 to 4.5 times as fast](README.md#how-the-rest-of-ctx-got-faster) on one core and 2.1 to 5.5 times on two, with SQLite.
+   - *Open:* on Postgres, a small read of somebody signed in is only 1.8 times as fast as in onebase, and over HTTP slower: [0.8 times](README.md#how-the-rest-of-ctx-got-faster).
+   - *Open:* `js/fast.ts`, `js/acts.ts`, `engines/call.c` and `hot.blood` repeat about 110 functions and constants of onebase. In the real next version, onebase's own code should take the short way, so that there's one of each.
    - *Open:* `engines/quickjs.patch` needs QuickJS's own test suite (test262) run on it, and `engines/sqlite.patch` SQLite's, or their parts offered to the projects.
    - Actions and HTTP routes are [2.2 to 4.2 times as fast](README.md#how-actions-and-routes-got-faster) as in onebase on two cores and 1.9 to 3.2 times on one.
    - *Open:* functions that compute a lot are six to seven times slower. An app like that is better off with today's onebase.

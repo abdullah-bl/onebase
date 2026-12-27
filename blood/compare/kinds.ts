@@ -32,7 +32,19 @@ for (let round = 0; round < ROUNDS; round++) {
       projects.push(project);
       for (let n = 0; n < 10; n++) ids.push(await call(s.url, "tasks:add", { project, title: `Task ${n} of a project`, position: n }));
     }
-    const kinds: Record<string, unknown[]> = {
+    const users: { token: string; items: string[] }[] = [];
+    for (let i = 0; i < LOADERS; i++) {
+      const signedUp = await fetch(`${s.url}/api/auth/signin`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ provider: "password", params: { flow: "signUp", email: `u${i}@example.com`, password: "a long password for a test" } }) });
+      const { token } = (await signedUp.json()) as { token: string };
+      const items: string[] = [];
+      for (let n = 0; n < 20; n++) items.push(await call(s.url, "ctx:addMine", { title: `Item ${n}` }, token));
+      const { storageId } = (await (await fetch(await call(s.url, "ctx:uploads"), { method: "POST", headers: { "Content-Type": "image/png" }, body: "not really" })).json()) as { storageId: string };
+      for (const id of items) await call(s.url, "ctx:illustrate", { id, image: storageId });
+      users.push({ token, items });
+    }
+    /** Calls of signed-in users, who each have their own documents. */
+    const signedIn = (kind: "query" | "mutation", path: string, args: (id: string) => unknown) => users.map(({ items }) => items.map((id) => ({ kind, path: `ctx:${path}`, args: args(id) })));
+    const kinds: Record<string, unknown[] | unknown[][]> = {
       add: projects.map((project, i) => ({ path: "tasks:add", args: { project, title: "Something that has to be done", position: i } })),
       rename: ids.map((id) => ({ path: "tasks:rename", args: { id, title: "Something else that has to be done" } })),
       toggle: ids.map((id) => ({ path: "tasks:toggle", args: { id } })),
@@ -41,11 +53,27 @@ for (let round = 0; round < ROUNDS; round++) {
       get: ids.map((id) => ({ path: "tasks:get", args: { id } })),
       list: projects.map((project) => ({ path: "tasks:list", args: { project } })),
       ping: [{ path: "tasks:ping", args: {} }],
+      // What more of ctx costs: over sockets, but for the last two.
+      mine: signedIn("query", "mine", () => ({})),
+      seen: signedIn("query", "seen", (id) => ({ id })),
+      addMine: signedIn("mutation", "addMine", () => ({ title: "Something of one's own" })),
+      editMine: signedIn("mutation", "editMine", (id) => ({ id, title: "Another title for it" })),
+      touch: signedIn("mutation", "touch", (id) => ({ id })),
+      age: signedIn("query", "age", (id) => ({ id })),
+      remind: signedIn("mutation", "remind", () => ({ title: "Something for later" })),
+      picture: signedIn("query", "picture", (id) => ({ id })),
+      asks: signedIn("query", "asks", (id) => ({ id })),
+      tells: signedIn("mutation", "tells", (id) => ({ id, title: "Another title for it" })),
+      seenHttp: signedIn("query", "seen", (id) => ({ id })),
+      editHttp: signedIn("mutation", "editMine", (id) => ({ id, title: "Another title for it" })),
     };
     for (const [kind, bodies] of Object.entries(kinds)) {
       if (KINDS && !KINDS.includes(kind)) continue;
-      const args = [String(new URL(s.url).port), String(Math.ceil(CLIENTS / LOADERS)), String(SECONDS), "/api/run", ...bodies.map((b) => JSON.stringify(b))];
-      const procs = Array.from({ length: LOADERS }, () => Bun.spawn([...pin(LOAD_CPUS), "bun", join(import.meta.dir, "load.ts"), ...args], { stdout: "pipe" }));
+      const procs = Array.from({ length: LOADERS }, (_, i) => {
+        const own = Array.isArray(bodies[0]) ? (bodies[i] as unknown[]) : null;
+        const args = [new URL(s.url).port, String(Math.ceil(CLIENTS / LOADERS)), String(SECONDS), own && !kind.endsWith("Http") ? "/api/sync" : "/api/run", ...(own ?? bodies).map((b) => JSON.stringify(b))];
+        return Bun.spawn([...pin(LOAD_CPUS), "bun", join(import.meta.dir, "load.ts"), ...args], { stdout: "pipe", env: { ...process.env, TOKEN: own ? users[i]!.token : "" } });
+      });
       await Bun.sleep(700);
       const [cpu, at] = [threads(s.pid), performance.now()];
       await Bun.sleep(SECONDS * 1000 - 400);

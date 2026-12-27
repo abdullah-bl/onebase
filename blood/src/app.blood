@@ -346,6 +346,21 @@ pub fn App.run_one(mut a: App, ask: Ask) -> Answer needs { onebase.engine.Js } {
     run(a.engines[0], a.calls, ask, QUICK_MS, false)
 }
 
+/// Who a session's token stands for: what's to be known about that, and the identity, as JSON. None: onebase's own code has to look at it. So it
+/// has with a Postgres database, where another server may end a session.
+pub fn App.whose(mut a: App, token: str) -> Option<(str, str)> needs { onebase.engine.Js } {
+    if a.remote is .Some(_) { return .None }
+    let out = std.bytes.Bytes.with_capacity(token.len() + 16)
+    out.push_str("{\"whose\":")
+    std.json.push_str(mut out, token)
+    out.push_byte('}')
+    let said = a.engines[0].step(std.bytes.Bytes.into_str_lossy(move out), b"", QUICK_MS)
+    while said.next() is .Some(event) {
+        if event.about.starts_with("{\"session\"") { return .Some((event.about.clone(), std.bytes.to_str(said.value(event)) ?? "null")) }
+    }
+    .None
+}
+
 /// How many queries have been given to these engines.
 pub fn App.ran(a: App) -> u64 { if a.remote is .Some(_) { 0 } else { a.calls } }
 

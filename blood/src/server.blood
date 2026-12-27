@@ -332,6 +332,7 @@ priv struct Server {
     conns: Vec<Conn>
     free: Vec<u64>
     hub: onebase.live.Hub
+    people: onebase.people.People
     app: onebase.app.App
     /// Engines for the queries of a Postgres database.
     readers: Vec<onebase.reader.Reader>
@@ -526,7 +527,7 @@ pub fn serve(address: std.sys.SocketAddr, move app: onebase.app.App, ready: str,
     let limiter = onebase.limit.Limiter.new(doors.rate ?? onebase.limit.Rate { most: 0, ms: 1000 })?
     let s = Server {
         limiter: move limiter, doors: move doors, refused: [], notes: [],
-        conns: [], free: [], hub: onebase.live.Hub.new(cache)?, app: move app, readers: move readers, first_bell: onebase.engine.Js.first_bell(), buffer: std.bytes.Bytes.with_capacity(READ), jobs: [],
+        conns: [], free: [], hub: onebase.live.Hub.new(cache)?, people: onebase.people.People.new()?, app: move app, readers: move readers, first_bell: onebase.engine.Js.first_bell(), buffer: std.bytes.Bytes.with_capacity(READ), jobs: [],
         pending: std.SecureMap.new()?, active: [], resumed: [], leaving: [], gone: [], accepted: 0, limit, refuse_above: refuse_above(limit), waiting: [], held_back: [], retry: [], joining: [],
         slow: [], known: std.SecureMap.new()?, known_first: [], slow_paths: std.SecureMap.new()?, large_paths: std.SecureMap.new()?, texts: onebase.texts.Texts.new(UNSENT), on_their_way: [], written: std.SecureMap.new()?,
     }
@@ -750,7 +751,7 @@ priv fn drop_conn(mut s: Server, slot: u64) {
     s.active.push(slot)
 }
 
-priv fn receive(mut s: Server, fds: Vec<Option<std.os.Fd>>, slot: u64, now: u64) needs { std.sys.Net } {
+priv fn receive(mut s: Server, fds: Vec<Option<std.os.Fd>>, slot: u64, now: u64) needs { std.sys.Net, onebase.engine.Js } {
     if s.conns[slot].dead || s.conns[slot].closing { return }
     // Read into the shared buffer, after what this connection has kept. A large request stays where it is.
     let large = s.conns[slot].rx.len() > 4 * READ
@@ -801,12 +802,12 @@ priv fn receive(mut s: Server, fds: Vec<Option<std.os.Fd>>, slot: u64, now: u64)
 priv fn slow_reader(s: Server, slot: u64) -> bool { s.conns[slot].phase is .Http && unsent(s.conns[slot]) > BEHIND }
 
 /// Looks at what has arrived already.
-priv fn look(mut s: Server, slot: u64) {
+priv fn look(mut s: Server, slot: u64) needs { onebase.engine.Js } {
     if s.conns[slot].rx.len() > 0 { take_requests(mut s, slot) }
     if s.conns[slot].rx.len() == 0 { s.conns[slot].rx = std.bytes.Bytes.new() }
 }
 
-priv fn take_requests(mut s: Server, slot: u64) {
+priv fn take_requests(mut s: Server, slot: u64) needs { onebase.engine.Js } {
     let more = true
     while more && !s.conns[slot].dead && !s.conns[slot].closing && !s.conns[slot].busy && !slow_reader(s, slot) {
         if s.conns[slot].skip > 0 {
@@ -991,8 +992,17 @@ priv fn subscribe(mut s: Server, move j: Job) {
     s.jobs.push(move j)
 }
 
+/// Who sends a request with this Authorization header, as JSON. None: it's nobody, or not a session of onebase's, or it's to be prolonged.
+priv fn person_of(mut s: Server, header: str) -> Option<str> needs { onebase.engine.Js } {
+    let .Some(token) = onebase.people.token_in(header) else { return .None }
+    if s.people.find(token, s.now) is .Some(who) { return .Some(who) }
+    let .Some((about, who)) = s.app.whose(token) else { return .None }
+    s.people.note(token, about, who, s.now)
+    .Some(who)
+}
+
 /// Handles one request, if all of it has arrived. Returns whether to look for another.
-priv fn next_request(mut s: Server, slot: u64) -> bool {
+priv fn next_request(mut s: Server, slot: u64) -> bool needs { onebase.engine.Js } {
     let .Some(end) = head_end(s.conns[slot].rx.view_of()) else {
         if s.conns[slot].rx.len() > MAX_HEAD { drop_conn(mut s, slot) }
         return false
@@ -1038,6 +1048,7 @@ priv fn next_request(mut s: Server, slot: u64) -> bool {
         }
         s.conns[slot].tx.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\n\r\n")
         s.conns[slot].phase = .Open
+        s.conns[slot].who = "null"
         s.sending -= 1
         s.listening += 1
         s.active.push(slot)
@@ -1045,7 +1056,7 @@ priv fn next_request(mut s: Server, slot: u64) -> bool {
     }
 
     let call = !get && parts[0] == "POST" && (target == "/api/query" || target == "/api/mutation" || target == "/api/action" || target == "/api/run")
-    // Who that is, is for onebase's own code to find out.
+    // Who that is, is for onebase's own code to find out, unless `person_of` can tell.
     let plain = (call && header(head, "authorization") is .None) || (get && target == "/api/health")
     let upload = !get && parts[0] == "POST" && target.split("?")[0] == UPLOAD
     let whole: Option<u64> = if s.conns[slot].chunks > 0 { s.bodies[(s.conns[slot].chunks - 1).to_u64()].whole } else { .None }
@@ -1125,7 +1136,8 @@ priv fn next_request(mut s: Server, slot: u64) -> bool {
         return false
     }
     s.conns[slot].counted = false
-    if !plain {
+    let known: Option<str> = if call && !plain { person_of(mut s, headers(head, "authorization")) } else { .None }
+    if !plain && known is .None {
         let host = header(head, "host") ?? "localhost"
         let request = request_message(parts[0], "http://$host$target", onebase.limit.address(s.conns[slot].ip), head)
         s.conns[slot].busy = true
@@ -1139,6 +1151,8 @@ priv fn next_request(mut s: Server, slot: u64) -> bool {
         s.conns[slot].closing = s.conns[slot].closing || s.conns[slot].last
         s.active.push(slot)
     } else {
+        let who = known ?? "null"
+        if s.conns[slot].who != who { s.conns[slot].who = who }
         let kind = if target == "/api/run" { "null" } else { "\"${target["/api/".len()..]}\"" }
         let job = try read_call(s.app, s.conns[slot].rx.view_of()[end..end + length], slot, target == "/api/query", kind)
         match move job {
@@ -1641,7 +1655,10 @@ priv fn round(mut s: Server, lines: onebase.app.Lines) needs { std.sys.Clock, on
         s.writes += 1
         for key in wrote { let _ = s.written.put(key.clone(), s.writes) }
     }
+    s.people.wrote(wrote)
+    for id in revoked { s.people.over(id) }
     if renewed {
+        s.people.forget_all()
         s.version += 1
         if s.app.code != code {
             with_new_code(mut s, mut reads)

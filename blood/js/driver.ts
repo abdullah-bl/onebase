@@ -415,14 +415,31 @@ export class HostDriver implements Driver {
     if (!this.group.length) this.host.opened();
     this.group.push(this.ran!);
   }
-  /** One that it runs goes on as `w`. `from`: the first statement of it that's noted. */
-  take(w: Write, from: number) {
+  /** One that it runs goes on as `w`. `from`: the first statement of it that's noted. Returns where in `redo` those from `others` on are, for back(). */
+  take(w: Write, from: number, others: number[]): number[] {
     this.running = w;
     const left = native.yields();
     if (left >= 0) room = left;
-    gather(from);
-    this.mark = redo!.length;
+    const at = (n: number) => (gather(n), redo!.length);
+    this.mark = at(from);
+    const marks = others.map(at);
     gather(native.noted());
+    return marks;
+  }
+  /** Undoes what `w` did from this place in `redo` on, and `w` goes on. Returns why, if it can't. */
+  back(w: Write, mark: number): unknown {
+    if (this.running !== w) return undefined; // all of it is undone, or will be
+    try {
+      if (gone) throw gone;
+      const all = redo!;
+      if (all.length === mark) return undefined;
+      this.again(all, mark);
+      redo = all.slice(0, mark);
+      gathered = native.noted();
+    } catch (err) {
+      return err;
+    }
+    return undefined;
   }
 
   /** The next one gets no more time than it would have. */

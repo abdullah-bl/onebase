@@ -5,7 +5,7 @@
 import { startupEnv, env, memory, FileBlob, served } from "./shims"; // first: it sets up what the rest expects
 import type { FunctionType } from "../../src/api";
 import { createAdmin, loadAdminKey, type DashboardAssets } from "../../src/engine/admin";
-import { AuthError } from "../../src/engine/auth";
+import { AuthError, identityFor, sha256 } from "../../src/engine/auth";
 import * as calllog from "../../src/engine/calllog";
 import { getPath, OnebaseError, type ReadSet, type Write } from "../../src/engine/database";
 import * as deployments from "../../src/engine/deployments";
@@ -57,6 +57,8 @@ type Message =
   | { log: 1 }
   | { id: number; call: string; kind: "mutation" | "action"; args: unknown; who: Identity; from: "client" | "http" }
   | { id: number; token: string }
+  /** For an engine of the event loop: who that is, if there's nothing special about it. See people.blood. */
+  | { whose: string }
   /** `arrives`: its body comes later, in pieces. */
   /** `headers`: one after another as for Headers.received(), or in pairs if something is wrong with one. */
   | { id: number; method: string; url: string; ip: string; headers: string | [string, string][]; arrives?: 1 }
@@ -875,6 +877,17 @@ function askedHere(m: Asks, waits: Waits): Answer {
 
 const endsSession = (err: unknown) => (err instanceof AuthError || err instanceof TokenRejected) && err.status === 401;
 
+const DAY = 86_400_000;
+/** What onebase's identifySession() finds. It isn't told if the session or the user is gone, or if it's to be prolonged. `ms`: for how long that's good. */
+async function whose(token: string) {
+  if (!runtime.auth) return;
+  const row = await runtime.withReader((tx) => tx.get("SELECT id, user_id, expires, last_used FROM _auth_sessions WHERE token_hash = ?", [sha256(token)]));
+  const user = row && (await runtime.adminRead((db) => db.get(row.user_id)));
+  if (!user) return;
+  const ms = Math.min(Number(row.expires), Number(row.last_used) + DAY) - Date.now();
+  if (ms > 0) emit({ session: row.id, user: row.user_id, ms: Math.floor(ms) }, identityFor(user, row.id as string));
+}
+
 /** A mutation, run by onebase's own code. */
 function whole(id: number, name: string, args: unknown, who: Identity, source: any, canWait = true) {
   const scope = begin(id, name, "mutation");
@@ -951,6 +964,8 @@ function step(m: Message, body?: Uint8Array<ArrayBuffer>) {
       (who) => done(scope, who, { session: who?.sessionId ?? null, subject: who?.subject ?? null }),
       (err) => !scope.over && ((scope.over = true), emit({ id: m.id, failed: runtime.toClientError(err).message, ended: endsSession(err) })),
     );
+  } else if ("whose" in m) {
+    whose(m.whose).catch(() => {}); // it isn't told, and the first engine finds out what's wrong
   } else if ("method" in m) {
     const waits = new Waits();
     answering.set(m.id, waits);

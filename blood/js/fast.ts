@@ -6,6 +6,7 @@
 // and vector indexes, and every error in a value. build.ts stops if one of the functions this repeats has changed.
 
 import * as calllog from "../../src/engine/calllog";
+import { functionPathSymbol } from "../../src/api";
 import { indexIdent, TableScope, validatesTable, type Catalog } from "../../src/engine/catalog";
 import * as database_ from "../../src/engine/database";
 import { DatabaseImpl, readerView, type Doc, type ReadSet, type Write as Written } from "../../src/engine/database";
@@ -190,8 +191,10 @@ function learn(name: string): Known | null {
   const budget = fn.type === "action" ? null : new CallBudget(name, fn.type, runtime.callLimits);
   const k = { name, type: fn.type, inside: fn.visibility === "internal", fn, frame, budget, counts: null, countsUntil: 0 };
   known.set(name, k);
-  if (host.short && !k.inside && fn.args?.kind === "object" && (k.type === "query" || (k.type === "mutation" && !hooked)))
-    native.knows(k, name, fn, fn.handler, fn.args, !!fn.returns, fn.expectedMs ?? SLOW_MS[k.type], k.type === "query");
+  if (host.short) {
+    const type = fn.args?.kind !== "object" ? 2 : k.type === "query" ? 1 : k.type === "mutation" && !hooked ? 0 : 2;
+    native.knows(k, name, fn, fn.handler, fn.args, !!fn.returns, fn.expectedMs ?? SLOW_MS[k.type], type, k.inside);
+  }
   return k;
 }
 
@@ -505,32 +508,67 @@ const bound = (name: string) => (call: { ctxDb: any; again?: () => any }) => {
 const refusals = readerView(DatabaseImpl.prototype) as any;
 const readerParts = { get: bound("get"), query: bound("query"), normalizeId: bound("normalizeId"), insert: null, patch: null, replace: null, delete: null };
 const readerDb = template<Query>(refusals, readerParts);
+/** The parts of ctx that the engine has for the calls it runs itself, by their numbers in engines/call.c. */
 const WRITER = ["get", "query", "normalizeId", "insert", "patch", "replace", "delete"] as const;
+const GROUPS = ["auth", "storage", "scheduler"] as const;
+const CTX = [...GROUPS, "runQuery", "runMutation"] as const;
+const IN_GROUPS = [["auth", "getUserIdentity"], ["storage", "getUrl"], ["scheduler", "runAfter"], ["scheduler", "runAt"]] as const;
+const [OF_CTX, OF_GROUPS] = [WRITER.length, WRITER.length + CTX.length] as const;
 const writerParts = Object.fromEntries(WRITER.map((name) => [name, bound(name)]));
 const writerDb = template<Mutation>({}, writerParts);
-/** Those of a mutation and of a query the engine runs itself, by the same numbers in engines/call.c. */
 const engineParts = Object.fromEntries(WRITER.map((name, i) => [name, native.part(i)]));
 const engineDb = template<Mutation>({}, writerParts, {}, engineParts);
 const engineReaderDb = template<Query>(refusals, readerParts, {}, engineParts);
 
+type Parts<C> = Record<string, (call: C) => unknown>;
 /** All of it, as onebase makes it. */
 const queryParts = (q: Query) => (q.all ??= runtime.queryCtx(q.ctxDb, q.who, null));
-const readerCtx = template<Query>({ db: null }, {
-  db: null,
+const ofQuery: Parts<Query> = {
   auth: (q) => runtime.authFor(q.who, q.reads),
   storage: (q) => runtime.storageReader(q.tx, q.reads),
   runQuery: (q) => queryParts(q).runQuery,
   components: (q) => queryParts(q).components,
-});
-const writerCtx = template<Mutation>({ db: null }, {
-  db: null,
-  auth: (m) => ({ ...runtime.authFor(m.who), ...runtime.authInMutation(m, m.turns) }),
-  storage: (m) => runtime.storageWriter(m, m.turns, m.gate),
-  scheduler: (m) => runtime.schedulerFor({ state: m, turns: m.turns }, null),
+};
+const ofMutation: Parts<Mutation> = {
+  auth: (m) => ({ ...runtime.authFor(m.who), ...runtime.authInMutation(m.state, m.turns) }),
+  storage: (m) => runtime.storageWriter(m.state, m.turns, m.gate),
+  scheduler: (m) => runtime.schedulerFor({ state: m.state, turns: m.turns }, null),
   runQuery: (m) => m.whole().runQuery,
   runMutation: (m) => m.whole().runMutation,
   components: (m) => m.whole().components,
-});
+};
+const readerCtx = template<Query>({ db: null }, { db: null, ...ofQuery });
+const writerCtx = template<Mutation>({ db: null }, { db: null, ...ofMutation });
+const engineCtxParts = Object.fromEntries(CTX.map((name, i) => [name, native.part(OF_CTX + i)]));
+const engineReaderCtx = template<Query>({ db: null }, { db: null, ...ofQuery }, {}, engineCtxParts);
+const engineCtx = template<Mutation>({ db: null }, { db: null, ...ofMutation }, {}, engineCtxParts);
+
+/** One of ctx's parts, for a call that isn't the engine's any more. */
+function partOf(call: Query | Mutation, name: string): any {
+  return ((call.made ??= {})[name] ??= (call.kind === "query" ? ofQuery : (ofMutation as Parts<any>))[name]!(call as never));
+}
+/** ctx.auth, ctx.storage or ctx.scheduler for those that are: `names`, what onebase has in it. Few of these are the engine's. */
+function group(name: (typeof GROUPS)[number], names: string[]) {
+  const object = {};
+  for (const one of names) {
+    const own = IN_GROUPS.findIndex(([g, n]) => g === name && n === one);
+    Object.defineProperty(object, one, {
+      enumerable: true,
+      configurable: true,
+      get: own >= 0 ? native.part(OF_GROUPS + own) : function (this: any) { return partOf(native.full(this[of]) as Query | Mutation, name)[one]; },
+      set(this: object, value) {
+        Object.defineProperty(this, one, { value, enumerable: true, configurable: true, writable: true });
+      },
+    });
+  }
+  return Object.defineProperty(object, of, { value: null, writable: true });
+}
+/** For mutations, then for queries, as call.c wants them. */
+const groups = () => [
+  group("auth", Object.keys({ ...runtime.authFor(null), ...runtime.authInMutation(null, null) })), group("auth", Object.keys(runtime.authFor(null))),
+  group("storage", Object.keys(runtime.storageWriter(null, null, null))), group("storage", Object.keys(runtime.storageReader(null))),
+  group("scheduler", Object.keys(runtime.schedulerFor(null, null))), null,
+];
 
 // ---------- Calls ----------
 
@@ -639,6 +677,13 @@ class Mutation implements Write {
   declare private later: (() => Promise<void> | void)[] | null;
   declare private signedOut: string[] | null;
   declare private cursors: Map<string, number> | null;
+  /** Where in what the driver has noted each mutation begins that the engine had it call. */
+  declare marks: number[] | null;
+  /** The mutation that called it, and what there was in `state` when it began. */
+  declare outer: Mutation | null;
+  declare before: { writes: number; mark: number; scheduled: boolean } | null;
+  /** For the queries it asks: see asking(). */
+  declare asks: Query | null;
 
   /** `canWait`: see Write in driver.ts. `asked`: null for a client's. `context`: what AsyncLocalStorage holds, if it has begun already. */
   constructor(private known: Known, readonly scope: Scope, readonly who: Identity, private readonly args: unknown, private readonly source: string, readonly canWait: boolean, private readonly asked: Asked | null = null, context?: unknown[]) {
@@ -649,7 +694,7 @@ class Mutation implements Write {
     this.tx.rounds = 2;
     this.writes = [];
     this.scheduled = false;
-    this.lost = this.timer = this.made = this.all = this.inner = this.reads = this.later = this.signedOut = this.cursors = null;
+    this.lost = this.timer = this.made = this.all = this.inner = this.reads = this.later = this.signedOut = this.cursors = this.marks = this.outer = this.before = this.asks = null;
     const turns = (this.turns = new Turns()) as any;
     this.over = () => {
       turns.writing--;
@@ -658,26 +703,32 @@ class Mutation implements Write {
     this.context = context ?? enter(scope, [], known.frame);
     this.again();
   }
-  /** The engine has run it so far: see engines/call.c. `wrote`: the parts of each Change. `note`: the first statement of it that's noted. */
-  static take(known: Known, { id, args, who, from }: Call, at: number, start: number, context: unknown[], runs: boolean, closed: boolean, writing: number, reads: number, writes: number, bytes: number, wrote: any[], value: unknown, note: number): Mutation {
+  /**
+   * The engine has run it so far: see engines/call.c. `wrote`: the parts of each Change. `note`: the first statement of it that's noted,
+   * and `notes`: that of each mutation that runs in it.
+   */
+  static take(known: Known, { id, args, who, from }: Call, at: number, start: number, context: unknown[], runs: boolean, closed: boolean, writing: number, reads: number, writes: number, bytes: number, wrote: any[], value: unknown, note: number, nesting: boolean, scheduled: boolean, notes: number[]): Mutation {
     const m = new Mutation(known, context[host.scopes.place] as Scope, who, args ?? {}, from, true, null, context);
     m.at = at;
     m.start = start;
     m.value = value;
     Object.assign(m.ctxDb!.budget as any, { reads, writes, bytes });
-    Object.assign(m.turns as any, { closed, writing });
+    Object.assign(m.turns as any, { closed, writing, nesting });
+    m.scheduled = scheduled;
     for (let i = 0; i < wrote.length; i += 6) m.writes.push(new Change(wrote[i], wrote[i + 1], wrote[i + 2], wrote[i + 3], wrote[i + 4], wrote[i + 5]));
     runtime.calls.active++;
     runtime.stats.writes++;
     if (runs) {
       host.running.add(m);
-      host.driver.take(m, note);
+      m.marks = host.driver.take(m, note, notes);
     } else {
       m.leave();
       m.tx.end();
     }
     return m;
   }
+  /** What onebase calls TxState: its own, or for one that another called, the outermost's. */
+  get state(): Mutation { return this; }
   /** Its function's promise has, or `how` it ended without one. */
   settled(value: unknown, how: 0 | 1 | 2 | 3) {
     const failed = (err: unknown) => this.undo(err);
@@ -715,7 +766,7 @@ class Mutation implements Write {
   }
   get gate() { return (this.reads ??= new Gate(this)); }
   /** ctx as onebase makes it. */
-  whole() { return (this.all ??= runtime.mutationCtx(this, this.turns, this.who, null)); }
+  whole() { return (this.all ??= runtime.mutationCtx(this.state, this.turns, this.who, null)); }
   // Few mutations have any of these.
   get afterCommit() { return (this.later ??= []); }
   get revoked() { return (this.signedOut ??= []); }
@@ -803,7 +854,7 @@ class Mutation implements Write {
     host.running.delete(this);
     if (this.timer) clearTimeout(this.timer);
     // These point back here. Without them its memory is free as soon as it's answered, and nobody has to look for garbage.
-    this.ctxDb = this.made = this.all = this.inner = this.reads = null;
+    this.ctxDb = this.made = this.all = this.inner = this.reads = this.asks = null;
   }
 
   saved() {
@@ -854,6 +905,63 @@ class Mutation implements Write {
     record(this.known, this.source, this.at, this.start, this.context[capture.place], failed, err);
     runtime.calls.active--;
   }
+}
+
+// ---------- Functions that another one called, when the engine had begun with them: see engines/call.c ----------
+
+/**
+ * A mutation in another, as onebase's nestedMutation() has it. It's the outermost one, but for its turns and its own ctx. The engine still
+ * says when it has ended, after as many rounds as in onebase. `runs`: it hasn't yet.
+ */
+function inside(outer: Mutation, known: Known, runs: boolean, closed: boolean, failed: boolean, writing: number, nesting: boolean, writes: number, depth: number, scheduled: boolean): Mutation {
+  const { state } = outer;
+  const turns = (runs ? outer.turns.begin() : new Turns()) as any;
+  const db = Object.create(commonOwn);
+  const m = Object.create(state, {
+    ...Object.fromEntries(["made", "all", "inner", "reads", "asks", "timer"].map((name) => [name, { value: null, writable: true }])),
+    state: { value: state }, outer: { value: outer }, turns: { value: turns }, ctxDb: { value: db },
+    before: { value: { writes, mark: state.marks?.[depth - 1] ?? 0, scheduled } },
+    over: { value: () => (turns.writing--, turns.next()) },
+  }) as Mutation;
+  Object.assign(turns, { closed, failed, writing, nesting });
+  // When the outermost is over, this may still ask for something, and is told so.
+  db.budget = (state.ctxDb ?? state.again()).budget;
+  db.writes = state.writes;
+  db.call = m;
+  return m;
+}
+/** Its function has ended. false: it still does something, and says when it's over. */
+function closeInside({ turns }: Mutation, failed: boolean, call: object): boolean {
+  if (failed) turns.abort();
+  const { writing, nesting } = turns as any;
+  const over = turns.close();
+  if (writing || nesting) over.then(() => native.nested(call));
+  return !writing && !nesting;
+}
+/** It has failed: what it did is undone. */
+function undoInside({ state, before }: Mutation) {
+  const { writes, mark, scheduled } = before!;
+  const err = host.driver.back(state, mark);
+  if (err) {
+    state.lost ??= { error: err };
+    state.turns.abort(err);
+  }
+  state.writes.length = writes;
+  // The engine leaves a mutation with any of these to this file.
+  state.afterCommit.length = state.revoked.length = 0;
+  state.scheduled = scheduled;
+}
+function endInside({ outer }: Mutation) {
+  const turns = outer!.turns as any;
+  turns.nesting = false;
+  turns.next();
+}
+/** What the queries that a mutation asks have for a ctx. */
+function asking(m: Mutation): Query {
+  if (m.asks) return m.asks;
+  const db = m.state.db.withTx(m.gate);
+  const all = runtime.queryCtx(db, m.who, null, { state: m.state, turns: m.turns });
+  return (m.asks = { kind: "query", ctxDb: db, who: m.who, made: { ...all, db: undefined }, all } as unknown as Query);
 }
 
 const nothingRead = () => ({ ids: new Set(), ranges: [], keys: [] }) as ReadSet;
@@ -978,13 +1086,23 @@ function letEngine() {
   const database = (m: Mutation | Query) => (m.ctxDb ?? (m as Mutation).again()) as Own;
   // In the order of the names in call.c.
   native.runs([
-    runtime, slow, writerCtx, engineDb, readerCtx, engineReaderDb, of, host.scopes.place,
+    runtime, slow, engineCtx, engineDb, engineReaderCtx, engineReaderDb, of, functionPathSymbol, host.scopes.place, ...groups(),
     () => driver.ready(),
     (k: Known, { id }: Call) => contextOf({ id, name: k.name, kind: k.type as "query" | "mutation", over: false }, [], k.type === "query" ? { ...k.frame, reads: nothingRead() } : k.frame),
     Mutation.take,
     beginTurn,
-    (m: Mutation | Query, part: number) => ((m.made ??= {})[WRITER[part]!] ??= bound(WRITER[part]!)(m)),
-    (m: Mutation | Query, part: number, ...args: unknown[]) => (database(m) as any)[WRITER[part]!](...args),
+    (m: Mutation | Query, part: number) => {
+      if (part < OF_CTX) return ((m.made ??= {})[WRITER[part]!] ??= bound(WRITER[part]!)(m));
+      if (part < OF_GROUPS) return partOf(m, CTX[part - OF_CTX]!);
+      const [group, name] = IN_GROUPS[part - OF_GROUPS]!;
+      return partOf(m, group)[name];
+    },
+    (m: Mutation | Query, part: number, ...args: unknown[]) => {
+      if (part < OF_CTX) return (database(m) as any)[WRITER[part]!](...args);
+      if (part < OF_GROUPS) return partOf(m, CTX[part - OF_CTX]!)(...args);
+      const [group, name] = IN_GROUPS[part - OF_GROUPS]!;
+      return partOf(m, group)[name](...args);
+    },
     database,
     (m: Mutation, how: 1 | 2 | 3, table: string, id: string, doc: Doc, ct: number, value: unknown) => database(m).write(how, table, id, doc, ct, value),
     (m: Mutation) => m.over(),
@@ -998,6 +1116,23 @@ function letEngine() {
     (queries: boolean) => (queries ? gather() : tellCalls()),
     Query.take,
     (queries: boolean) => void (queries && something()),
+    () => {
+      const before = native.context(undefined);
+      runtime.pokeScheduler();
+      native.context(before);
+    },
+    (name: string) => void (known.has(name) || learn(name)),
+    ({ name, fn }: Known, args: unknown) => runtime.checkArgs(name, fn, args),
+    (k: Known, outer: unknown[]) => {
+      const context = outer.slice(), { place } = currentFunction as any;
+      context[place] = { ...k.frame, reads: (outer[place] as FunctionFrame).reads };
+      return context;
+    },
+    asking,
+    inside,
+    closeInside,
+    undoInside,
+    endInside,
   ]);
   // Whoever looks at the call log gets to see them.
   for (const name of ["recent", "metrics", "listen"] as const) {

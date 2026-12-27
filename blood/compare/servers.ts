@@ -69,8 +69,8 @@ function integrity(file: string): string[] {
   }
 }
 
-export async function call(url: string, path: string, args: unknown = {}): Promise<any> {
-  const res = await fetch(`${url}/api/run`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ path, args }) });
+export async function call(url: string, path: string, args: unknown = {}, token = ""): Promise<any> {
+  const res = await fetch(`${url}/api/run`, { method: "POST", headers: { "Content-Type": "application/json", ...(token && { Authorization: `Bearer ${token}` }) }, body: JSON.stringify({ path, args }) });
   const body: any = await res.json();
   if (body.status !== "success") throw new Error(body.errorMessage);
   return body.value;

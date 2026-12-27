@@ -150,17 +150,41 @@ const all: Record<string, (ctx: any) => unknown> = {
   buffer: () => new Uint8Array([1, 2, 3]).buffer,
   strange: () => ({ n: -0, big: 1e21, small: 1e-7, half: "\ud83e", nested: { a: undefined, b: [undefined, null] } }),
 
+  // Functions that call others, and what they pass on.
+  nestedAnswers: async (ctx) => { const seen = []; for (const x of [undefined, null, 5, { a: 1 }, { a: 1, b: "b" }, { a: "1" }, { a: 1, c: 1 }, { a: 1, b: undefined }]) seen.push(ctx.scheduler && (await tried(() => ctx.runMutation(ways.returns, { x }))), await tried(() => ctx.runQuery(ways.text, { x })), await tried(() => ctx.runQuery(ways.object, { x }))); return seen; },
+  nestedArgs: async (ctx) => { const seen = []; for (const args of [undefined, null, {}, [], "text", 5, { n: 1, m: undefined }, { n: undefined }, new Point(1), Object.assign(Object.create(null), { n: 1 })]) for (const fn of [ways.innerQuery, ways.anything, ways.names]) seen.push(await tried(() => ctx.runQuery(fn, args))); return seen; },
+  nestedNames: async (ctx) => { const seen = []; for (const fn of ["ways:innerQuery", "ways.innerQuery", "ways/innerQuery", ways.innerQuery, "ways:nope", "nope:nope", "ways:inner", "ways:viaAction", "", undefined, null, 5, {}, ways, ctx]) for (const how of ["runQuery", "runMutation"]) seen.push([how, await tried(() => ctx[how] && ctx[how](fn, { n: 1 }))]); return seen; },
+  nestedThrows: async (ctx) => { const seen = []; for (const what of ["error", "data", "text", "nothing", "at once"]) for (const fn of [ways.throwing, ctx.scheduler && ways.throwingThere]) seen.push(fn && (await (fn === ways.throwing ? ctx.runQuery : ctx.runMutation)(fn, { what }).then(() => "didn't", (err: any) => [typeof err, String(err), err?.data ?? null]))); return seen; },
+  nestedKeeps: async (ctx) => { await ctx.runQuery(ways.keeping, {}); const seen = [await tried(async () => (await held.db.query("docs").collect()).length), await tried(async () => await held.auth.getUserIdentity()), await tried(() => held.storage.getUrl("nope")), await tried(() => held.runQuery(ways.innerQuery, { n: 7 }))]; if (ctx.scheduler) { await ctx.runMutation(ways.keepingThere, {}); seen.push(await tried(() => add(held, "too late")), await tried(() => held.scheduler.runAfter(1e9, ways.later, { name: "too late" })), await tried(() => held.runMutation(ways.inner, { fail: false })), await tried(async () => (await held.db.query("docs").collect()).length), await tried(async () => await held.auth.getUserIdentity())); } return seen; },
+  nestedCtx: async (ctx) => [await ctx.runQuery(ways.ofCtx, {}), ctx.scheduler && (await ctx.runMutation(ways.ofCtxThere, {}))],
+  nestedChanges: async (ctx) => { const args = { n: 1, list: [1] }; const got = await ctx.runQuery(ways.changing, args); return [args, got === args]; },
+  nestedDeep: async (ctx) => [await tried(() => ctx.runQuery(ways.down, { n: 12 })), ctx.scheduler && (await tried(() => ctx.runMutation(ways.downThere, { n: 12 })))],
+  nestedMore: async (ctx) => { const out = []; if (!ctx.scheduler) return null; for (const how of ["storage", "limiter", "auth", "clock", "schedules"]) for (const fail of [false, true]) out.push(await tried(() => ctx.runMutation(ways.more, { how, fail })), (await ctx.db.query("docs").collect()).length); return out; },
+  schedulesOdd: async (ctx) => {
+    const seen = [], fn = ways.later;
+    for (const ms of [undefined, null, NaN, Infinity, "5", "x", {}, true, 4e12, new Date(4e12)]) seen.push(await tried(async () => typeof (await ctx.scheduler.runAfter(ms, "ways:none", {}))));
+    for (const at of [undefined, null, NaN, "x", {}, new Date(NaN)]) seen.push(await tried(async () => typeof (await ctx.scheduler.runAt(at, fn, { name: "never" }))));
+    for (const at of [4e12, new Date(4e12 + 1), 4e12 + 2.5, "4000000000003", 4e12 + 4]) seen.push(await tried(async () => typeof (await ctx.scheduler.runAt(at, fn, { name: "far off" }))));
+    for (const [i, args] of [undefined, null, [], [1], "text", 5, { a: undefined, b: 1 }, { toJSON: () => ({ c: 1 }) }, { a: 1n }, { a: circle }, { a: new Date(5) }, { a: "\ud83e é" }].entries()) seen.push(await tried(async () => typeof (await ctx.scheduler.runAt(41e11 + i, fn, args))));
+    for (const to of ["ways:later", ways.innerQuery, ways.viaAction, "ways:nope", undefined, 5, {}]) seen.push(await tried(async () => typeof (await ctx.scheduler.runAt(42e11, to, { name: "x" }))));
+    return seen;
+  },
+  urls: async (ctx) => { const seen = []; for (const id of [undefined, null, 5, {}, "", "nope", "é", "0".repeat(20), new String("nope")]) seen.push(await tried(() => ctx.storage.getUrl(id))); return seen; },
+
   // Too long.
   neverEnds: async (ctx) => { await add(ctx, "never saved"); await new Promise(() => {}); },
   loops: async (ctx) => { await add(ctx, "never saved"); for (;;); },
   loopsAtOnce: () => { for (;;); },
+  loopsWithin: async (ctx) => { if (ctx.scheduler) await add(ctx, "never saved"); await tried(() => ctx.runQuery(ways.forever, {})); },
+  loopsWithinThere: async (ctx) => { await tried(() => ctx.runMutation(ways.foreverThere, {})); await add(ctx, "never saved"); },
 
   // Too much.
   tooMany: async (ctx) => { for (let i = 0; i < 128_001; i++) await ctx.db.insert("loose", { i }); },
   tooManyCaught: async (ctx) => { try { for (let i = 0; i < 128_001; i++) await ctx.db.insert("loose", { i }); } catch (err: any) { await tried(() => add(ctx, "more")); return err.message; } },
+  tooManyNested: async (ctx) => { const why = await tried(() => ctx.runMutation(ways.many, {})); return [why, await tried(() => add(ctx, "more"))]; },
   tooBig: async (ctx) => { const why = await tried(() => ctx.db.insert("loose", { text: "é".repeat(9 * 2 ** 20) })); await add(ctx, "small"); return why; },
 };
-let kept: any;
+let kept: any, held: any;
 export const names = query({ args: {}, handler: async () => Object.keys(all).length });
 export const allNames = query({ args: {}, handler: async () => Object.keys(all) });
 const args = { way: v.string() };
@@ -172,6 +196,32 @@ export const inner = internalMutation({ args: { fail: v.boolean() }, handler: as
 export const outer = internalMutation({ args: { fail: v.boolean(), inner: v.boolean() }, handler: async (ctx: any, a: any) => { await add(ctx, "outer"); const why = await tried(() => ctx.runMutation(ways.inner, { fail: a.inner })); if (a.fail) throw new Error("outer failed"); return why; } });
 export const innerQuery = internalQuery({ args: { n: v.number() }, handler: async (ctx: any, { n }: any) => [n, (await ctx.db.query("docs").collect()).length] });
 export const later = internalMutation({ args: { name: v.string() }, handler: async (ctx: any, { name }: any) => void (await add(ctx, name)) });
+export const forever = internalQuery({ args: {}, handler: async (ctx: any) => { await ctx.db.query("docs").first(); for (;;); } });
+export const foreverThere = internalMutation({ args: {}, handler: async (ctx: any) => { await add(ctx, "never saved"); for (;;); } });
+export const anything = internalQuery({ handler: async (_ctx: any, args: any) => args } as any);
+const throwIt = (what: string) => { throw what === "data" ? new OneBaseError({ code: 5 } as any) : what === "text" ? "text" : what === "nothing" ? undefined : new Error(what); };
+const throwing_ = { args: { what: v.string() }, handler: (_ctx: any, { what }: any) => (what === "at once" ? throwIt(what) : Promise.resolve().then(() => throwIt(what))) as any };
+export const throwing = internalQuery(throwing_), throwingThere = internalMutation(throwing_);
+const keeping_ = { args: {}, handler: async (ctx: any) => void (held = ctx) };
+export const keeping = internalQuery(keeping_), keepingThere = internalMutation(keeping_);
+const ofCtx_ = { args: {}, handler: async (ctx: any) => [Object.keys(ctx), Object.keys(ctx.db), Object.keys(ctx.auth), Object.keys(ctx.storage), Object.keys(ctx.scheduler ?? {}), JSON.stringify(ctx), ctx.auth === ctx.auth, { ...ctx }.runQuery === ctx.runQuery] };
+export const ofCtx = internalQuery(ofCtx_), ofCtxThere = internalMutation(ofCtx_);
+export const changing = internalQuery({ args: { n: v.number(), list: v.any() }, handler: async (_ctx: any, args: any) => ((args.n = 2), args.list.push(2), args) });
+export const down = internalQuery({ args: { n: v.number() }, handler: async (ctx: any, { n }: any): Promise<unknown> => (n ? await ctx.runQuery(ways.down, { n: n - 1 }) : (await ctx.db.query("docs").collect()).length) });
+export const downThere = internalMutation({ args: { n: v.number() }, handler: async (ctx: any, { n }: any): Promise<unknown> => { await add(ctx, `down ${n}`); if (n === 3) await tried(() => ctx.runMutation(ways.inner, { fail: true })); return n ? await ctx.runMutation(ways.downThere, { n: n - 1 }) : (await ctx.db.query("docs").collect()).length; } });
+export const more = internalMutation({ args: { how: v.string(), fail: v.boolean() }, handler: async (ctx: any, { how, fail }: any) => {
+  await add(ctx, `more ${how}`);
+  const got = how === "storage" ? await ctx.storage.getMetadata("nope") : how === "limiter" ? (await ctx.components.limiter.limit({ name: "posts", key: "more" })).ok : how === "auth" ? await ctx.auth.getUserIdentity() : how === "clock" ? typeof Date.now() : typeof (await ctx.scheduler.runAfter(1e9, ways.later, { name: `more ${fail}` }));
+  await add(ctx, `more after ${how}`);
+  if (fail) throw new Error("no more");
+  return got;
+} });
+export const many = internalMutation({ args: {}, handler: async (ctx: any) => { for (let i = 0; i < 128_001; i++) await ctx.db.insert("loose", { i }); } });
+/** The caller's own document. */
+export const me = query({ args: {}, handler: async (ctx: any) => { const who = await ctx.auth.getUserIdentity(); return who && [Object.keys(who), who.email, who.name ?? null]; } });
+export const meThere = mutation({ args: {}, handler: async (ctx: any) => { const who = await ctx.auth.getUserIdentity(); return who && [Object.keys(who), who.email, who.name ?? null]; } });
+export const callMe = mutation({ args: { name: v.string() }, handler: async (ctx: any, { name }: any) => { const who = await ctx.auth.getUserIdentity(); await ctx.db.patch(who.subject, { name }); return name; } });
+export const removeMe = mutation({ args: {}, handler: async (ctx: any) => { const who = await ctx.auth.getUserIdentity(); await ctx.db.delete(who.subject); } });
 export const viaAction = action({ args, handler: async (ctx: any, { way }: any) => await tried(() => ctx.runMutation(ways.change, { way })) });
 
 // Arguments and answers.

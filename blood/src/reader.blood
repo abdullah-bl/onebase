@@ -76,7 +76,7 @@ pub fn work(at: u64, bell: i32, path: str, plan: onebase.app.Plan, lines: onebas
         }
         let due: i64 = -1
         if w.len() > 0 {
-            let _ = w[0].work(TASKS, lines)
+            let _ = w[0].work(TASKS, std.u64.MAX, lines)
             w[0].tell(lines.from_writer)
         }
         if engine is .Some(e) { due = onebase.engine.Js.due(e) }

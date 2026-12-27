@@ -7,11 +7,13 @@ Steps 1 to 5 work: a real onebase app runs on [the new server](README.md). What 
    - On Postgres, small reads and signed-in calls are [2.3 to 8.5 times as fast](README.md#small-reads) on one core and 3.1 to 9.8 times on two.
    - On Postgres, every query ends after 10 seconds and says why, as in onebase. Before, some that asked the database without end were never stopped: two next to each other, signed-in ones that took onebase's own way, and those of actions.
    - What an ordinary call needs is [written twice](README.md#whats-written-twice), in onebase and in the engine, and no longer a third time in `js/fast.ts`. The build stops if one of the 116 repeated functions and constants changes.
-   - *Open:* `js/acts.ts` and `js/remote.ts` still repeat onebase's way around actions, routes and queries on Postgres.
+   - `js/acts.ts` and `js/remote.ts` also repeat onebase's way around actions, routes and queries on Postgres. That stays: [actions would be less than half as fast without it](README.md#whats-written-twice).
    - `engines/quickjs.patch` [passes QuickJS's own tests and test262](README.md#is-the-patched-quickjs-sound). It also fixes what went wrong in QuickJS after a function ran out of memory: crashes, and built-ins that were gone for good.
    - *Open:* `engines/sqlite.patch` needs SQLite's own test suite run on it. Its source and Tcl have to be downloaded for that. The fixes in both patches could be offered to the projects.
    - Actions and HTTP routes are [2.2 to 4.2 times as fast](README.md#how-actions-and-routes-got-faster) as in onebase on two cores and 1.9 to 3.2 times on one.
-   - *Open:* functions that compute a lot are six to seven times slower. An app like that is better off with today's onebase.
+   - Mutations that actions call are [saved together](README.md#mutations-that-actions-call). Four at the same time are 2.2 times as fast as in onebase on one core and 2.5 times on two, up from 1.4.
+   - *Open:* [`Intl` is missing](README.md#whats-missing), and `toLocaleString()` and `localeCompare()` answer differently without saying so. An app that writes out money or dates, or sorts names, isn't ready to move over.
+   - *Open:* [functions that compute](README.md#functions-that-compute) are 2 to 6 times slower if they work with objects and texts, and 10 to 40 times if they only calculate. Only a compiler would change that. An app like that is better off with today's onebase.
 2. **Contain them.** Done: limits on time and memory for each call, and threads, so a stuck or greedy function doesn't stop the server.
    - An endless mutation [doesn't hold up other writes](README.md#mutations-that-take-long) any more. Nor does [an endless action or HTTP route](README.md#actions-that-take-long).
 3. **Do the rest of what onebase's engine does.** Done: scheduler, accounts, components, HTTP routes, variables, `fetch`, timers, checking documents when the schema changes, and `onebase deploy`. Comparisons with onebase decided when each was done, not its own test suite, which starts onebase from inside Bun.

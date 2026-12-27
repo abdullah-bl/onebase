@@ -106,12 +106,8 @@ pub fn work(js: onebase.engine.Engine, limits: onebase.engine.Limits, lines: one
         // What has been written is saved first.
         let until = std.sys.Clock.now()
         until += std.num.max(until - start, PATIENT_NS)
-        let n: u64 = 0
-        while w.work(1, lines) > 0 {
-            n += 1
-            if n >= TASKS || (lines.to_writer.len() > 0 && std.sys.Clock.now() > until) { break }
-        }
-        n = TASKS
+        let _ = w.work(TASKS, until, lines)
+        let n = TASKS
         while later.pop_front() is .Some(message) {
             if move message is .Step { text, body, .. } {
                 let _ = onebase.engine.Js.calls(-1)
@@ -202,20 +198,27 @@ priv fn Writer.save(mut w: Writer, lines: onebase.app.Lines) -> bool needs { one
     !w.opened
 }
 
-/// Saves what has been written, and does what the engine has to do on its own: timers, answers from the
-/// network. At most `most` such things. Returns how many it did.
-pub fn Writer.work(mut w: Writer, most: u64, lines: onebase.app.Lines) -> u64 needs { onebase.engine.Js, std.sys.Clock, std.sys.Stdio } {
+/// Does what the engine has to do on its own: timers, answers from the network, mutations that an action called. At most
+/// `most` such things, and none after `until` if there are messages, but always one. What those write is saved together. Returns
+/// how many it did.
+pub fn Writer.work(mut w: Writer, most: u64, until: u64, lines: onebase.app.Lines) -> u64 needs { onebase.engine.Js, std.sys.Clock, std.sys.Stdio } {
     let n: u64 = 0
-    while n < most || w.opened {
-        if w.opened {
-            if !w.save(lines) { return n }
-        } else if onebase.engine.Js.due(w.js) == 0 {
-            let _ = w.step("{\"wake\":1}", b"", lines)
-        } else {
-            return n
-        }
+    let since: u64 = 0
+    // Whoever waits for what has been written goes first.
+    if w.opened && !w.save(lines) { return n }
+    while n < most && onebase.engine.Js.due(w.js) == 0 {
+        let _ = w.step("{\"wake\":1}", b"", lines)
         n += 1
+        if w.opened { since += 1 }
+        let over = lines.to_writer.len() > 0 && std.sys.Clock.now() > until
+        if w.opened && (over || (since >= FEW && onebase.engine.Js.loop_idle() == 1) || onebase.engine.Js.due(w.js) != 0) {
+            // Then there may be more to do.
+            if !w.save(lines) { return n }
+            since = 0
+        }
+        if over { return n }
     }
+    if w.opened { let _ = w.save(lines) }
     n
 }
 

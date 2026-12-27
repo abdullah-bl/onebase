@@ -200,7 +200,7 @@ pub fn load(path: str, plan: Plan, cores: u64, remote: Option<u64>, lines: Lines
     let functions: Option<str> = .None
     let broken: Option<str> = .None
     while functions is .None && broken is .None {
-        let did = w.work(1, lines)
+        let did = w.work(1, std.u64.MAX, lines)
         onebase.engine.Js.tend_wal()
         let news = w.news()
         functions = news.functions

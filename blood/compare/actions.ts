@@ -193,4 +193,38 @@ for (const bits of [false, true]) {
   }
 }
 await s.stop();
+// ---------- Mutations that actions call side by side: they're saved together, with SQLite ----------
+
+for (const how of process.env.COMPARE_DB ? [] : ["endless", "hungry"]) {
+  const one = await start("blood", port + 4, undefined, "actions", undefined, { ONEBASE_ACTION_WORKERS: "0" });
+  const many = Promise.all(Array.from({ length: 20 }, (_, n) => run(one, "spoilt", { text: `well ${n}`, how: "well" })));
+  const got = await run(one, "spoilt", { text: "bad", how }).then((x) => JSON.stringify(x), (err: Error) => err.message);
+  await many;
+  const kept = ((await run(one, "all")) as string[]).filter((t) => t.startsWith("bad"));
+  const well = ((await run(one, "all")) as string[]).filter((t) => t.startsWith("well")).length;
+  say(kept.join() === "bad 0,bad 1,bad 3" && /^acts:spoils (ran for more than 5s|needed more than 256 MB of memory), the limit for one call/.test(got) && well === 80, `beside one that's ${how}, the others are saved, and the action says why it ended`, got, kept, well);
+  await one.stop();
+}
+if (!process.env.COMPARE_DB) {
+  // Killed at a random moment. What an action was told is saved has to be there.
+  let s = await start("blood", port + 4);
+  const told: string[] = [];
+  let on = true;
+  const clients = Array.from({ length: 30 }, async (_, c) => {
+    for (let i = 0; on; i++) {
+      const text = `kept ${c} ${i}`;
+      const done = await run(s, "spoilt", { text, how: "well" }).catch(() => null);
+      if (done) for (const j of [0, 1, 2, 3]) if (done[j]) told.push(`${text} ${j}`);
+    }
+  });
+  await Bun.sleep(700 + Math.random() * 300);
+  await s.crash();
+  on = false;
+  await Promise.all(clients);
+  s = await start("blood", port + 4, s.data);
+  const there = new Set((await run(s, "all")) as string[]);
+  const lost = told.filter((t) => !there.has(t));
+  say(told.length > 1000 && !lost.length, `after kill -9 all ${told.length} that actions were told of are there`, lost.slice(0, 5));
+  await s.stop();
+}
 process.exit(bad ? 1 : 0);

@@ -80,11 +80,31 @@ The three reads in the middle were lower here before, partly because of a mistak
 
 On December 26, updating 500 live clients took 2.5 ms (median) on one core, and 4.2 ms in onebase.
 
-- **QuickJS has no compiler,** so whatever runs in JavaScript takes longer than in onebase. A function that only computes takes six to seven times as long.
+- **QuickJS has no compiler,** so whatever runs in JavaScript takes longer than in onebase. How much depends on what it does: see [functions that compute](#functions-that-compute).
 - **Most calls run little of an app's code.** What cost the most was onebase's own code around it, so that's what was cut.
 - **Reads use several cores,** where onebase answers simple queries on one. With two, small reads gain little more, since most of their time goes to the network. Writes happen one after another, so they need the first engine to be quick.
 - **Memory:** 24 MB idle, where onebase has 49 MB. On December 26 it was 24 MB after a few seconds of reads and writes on one core, where onebase has 91. Under load, counting database pages that the system can take back, both peaked at about 140 MB on one core.
 - **Size:** one file of 4.4 MB. onebase's is 147 MB.
+
+### Functions that compute
+
+How long some took on December 28, 2026, in ms on one core, once they had run often enough for Bun to have compiled them. The first time they're much closer, some even equal:
+
+| | onebase | Blood | |
+|---|---|---|---|
+| `JSON.parse` and `JSON.stringify`, 3,000 objects | 1.7 | 2.7 | 1.7x |
+| Put a text together, or split one | 1.5 to 2.2 | 2.8 to 3.8 | 1.8x |
+| Count in an object, 40,000 times | 2.0 | 4.0 | 2.0x |
+| Sort 5,000 objects by name | 1.6 | 3.8 | 2.4x |
+| Make 10,000 objects | 0.6 | 2.1 | 3.5x |
+| Group 8,000 objects | 0.5 | 2.4 | 4.6x |
+| `filter`, `map` and `reduce` | 0.3 | 2.1 | 6.2x |
+| A regular expression over 3,000 lines | 0.7 | 5.0 | 6.7x |
+| A loop with whole numbers, 300,000 times | 0.7 | 6.7 | 10x |
+| Going through a text letter by letter | 0.2 | 6.0 | 29x |
+| Multiplying matrices | 0.2 | 6.1 | 38x |
+
+What an app does between two calls to the database looks like the upper rows. For the lower ones, QuickJS spends its time on getting from one instruction to the next. Quicker ways for comparing, adding and hashing numbers that aren't whole or are very large were tried in the engine and taken out again: only one loop of twenty got faster, by 17%. More would take a compiler.
 
 ### How writes got faster
 
@@ -181,7 +201,7 @@ Calls per second from 50 clients, each time the median of three to five runs of 
 
 On one core the first two are 1.93 and 1.98 times as fast, the others more than twice. These are quick ones, in the first engine. Before, this server was slower than onebase in all six on two cores: an action that does nothing ran about 43,000 times a second, and the last route 8,700.
 
-- **A short way for them too** (`js/acts.ts`). What `ctx` offers is made when a function asks for it, and a query or mutation it calls takes the same short way as one from a client. Before, each went through onebase's code for calls between functions. Mounted components, and whatever else is out of the ordinary, still do. Since this was measured, [the engine runs those too](#whats-written-twice), which made actions that call something 16 to 17% faster. If several mutations are called at the same time, they wait there for each other.
+- **A short way for them too** (`js/acts.ts`). What `ctx` offers is made when a function asks for it, and a query or mutation it calls takes the same short way as one from a client. Before, each went through onebase's code for calls between functions. Mounted components, and whatever else is out of the ordinary, still do. Since this was measured, [the engine runs those too](#whats-written-twice), which made actions that call something 16 to 17% faster. If several mutations are called at the same time, they wait there for each other, and are [saved together](#mutations-that-actions-call).
 - **Requests and answers** (`js/web.ts`, `engines/web.c`). A request's headers stay one text until somebody asks for one, a usual URL is taken apart in C, and the signal that a client has left is made when it's asked for.
 - **Answers while others still run** (`writer.blood`). What an action answers used to wait until all that had arrived with it was done, unless something had to be saved. While the first engine worked, the event loop had nothing to do, and the other way round. Now answers are passed on after 16, as with mutations. On two cores that's 20% more from one group of clients, and up to 50% from several.
 
@@ -213,10 +233,23 @@ Some of it was written three times, because `js/fast.ts` had its own `ctx`, its 
 | An action with a mutation | 14,683 | 28,926 | **33,761** |
 | An action with four mutations at the same time | 3,972 | 5,355 | **5,626** |
 
-The last row is only 1.4 times as fast as onebase. Everything that already ran in the engine is within 3% of what it was.
+The last row was only 1.4 times as fast as onebase, because of [how they were saved](#mutations-that-actions-call). Everything that already ran in the engine is within 3% of what it was.
 
 - **Some of it was good for onebase too,** and is now part of its own code: checking what can be stored, the letters in an id that name its table, numbering the parameters for Postgres, counting calls, and a commit that nobody is waiting for. The Bun server has them as well. There, checking a small document takes a third to a half less time.
-- **Still repeated in JavaScript** is what's around actions and routes (`js/acts.ts`) and around queries on Postgres (`js/remote.ts`). The engine doesn't do these.
+- **Still repeated in JavaScript** is what's around actions and routes (`js/acts.ts`) and around queries on Postgres (`js/remote.ts`). The engine doesn't do these. Both stay, because they pay: without the first, actions and routes do less than half as much per second, and without the second, small reads on Postgres take 1.2 to 1.4 times as long.
+
+### Mutations that actions call
+
+An action often calls several mutations. Each of them was saved on its own: the engine did one thing, saved, and did the next, though what clients send is saved together. Now it does all that's waiting, up to 64 things or until its time is over, and saves once. Nobody hears that a mutation is done before it's saved, as before. In a test of two seconds with 50 clients, 42,600 saves became 2,100, though more mutations ran.
+
+Actions per second on December 28, 2026, 50 clients, SQLite, median of three or four rounds by turns:
+
+| | onebase, 2 cores | Before | **Now** | onebase, 1 core | Before | **Now** |
+|---|---|---|---|---|---|---|
+| Four mutations at the same time | 4,280 | 6,996 | **10,593** | 3,894 | 5,494 | **8,618** |
+| Four mutations, one after another | 3,813 | 8,723 | **12,350** | 3,556 | 6,465 | **8,744** |
+
+That's 2.2 to 3.2 times onebase. An action with one mutation is as fast as before: those were saved together already. If one of several goes over a limit, the others are still saved, and what actions were told is there after `kill -9`.
 
 ### What the cache does
 
@@ -424,6 +457,7 @@ To 50 clients that read at once, on two cores, the same 5 MB go out at 6.0 GB/s 
 
 ## What's missing
 
+- **Languages and regions.** QuickJS has no `Intl`, so using it fails. Worse, `toLocaleString()` and the like ignore what they're asked for and don't say so: for 1234567.891 in US dollars, onebase says `$1,234,567.89` and this server `1234567.891`. Dates have no names of months and take no time zone. `localeCompare()` compares the letters' numbers, so `Zoo` comes before `apple`, and `Äpfel` after `zebra`.
 - **The dashboard** doesn't say when a newer onebase is out. Queries appear in its logs up to a quarter of a second late, and when there are very many, only the first 250 of each quarter of a second from each engine. The counts have them all.
 - **Live queries** run again a little more often than in onebase. Clients don't notice: an answer that didn't change isn't sent.
 - MySQL and libSQL.
@@ -444,7 +478,7 @@ Each of these makes the same calls to onebase and to this server and compares ev
 - [`compare/writes.ts`](compare/writes.ts), 2,500 answers: odd values, every form of query right and wrong, signed-in requests over HTTP before and after signing out, functions that call each other three deep, scheduled jobs, live queries and single documents that are followed while they change, the call log and its counts, what an app can do with `ctx`, how many steps each call takes, and hundreds of made-up mutations that write side by side, also after they have returned or failed. 6,000 more of those didn't differ either. On Postgres the made-up ones are left out: what comes back first depends on the network, and there onebase differs from itself just as often.
 - [`compare/calls.ts`](compare/calls.ts), 19 answers: queries in the dashboard's logs and counts, over HTTP and sockets, live, from the cache, and failing in every way.
 - [`compare/endless.ts`](compare/endless.ts): endless mutations next to other writes, called by clients, actions, jobs and other mutations. No confirmed write was lost, and nothing of a mutation that was only tried was saved.
-- [`compare/actions.ts`](compare/actions.ts), 159 answers: actions and HTTP routes, every kind of value they can get and give, URLs and headers, what they call, their errors and what they log. Once on threads of their own and once in the first engine, and on SQLite and Postgres. In the first engine a function, a symbol or an object of the app's own class may pass between functions, which threads refuse: those nine cases are left out there. Then endless and greedy ones next to other calls, also one that used to be quick and one that calls something endless. After 60,000 short ones memory is where it was.
+- [`compare/actions.ts`](compare/actions.ts), 159 answers: actions and HTTP routes, every kind of value they can get and give, URLs and headers, what they call, their errors and what they log. Once on threads of their own and once in the first engine, and on SQLite and Postgres. In the first engine a function, a symbol or an object of the app's own class may pass between functions, which threads refuse: those nine cases are left out there. Then endless and greedy ones next to other calls, also one that used to be quick and one that calls something endless. After 60,000 short ones memory is where it was. On SQLite also mutations side by side, one of which goes over a limit, and `kill -9` in the middle of many.
 - [`compare/bodies.ts`](compare/bodies.ts), 81 answers: large bodies for an app's own routes, with and without a length, read whole, bit by bit, halfway or not at all, sent back while they arrive, and clients that leave. Then memory, and how long others wait.
 - [`compare/platform.ts`](compare/platform.ts), 91 answers: scheduler, crons, HTTP routes, variables, `fetch`, timers, components, accounts over HTTP and sockets, files, `kill -9`, and a new schema.
 - [`compare/files.ts`](compare/files.ts), 363 answers: files in S3-compatible storage, here SeaweedFS, also in parts, 24 at once, and when it's down, silent or cut off halfway. 41 signed links are the same as those of Bun's own client. AWS and R2 themselves weren't tested.

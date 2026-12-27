@@ -5,7 +5,7 @@ onebase's next server, in [Blood](https://github.com/anomalyco/blood). It isn't 
 | | |
 |---|---|
 | [`src/`](src) | The server, and its unit tests |
-| [`engines/`](engines) | What's in C: around the JavaScript engine, Postgres's `libpq` and other system libraries |
+| [`engines/`](engines) | What's in C: around the JavaScript engine, OpenSSL and the system |
 | [`js/`](js) | What runs in the JavaScript engine, around onebase's own code from [`../src`](../src) |
 | [`compare/`](compare) | Tests that make the same calls to this server and to onebase, and the apps they use |
 | [`limits/`](limits) | What happens on a small server under too much load |
@@ -249,7 +249,7 @@ Everything else, on two cores, and with 1 ms added to the way there and back:
 
 This was measured before the server had deploys, the hot path and engines for queries. Repeated with them on a busier machine, without the 1 ms, everything was slower, onebase too, and sending was about 1.3 times as fast as onebase with one client, 17 times with 40 and 33 times with 200.
 
-Compared with the same server through `libpq`, in 10 to 12 rounds that took turns, the client in Blood sends this many more messages:
+Compared with the same server through `libpq`, which it could still use then, in 10 to 12 rounds that took turns, the client in Blood sends this many more messages:
 
 | | 40 clients | 200 clients |
 |---|---|---|
@@ -285,9 +285,9 @@ That's 2.3 to 8.5 times as many on one core and 3.1 to 9.8 on two. All but two r
 - **Queries have a short way here too** (`js/remote.ts`), like [those on SQLite](#how-reads-got-faster). onebase passes each through its pool, a transaction, a time limit and a guard, which all wait for each other. What they left behind referred to itself in circles, and a third of the engine's time went into looking for such garbage. Now almost none does.
 - **Who is calling is looked up where the query runs.** Over HTTP, onebase does that in two transactions before the query begins, and all of it ran in the first engine. Now the token goes to an engine for queries together with the call, and one statement in the query's own transaction finds the session and the user. Nothing is remembered, so signing out holds at once, also at another server. If a session is over, unused for a day (then it's prolonged), or its user is gone, the whole request goes to onebase's own code.
 
-### Which client is used
+### How it connects
 
-The one in Blood, for nearly everything. It encrypts with the system's OpenSSL 3 (`libssl3` in Debian, Ubuntu and Alpine; `engines/tls.c`), which is loaded when a database first wants encryption.
+The client is written in Blood, and there's no other: `libpq` isn't needed. It encrypts with the system's OpenSSL 3 (`libssl3` in Debian, Ubuntu and Alpine; `engines/tls.c`), which is loaded when a database first wants encryption.
 
 `sslmode` means what it means to `libpq`, and `sslrootcert` too: a file, `system`, or `~/.postgresql/root.crt` if it's there.
 
@@ -302,18 +302,25 @@ The one in Blood, for nearly everything. It encrypts with the system's OpenSSL 3
 
 Use `verify-full` for a database elsewhere. With less, somebody on the network can claim that the server has no encryption, or be the server. If the file in `sslrootcert` isn't there, `require` connects without a check, as with `libpq`, but says so in the log. One thing is stricter: OpenSSL doesn't take a certificate for `*.internal`, with a single name after the star.
 
-The system's `libpq` (14 or newer) does the rest, and is only loaded then:
+The rest of an address, the variables and the files work as with `libpq` too (`target.blood`):
 
-- when the address has several hosts or settings the client doesn't know, such as `sslcert` or `sslcrl`, or a `PG*` variable such as `PGSSLMODE` is set.
-- when there's a certificate of your own or a `root.crl` in `~/.postgresql` as the server starts.
-- when the server wants an MD5 or a clear password, unless `sslmode` is `require` or stricter, or a way to sign in that the client doesn't know, or the password isn't plain ASCII.
-- with `ONEBASE_LIBPQ=1`.
+- **Several servers:** `postgres://user:password@one,two:5433/db` tries them in this order, each for `connect_timeout` seconds (10). Every new connection starts with the first again. With `target_session_attrs=read-write` or `primary`, one that only follows another is passed over. One that refuses the password isn't.
+- **A socket on the same machine:** `postgres:///db?host=/var/run/postgresql`. Without a host, that folder or `/tmp`.
+- **Variables:** `PGHOST`, `PGPASSWORD`, `PGSSLMODE` and the others for these settings. What the address says wins.
+- **Passwords:** from the address, `PGPASSWORD` or `~/.pgpass` (or `passfile`). Letters outside ASCII are normalized first, as Postgres does.
+- **A certificate of your own:** `sslcert`, `sslkey` and `sslpassword`, or `~/.postgresql/postgresql.crt` and `.key`. Certificates that no longer count: `sslcrl`, `sslcrldir` or `~/.postgresql/root.crl`.
+- **Also** `hostaddr`, `options`, `application_name`, `sslsni`, `ssl_min_protocol_version`, `ssl_max_protocol_version`, `keepalives` and what belongs to it, and `tcp_user_timeout`.
+
+The server doesn't start with a setting it doesn't know, and says which: `service`, `require_auth`, `requirepeer`, `load_balance_hosts=random`, `sslnegotiation=direct`, and signing in with Kerberos, for example. Two things differ from `libpq` on purpose. If a list named in `sslcrl` isn't there, it refuses to connect, where `libpq` connects without a word. And if one of several servers accepts a connection and hangs up, it goes on to the next.
+
+Like `libpq`, it sends an MD5 or a clear password to a server that asks for one, even without encryption. `sslmode=verify-full` keeps others from being that server, and so does `channel_binding=require`.
 
 **The password is tied to the encrypted connection** when the server can do that (channel binding, `SCRAM-SHA-256-PLUS`), as with `libpq`. With `sslmode=require`, somebody in the middle with a certificate of their own is then found out while signing in, even if nobody checks certificates. By default that has two gaps, here and in `libpq`: they can ask for the password in the clear instead, and get it, or let everybody in without one. `channel_binding=require` in the address closes both, and refuses every server that can't do it; `disable` turns it off. Some proxies in front of a database can't. A certificate signed with Ed25519 has nothing to tie the password to, so there it's `disable` or no connection. `verify-full` protects without any of this.
 
 Blood's cryptography is unaudited. Here it only does the sign-in, in [`src/scram.blood`](src/scram.blood) with HMAC and SHA-256, or MD5 if the server asks for that. With SCRAM the server has to prove that it knows the password too. It never encrypts anything, and the certificate's hash comes from OpenSSL.
 
 - **If the database stops answering,** health checks and live results that are already there go on. Everything else gets an error after 30 seconds at most. When it isn't known whether a write was saved, the error says so.
+- **If a query takes longer than 10 seconds** on Postgres though the database answers, the error names the time limit, as in onebase. That goes for those that actions and HTTP routes run, too. A server that has just started has one engine for queries, with a few connections: when endless queries hold those, the next ones are told that the database didn't answer in time.
 - **Writes have one engine:** see [Mutations that take long](#mutations-that-take-long).
 - **Not tested:** a hosted database, connection poolers and long runs. Encryption was only tried with certificates made for it.
 
@@ -430,8 +437,8 @@ Each of these makes the same calls to onebase and to this server and compares ev
 - [`compare/deploy.ts`](compare/deploy.ts), 185 answers: pushes by onebase's CLI, 20 that are refused, rollbacks, restarts, variables, and a database passed on to the other server and back. Then 30 deploys while 30 clients read, write and watch, about 900,000 calls each time. No answer came from old code after a deploy was confirmed, and no confirmed write or index entry was lost. After 110 deploys memory was where it was after 10. And 17 deploys while 120 mutations at a time wait (`waiting`): none ran old code after a deploy, and none was missing from a new search index. And 9 deploys that add and drop an index while its documents change (`editing`).
 - [`compare/cache.ts`](compare/cache.ts): results older than a confirmed write, shared random numbers, somebody else's answer, and memory. None were found, and memory stayed level for 600,000 calls.
 - [`compare/postgres.ts`](compare/postgres.ts), 58 checks: 40 clients writing one document, made-up documents that have to come back as the same text, endless queries next to other calls, how many connections there are, two servers on one database, 400 writes at once of which some fail, `kill -9` during writes, and a database that restarts or freezes. No answered write was lost. The first three comparisons were also run on Postgres, with the same result; of `writes.ts` that's 1,051 answers. Besides, connections were cut in the middle of an answer and right before or after a `COMMIT`, and the database was killed seven times: every confirmed write was there once, and none that was said to have failed.
-- [`compare/sessions.ts`](compare/sessions.ts), 77 checks on Postgres: every kind of request with a good and a wrong token, several over one connection in one go or in pieces, sessions that are over, about to be, long unused or gone, a user who is removed or changed, and 50 sessions that end at another server while they're used here. None was still good after that.
-- [`compare/tls.ts`](compare/tls.ts), 310 situations: every `sslmode` with right, wrong, expired and foreign certificates, with `libpq` next to it, which has to connect or refuse in the same places. The same for every `channel_binding`, with eight kinds of certificates, every way to sign in, and somebody in the middle who passes the sign-in along, takes the offer to tie the password out, or asks for it in the clear. Then messages slipped in before the encryption starts, connections that break off or go silent in the handshake, documents of 12 MB, 3,000 calls at once, cancelling, a restart, and 150 times all connections cut.
+- [`compare/sessions.ts`](compare/sessions.ts), 83 checks on Postgres: every kind of request with a good and a wrong token, endless queries, several over one connection in one go or in pieces, sessions that are over, about to be, long unused or gone, a user who is removed or changed, and 50 sessions that end at another server while they're used here. None was still good after that.
+- [`compare/tls.ts`](compare/tls.ts), 440 situations: every `sslmode` with right, wrong, expired and foreign certificates, with the system's `libpq` next to it, which has to connect or refuse in the same places. The same for several servers with one that follows, sockets, variables, password files, certificates of one's own, lists of revoked ones and odd passwords. The same for every `channel_binding`, with eight kinds of certificates, every way to sign in, and somebody in the middle who passes the sign-in along, takes the offer to tie the password out, or asks for it in the clear. Then messages slipped in before the encryption starts, connections that break off or go silent in the handshake, documents of 12 MB, 3,000 calls at once, cancelling, a restart, and 150 times all connections cut.
 - [`limits/stress.ts`](limits/stress.ts): endless and greedy functions, large uploads, clients that read large answers slowly or never, and searching while vectors change.
 - The engine alone, with the compiler's checks for wrong use of memory: 2,290 odd mutations and 882 odd queries of `writes.ts`, and memory running out at 284 points of a mutation and 516 of a query, after which the engine has to answer as before. Nothing was found that's still there, and nothing was left behind.
 - The `chat`, `jobs` and `notes-auth` examples run on it as they are. `chat` was used in a browser, the other two over HTTP.

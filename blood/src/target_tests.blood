@@ -1,0 +1,72 @@
+namespace onebase.target
+
+/// An address as it's read on a machine with nothing else to go by.
+pub fn for_test(url: str) -> Target fails { Unusable } { target_of(settings_of(url)?, "me", "/sockets")? }
+
+priv fn refused(url: str) -> bool { (try for_test(url)) is .Err(_) }
+
+/// Its servers, as text.
+priv fn servers(url: str) -> str fails { Unusable } {
+    let out = ""
+    for p in for_test(url)?.places { out.push("${p.host}|${p.address}|${p.port}|${p.password} ") }
+    out.trim().clone()
+}
+
+test "an address is taken apart as libpq does" {
+    for (url, places) in [
+        ("postgres://a:b@c/d", "c||5432|b"), ("postgresql://a@c:5433/d?sslmode=disable", "c||5433|"), ("postgres://a:b@[::1]:7/d", "::1||7|b"), ("POSTGRES://c", "c||5432|"),
+        ("postgres://a:b@c,e:9,[::2]/d", "c||5432|b e||9|b ::2||5432|b"), ("postgres://a:b@c:8,e:8/d", "c||8|b e||8|b"), ("postgres://c,e/d?port=77", "c||77| e||77|"),
+        ("postgres:///d", "/sockets||5432|"), ("postgres://%2Fvar%2Frun:6/d", "/var/run||6|"), ("postgres:///d?host=/x&port=6", "/x||6|"), ("postgres://@/d", "/sockets||5432|"),
+        ("postgres://c/d?hostaddr=10.0.0.1", "c|10.0.0.1|5432|"), ("postgres:///d?hostaddr=::1,10.0.0.1&port=1,2", "|::1|1| |10.0.0.1|2|"), ("postgres://c/d?host=e", "e||5432|"),
+        ("postgres://a:p%40%2F%C3%A4+:x@c/d", "c||5432|p@/ä+:x"), ("postgres://a:p?w#x@c/d", "c||5432|p?w#x"), ("postgres://c/d?password=%26", "c||5432|&"),
+    ] { assert servers(url)? == places }
+    for (url, user, database) in [("postgres://a:b@c/d", "a", "d"), ("postgres://a@c", "a", "a"), ("postgres://c", "me", "me"), ("postgres://:x@c/%C3%A4%20b", "me", "ä b"), ("postgres://a@c/d?user=e&dbname=f", "e", "f"), ("postgres://a@c/d#e", "a", "d#e")] {
+        let t = for_test(url)?
+        assert t.user == user && t.database == database
+    }
+}
+
+test "what isn't understood is refused, not left out" {
+    for url in ["mysql://c/d", "c/d", "postgres://[::1/d", "postgres://[]/d", "postgres://[::1]x/d", "postgres://c:0/d", "postgres://c:65536/d", "postgres://c:x/d", "postgres://c/d?port=1,2", "postgres://c,e/d?hostaddr=10.0.0.1",
+        "postgres://c/d?hostaddr=e", "postgres://a%zz@c/d", "postgres://c/d%00", "postgres://a:%0@c/d"] { assert refused(url) }
+    for query in ["sslmode=", "sslmode=REQUIRE", "sslmode=always", "ssl=1", "channel_binding=", "channel_binding=always", "sslnegotiation=direct", "sslrootcert=system&sslmode=require", "sslrootcert=%zz", "sslrootcert=a%00b", "sslsni=2", "ssl_min_protocol_version=1.3",
+        "ssl_min_protocol_version=TLSv1.3&ssl_max_protocol_version=TLSv1.2", "target_session_attrs=standby", "target_session_attrs=read-only", "require_auth=none", "service=x", "gssencmode=require", "client_encoding=LATIN1", "connect_timeout=soon", "load_balance_hosts=random", "nonsense=1", "=1", "host=&hostaddr=10.0.0.1&sslmode=verify-full"] {
+        assert refused("postgres://a:b@c/d?$query")
+    }
+    // The reason never has the password in it.
+    match (try for_test("postgres://a:secret@c:x/d")) {
+        .Ok(_) => { assert false }
+        .Err(e) => { assert !e.message.contains("secret") }
+    }
+}
+
+test "sslmode and sslrootcert are read as libpq does" {
+    let modes: Vec<(str, Mode, str)> = [
+        ("", .Prefer, ""), ("?sslmode=disable", .Disable, ""), ("?sslmode=allow", .Allow, ""), ("?application_name=x&sslmode=require", .Require, ""), ("?ssl=true", .Require, ""),
+        ("?sslmode=verify-ca&sslrootcert=%2Fa%20b.crt", .VerifyCa, "/a b.crt"), ("?ssl%6Dode=verify-full", .VerifyFull, ""), ("?sslmode=disable&sslmode=require", .Require, ""),
+        ("?sslrootcert=system", .VerifyFull, "system"), ("?sslrootcert=system&sslmode=verify-full&application_name=x", .VerifyFull, "system"),
+    ]
+    for (query, mode, root) in modes {
+        let t = for_test("postgres://a:b@c/d$query")?
+        assert t.mode == mode && t.encryption[0] == root
+    }
+    let bindings: Vec<(str, Binding)> = [("", .Prefer), ("?channel_binding=prefer", .Prefer), ("?channel_binding=disable", .Disable), ("?channel_binding=require", .Require)]
+    for (query, binding) in bindings { assert for_test("postgres://a:b@c/d$query")?.binding == binding }
+    let t = for_test("postgres://a:b@c/d?sslcert=1&sslkey=2&sslpassword=3&sslcrl=4&sslcrldir=5&ssl_min_protocol_version=TLSv1.2&ssl_max_protocol_version=TLSv1.3&sslsni=0")?
+    assert std.text.join(t.encryption, " ") == " 1 2 3 4 5 771 772 0"
+}
+
+test "the rest has libpq's defaults, or what suits a server" {
+    let t = for_test("postgres://a:b@c/d")?
+    assert t.application == "onebase" && t.patience == 10 && t.alive == Alive {} && t.wants == .Any && t.options.is_empty()
+    let u = for_test("postgres://a:b@c/d?application_name=x&connect_timeout=1&keepalives=0&keepalives_idle=5&keepalives_interval=6&keepalives_count=7&tcp_user_timeout=8&target_session_attrs=read-write&options=-c%20a%3Db")?
+    assert u.application == "x" && u.patience == 2 && u.alive == Alive { on: 0, idle: 5, interval: 6, count: 7, patience: 8 } && u.wants == .Writable && u.options == "-c a=b"
+    assert for_test("postgres://a:b@c/d?connect_timeout=0&fallback_application_name=y")?.application == "y"
+}
+
+test "the password file" {
+    let text = "# c:5432:d:a:no\nc:5432:d:b:one\r\n*:5433:*:a:two\\:\\\\x\nc:5432:d\\:e:a:three\nlocalhost:*:*:a:four\nc:*:*:*:last:not this"
+    for (host, port, database, user, password) in [("c", "5432", "d", "b", "one"), ("x", "5433", "y", "a", "two:\\x"), ("c", "5432", "d:e", "a", "three"), ("localhost", "1", "d", "a", "four"), ("c", "5432", "d", "a", "last"), ("e", "5432", "d", "a", "")] {
+        assert password_in(text, [host.clone(), port.clone(), database.clone(), user.clone()]) == password
+    }
+}

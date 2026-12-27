@@ -1,18 +1,18 @@
 // Encrypted connections to Postgres: for every sslmode, channel_binding and kind of certificate, this server's own client has to connect or
-// refuse where libpq does, which is the same server with ONEBASE_LIBPQ=1. Then what can go wrong on the way, large and many
-// answers, cancelling, and a database that restarts. About three minutes. Needs Docker with pgvector/pgvector:pg17, and openssl:
+// refuse where the system's libpq does (libpq.ts). So for the other settings, variables and files that say how to connect. Then what can go wrong on the way, large and many
+// answers, cancelling, and a database that restarts. About three minutes. Needs Docker with pgvector/pgvector:pg17, openssl and libpq.so.5:
 //   bun blood/js/build.ts compare/postgres /tmp/postgres.js
-//   BLOOD_SERVER=... BLOOD_APP=/tmp/postgres.js bun compare/tls.ts [first port, 4400] [one part of it: certificates, settings, binding, way or work]
+//   BLOOD_SERVER=... BLOOD_APP=/tmp/postgres.js bun compare/tls.ts [first port, 4400] [one part of it: certificates, settings, more, binding, way or work]
 // It starts the database in a container of its own, with a password and certificates made up for this run, and removes it afterwards.
 import { $, SQL } from "bun";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { connect as connectPlain, createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { connect as connectTls, createServer as createTlsServer } from "node:tls";
 
 const FIRST = Number(process.argv[2] ?? 4400);
-const NAME = "tls-test";
+const NAME = `tls-test-${FIRST}`; // so that its parts can run next to each other
 const part = (name: string) => !process.argv[3] || process.argv[3] === name;
 const binary = process.env.BLOOD_SERVER!;
 const app = process.env.BLOOD_APP!;
@@ -72,8 +72,13 @@ await Promise.all([
   certificate("client", "ca", "postgres", ""),
 ]);
 
-await $`docker run -d --pull never --name ${NAME} -e POSTGRES_PASSWORD=${password} -p 127.0.0.1:${FIRST}:5432 pgvector/pgvector:pg17 -c max_connections=300`.quiet();
-const psql = async (sql: string) => (await $`docker exec ${NAME} psql -h 127.0.0.1 -U postgres -v ON_ERROR_STOP=1 -Atc ${sql}`.quiet()).stdout.toString().trim();
+/** Where another server listens that follows the first, and the folder that both have their sockets in. */
+const STANDBY = FIRST + 4;
+const sockets = at("sockets");
+mkdirSync(sockets);
+chmodSync(sockets, 0o777);
+await $`docker run -d --pull never --name ${NAME} -e POSTGRES_PASSWORD=${password} -p 127.0.0.1:${FIRST}:5432 -p 127.0.0.1:${STANDBY}:5433 -v ${sockets}:/sockets pgvector/pgvector:pg17 -c max_connections=300 -c unix_socket_directories=/var/run/postgresql,/sockets`.quiet();
+const psql = async (sql: string, inside = 5432) => (await $`docker exec ${NAME} psql -h 127.0.0.1 -p ${inside} -U postgres -v ON_ERROR_STOP=1 -Atc ${sql}`.quiet()).stdout.toString().trim();
 const up = async () => {
   for (let i = 0; i < 100; i++) {
     if (await psql("select 1").then(() => true, () => false)) return;
@@ -89,11 +94,11 @@ for (const name of ["right", "wrong-name", "expired", "not-ours", "only-subject"
 await inside(`umask 077; cat > ${DATA}/ca.crt`, readFileSync(at("ca.crt"), "utf8"));
 
 /** What the server shows, or "off" if it doesn't encrypt; and who may come in how. */
-async function serve(shows: string, rules = "host all all all scram-sha-256", versions = "") {
+async function serve(shows: string, rules = "host all all all scram-sha-256", versions = "", local = "trust") {
   const lines = shows === "off" ? "ssl = off" : `ssl = on\nssl_cert_file = '${shows}.crt'\nssl_key_file = '${shows}.key'\nssl_ca_file = 'ca.crt'\n${versions}`;
   const mark = `m${crypto.randomUUID().slice(0, 8)}`;
   await inside(`cat > ${DATA}/postgresql.auto.conf`, `${lines}\ncluster_name = 'x'\nx.mark = '${mark}'\n`);
-  await inside(`cat > ${DATA}/pg_hba.conf`, `local all all trust\nhost all all 127.0.0.1/32 trust\n${rules}\n`);
+  await inside(`cat > ${DATA}/pg_hba.conf`, `local all all ${local}\nlocal replication all trust\nhost all all 127.0.0.1/32 trust\n${rules}\n`);
   await psql("select pg_reload_conf()");
   for (let i = 0; i < 50; i++) {
     if ((await psql("show x.mark").catch(() => "")) === mark) return;
@@ -106,8 +111,9 @@ async function serve(shows: string, rules = "host all all all scram-sha-256", ve
 
 const PQ = "libpq";
 type Client = "direct" | typeof PQ;
-type Attempt = { connects: boolean; said: string; ms: number; url: string; ssl: string; uses: string; pid: number; stop(): Promise<void> };
+type Attempt = { connects: boolean; said: string; ms: number; url: string; ssl: string; at: string; pid: number; stop(): Promise<void> };
 let next = FIRST + 10;
+let follows = false;
 /** Home folders: with nothing in them, and with the root certificate or one of our own where libpq looks for it. */
 const bare = at("bare");
 const homely = at("homely");
@@ -119,14 +125,21 @@ for (const end of ["crt", "key"]) writeFileSync(join(personal, ".postgresql", `p
 
 let count = 0;
 /** Starts a server and waits until it answers or gives up. */
-async function attempt(client: Client, settings: string, { host = "127.0.0.1", port = FIRST, home = bare, secret = password, user = "postgres", env = {} as Record<string, string>, look = true } = {}): Promise<Attempt> {
+async function attempt(client: Client, settings: string, { host = "127.0.0.1", port = FIRST, home = bare, secret = password, user = "postgres", env = {} as Record<string, string>, look = true, address = undefined as string | undefined } = {}): Promise<Attempt> {
   const listen = next++;
   if (next > FIRST + 95) next = FIRST + 10;
   const name = `a${++count}`;
-  const url = `postgres://${user}:${secret}@${host}:${port}/postgres?application_name=${name}${settings ? `&${settings}` : ""}`;
+  const url = address?.replace("NAME", name) ?? `postgres://${user}:${secret}@${host}:${port}/postgres?application_name=${name}${settings ? `&${settings}` : ""}`;
   const from = performance.now();
+  if (client === PQ) {
+    const proc = Bun.spawn([process.execPath, join(import.meta.dir, "libpq.ts"), url], { env: { ...process.env, HOME: home, ...env }, stdout: "pipe", stderr: "inherit" });
+    running.add(proc);
+    const said = JSON.parse(await new Response(proc.stdout).text());
+    running.delete(proc);
+    return { said: "", ssl: "", at: "", ...said, ms: performance.now() - from, url: "", pid: 0, stop: async () => {} };
+  }
   const proc = Bun.spawn([binary, app, String(listen), url], {
-    env: { ...process.env, HOME: home, ONEBASE_DATA: at(name), ONEBASE_LIBPQ: client === PQ ? "1" : "0", ...env },
+    env: { ...process.env, HOME: home, ONEBASE_DATA: at(name), ...env },
     stdout: "ignore",
     stderr: "pipe",
   });
@@ -141,26 +154,37 @@ async function attempt(client: Client, settings: string, { host = "127.0.0.1", p
   while (proc.exitCode === null && performance.now() - from < 30_000) {
     if (await fetch(`${local}/api/health`).then((r) => r.ok, () => false)) {
       const ms = performance.now() - from;
-      const maps = readFileSync(`/proc/${proc.pid}/maps`, "utf8");
       const ssl = look ? await psql(`select string_agg(distinct s.ssl::text, ' ') from pg_stat_ssl s join pg_stat_activity a using (pid) where a.application_name = '${name}'`) : "";
-      return { connects: true, said: "", ms, url: local, ssl, uses: maps.includes("libpq.so") ? PQ : "direct", pid: proc.pid, stop };
+      // A server that follows shows its own connections only.
+      const where = look ? (await Promise.all([5432, ...(follows ? [5433] : [])].map((port) => psql(`select distinct '${port} ' || usename || ' ' || datname from pg_stat_activity where application_name = '${name}'`, port)))).filter(Boolean).join(", ") : "";
+      return { connects: true, said: "", ms, url: local, ssl, at: where, pid: proc.pid, stop };
     }
     await Bun.sleep(10);
   }
   await stop();
-  return { connects: false, said: (await text).trim(), ms: performance.now() - from, url: local, ssl: "", uses: "", pid: 0, stop };
+  return { connects: false, said: (await text).trim(), ms: performance.now() - from, url: local, ssl: "", at: "", pid: 0, stop };
 }
 
 const outcome = (a: Attempt) => (a.connects ? `connects, ${a.ssl === "true" ? "encrypted" : a.ssl === "false" ? "in the clear" : `ssl=${a.ssl}`}` : "refuses");
-/** Both clients in one situation. `own`: whether this server's own client can do it alone. */
-async function same(what: string, settings: string, options: Parameters<typeof attempt>[2] = {}, own = true) {
+const look = (options: { look?: boolean }) => options.look !== false;
+/** Both clients in one situation: whether they connect, how, and to what. */
+async function same(what: string, settings: string, options: Parameters<typeof attempt>[2] = {}) {
   const [direct, pq] = await Promise.all([attempt("direct", settings, options), attempt(PQ, settings, options)]);
-  const alone = !direct.connects || (direct.uses === "direct") === own;
-  say(outcome(direct) === outcome(pq) && alone, `${what}, ${settings || "no settings"}: ${outcome(direct)}${direct.said ? ` (${direct.said.split("\n").at(-1)})` : ""}${alone ? "" : `, through ${direct.uses}`}${outcome(direct) === outcome(pq) ? "" : ` / libpq ${outcome(pq)} (${pq.said})`}`);
-  await Promise.all([direct.stop(), pq.stop()]);
+  say(outcome(direct) === outcome(pq) && (!look(options) || direct.at === pq.at), `${what}, ${settings || "no settings"}: ${outcome(direct)}${direct.said ? ` (${direct.said.split("\n").at(-1)})` : ""}${outcome(direct) === outcome(pq) ? (direct.at === pq.at ? "" : ` / ${direct.at}, libpq ${pq.at}`) : ` / libpq ${outcome(pq)}${pq.said ? ` (${pq.said.split("\n").at(-1)})` : ""}`}`);
+  await direct.stop();
   return outcome(direct);
 }
 
+type Answer = { value: any } | { error: string };
+async function call(s: Attempt, name: string, args: unknown = {}, ms = 60_000): Promise<Answer> {
+  try {
+    const res = await fetch(`${s.url}/api/run`, { method: "POST", body: JSON.stringify({ path: `hard:${name}`, args }), signal: AbortSignal.timeout(ms) });
+    const body: any = await res.json();
+    return body.status === "success" ? { value: body.value } : { error: body.errorMessage };
+  } catch (err) {
+    return { error: (err as Error).name };
+  }
+}
 // The tables have to be there: servers that make them at the same moment are another test's business.
 await serve("off");
 await (await attempt("direct", "sslmode=disable")).stop();
@@ -204,7 +228,7 @@ await Promise.all([
   same("a mode that doesn't exist", "sslmode=always"),
   same("the wrong password", "sslmode=require", { secret: "wrong" }),
   same("the wrong password", "", { secret: "wrong" }),
-  same("a certificate of one's own", `sslmode=require&sslcert=${at("client.crt")}&sslkey=${at("client.key")}`, {}, false),
+  same("a certificate of one's own", `sslmode=require&sslcert=${at("client.crt")}&sslkey=${at("client.key")}`),
 ]);
 await serve("right", "hostssl all all all scram-sha-256");
 await Promise.all(["", "sslmode=disable", "sslmode=allow", "sslmode=require"].map((s) => same("only encrypted", s)));
@@ -216,12 +240,12 @@ for (const way of ["md5", "password"]) {
     same(`asks for ${way}`, "sslmode=require", { user: "old" }),
     same(`asks for ${way}`, `sslmode=verify-full&sslrootcert=${at("ca.crt")}`, { user: "old" }),
     same(`asks for ${way}, the wrong one`, "sslmode=require", { user: "old", secret: "wrong" }),
-    same(`asks for ${way}, but encryption was only a wish`, "", { user: "old" }, false),
+    same(`asks for ${way}, but encryption was only a wish`, "", { user: "old" }),
   ]);
 }
 await serve("right", "hostssl all all all scram-sha-256 clientcert=verify-ca");
 await same("wants a certificate from us", "sslmode=require");
-await same("wants a certificate from us, and finds it", "sslmode=require", { home: personal }, false);
+await same("wants a certificate from us, and finds it", "sslmode=require", { home: personal });
 await serve("right", "hostssl all all all trust");
 await same("doesn't want a password", "sslmode=require");
 
@@ -239,6 +263,194 @@ for (const version of ["1.2", "1.1"]) {
   say(wish!.ssl === "false" && !must!.connects && must!.said.includes("libssl3"), `without OpenSSL: ${outcome(wish!)}, and with sslmode=require ${outcome(must!)} (${must!.said})`);
   await wish!.stop();
 }
+}
+
+// ---------- Everything else that says where to and as whom ----------
+
+if (part("more")) {
+  await serve("right");
+  const to = (hosts: string, settings = "", who = `postgres:${password}`) => ({ address: `postgres://${who}@${hosts}/postgres?application_name=NAME${settings && `&${settings}`}` });
+  const HERE = `127.0.0.1:${FIRST}`;
+  const file = (name: string, text: string | Buffer, mode = 0o600) => (writeFileSync(at(name), text, { mode }), chmodSync(at(name), mode), at(name));
+
+  // Several servers.
+  await $`docker exec -u postgres ${NAME} sh -c ${`pg_basebackup -h /var/run/postgresql -D /tmp/standby -R -X stream && pg_ctl -D /tmp/standby -o "-p 5433 -c max_connections=300" -w -l /tmp/standby.log start`}`.quiet();
+  follows = true;
+  /** One that says that it's starting, one that says nothing, and one that hangs up. */
+  const odd = { starting: FIRST + 5, silent: FIRST + 6, short: FIRST + 7 };
+  for (const [kind, port] of Object.entries(odd)) createServer((c) => {
+    c.on("error", () => {});
+    if (kind === "short") return void c.destroy();
+    if (kind === "starting") c.on("data", (b: Buffer) => void (b.length === 8 ? c.write("N") : c.end("E\0\0\0\x22SFATAL\0C57P03\0Mnot yet, wait\0\0")));
+  }).listen(port, "127.0.0.1");
+  const DEAD = `127.0.0.1:${FIRST + 8}`;
+  const S = `127.0.0.1:${STANDBY}`;
+  await Promise.all([
+    same("the first isn't there", "", to(`${DEAD},${HERE}`)),
+    same("the first has no address", "", to(`nowhere.invalid,${HERE}`)),
+    same("the first says nothing", "", to(`127.0.0.1:${odd.silent},${HERE}`, "connect_timeout=2")),
+    same("the first is starting", "", to(`127.0.0.1:${odd.starting},${HERE}`)),
+    same("none is there", "", to(`${DEAD},${DEAD}`)),
+    same("the first has another password", "", to(`${HERE},${HERE}`, "", "postgres:wrong")),
+    same("one port for all", "", to("127.0.0.2,127.0.0.1", `port=${FIRST}`)),
+    same("too many ports", "", to("127.0.0.1", "port=1,2")),
+  ]);
+  for (const wants of ["read-write", "primary"]) await Promise.all([S, `${S},${HERE}`, `${HERE},${S}`].map((hosts) => same("one that follows", "", to(hosts, `target_session_attrs=${wants}`))));
+  {
+    // libpq gives up here, though the next one is fine.
+    const a = await attempt("direct", "", to(`127.0.0.1:${odd.short},${HERE}`));
+    say(a.connects && a.at === "5432 postgres postgres", `the first hangs up: ${outcome(a)} ${a.at} ${a.said}`);
+    await a.stop();
+    const b = await attempt("direct", "", to(`${DEAD},nowhere.invalid:1`));
+    say(!b.connects && b.said.includes(`port ${FIRST + 8} failed`) && b.said.includes('"nowhere.invalid", port 1 failed') && !b.said.includes(password), `it says what was wrong with each: ${b.said}`);
+  }
+  await psql("alter system set default_transaction_read_only = on").then(() => psql("select pg_reload_conf()"));
+  await Bun.sleep(300);
+  await same("one that takes no writes", "", to(HERE, "target_session_attrs=read-write"));
+  await serve("right");
+
+  // Addresses that somebody has looked up already.
+  await Promise.all([
+    same("hostaddr", "", to("localhost", `hostaddr=127.0.0.1&port=${FIRST}&sslmode=verify-full&sslrootcert=${at("ca.crt")}`)),
+    same("hostaddr, for another host", "", to("db.example", `hostaddr=127.0.0.1&port=${FIRST}&sslmode=verify-full&sslrootcert=${at("ca.crt")}`)),
+    same("hostaddr alone", "", to("", `hostaddr=127.0.0.1&port=${FIRST}&sslmode=verify-full&sslrootcert=${at("ca.crt")}`)),
+    same("a name in hostaddr", "", to("localhost", `hostaddr=localhost&port=${FIRST}`)),
+  ]);
+
+  // Sockets of this machine.
+  const encoded = encodeURIComponent(sockets);
+  await $`docker exec ${NAME} chmod 777 /sockets/.s.PGSQL.5432`.quiet();
+  for (const local of ["trust", "scram-sha-256"]) {
+    await serve("right", undefined, "", local);
+    await Promise.all([
+      same(`a socket, ${local}`, "", to(encoded)),
+      same(`a socket, ${local}`, "", { address: `postgres:///postgres?host=${encoded}&user=postgres&password=${password}&application_name=NAME` }),
+      same(`a socket, ${local}, encrypted`, "", to(encoded, "sslmode=require")),
+      same(`a socket, ${local}, tied`, "", to(encoded, "channel_binding=require")),
+      same(`a socket, ${local}, the wrong password`, "", to(encoded, "", "postgres:wrong")),
+      same(`a socket that isn't there, ${local}, then one that is`, "", to(`%2Fnowhere,${encoded}`)),
+      same(`a socket on another port, ${local}`, "", to(`${encoded}:1`)),
+    ]);
+  }
+  {
+    const s = await attempt("direct", "", { ...to(encoded), env: { ONEBASE_DB_POOL: "3" } });
+    const answers = await Promise.all(Array.from({ length: 200 }, (_, i) => call(s, i % 2 ? "count" : "bump", { name: "socket" })));
+    say(s.connects && answers.every((a) => "value" in a), "200 calls through a socket", ...answers.filter((a) => "error" in a).slice(0, 1).map((a) => JSON.stringify(a)));
+    // Something that goes over its limit is cancelled over a socket as well.
+    await Promise.all([psql("begin; lock table documents in access exclusive mode; select pg_sleep(13); commit"), Bun.sleep(500).then(async () => {
+      const a = await call(s, "count", { name: "waits" });
+      await Bun.sleep(500);
+      const left = await psql("select count(*) from pg_stat_activity where application_name ~ '^a[0-9]+$' and wait_event_type = 'Lock'");
+      say("error" in a && left === "0", `a query that waits for a lock, through a socket: ${JSON.stringify(a)}, ${left} still wait`);
+    })]);
+    await s.stop();
+  }
+  await serve("right");
+
+  // Variables. What the address says wins.
+  const env = { PGHOST: "127.0.0.1", PGPORT: String(FIRST), PGUSER: "postgres", PGPASSWORD: password, PGDATABASE: "postgres" };
+  const bareUrl = { address: "postgres://?application_name=NAME" };
+  await Promise.all([
+    same("everything from variables", "", { ...bareUrl, env }),
+    same("PGSSLMODE", "", { ...bareUrl, env: { ...env, PGSSLMODE: "verify-full" } }),
+    same("PGSSLMODE and PGSSLROOTCERT", "", { ...bareUrl, env: { ...env, PGSSLMODE: "verify-full", PGSSLROOTCERT: at("ca.crt") } }),
+    same("PGSSLMODE, but the address says otherwise", "sslmode=disable", { env: { PGSSLMODE: "verify-full" } }),
+    same("PGPASSWORD, but the address says otherwise", "", { secret: "wrong", env: { PGPASSWORD: password } }),
+    same("PGCHANNELBINDING", "sslmode=disable", { env: { PGCHANNELBINDING: "require" } }),
+    same("PGDATABASE, one that isn't there", "", { ...bareUrl, env: { ...env, PGDATABASE: "nothing" } }),
+    same("PGTARGETSESSIONATTRS", "", { ...to(`${S},${HERE}`), env: { PGTARGETSESSIONATTRS: "primary" } }),
+    same("PGOPTIONS that the server doesn't take", "", { env: { PGOPTIONS: "-c nonsense=1" } }),
+    same("a mode that doesn't exist", "", { env: { PGSSLMODE: "always" } }),
+  ]);
+
+  // The password file.
+  const kept = file("pass", `127.0.0.1:${FIRST}:other:*:wrong\n127.0.0.1:*:postgres:postgres:${password}\n`);
+  const own = at("with-pass");
+  mkdirSync(own);
+  file("with-pass/.pgpass", `# a note\n*:*:*:postgres:${password}\n`);
+  const none = to(HERE, "", "postgres");
+  await Promise.all([
+    same("no password", "", none),
+    same("~/.pgpass", "", { ...none, home: own }),
+    same("~/.pgpass, but the address has one", "", { ...to(HERE, "", "postgres:wrong"), home: own }),
+    same("PGPASSFILE", "", { ...none, env: { PGPASSFILE: kept } }),
+    same("passfile", "", to(HERE, `passfile=${kept}`, "postgres")),
+    same("a password file that others can read", "", to(HERE, `passfile=${file("open", `*:*:*:*:${password}\n`, 0o644)}`, "postgres")),
+    same("a password file for others", "", to(HERE, `passfile=${file("others", `*:*:*:somebody:${password}\n`)}`, "postgres")),
+    same("a password file for one of two", "", to(`${DEAD},${HERE}`, `passfile=${kept}`, "postgres")),
+  ]);
+
+  // Certificates of one's own.
+  await $`openssl pkey -in ${at("client.key")} -outform DER -out ${at("client.der")}`.quiet();
+  await $`openssl pkey -in ${at("client.key")} -aes256 -passout pass:open -out ${at("locked.key")}`.quiet();
+  for (const name of ["client.key", "client.der", "locked.key", "right.key"]) chmodSync(at(name), 0o600);
+  file("open.key", readFileSync(at("client.key")), 0o644);
+  const cert = (key: string, more = "", crt = "client.crt") => `sslmode=require&sslcert=${at(crt)}&sslkey=${at(key)}${more}`;
+  for (const [rule, name] of [["scram-sha-256 clientcert=verify-ca", "wants a certificate too"], ["cert", "wants only a certificate"], ["scram-sha-256", "wants none"]] as const) {
+    await serve("right", `hostssl all all all ${rule}`);
+    await Promise.all([
+      same(`${name}: the right one`, cert("client.key")),
+      same(`${name}: a key in DER`, cert("client.der")),
+      same(`${name}: a key others can read`, cert("open.key")),
+      same(`${name}: a key that isn't there`, cert("nothing")),
+      same(`${name}: somebody else's key`, cert("right.key")),
+      same(`${name}: a locked key`, cert("locked.key", "&sslpassword=open")),
+      same(`${name}: a locked key, the wrong password`, cert("locked.key", "&sslpassword=shut")),
+      same(`${name}: a certificate that isn't there`, cert("client.key", "", "nothing")),
+      same(`${name}: one from somebody the server doesn't know`, cert("not-ours.key", "", "not-ours.crt")),
+      same(`${name}: a key others can read, but encryption is only a wish`, cert("open.key").replace("require", "prefer")),
+      same(`${name}: from ~/.postgresql`, "sslmode=require", { home: personal }),
+      same(`${name}: none`, "sslmode=require"),
+    ]);
+  }
+
+  // Certificates that no longer count.
+  const list = async (name: string, revoke: boolean) => {
+    const own = at("ca-right");
+    writeFileSync(join(own, "number"), "01\n");
+    const about = ["-config", join(own, "ca"), "-cert", at("ca.crt"), "-keyfile", at("ca.key")];
+    if (revoke) await $`openssl ca ${about} -revoke ${at("right.crt")}`.quiet();
+    await $`openssl ca ${about} -gencrl -crldays 30 -out ${at(name)}`.quiet();
+  };
+  await list("clean.crl", false);
+  await list("revoked.crl", true);
+  const hash = (await $`openssl crl -in ${at("revoked.crl")} -hash -noout`.quiet()).stdout.toString().trim();
+  mkdirSync(at("lists"));
+  file(`lists/${hash}.r0`, readFileSync(at("revoked.crl")));
+  const wary = at("wary");
+  mkdirSync(join(wary, ".postgresql"), { recursive: true });
+  file("wary/.postgresql/root.crl", readFileSync(at("revoked.crl")));
+  await serve("right");
+  for (const mode of ["require", "verify-full", "prefer"]) {
+    const trust = `sslmode=${mode}&sslrootcert=${at("ca.crt")}`;
+    await Promise.all([
+      same("a list without it", `${trust}&sslcrl=${at("clean.crl")}`), same("a list with it", `${trust}&sslcrl=${at("revoked.crl")}`), same("a folder of lists", `${trust}&sslcrldir=${at("lists")}`),
+      same("~/.postgresql/root.crl", trust, { home: wary }), same("PGSSLCRL", trust, { env: { PGSSLCRL: at("revoked.crl") } }),
+    ]);
+  }
+  {
+    // libpq connects as if nobody had asked for the list.
+    const a = await attempt("direct", `sslmode=verify-full&sslrootcert=${at("ca.crt")}&sslcrl=${at("nothing")}`);
+    say(!a.connects && a.said.includes("the list of revoked certificates"), `a list that isn't there: ${outcome(a)} ${a.said}`);
+  }
+
+  // Versions.
+  for (const version of ["1.2", "1.3"]) {
+    await serve("right", undefined, `ssl_min_protocol_version = 'TLSv${version}'\nssl_max_protocol_version = 'TLSv${version}'`);
+    await Promise.all(["ssl_min_protocol_version=TLSv1.3", "ssl_max_protocol_version=TLSv1.2", "ssl_min_protocol_version=TLSv1.3&ssl_max_protocol_version=TLSv1.2"].map((s) => same(`only TLS ${version}`, `sslmode=require&${s}`)));
+  }
+  await serve("right");
+
+  // Passwords that have to be normalized first, or can't be.
+  const odds = ["p\u00e4ssw\u00f6rd", "e\u0301", "\u2168", "a\u00adb\u00e9", "a\u00a0b", "\u06271", "1\u0627", "\u0627a\u0628", "\u0627b\u0627", "\u00e9\u0007", "\ud83e\ude78", "\u200b", "\u00ad", "\u0221", "\ufb01\u1e9b\u0323", "\ufe13\u00e9", "\ufcf4", "p'\\ %&?#/\u00e9"];
+  await psql(odds.map((p, i) => `create user odd${i} superuser password E'${p.replace(/['\\]/g, "\\$&")}'`).join("; "));
+  await Promise.all(odds.map((p, i) => same(`the password ${JSON.stringify(p)}`, "", { ...to(HERE, "", `odd${i}:${encodeURIComponent(p)}`) })));
+  await Promise.all([["\u00e9", 1], ["IX", 2], ["ab\u00e9", 3], ["a b", 4]].map(([p, i]) => same(`the password ${JSON.stringify(p)} for the one that's the same`, "", { ...to(HERE, "", `odd${i}:${encodeURIComponent(p as string)}`) })));
+  {
+    const refused = await attempt("direct", "require_auth=none");
+    const known = await attempt("direct", "", { env: { PGREQUIREAUTH: "none" } });
+    say(!refused.connects && refused.said.includes("require_auth") && !known.connects && known.said.includes("PGREQUIREAUTH") && !refused.said.includes(password), `what it doesn't know: ${refused.said} ${known.said}`);
+  }
 }
 
 // ---------- The password tied to the certificate ----------
@@ -437,7 +649,7 @@ for (const now of ["fine", "inject", "break"] as const) {
 for (const now of ["silent", "deaf"] as const) {
   wire = now;
   // Starting takes two connections, one after the other.
-  const tries = await Promise.all((["direct", PQ] as const).flatMap((client) => ["", "sslmode=require", TRUSTED].map((s) => attempt(client, s, { port: WIRE }))));
+  const tries = await Promise.all(["", "sslmode=require", TRUSTED].map((s) => attempt("direct", s, { port: WIRE })));
   for (const t of tries) say(!t.connects && t.ms > 18_000 && t.ms < 25_000, `on the way: ${now}: ${outcome(t)} after ${(t.ms / 1000).toFixed(1)} s (${t.said.split("\n").at(-1)})`);
 }
 wire = "fine";
@@ -445,20 +657,10 @@ wire = "fine";
 
 // ---------- At work ----------
 
-type Answer = { value: any } | { error: string };
-async function call(s: Attempt, name: string, args: unknown = {}, ms = 60_000): Promise<Answer> {
-  try {
-    const res = await fetch(`${s.url}/api/run`, { method: "POST", body: JSON.stringify({ path: `hard:${name}`, args }), signal: AbortSignal.timeout(ms) });
-    const body: any = await res.json();
-    return body.status === "success" ? { value: body.value } : { error: body.errorMessage };
-  } catch (err) {
-    return { error: (err as Error).name };
-  }
-}
 if (part("work")) {
 const sql = new SQL(`postgres://postgres:${password}@127.0.0.1:${FIRST}/postgres`, { max: 2, tls: false });
 const s = await attempt("direct", TRUSTED, { port: WIRE, env: { ONEBASE_MAX_DOCUMENT_MB: "20", ONEBASE_MAX_WRITE_MB: "50" } });
-say(s.connects && s.ssl === "true" && s.uses === "direct", "a server at work", outcome(s), s.said);
+say(s.connects && s.ssl === "true", "a server at work", outcome(s), s.said);
 
 // Large values: as a parameter on the way there, as a row on the way back, and many rows at once.
 for (const size of [1, 16_383, 16_384, 16_385, 65_535, 65_536, 65_537, 900_000]) {

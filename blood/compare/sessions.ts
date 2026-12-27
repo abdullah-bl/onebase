@@ -138,6 +138,23 @@ await same("a user whose name is changed in the database", async (s, i) => {
   return names;
 });
 
+// ---------- A query that takes too long, though the database answers ----------
+
+// The second name is one that Blood's server leaves to onebase's own code, and the third an action that runs one. Some at a time: a server
+// that has just started has few connections for them.
+for (const kinds of [["queries:forever", "queries.ts:forever"], ["+queries:forever", "+queries.ts:forever", "queries:askForever", "+queries:askForever"]]) {
+  await Promise.all(
+    kinds.map((kind) =>
+      same(kind.replace("+", "signed in, "), async (s, i) => {
+        const from = performance.now();
+        const said = await answer(await post(s, "/api/run", { path: kind.replace("+", ""), args: {} }, kind[0] === "+" ? tokens[i] : undefined));
+        const s10 = (performance.now() - from) / 1000;
+        return [said, s10 > 9 && s10 < 13 ? "in time" : `after ${s10} s`];
+      }),
+    ),
+  );
+}
+
 // ---------- Signing out at another server ----------
 
 {

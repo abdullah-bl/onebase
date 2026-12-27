@@ -82,5 +82,8 @@ const way = { way: v.string() };
 export const see = query({ args: way, handler: (ctx: any, { way }: any) => tried(() => all[way]!(ctx.db, ctx)) as any });
 export const seeThere = mutation({ args: way, handler: (ctx: any, { way }: any) => tried(() => all[way]!(ctx.db, ctx)) as any });
 export const itself = query({ args: {}, handler: (ctx: any) => ctx.db.query("mixed") });
+/** Asks and asks, and gets every answer at once. */
+export const forever = query({ args: {}, handler: async (ctx: any) => { for (;;) { const from = Date.now(); while (Date.now() - from < 5); await ctx.db.query("mixed").withIndex("by_a", (b: any) => b.eq("a", "nobody")).first(); } } });
 export const tooMany = query({ args: {}, handler: async (ctx: any) => { for (let i = 0; i < 100_000; i++) await ctx.db.query("mixed").collect(); } });
 export const tooManyCaught = query({ args: {}, handler: async (ctx: any) => { const why = await tried(async () => { for (let i = 0; i < 100_000; i++) await ctx.db.query("mixed").collect(); }); return [why, await tried(() => ctx.db.query("mixed").first())]; } });
+export const askForever = action({ args: {}, handler: async (ctx: any) => ctx.runQuery("queries:forever") });

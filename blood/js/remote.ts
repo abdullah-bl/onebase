@@ -38,6 +38,8 @@ export class Reading implements Exec {
   dead: Error | null = null;
   /** How many statements haven't been answered. */
   asked = 0;
+  /** When the last one was. */
+  heard = 0;
   private on: Connection | null = null;
   /** 1: the first statement is under way, and the others wait for its answer. Until then the connection may be another. */
   private state: 0 | 1 | 2 = 0;
@@ -89,6 +91,7 @@ export class Reading implements Exec {
     c.ask(s.sql, s.params, STATEMENT_S, (rows) => {
       this.wrong = null;
       this.asked--;
+      this.heard = native.now();
       if (first) this.go();
       s.ok(rows);
       if (!this.asked) this.then?.();

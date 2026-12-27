@@ -19,7 +19,7 @@ const RETRY_MS = 1000;
 /** Among Postgres's own codes: it didn't answer in time. */
 export const LATE = "LATE";
 
-type Rows = Record<string, unknown>[] & { count: number };
+export type Rows = Record<string, unknown>[] & { count: number };
 
 /** Named as Bun's error is: onebase looks at `errno`. */
 export class PostgresError extends Error {
@@ -50,6 +50,11 @@ export const hooks = {
   resumed(): void {},
 };
 
+function errorOf(text: string): PostgresError {
+  const { message, code, detail, lost, spoiled } = JSON.parse(text);
+  return new PostgresError(message, code, detail, lost, spoiled);
+}
+
 /** Asks for something, and waits for the answer. */
 function ask<T = string>(send: (id: number) => void): Promise<T> {
   return new Promise((resolve, reject) => {
@@ -63,8 +68,7 @@ function ask<T = string>(send: (id: number) => void): Promise<T> {
         }
       }
       if (fine) return resolve(text as T);
-      const { message, code, detail, lost, spoiled } = JSON.parse(text);
-      reject(new PostgresError(message, code, detail, lost, spoiled));
+      reject(errorOf(text));
     });
     try {
       send(id);
@@ -121,14 +125,44 @@ export class Connection {
     try {
       return await ask<Rows>((id) => (fresh = this.send(id, sql, params, seconds)));
     } catch (err) {
-      const e = err as PostgresError;
-      if (fresh) this.forget(sql); // it may not have been prepared
-      if (e.lost || e.spoiled || isConflict(e)) this.broken ??= e;
-      if (e.lost) this.close();
+      this.failed(err as PostgresError, fresh, sql);
       throw err;
     } finally {
       this.asked--;
     }
+  }
+
+  /** The same without a promise. Whoever calls it says for whom it waits: see `waiting` in runtime.ts. */
+  ask(sql: string, params: unknown[], seconds: number, ok: (rows: Rows) => void, bad: (err: unknown) => void) {
+    let fresh = false;
+    this.asked++;
+    const id = enqueue((fine, text) => {
+      this.asked--;
+      if (fine) {
+        let rows: Rows;
+        try {
+          rows = native.rows() as Rows;
+        } catch (err) {
+          return bad(err);
+        }
+        return ok(rows);
+      }
+      const e = errorOf(text);
+      this.failed(e, fresh, sql);
+      bad(e);
+    });
+    try {
+      fresh = this.send(id, sql, params, seconds);
+    } catch (err) {
+      whenFinished.delete(id);
+      this.asked--;
+      bad(err);
+    }
+  }
+  private failed(e: PostgresError, fresh: boolean, sql: string) {
+    if (fresh) this.forget(sql); // it may not have been prepared
+    if (e.lost || e.spoiled || isConflict(e)) this.broken ??= e;
+    if (e.lost) this.close();
   }
 
   /** Doesn't wait for the answer. If it fails, so does everything that's asked after it, until a ROLLBACK. */
@@ -249,7 +283,20 @@ export class Pool {
 
   /** The engines share the connections: engines/postgres.c says whose turn it is. */
   async take(): Promise<Connection> {
-    const number = native.postgres(0, BORROW, this.max) || Number(await ask((id) => native.postgres(id, BORROW, this.max)));
+    return this.now();
+  }
+  /** At once, if there's one that nobody uses. */
+  now(): Connection | Promise<Connection> {
+    if (this.closed) throw new Error("The database is closed.");
+    const number = native.postgres(0, BORROW, this.max);
+    if (number <= 0) return this.wait(number);
+    const c = new Connection();
+    c.number = number;
+    c.used = true;
+    return c;
+  }
+  private async wait(number: number): Promise<Connection> {
+    number ||= Number(await ask((id) => native.postgres(id, BORROW, this.max)));
     const c = new Connection();
     if (number > 0) {
       c.number = number;

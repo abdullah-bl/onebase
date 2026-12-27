@@ -164,7 +164,7 @@ That's 2.0 to 4.5 times as many on one core and 2.1 to 5.5 on two. All but the l
 - **The engine runs these calls too** (`engines/call.c`): who is calling, the scheduler, files' URLs, the clock, and queries and mutations that a function calls. A mutation that fails inside another undoes only its own writes, as before.
 - **Who sends a request is remembered** (`src/people.blood`). onebase looks up the session and the user for every request over HTTP. Here that's done once, and again when the user's document changes, the session ends, other code is deployed, or a minute is over. The server hears of the first three before anybody is told that they're done. Only if another program writes to the SQLite file itself can it take that minute.
 
-**On Postgres** little of this applies. Next to onebase on one core, two rounds: changes are 2.6 to 18 times as fast, one's own documents 5.9 times, and reading one or calling another query 1.8 times. Reading one over HTTP is slower, 3,590 a second next to 4,590. There the caller isn't remembered: several servers may share the database, and one would hear a moment late that somebody has signed out at another.
+With Postgres the caller isn't remembered, and these calls got faster [in another way](#small-reads).
 
 ### How actions and routes got faster
 
@@ -263,6 +263,27 @@ Sending took a transaction each, and each waited about 3 ms for the disk, one af
 - **What one turn of the engine asks leaves in one packet** (`postgres.blood`). Statements nobody waits for aren't confirmed one by one, and a statement's columns are only asked for once.
 
 Identical reads that arrive together run once.
+
+### Small reads
+
+Until December 27, reading one document of somebody signed in was 1.8 times as fast as in onebase over sockets, and slower than onebase over HTTP. Calls per second from 120 clients, the median of three rounds of one second, by turns with onebase. Postgres had other cores of the same machine to itself:
+
+| | onebase, 2 cores | **Blood, 2 cores** | onebase, 1 core | **Blood, 1 core** |
+|---|---|---|---|---|
+| Read one document | 10,905 | **59,375** | 9,104 | **44,462** |
+| Read a list | 8,828 | **70,735** | 7,133 | **42,369** |
+| List one's own documents | 8,369 | **81,661** | 8,172 | **69,406** |
+| Read one of them | 11,988 | **58,397** | 11,351 | **35,520** |
+| The URL of its picture | 9,556 | **44,692** | 9,579 | **25,710** |
+| A query that calls another | 11,549 | **41,520** | 11,975 | **27,100** |
+| Read one, over HTTP | 4,394 | **40,163** | 4,084 | **24,203** |
+| Change one | 241 | **1,132** | 232 | **955** |
+| Change one, over HTTP | 296 | **913** | 250 | **1,002** |
+
+That's 2.3 to 8.5 times as many on one core and 3.1 to 9.8 on two. All but two rows are over sockets.
+
+- **Queries have a short way here too** (`js/remote.ts`), like [those on SQLite](#how-reads-got-faster). onebase passes each through its pool, a transaction, a time limit and a guard, which all wait for each other. What they left behind referred to itself in circles, and a third of the engine's time went into looking for such garbage. Now almost none does.
+- **Who is calling is looked up where the query runs.** Over HTTP, onebase does that in two transactions before the query begins, and all of it ran in the first engine. Now the token goes to an engine for queries together with the call, and one statement in the query's own transaction finds the session and the user. Nothing is remembered, so signing out holds at once, also at another server. If a session is over, unused for a day (then it's prolonged), or its user is gone, the whole request goes to onebase's own code.
 
 ### Which client is used
 
@@ -409,6 +430,7 @@ Each of these makes the same calls to onebase and to this server and compares ev
 - [`compare/deploy.ts`](compare/deploy.ts), 185 answers: pushes by onebase's CLI, 20 that are refused, rollbacks, restarts, variables, and a database passed on to the other server and back. Then 30 deploys while 30 clients read, write and watch, about 900,000 calls each time. No answer came from old code after a deploy was confirmed, and no confirmed write or index entry was lost. After 110 deploys memory was where it was after 10. And 17 deploys while 120 mutations at a time wait (`waiting`): none ran old code after a deploy, and none was missing from a new search index. And 9 deploys that add and drop an index while its documents change (`editing`).
 - [`compare/cache.ts`](compare/cache.ts): results older than a confirmed write, shared random numbers, somebody else's answer, and memory. None were found, and memory stayed level for 600,000 calls.
 - [`compare/postgres.ts`](compare/postgres.ts), 58 checks: 40 clients writing one document, made-up documents that have to come back as the same text, endless queries next to other calls, how many connections there are, two servers on one database, 400 writes at once of which some fail, `kill -9` during writes, and a database that restarts or freezes. No answered write was lost. The first three comparisons were also run on Postgres, with the same result; of `writes.ts` that's 1,051 answers. Besides, connections were cut in the middle of an answer and right before or after a `COMMIT`, and the database was killed seven times: every confirmed write was there once, and none that was said to have failed.
+- [`compare/sessions.ts`](compare/sessions.ts), 77 checks on Postgres: every kind of request with a good and a wrong token, several over one connection in one go or in pieces, sessions that are over, about to be, long unused or gone, a user who is removed or changed, and 50 sessions that end at another server while they're used here. None was still good after that.
 - [`compare/tls.ts`](compare/tls.ts), 310 situations: every `sslmode` with right, wrong, expired and foreign certificates, with `libpq` next to it, which has to connect or refuse in the same places. The same for every `channel_binding`, with eight kinds of certificates, every way to sign in, and somebody in the middle who passes the sign-in along, takes the offer to tie the password out, or asks for it in the clear. Then messages slipped in before the encryption starts, connections that break off or go silent in the handshake, documents of 12 MB, 3,000 calls at once, cancelling, a restart, and 150 times all connections cut.
 - [`limits/stress.ts`](limits/stress.ts): endless and greedy functions, large uploads, clients that read large answers slowly or never, and searching while vectors change.
 - The engine alone, with the compiler's checks for wrong use of memory: 2,290 odd mutations and 882 odd queries of `writes.ts`, and memory running out at 284 points of a mutation and 516 of a query, after which the engine has to answer as before. Nothing was found that's still there, and nothing was left behind.

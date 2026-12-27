@@ -57,6 +57,8 @@ export type Host = {
   isHere(fn: object, scope: Scope): boolean;
   /** Whether the query that runs now won't run again if it takes too long. */
   last(is: boolean): void;
+  /** With Postgres: a client begins to wait for a query, or no longer does. It isn't left to wait for long. */
+  patient(scope: Scope, waits: boolean): void;
 };
 export let host: Host;
 export let runtime: any;
@@ -507,7 +509,7 @@ const bound = (name: string) => (call: { ctxDb: any; again?: () => any }) => {
 };
 const refusals = readerView(DatabaseImpl.prototype) as any;
 const readerParts = { get: bound("get"), query: bound("query"), normalizeId: bound("normalizeId"), insert: null, patch: null, replace: null, delete: null };
-const readerDb = template<Query>(refusals, readerParts);
+export const readerDb = template<Query>(refusals, readerParts);
 /** The parts of ctx that the engine has for the calls it runs itself, by their numbers in engines/call.c. */
 const WRITER = ["get", "query", "normalizeId", "insert", "patch", "replace", "delete"] as const;
 const GROUPS = ["auth", "storage", "scheduler"] as const;
@@ -537,7 +539,7 @@ const ofMutation: Parts<Mutation> = {
   runMutation: (m) => m.whole().runMutation,
   components: (m) => m.whole().components,
 };
-const readerCtx = template<Query>({ db: null }, { db: null, ...ofQuery });
+export const readerCtx = template<Query>({ db: null }, { db: null, ...ofQuery });
 const writerCtx = template<Mutation>({ db: null }, { db: null, ...ofMutation });
 const engineCtxParts = Object.fromEntries(CTX.map((name, i) => [name, native.part(OF_CTX + i)]));
 const engineReaderCtx = template<Query>({ db: null }, { db: null, ...ofQuery }, {}, engineCtxParts);
@@ -578,7 +580,7 @@ export function enter(scope: Scope, lines: unknown[] | undefined, frame: Functio
   native.context(context);
   return context;
 }
-function contextOf(scope: Scope, lines: unknown[] | undefined, frame: FunctionFrame): unknown[] {
+export function contextOf(scope: Scope, lines: unknown[] | undefined, frame: FunctionFrame): unknown[] {
   const context: unknown[] = [undefined, undefined, undefined];
   context[host.scopes.place] = scope;
   context[capture.place] = lines;

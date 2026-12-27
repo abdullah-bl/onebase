@@ -54,6 +54,10 @@ export class HostPostgres extends PostgresDriver {
   /** Writes that wait for each other are saved together: see writes.ts. */
   readonly pipelined = true;
 
+  /** For remote.ts. */
+  get pool() {
+    return this.inner.sql;
+  }
   private get inner() {
     return this as unknown as { sql: Pool; exec(tx: Pick<Transaction, "unsafe">): Exec };
   }

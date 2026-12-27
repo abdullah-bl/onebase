@@ -180,13 +180,13 @@ priv struct Conn {
     seen_ns: u64 = 0
     /// Tells this client apart from one that had the slot before.
     number: u64 = 0
-    /// Who signed in over this socket, as JSON, and with what.
+    /// Who signed in over this socket, as JSON, and with what. For a request that's `tried` it's the token, as a JSON text.
     who: str = "null"
     token: str = ""
     session: str = ""
     checked_ns: u64 = 0
     subs: Vec<Sub>
-    /// A message still arriving in parts.
+    /// A message still arriving in parts, or a request that's `tried`.
     partial: std.bytes.Bytes
     /// This round's answers.
     results: Vec<Reply>
@@ -219,6 +219,10 @@ priv struct Conn {
     client: str = ""
     /// The request that's arriving has been counted.
     counted: bool = false
+    /// With Postgres: its query and the session's token went to an engine together. If that doesn't work out, the request comes again,
+    /// and goes the `long` way through onebase's own code.
+    tried: bool = false
+    long: bool = false
     /// There was no room for it when it came: see EXTRAS.
     extra: bool = false
     /// It has left, and was a socket.
@@ -827,10 +831,28 @@ priv fn free_conn(mut s: Server, slot: u64) {
         s.active.push(slot)
     }
     s.conns[slot].busy = false
+    if s.conns[slot].tried {
+        s.conns[slot].tried = false
+        s.conns[slot].partial = std.bytes.Bytes.new()
+    }
     s.held -= s.conns[slot].holds
     s.conns[slot].holds = 0
     if s.conns[slot].deaf && s.conns[slot].chunks == 0 { hears(mut s, slot) }
     if s.conns[slot].rx.len() == 0 || s.conns[slot].resuming { return }
+    s.conns[slot].resuming = true
+    s.resumed.push(slot)
+}
+
+/// Its request comes again, for onebase's own code.
+priv fn go_long(mut s: Server, slot: u64) {
+    let rx = std.mem.replace(mut s.conns[slot].partial, std.bytes.Bytes.new())
+    rx.push_bytes(s.conns[slot].rx.view_of())
+    s.conns[slot].rx = move rx
+    s.conns[slot].tried = false
+    s.conns[slot].long = true
+    s.conns[slot].counted = true
+    s.conns[slot].busy = false
+    if s.conns[slot].resuming { return }
     s.conns[slot].resuming = true
     s.resumed.push(slot)
 }
@@ -1001,6 +1023,32 @@ priv fn person_of(mut s: Server, header: str) -> Option<str> needs { onebase.eng
     .Some(who)
 }
 
+/// The largest request that's kept until its query is answered.
+const TRIED: u64 = 65_536
+
+/// With Postgres, a query goes to an engine together with the session's token: who that is gets looked up where it runs, every time,
+/// since another server may have ended the session. Returns whether it's one.
+priv fn try_query(mut s: Server, slot: u64, end: u64, length: u64, target: str) -> bool {
+    let request = s.conns[slot].rx.view_of()[0..end + length]
+    let .Some(token) = onebase.people.token_in(headers(request[0..end], "authorization")) else { return false }
+    let kind = if target == "/api/run" { "null" } else { "\"${target["/api/".len()..]}\"" }
+    let job = try read_call(s.app, request[end..], slot, false, kind)
+    match move job {
+        .Ok(j) => {
+            if !(j.what is .Read) { return false }
+            let who = std.bytes.Bytes.new()
+            std.json.push_str(mut who, token)
+            s.conns[slot].who = std.bytes.Bytes.into_str_lossy(move who)
+            s.conns[slot].partial = onebase.app.copied(request)
+            s.conns[slot].tried = true
+            s.conns[slot].busy = true
+            s.jobs.push(move j)
+            true
+        }
+        .Err(_) => false
+    }
+}
+
 /// Handles one request, if all of it has arrived. Returns whether to look for another.
 priv fn next_request(mut s: Server, slot: u64) -> bool needs { onebase.engine.Js } {
     let .Some(end) = head_end(s.conns[slot].rx.view_of()) else {
@@ -1136,6 +1184,12 @@ priv fn next_request(mut s: Server, slot: u64) -> bool needs { onebase.engine.Js
         return false
     }
     s.conns[slot].counted = false
+    let long = std.mem.replace(mut s.conns[slot].long, false)
+    if call && !plain && !long && whole is .None && end + length <= TRIED && s.app.remote is .Some(_) && try_query(mut s, slot, end, length, target) {
+        s.conns[slot].rx.consume(end + length)
+        return true
+    }
+    let head = s.conns[slot].rx.view_of()[line_end + 2..end]
     let known: Option<str> = if call && !plain { person_of(mut s, headers(head, "authorization")) } else { .None }
     if !plain && known is .None {
         let host = header(head, "host") ?? "localhost"
@@ -1845,7 +1899,7 @@ priv fn finish_done(mut s: Server, move done: Vec<onebase.writer.Done>, mut answ
                 _ => answered.push(Answered { job: move p.job, tail: onebase.app.tail_of(d.about, d.value.view_of()) })
             }
         } else if s.app.remote is .Some(_) {
-            let answer = onebase.app.Answer { tail: onebase.app.tail_of(d.about, d.value.view_of()), reads: onebase.app.texts_of(d.about, "reads"), lost: onebase.app.has(d.about, "lost") }
+            let answer = onebase.app.Answer { tail: onebase.app.tail_of(d.about, d.value.view_of()), reads: onebase.app.texts_of(d.about, "reads"), lost: onebase.app.has(d.about, "lost"), again: onebase.app.has(d.about, "again") }
             found.push(onebase.slow.Found { number: d.id, answer: move answer, ns: 0 })
         }
     }
@@ -2518,6 +2572,11 @@ priv fn take_slow(mut s: Server, move all: Vec<onebase.slow.Found>, lines: oneba
         if remote {
             if x.started { s.running -= 1 }
             if x.reader is .Some(at) { s.readers[at].running -= 1 }
+            // With other code, what was a query may not be one.
+            if (f.answer.again || replaced) && x.renews is .None && x.ask.who.starts_with("\"") {
+                for j in x.jobs { go_long(mut s, j.slot) }
+                return
+            }
         } else if replaced {} else if f.ns < FINE_NS && !f.answer.late { let _ = s.slow_paths.remove(x.ask.path) } else { too_slow(mut s, x.ask.path) }
         if replaced {
             // By now there's other code, and nobody gets what the old one said.

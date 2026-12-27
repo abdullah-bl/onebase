@@ -93,6 +93,8 @@ pub shareable extern service Js {
     fn file_fetch(id: i64, fd: i32, at: i64, most: u64) = "ob_file_fetch";
     fn file_fetched() -> i64 = "ob_file_fetched";
     fn file_send(to: i32, fd: i32, at: i64, most: u64) -> i64 = "ob_file_send";
+    fn send_some(to: i32, @ptr text: [u8], most: u64) -> i64 = "ob_send_some";
+    fn hold_little(listener: i32, most: i32) = "ob_hold_little";
     fn copy(@ptr mut to: [u8], from: Text, len: u64) -> u64 = "memcpy";
 }
 

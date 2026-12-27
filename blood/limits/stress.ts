@@ -126,6 +126,35 @@ const scenarios: Record<string, () => Promise<void>> = {
     }));
     say("20 × 60 MB", { ...tally(all), alive: alive(), others: await stop() });
   },
+  /** Clients that take large answers slowly, on a connection for each: every one another, or all the same. */
+  async slowly() {
+    const { connect } = await import("node:net");
+    for (const [clients, mb, pause, same] of [[100, 20, 5, false], [200, 5, 100, false], [200, 5, 200, true], [1000, 1, 200, true]] as const) {
+      const stop = others();
+      const end = Date.now() + 4000;
+      const one = (n: number) => new Promise<Reply>((done) => {
+        const at = performance.now(), body = JSON.stringify({ path: "bad:large", args: { n, size: mb * 1_000_000 } });
+        let head = "", left = -1;
+        const s = connect(port, "127.0.0.1", () => s.write(`POST /api/run HTTP/1.1\r\nHost: x\r\nContent-Length: ${body.length}\r\n\r\n${body}`));
+        const over = (status: number) => (s.destroy(), done({ status, ms: performance.now() - at, value: null, retry: /retry-after/i.exec(head)?.[0] ?? null }));
+        s.on("data", (d) => {
+          if (left < 0) {
+            head += d.toString("latin1");
+            const stop = head.indexOf("\r\n\r\n");
+            if (stop < 0) return;
+            left = Number(/content-length: (\d+)/i.exec(head)![1]) - (head.length - stop - 4);
+          } else left -= d.length;
+          if (left <= 0) return over(Number(head.slice(9, 12)));
+          s.pause();
+          setTimeout(() => s.resume(), pause);
+        });
+        s.on("error", () => {}).on("close", () => over(0));
+      });
+      const all = (await Promise.all(Array.from({ length: clients }, async (_, i) => { const mine: Reply[] = []; while (Date.now() < end && alive()) { const r = await one(same ? 0 : i); mine.push(r); if (r.status !== 200) await Bun.sleep(200); } return mine; }))).flat();
+      say(`${clients} × ${mb} MB, ${same ? "the same" : "each another"}, a pause of ${pause} ms after each piece`, { ...tally(all), alive: alive(), rssMb: alive() ? rss() : 0, others: await stop() });
+      if (!alive()) return;
+    }
+  },
   /** Subscribers to large results who never read what they're sent. */
   async deaf() {
     const stop = others();
@@ -143,6 +172,17 @@ const scenarios: Record<string, () => Promise<void>> = {
       await Bun.sleep(15);
     }
     await Bun.sleep(2000);
+    // One that does read gets its result, though the others are in the way.
+    const at = performance.now();
+    const reader = new WebSocket(`${url.replace("http", "ws")}/api/sync`);
+    const served = await new Promise<number | string>((done) => {
+      reader.onopen = () => reader.send(JSON.stringify({ type: "sub", id: 1, path: "bad:large", args: { n: 1000, size: 4_000_000 } }));
+      reader.onmessage = (m) => done(String(m.data).length > 4_000_000 ? Math.round(performance.now() - at) : String(m.data).slice(0, 100));
+      reader.onerror = reader.onclose = () => done("disconnected");
+      setTimeout(() => done("nothing after 40 s"), 40_000);
+    });
+    reader.close();
+    say("one more, who reads: ms until it has its result", served);
     say("150 who never read 4 MB", { refused, cut, alive: alive(), rssMb: alive() ? rss() : 0, others: await stop() });
     for (const s of sockets) s?.terminate?.();
   },

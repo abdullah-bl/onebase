@@ -1,0 +1,117 @@
+/// Large answers on their way to clients. Everyone who gets the same one gets it from the same place, so it takes
+/// memory once, and not once for each of them.
+namespace onebase.texts
+
+priv struct Text {
+    text: std.bytes.Bytes
+    /// How many still need it.
+    users: u64 = 0
+    /// What it takes, in bytes.
+    weight: u64 = 0
+    /// Tells it apart from one that had the place before.
+    number: u64 = 0
+}
+
+pub struct Texts {
+    priv all: Vec<Text>
+    priv free: Vec<u64>
+    priv last: u64 = 0
+    /// About what the system holds of an answer for one client.
+    pub in_system: u64
+    /// What they take, in bytes, with what the system holds of them.
+    pub bytes: u64 = 0
+    /// Something has been let go since this was last set to false.
+    pub freed: bool = false
+}
+
+/// Where a text is, for somebody who doesn't need it to stay.
+@derive(Copy)
+pub struct Place { at: u64 = 0, number: u64 = 0 }
+
+/// A part of what a client is still to get: `before`, and then a text from `start` on.
+pub struct Piece {
+    pub before: std.bytes.Bytes
+    pub text: u64
+    pub start: u64
+    /// How long it is in all.
+    pub size: u64
+}
+
+/// `unsent`: how much the system may take for a client before it's on its way. It needs some more to keep it.
+pub fn Texts.new(unsent: u64) -> Texts { Texts { all: [], free: [], in_system: unsent + unsent / 5 } }
+
+/// Takes one that somebody needs. Returns its place. `twice`: where it's from, it stays as long as it's here.
+pub fn Texts.add(mut t: Texts, text: str, twice: bool) -> u64 {
+    t.last += 1
+    let bytes = std.bytes.Bytes.with_capacity(text.len())
+    bytes.push_str(text)
+    let weight = if twice { text.len() * 2 } else { text.len() }
+    let fresh = Text { text: move bytes, users: 1, weight, number: t.last }
+    t.bytes += weight + t.in_system
+    match (try t.free.pop()) {
+        .Ok(at) => {
+            t.all[at] = move fresh
+            at
+        }
+        .Err(_) => {
+            t.all.push(move fresh)
+            t.all.len() - 1
+        }
+    }
+}
+
+/// One more needs the text at `at`.
+pub fn Texts.hold(mut t: Texts, at: u64) {
+    t.all[at].users += 1
+    t.bytes += t.in_system
+}
+
+/// One of those who needed it doesn't any more.
+pub fn Texts.release(mut t: Texts, at: u64) {
+    t.all[at].users -= 1
+    t.bytes -= t.in_system
+    t.freed = true
+    if t.all[at].users > 0 { return }
+    t.bytes -= t.all[at].weight
+    t.all[at] = Text { text: std.bytes.Bytes.new() }
+    t.free.push(at)
+}
+
+pub fn Texts.place(t: Texts, at: u64) -> Place { Place { at, number: t.all[at].number } }
+
+/// Whether what was put at `p` is still there.
+pub fn Texts.has(t: Texts, p: Place) -> bool { p.number > 0 && t.all[p.at].number == p.number }
+
+/// Holds the text that was put at `p`, if it's still there. Returns its place.
+pub fn Texts.again(mut t: Texts, p: Place) -> Option<u64> {
+    if !t.has(p) { return .None }
+    t.hold(p.at)
+    .Some(p.at)
+}
+
+pub fn Texts.len(t: Texts, at: u64) -> u64 { t.all[at].text.len() }
+
+/// Sends some of the text at `at`, from `start` on: how much, 0 if the client has to take what it was sent first, and below 0 if it has
+/// left.
+pub fn Texts.send(t: Texts, to: i32, at: u64, start: u64, most: u64) -> i64 needs { onebase.engine.Js } {
+    let end = std.num.min(t.all[at].text.len(), start + most)
+    onebase.engine.Js.send_some(to, t.all[at].text.view_range(start, end), end - start)
+}
+
+test "a text stays until nobody needs it" {
+    let t = Texts.new(100)
+    let a = t.add("one", false)
+    let p = t.place(a)
+    assert t.bytes == 3 + 120
+    assert t.again(p) == .Some(a)
+    t.release(a)
+    assert t.len(a) == 3
+    t.release(a)
+    assert t.bytes == 0 && t.freed
+    assert t.again(p) == .None
+    // Its place is used again, and isn't taken for what was there.
+    assert t.add("two", true) == a
+    assert t.again(p) == .None
+    assert t.again(t.place(a)) == .Some(a)
+    assert t.bytes == 6 + 240
+}

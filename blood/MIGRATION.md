@@ -15,7 +15,7 @@ Steps 1 to 5 work: a real onebase app runs on [the new server](README.md). What 
    - The dashboard's logs and counts have queries too.
 4. **Fix what the draft did badly.** Done: vector search on its own thread, its index loaded in the background and changed in place, and work turned away when memory runs low.
    - 80,000 and 120,000 busy connections on 512 MB [no longer end the server](limits/README.md#more-busy-connections-than-fit). It answers those there's room for and tells the others to try again.
-   - *Open:* many large answers at once [can still end it](README.md#whats-missing), if it has many cores and little memory.
+   - Many large answers at once [don't end it any more](README.md#large-answers), however slowly they're read. Those there's no room for wait, and small requests go on.
    - Of 120,000 live subscribers on 512 MB, it now takes in 84,000 and keeps them. It used to take in too many, and [lost them all](limits/README.md#120000-live-subscribers).
    - Searching hardly slows down writes any more: in the first engine they go before actions.
    - Requests can come [in chunks](compare/http.ts), without a `Content-Length`, and over IPv6.

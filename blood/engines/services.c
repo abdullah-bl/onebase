@@ -1153,13 +1153,22 @@ int ob_file_open(const char *path) {
     return fd;
 }
 void ob_file_close(int fd) { close(fd); }
+/* What the system holds for a client, it holds in memory that's ours: up to 4 MB for each that's slow, if we let it. Connections
+   get this from the socket they came in by. */
+void ob_hold_little(int listener, int most) { setsockopt(listener, IPPROTO_TCP, TCP_NOTSENT_LOWAT, &most, sizeof(int)); }
+/* Sends some of a text. Returns as ob_file_send does. */
+int64_t ob_send_some(int to, const char *text, uint64_t most) {
+    ssize_t n;
+    do n = send(to, text, most, MSG_DONTWAIT | MSG_NOSIGNAL);
+    while (n < 0 && errno == EINTR);
+    if (n < 0) return errno == EAGAIN || errno == EWOULDBLOCK ? 0 : -1;
+    return n ? n : -1;
+}
 /* Sends some of it, from the system's own memory. Returns how much, 0 if the client has to take what it was sent first, and
    -1 if it can't be done: the client has left, or the file has become shorter. */
 int64_t ob_file_send(int to, int fd, int64_t at, uint64_t most) {
     off_t from = at;
     ssize_t n;
-    /* What the system holds for a client, it holds in memory that's ours: up to 4 MB for each that's slow, if we let it. */
-    setsockopt(to, IPPROTO_TCP, TCP_NOTSENT_LOWAT, &(int){256 << 10}, sizeof(int));
     do n = sendfile(to, fd, &from, most);
     while (n < 0 && errno == EINTR);
     if (n < 0) return errno == EAGAIN ? 0 : -1;

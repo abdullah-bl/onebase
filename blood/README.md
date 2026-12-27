@@ -313,10 +313,33 @@ A client that stops sending, or doesn't take what it asked for, is let go of aft
 
 Bodies for an app's own HTTP routes pass through in pieces too, if they're larger than 1 MB or don't say how long they are. A route that reads `req.body` bit by bit can take any size up to the limit: eight of 90 MB at once took 77 MB of memory, and 1,900 MB in onebase, which reads them whole first. A route that wants everything at once, with `req.arrayBuffer()` for example, can have 40 MB on a server with 512 MB. Together such bodies may take a sixth of the memory. After that, clients are told to try again.
 
+## Large answers
+
+Many clients that read large results slowly used to fill the memory. An answer was copied for each client and once more into the system's buffers, and when the server noticed, it was too late: with 512 MB it could end, or refused everybody, those with small requests too.
+
+- **One copy for everyone** (`texts.blood`). A result of more than 64 KB isn't copied for each client that gets it. While it's on its way to somebody it also answers whoever asks next, until something it read is written.
+- **Little in the system.** It takes at most 256 KB for each client beyond what's already on its way.
+- **Large ones wait for room.** On their way they may take half of the memory, without the 64 MB that are kept free: 224 MB of 512. The server remembers which functions lately had large results, and their next calls wait until there's room, while others go on. After 15 seconds they're told to try again. When others wait, a client that has taken nothing for 5 seconds is disconnected.
+- **In turns.** Each client gets 256 KB at a time and all of them 8 MB, before small requests have their turn.
+
+Clients that pause after each piece they read, for 4 seconds, with 512 MB:
+
+| | Answered, before → now | Told to try again | Memory at most |
+|---|---|---|---|
+| 200 clients, the same 5 MB, a pause of 200 ms | 209 → 400 | 3,053 → 0 | 466 → 170 MB |
+| 1,000 clients, the same 1 MB, 200 ms | 5,040 → 5,521 | 412 → 0 | 440 → 333 MB |
+| 200 clients, 5 MB of their own, 100 ms | 318 → 274 | 0 → 0 | 328 → 222 MB |
+| 100 clients, 20 MB of their own, 5 ms, on ten cores | the server ended → 127 | → 0 | 512 → 235 MB |
+
+In the third row clients wait for each other now, which costs some answers and keeps 100 MB free.
+
+To 50 clients that read at once, on two cores, the same 5 MB go out at 6.0 GB/s instead of 1.9, and the same 1 MB at 4.5 instead of 3.5. Next to 200 that read the same 5 MB, a small read takes 4 ms instead of 13 (median). When everyone wants another result, making it takes the time, and that's as fast as before.
+
+2,000 clients that all read the same 5 MB from two cores were all served, with 226 MB at most. When each wanted another 5 MB, half were told to try again.
+
 ## What's missing
 
 - **The dashboard** doesn't say when a newer onebase is out. Queries appear in its logs up to a quarter of a second late, and when there are very many, only the first 250 of each quarter of a second from each engine. The counts have them all.
-- **Many large answers at once, on many cores with little memory,** can still end the server: 200 clients that all read the same 5 MB, on ten cores with 512 MB. On two cores it turns some away and stays up.
 - **Live queries** run again a little more often than in onebase. Clients don't notice: an answer that didn't change isn't sent.
 - MySQL and libSQL.
 
@@ -340,6 +363,7 @@ Each of these makes the same calls to onebase and to this server and compares ev
 - [`compare/bodies.ts`](compare/bodies.ts), 81 answers: large bodies for an app's own routes, with and without a length, read whole, bit by bit, halfway or not at all, sent back while they arrive, and clients that leave. Then memory, and how long others wait.
 - [`compare/platform.ts`](compare/platform.ts), 91 answers: scheduler, crons, HTTP routes, variables, `fetch`, timers, components, accounts over HTTP and sockets, files, `kill -9`, and a new schema.
 - [`compare/files.ts`](compare/files.ts), 363 answers: files in S3-compatible storage, here SeaweedFS, also in parts, 24 at once, and when it's down, silent or cut off halfway. 41 signed links are the same as those of Bun's own client. AWS and R2 themselves weren't tested.
+- [`compare/answers.ts`](compare/answers.ts), 42 answers: results around and far over the size from which they aren't copied, over HTTP and sockets, for clients that read slowly or leave halfway, and live ones that change meanwhile. On SQLite and Postgres.
 - [`compare/large.ts`](compare/large.ts), 29 answers: files of 60 MB up and down, parts of files, bodies without a length or over the limit, clients that leave halfway, files missing on the disk. Then memory, and how long others wait.
 - [`compare/check.ts`](compare/check.ts), 67 checks: the protocol, limits on what one call may read and write, concurrent writes, `kill -9` during writes, a database passed from onebase to this server and back, and vector search against a plain comparison of every vector. No answered write was lost, also not in 200 more kills while the log was being moved. A power cut wasn't tested.
 - [`compare/undo.ts`](compare/undo.ts): 20,000 mutations, of which a quarter fail in one of nine ways, most after they have written, next to others in the same transaction. Then `kill -9`. Everything answered was there and nothing of the others. It was also run with a disk that refuses some writes or does half of them, and with 38 deploys meanwhile (`DEPLOYS=1`).
@@ -350,7 +374,7 @@ Each of these makes the same calls to onebase and to this server and compares ev
 - [`compare/cache.ts`](compare/cache.ts): results older than a confirmed write, shared random numbers, somebody else's answer, and memory. None were found, and memory stayed level for 600,000 calls.
 - [`compare/postgres.ts`](compare/postgres.ts), 58 checks: 40 clients writing one document, made-up documents that have to come back as the same text, endless queries next to other calls, how many connections there are, two servers on one database, 400 writes at once of which some fail, `kill -9` during writes, and a database that restarts or freezes. No answered write was lost. The first three comparisons were also run on Postgres, with the same result; of `writes.ts` that's 1,051 answers. Besides, connections were cut in the middle of an answer and right before or after a `COMMIT`, and the database was killed seven times: every confirmed write was there once, and none that was said to have failed.
 - [`compare/tls.ts`](compare/tls.ts), 310 situations: every `sslmode` with right, wrong, expired and foreign certificates, with `libpq` next to it, which has to connect or refuse in the same places. The same for every `channel_binding`, with eight kinds of certificates, every way to sign in, and somebody in the middle who passes the sign-in along, takes the offer to tie the password out, or asks for it in the clear. Then messages slipped in before the encryption starts, connections that break off or go silent in the handshake, documents of 12 MB, 3,000 calls at once, cancelling, a restart, and 150 times all connections cut.
-- [`limits/stress.ts`](limits/stress.ts): endless and greedy functions, large uploads, clients that never read, and searching while vectors change.
+- [`limits/stress.ts`](limits/stress.ts): endless and greedy functions, large uploads, clients that read large answers slowly or never, and searching while vectors change.
 - The `chat`, `jobs` and `notes-auth` examples run on it as they are. `chat` was used in a browser, the other two over HTTP.
 
 ## Older results

@@ -162,10 +162,10 @@ const REPEATED: Record<string, Record<string, string>> = {
     surviveStrayErrors: "240234a1", markImpure: "7fc89f79",
   },
   "engine/http.ts": {
-    identityFromRequest: "74259826", fetch: "8b2924a2",
+    identityFromRequest: "74259826", fetch: "907796eb",
   },
   "engine/mcp.ts": {
-    handle: "5877cfd1",
+    handle: "21ffdaf6",
   },
   "engine/limits.ts": {
     CallBudget: "ba730852",

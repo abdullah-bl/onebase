@@ -3,6 +3,7 @@ import type { UserIdentity } from "../server";
 import { isPlainObject } from "../values";
 import { AuthError } from "./auth";
 import { TokenRejected } from "./jwt";
+import type { Anonymous } from "./mcp";
 import { memoryGauge, type MemoryUse } from "./memory";
 import type { Runtime } from "./runtime";
 import { stableStringify, SubscriptionManager } from "./sync";
@@ -178,6 +179,14 @@ export class RateLimiter {
     return Math.ceil((1 - b.tokens) / rate);
   }
 
+  /** The milliseconds until a token is free, 0 if one is, without taking it. */
+  peek(key: string, now = Date.now()): number {
+    const { max, windowMs } = this.limit;
+    const b = this.buckets.get(key);
+    const tokens = b ? Math.min(max, b.tokens + ((now - b.at) * max) / windowMs) : max;
+    return tokens >= 1 ? 0 : Math.ceil(((1 - tokens) * windowMs) / max);
+  }
+
   describe(): string {
     const { max, windowMs } = this.limit;
     for (const [ms, unit, short] of [[3_600_000, "hour", "h"], [60_000, "minute", "m"], [1000, "second", "s"]] as const) {
@@ -231,6 +240,17 @@ const DROP_SLOW_ABOVE = 0.75;
 const AUTH_CHECK_MS = 30_000;
 /** Sign-in attempts per client address, with or without --rate-limit. */
 const SIGN_IN_LIMIT: RateLimit = { max: 60, windowMs: 60_000 };
+/**
+ * What anyone can store through MCP without an account: per client address and from all of them
+ * together, with or without --rate-limit.
+ */
+const ANONYMOUS_LIMITS: Record<Anonymous, { each: RateLimit; total: RateLimit; refused: string }> = {
+  // Claude and ChatGPT register from their own servers, once per user who connects, so an address
+  // may stand for many users. At 2 KB each, kept for a day, all of them take about 30 MB at most.
+  register: { each: { max: 60, windowMs: 3_600_000 }, total: { max: 600, windowMs: 3_600_000 }, refused: "Too many new agents registered." },
+  // From the user's browser, on the way to the consent page. At 4 KB each, kept for ten minutes, about 25 MB at most.
+  authorize: { each: { max: 60, windowMs: 600_000 }, total: { max: 3000, windowMs: 600_000 }, refused: "Too many attempts to connect an agent." },
+};
 
 /**
  * An address on this machine or a private network. Seen as the client's address, it usually means
@@ -253,6 +273,9 @@ export function serve(opts: ServeOptions): Server<SocketData> {
   const origins = opts.cors?.length && !opts.cors.includes("*") ? new Set(opts.cors.map((o) => o.replace(/\/$/, ""))) : null;
   const limiter = opts.rateLimit ? new RateLimiter(opts.rateLimit) : null;
   const signInLimiter = new RateLimiter(SIGN_IN_LIMIT);
+  const anonymousLimiters = Object.fromEntries(
+    Object.entries(ANONYMOUS_LIMITS).map(([what, { each, total }]) => [what, { each: new RateLimiter(each), total: new RateLimiter(total) }]),
+  ) as Record<Anonymous, { each: RateLimiter; total: RateLimiter }>;
   const adminHost = opts.adminHost?.replace(/^https?:\/\//i, "").replace(/\/.*$/, "").toLowerCase() || null;
   const maxBody = opts.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
 
@@ -324,6 +347,14 @@ export function serve(opts: ServeOptions): Server<SocketData> {
     const retryMs = limiter?.take(ip) ?? 0;
     if (!retryMs) return null;
     return { message: `Too many requests (limit: ${limiter!.describe()}). Try again in ${Math.ceil(retryMs / 1000)}s.`, retryMs };
+  };
+
+  /** The same for what stores a row without an account. One that its address's limit refuses doesn't count toward the total. */
+  const storing = (what: Anonymous, ip: string): { message: string; retryMs: number } | null => {
+    const { each, total } = anonymousLimiters[what];
+    const retryMs = total.peek("") || (localAddress(ip) ? 0 : each.take(ip)) || total.take("");
+    if (!retryMs) return null;
+    return { message: `${ANONYMOUS_LIMITS[what].refused} Try again in ${Math.ceil(retryMs / 60_000)} min.`, retryMs };
   };
 
   const identityFromRequest = async (req: Request) => {
@@ -680,7 +711,7 @@ export function serve(opts: ServeOptions): Server<SocketData> {
         return new Response("Expected a WebSocket upgrade", { status: 400 });
       }
       if (runtime.mcp) {
-        const res = await runtime.mcp.handle(req, url, () => limited(clientIp(req, server)));
+        const res = await runtime.mcp.handle(req, url, () => limited(clientIp(req, server)), (what) => storing(what, clientIp(req, server)));
         if (res) return res;
       }
       if (path.startsWith("/api/")) {

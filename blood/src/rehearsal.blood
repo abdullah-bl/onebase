@@ -48,7 +48,7 @@ pub fn work(asked: std.sync.Channel<Asked>, path: str, plan: onebase.app.Plan, r
             version = next.version
         }
         if engine is .None {
-            if onebase.trial.start(path, plan, plan.limits.memory, next.deployment, b"", bell, true) is .Ready(e) {
+            if onebase.trial.start(path, plan, plan.limits.memory, next.deployment, b"", bell, .Rehearses) is .Ready(e) {
                 onebase.engine.Js.own_time(e)
                 engine = .Some(e)
             }

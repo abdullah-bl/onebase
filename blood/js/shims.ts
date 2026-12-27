@@ -91,7 +91,7 @@ export const TYPES: Record<string, string> = {
 const PIECE = 262_144;
 /** Bun.file(): read when somebody wants what's in it, or a part of one. */
 export class FileBlob extends web.Blob {
-  constructor(readonly name: string, type?: string, readonly from = 0, private readonly to = Infinity) {
+  constructor(readonly name: string, type?: string, readonly from = 0, readonly to = Infinity) {
     super([], { type: type ?? TYPES[/\.([^./]+)$/.exec(name)?.[1]?.toLowerCase() ?? ""] ?? "application/octet-stream" });
   }
   override bytesNow() { return native.readFile(this.name, this.from, Math.min(this.to, Number.MAX_SAFE_INTEGER)); }

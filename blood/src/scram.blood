@@ -1,0 +1,118 @@
+/// SCRAM-SHA-256: how the password is proven to Postgres without telling it, and how Postgres proves that it knows it too
+/// (RFC 5802 and 7677). `pg` can do that as well, but not tie it to an encrypted connection. With that (SCRAM-SHA-256-PLUS),
+/// somebody in the middle who passes everything along is found out, even if nobody checks certificates.
+namespace onebase.scram
+
+/// What the server is told about the encryption underneath. What's said here is part of what both sides sign.
+pub enum Binding {
+    /// There is none, or it isn't to be used.
+    No
+    /// It would have been used, but the server didn't offer it. If it did, somebody took that out, and the server refuses.
+    NotOffered
+    /// The hash of the certificate the server has shown.
+    To(Vec<u8>)
+}
+
+pub struct Client {
+    priv nonce: str
+    /// The first message, without what's about encryption, and that, as the last one repeats it.
+    priv bare: str
+    priv header: str
+    /// The server's signature, once it's known what that has to be.
+    priv expected: [u8; 32]
+    priv answered: bool
+    /// Whether it's tied to the encrypted connection.
+    pub bound: bool
+}
+
+/// More would keep every other connection waiting. Postgres uses 4,096 unless it's told otherwise.
+const MOST_ROUNDS: u32 = 1_000_000
+
+/// Starts signing in. Returns what to say first. `nonce`: letters and digits that nobody can guess.
+pub fn start(nonce: str, binding: Binding) -> (Client, str) fails { pg.Error } { begin("", nonce, binding)? }
+
+/// Postgres takes the user's name from elsewhere.
+priv fn begin(user: str, nonce: str, binding: Binding) -> (Client, str) fails { pg.Error } {
+    if !printable(nonce) { fail pg.Error.Auth("the nonce can't be used") }
+    let header = match binding {
+        .No => "n,,"
+        .NotOffered => "y,,"
+        .To(_) => "p=tls-server-end-point,,"
+    }
+    let repeated = std.bytes.of_str(header)
+    if binding is .To(hash) { repeated.push_bytes(hash.view_of()) }
+    let bare = "n=$user,r=$nonce"
+    let c = Client { nonce: nonce.clone(), bare: bare.clone(), header: std.enc.base64_str(repeated.view_of(), .Standard), expected: [0u8; 32], answered: false, bound: binding is .To(_) }
+    (c, "$header$bare")
+}
+
+priv fn printable(text: str) -> bool {
+    for b in std.bytes.of_str(text) { if b < 0x21 || b > 0x7e || b == ',' { return false } }
+    !text.is_empty()
+}
+
+/// The parts of a message: a letter each, and what it stands for.
+priv fn parts(message: str) -> Vec<(u8, str)> fails { pg.Error } {
+    let out: Vec<(u8, str)> = []
+    for part in message.split(",") {
+        if part.len() < 3 || !std.text.is_ascii_alpha(part.byte(0)) || part.byte(1) != '=' || part.contains("\0") { fail pg.Error.Auth("its part in signing in can't be understood") }
+        // It stands for something that must be understood, and nothing is defined.
+        if part.byte(0) == 'm' { fail pg.Error.Auth("it wants an extension of SCRAM that nobody knows") }
+        out.push((part.byte(0), part[2..part.len()].clone()))
+    }
+    out
+}
+
+/// Answers the server's first message with the proof that we know the password.
+pub fn Client.answer(mut c: Client, password: str, message: str) -> str fails { pg.Error } {
+    if c.answered { fail pg.Error.Auth("it asked for the same proof twice") }
+    let said = parts(message)?
+    if said.len() < 3 || said[0].0 != 'r' || said[1].0 != 's' || said[2].0 != 'i' { fail pg.Error.Auth("its part in signing in is incomplete") }
+    // After those, there may be what nobody has to understand.
+    for i in 3..said.len() { if said[i].0 == 'r' || said[i].0 == 's' || said[i].0 == 'i' { fail pg.Error.Auth("its part in signing in says something twice") } }
+    let nonce = said[0].1.clone()
+    if !printable(nonce) || !nonce.starts_with(c.nonce) || nonce.len() == c.nonce.len() { fail pg.Error.Auth("it answers somebody else's attempt to sign in") }
+    let salt: Vec<u8> = (try std.enc.base64_decode_vec(std.bytes.of_str(said[1].1), .Standard)).ok() ?? []
+    if salt.is_empty() { fail pg.Error.Auth("its salt can't be understood") }
+    let rounds = rounds_of(said[2].1)
+    if rounds == 0 || rounds > MOST_ROUNDS { fail pg.Error.Auth("it wants ${said[2].1} rounds of hashing, and between 1 and $MOST_ROUNDS are possible") }
+
+    let salted: [u8; 32] = [0u8; 32]
+    defer std.mem.volatile_zero(mut salted)
+    if (try std.crypto.pbkdf2_hmac_sha256_into(std.bytes.of_str(password), salt.view_of(), rounds, mut salted)) is .Err(_) { fail pg.Error.Auth("the password can't be hashed") }
+    let last = "c=${c.header},r=$nonce"
+    let both = "${c.bare},$message,$last"
+    let key = std.crypto.hmac_sha256(salted, "Client Key")
+    defer std.mem.volatile_zero(mut key)
+    let signature = std.crypto.hmac_sha256(std.crypto.sha256(key), both)
+    let proof: [u8; 32] = [0u8; 32]
+    for i in 0..32 { proof[i] = key[i] ^ signature[i] }
+    let server_key = std.crypto.hmac_sha256(salted, "Server Key")
+    defer std.mem.volatile_zero(mut server_key)
+    c.expected = std.crypto.hmac_sha256(server_key, both)
+    c.answered = true
+    "$last,p=${std.enc.base64_str(proof, .Standard)}"
+}
+
+/// 0 if it isn't a number as it should be written, or too large for one.
+priv fn rounds_of(text: str) -> u32 {
+    if text.starts_with("0") { return 0 }
+    for b in std.bytes.of_str(text) { if b < '0' || b > '9' { return 0 } }
+    (try std.num.parse_u32(text)).ok() ?? 0
+}
+
+/// Whether the server's last message shows that it knows the password. If not, this fails.
+pub fn Client.check(mut c: Client, message: str) fails { pg.Error } {
+    if !c.answered { fail pg.Error.Auth("it ended signing in before it began") }
+    // It has one try.
+    c.answered = false
+    let expected = c.expected
+    defer std.mem.volatile_zero(mut expected)
+    std.mem.volatile_zero(mut c.expected)
+    let said = parts(message)?
+    if said[0].0 == 'e' { fail pg.Error.Auth("it refused: ${said[0].1}") }
+    if said[0].0 != 'v' { fail pg.Error.Auth("it didn't prove that it knows the password") }
+    for i in 1..said.len() { if said[i].0 == 'v' || said[i].0 == 'e' { fail pg.Error.Auth("its part in signing in says something twice") } }
+    let signature: Vec<u8> = (try std.enc.base64_decode_vec(std.bytes.of_str(said[0].1), .Standard)).ok() ?? []
+    if signature.len() != 32 || !std.crypto.ct_eq(signature.view_of(), expected) { fail pg.Error.Auth("it doesn't know the password: this isn't the server it should be") }
+}

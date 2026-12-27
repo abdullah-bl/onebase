@@ -50,6 +50,7 @@ pub struct Lines {
     pub trials: std.sync.Channel<onebase.trial.Order>
     pub tried: std.sync.Channel<onebase.trial.Tried>
     pub rehearsals: std.sync.Channel<onebase.rehearsal.Asked>
+    pub acts: std.sync.Channel<onebase.acting.Asked>
     /// For the engines that answer queries for a Postgres database, one for each.
     pub to_readers: Vec<std.sync.Channel<onebase.reader.Message>>
 }
@@ -63,12 +64,12 @@ pub fn Lines.new(readers: u64) -> Lines {
         orders: std.sync.Channel.unbounded<onebase.background.Order>(), engines: std.sync.Channel.unbounded<Option<onebase.engine.Engine>>(),
         slow: std.sync.Channel.unbounded<onebase.slow.Asked>(), from_slow: std.sync.Channel.unbounded<onebase.slow.Found>(),
         trials: std.sync.Channel.unbounded<onebase.trial.Order>(), tried: std.sync.Channel.unbounded<onebase.trial.Tried>(),
-        rehearsals: std.sync.Channel.unbounded<onebase.rehearsal.Asked>(),
+        rehearsals: std.sync.Channel.unbounded<onebase.rehearsal.Asked>(), acts: std.sync.Channel.unbounded<onebase.acting.Asked>(),
     }
 }
 
 pub fn Lines.release(move l: Lines) {
-    let Lines { to_writer, from_writer, orders, engines, slow, from_slow, trials, tried, rehearsals, to_readers } = move l
+    let Lines { to_writer, from_writer, orders, engines, slow, from_slow, trials, tried, rehearsals, acts, to_readers } = move l
     std.sync.Channel.release(move to_writer)
     std.sync.Channel.release(move from_writer)
     std.sync.Channel.release(move orders)
@@ -78,6 +79,7 @@ pub fn Lines.release(move l: Lines) {
     std.sync.Channel.release(move trials)
     std.sync.Channel.release(move tried)
     std.sync.Channel.release(move rehearsals)
+    std.sync.Channel.release(move acts)
     Vec.drain_with<std.sync.Channel<onebase.reader.Message>>(move to_readers) { move one => std.sync.Channel.release(move one) }
 }
 
@@ -272,7 +274,7 @@ pub fn App.number(mut a: App) -> u64 {
 pub fn another(path: str, plan: Plan, memory: u64, deployment: Option<str>) -> Option<onebase.engine.Engine>
     needs { onebase.engine.Js, onebase.sqlite.C, std.sys.Clock, std.tasks.Tasks }
 {
-    match onebase.trial.start(path, plan, memory, deployment, b"", 0, false) {
+    match onebase.trial.start(path, plan, memory, deployment, b"", 0, .Reads) {
         .Ready(e) => .Some(e)
         .Broken(_) => .None
     }

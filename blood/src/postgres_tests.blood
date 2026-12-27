@@ -122,7 +122,7 @@ test "columns are asked for once" {
 }
 
 test "a server has to prove that it knows the password" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, onebase.engine.Js } {
         let config = pg.Config.from_url("postgres://a:b@c/d")?
         let c = fresh(1, .SigningIn)
         assert sign_in(mut c, config, 'R', b"\x00\x00\x00\x0aSCRAM-SHA-256\x00\x00") is .Fine
@@ -131,7 +131,7 @@ test "a server has to prove that it knows the password" {
         let d = fresh(1, .SigningIn)
         assert sign_in(mut d, config, 'R', b"\x00\x00\x00\x0cv=AAAA") is .Failed(_)
         assert sign_in(mut d, config, 'Z', b"I") is .Failed(_)
-        // For libpq: MD5, the password itself, and ways that aren't known.
+        // For libpq, as long as nobody insists on encryption: MD5, the password itself, and ways that aren't known.
         let ways: Vec<[u8; 8]> = [b"\x00\x00\x00\x051234", b"\x00\x00\x00\x03\x00\x00\x00\x00", b"\x00\x00\x00\x07\x00\x00\x00\x00"]
         for i in 0..ways.len() {
             let e = fresh(1, .SigningIn)
@@ -140,11 +140,95 @@ test "a server has to prove that it knows the password" {
     }
 }
 
+test "old ways to sign in are for connections that must be encrypted" {
+    provide { std.sys.Host, onebase.engine.Js } {
+        let config = pg.Config.from_url("postgres://user:secret@c/d")?
+        let c = fresh(1, .SigningIn)
+        c.safe = true
+        assert sign_in(mut c, config, 'R', b"\x00\x00\x00\x03") is .Fine
+        assert std.bytes.eq(c.tx.view_of(), b"p\x00\x00\x00\x0bsecret\x00")
+        assert sign_in(mut c, config, 'R', b"\x00\x00\x00\x03") is .Failed(_)
+        let d = fresh(1, .SigningIn)
+        d.safe = true
+        assert sign_in(mut d, config, 'R', b"\x00\x00\x00\x051234") is .Fine
+        assert std.bytes.eq(d.tx.view_of(), b"p\x00\x00\x00\x28md5a99a6be7e121a5acf56c9a416f2f3306\x00")
+        // Without a password libpq may know where to find one.
+        let e = fresh(1, .SigningIn)
+        e.safe = true
+        assert sign_in(mut e, pg.Config.from_url("postgres://user@c/d")?, 'R', b"\x00\x00\x00\x03") is .HandOver
+    }
+}
+
+/// What `ways` a server offers to sign in, as it says so.
+priv fn offers(ways: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be(10)
+    b.push_str(ways)
+    b.push_bytes(b"\x00\x00")
+    b
+}
+
+test "channel_binding=require takes nothing less" {
+    provide { std.sys.Host, onebase.engine.Js } {
+        let config = pg.Config.from_url("postgres://a:b@c/d")?
+        let ways: Vec<std.bytes.Bytes> = [offers("SCRAM-SHA-256"), offers("OTHER"), offers("SCRAM-SHA-256\0SCRAM-SHA-256-PLUS")]
+        for body in ["\0\0\0\0", "\0\0\0\x03", "\0\0\0\x051234", "\0\0\0\x07"] {
+            let b = std.bytes.Bytes.new()
+            b.push_str(body)
+            ways.push(move b)
+        }
+        for way in ways {
+            let c = fresh(1, .SigningIn)
+            c.binding = .Require
+            c.safe = true
+            assert sign_in(mut c, config, 'R', way.view_of()) is .Failed(_)
+            assert c.tx.is_empty()
+        }
+        // Offered on a connection that isn't encrypted, it's refused even if nobody asked for it.
+        let d = fresh(1, .SigningIn)
+        assert sign_in(mut d, config, 'R', offers("SCRAM-SHA-256-PLUS\0SCRAM-SHA-256").view_of()) is .Failed(_)
+        for (query, binding) in [("", Binding.Prefer), ("?channel_binding=prefer", Binding.Prefer), ("?channel_binding=disable", Binding.Disable), ("?channel_binding=require", Binding.Require)] {
+            let t = target_of("postgres://a:b@c/d$query")
+            assert t is .Some(_)
+            if t is .Some(found) { assert found.binding == binding }
+        }
+    }
+}
+
+test "an error before it lets us in may have to do with encryption, a later one doesn't" {
+    provide { std.sys.Host, onebase.engine.Js } {
+        let config = pg.Config.from_url("postgres://a:b@c/d")?
+        let wrong = b"SFATAL\x00C28000\x00Mno\x00\x00"
+        let c = fresh(1, .SigningIn)
+        assert sign_in(mut c, config, 'E', wrong) is .Refused(_)
+        assert sign_in(mut c, config, 'R', b"\x00\x00\x00\x00") is .Fine
+        assert sign_in(mut c, config, 'E', wrong) is .Failed(_)
+    }
+}
+
 test "what an address asks for decides who talks to the server" {
     provide { onebase.engine.Js } {
         for url in ["postgres://a:b@c/d", "postgresql://a@c:5433/d?sslmode=disable", "postgres://a:b@[::1]/d?application_name=x"] { assert direct(url) is .Some(_) }
-        for url in ["postgres://a:b@c/d?sslmode=require", "postgres://a:b@c/d?sslmode=verify-full&sslrootcert=x", "postgres://a:p%C3%A4@c/d", "postgres://a:b@c,e/d", "postgres:///d", "postgres://a:b@c/d?target_session_attrs=read-write"] {
+        for url in ["postgres://a:p%C3%A4@c/d", "postgres://a:b@c,e/d", "postgres:///d", "postgres://a:b@c/d?target_session_attrs=read-write"] {
             assert direct(url) is .None
         }
+    }
+}
+
+test "sslmode and sslrootcert are read as libpq does" {
+    let modes: Vec<(str, Mode, str)> = [
+        ("", .Prefer, ""), ("?sslmode=disable", .Disable, ""), ("?sslmode=allow", .Allow, ""), ("?application_name=x&sslmode=require", .Require, ""), ("?ssl=true", .Require, ""),
+        ("?sslmode=verify-ca&sslrootcert=%2Fa%20b.crt", .VerifyCa, "/a b.crt"), ("?ssl%6Dode=verify-full", .VerifyFull, ""), ("?sslmode=disable&sslmode=require", .Require, ""),
+        ("?sslrootcert=system", .VerifyFull, "system"), ("?sslrootcert=system&sslmode=verify-full&application_name=x", .VerifyFull, "system"),
+    ]
+    for (query, mode, root) in modes {
+        let t = target_of("postgres://a:b@c/d$query")
+        assert t is .Some(_)
+        if t is .Some(found) { assert found.mode == mode && found.root == root && found.config.host == "c" }
+    }
+    // What this doesn't know isn't left out in silence.
+    for query in ["?sslmode=", "?sslmode=REQUIRE", "?sslmode=always", "?ssl=1", "?sslcert=x", "?sslkey=x", "?sslcrl=x", "?channel_binding=", "?channel_binding=always", "?sslsni=0", "?ssl_min_protocol_version=TLSv1.3", "?sslnegotiation=direct",
+        "?sslrootcert=system&sslmode=require", "?sslrootcert=%zz", "?sslrootcert=a%00b", "?sslmode=disable#?sslmode=require"] {
+        assert target_of("postgres://a:b@c/d$query") is .None
     }
 }

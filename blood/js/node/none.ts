@@ -6,4 +6,5 @@ export class Database {
   }
 }
 export const constants = {};
+export const plugin = () => {};
 export default {};

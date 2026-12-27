@@ -7,22 +7,24 @@ Steps 1 to 5 work: a real onebase app runs on [the new server](README.md). What 
    - *Open:* `hot.blood` has the queries and writes. The beginning and end of a mutation are still JavaScript.
    - *Open:* `js/fast.ts` and `hot.blood` repeat about 90 functions and constants of onebase. In the real next version, onebase's own code should take the short way, so that there's one of each.
    - *Open:* `engines/quickjs.patch` needs QuickJS's own test suite (test262) run on it, or its parts offered to the project.
+   - *Open:* actions and HTTP routes are [no faster than in onebase](README.md#whats-missing), and some routes a fifth to two fifths slower on two cores. That hasn't been worked on yet.
    - *Open:* functions that compute a lot are six to seven times slower. An app like that is better off with today's onebase.
 2. **Contain them.** Done: limits on time and memory for each call, and threads, so a stuck or greedy function doesn't stop the server.
-   - An endless mutation [doesn't hold up other writes](README.md#mutations-that-take-long) any more. An action that computes without a pause still does, for up to 5 seconds.
+   - An endless mutation [doesn't hold up other writes](README.md#mutations-that-take-long) any more. Nor does [an endless action or HTTP route](README.md#actions-that-take-long).
 3. **Do the rest of what onebase's engine does.** Done: scheduler, accounts, components, HTTP routes, variables, `fetch`, timers, checking documents when the schema changes, and `onebase deploy`. Comparisons with onebase decided when each was done, not its own test suite, which starts onebase from inside Bun.
    - The dashboard's logs and counts have queries too.
 4. **Fix what the draft did badly.** Done: vector search on its own thread, its index loaded in the background and changed in place, and work turned away when memory runs low.
    - 80,000 and 120,000 busy connections on 512 MB [no longer end the server](limits/README.md#more-busy-connections-than-fit). It answers those there's room for and tells the others to try again.
+   - *Open:* many large answers at once [can still end it](README.md#whats-missing), if it has many cores and little memory.
    - Of 120,000 live subscribers on 512 MB, it now takes in 84,000 and keeps them. It used to take in too many, and [lost them all](limits/README.md#120000-live-subscribers).
    - Searching hardly slows down writes any more: in the first engine they go before actions.
    - Requests can come [in chunks](compare/http.ts), without a `Content-Length`, and over IPv6.
    - `ONEBASE_MAX_READS`, `ONEBASE_MAX_WRITES`, `ONEBASE_MAX_WRITE_MB` and `ONEBASE_MAX_DOCUMENT_MB` work as in onebase. Errors told people to raise them before, but nothing read them.
 5. **Storage.** Done: files in S3-compatible storage, and Postgres. MySQL and libSQL stay with the current version.
    - Reads from Postgres use every core. When they're all different they're [about three times as fast](README.md#postgres) as in onebase on two cores and twice on one.
-   - *Open:* `libpq` is still needed for encrypted connections, so there are two clients to look after. With OpenSSL under the one in Blood it could go.
-   - Files [pass through in pieces](README.md#files), however large they are.
-   - *Open:* bodies for an app's own HTTP routes are still kept in memory whole, up to 64 MB.
+   - Encrypted connections to Postgres [don't need `libpq`](README.md#which-client-is-used) any more: OpenSSL is under the client in Blood.
+   - *Open:* `libpq` is still there for certificates of one's own, several hosts and `PG*` variables, so there are two clients to look after.
+   - Files [pass through in pieces](README.md#files), however large they are, and so do large bodies for an app's own HTTP routes.
 6. **Move over.** SQLite files already work in both directions, so an app can switch, and switch back.
 
 Pin Blood to one version and upgrade on purpose: it calls itself early pre-alpha and changes without staying compatible. Its cryptography is unaudited, so HTTPS is left to a proxy in front, and passwords and signatures to libraries people trust.

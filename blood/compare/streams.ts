@@ -23,7 +23,10 @@ const raw = (s: Server, request: string, ms: number) =>
   });
 
 async function test(s: Server) {
-  const counts = async () => (await (await fetch(`${s.url}/counts`)).json()) as { left: number; made: number };
+  /** What the app tells: how many clients left, and how many MB it has made. */
+  const told: Record<string, number> = { left: 0, made: 0 };
+  const listener = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: (req) => (told[new URL(req.url).pathname.slice(1)]!++, new Response("")) });
+  const tell = `tell=http://127.0.0.1:${listener.port}/`;
   const res = await fetch(`${s.url}/words`);
   const at: number[] = [];
   let words = "";
@@ -47,16 +50,14 @@ async function test(s: Server) {
   say(s.name === "onebase" || head !== "nothing", `${s.name}: HEAD for an endless one is answered (${head})`);
 
   // Clients that leave.
-  const before = (await counts()).left;
   await Promise.all(Array.from({ length: 20 }, async () => {
     const stop = new AbortController();
-    const r = await fetch(`${s.url}/endless`, { signal: stop.signal });
+    const r = await fetch(`${s.url}/endless?${tell}`, { signal: stop.signal });
     await r.body!.getReader().read();
     stop.abort();
   }));
-  let left = 0;
-  for (let i = 0; i < 40 && left < 20; i++) await Bun.sleep(50), (left = (await counts()).left - before);
-  say(left === 20 || s.name === "onebase", `${s.name}: the app hears of ${left} of 20 clients that left`);
+  for (let i = 0; i < 40 && told.left! < 20; i++) await Bun.sleep(50);
+  say(told.left === 20 || s.name === "onebase", `${s.name}: the app hears of ${told.left} of 20 clients that left`);
 
   // 200 MB: right for who reads, and not all in memory for who doesn't.
   const memory = () => Number(/VmRSS:\s+(\d+)/.exec(readFileSync(`/proc/${s.pid}/status`, "utf8"))![1]) >> 10;
@@ -71,11 +72,11 @@ async function test(s: Server) {
   }
   say(size === 200 << 20 && !wrong, `${s.name}: 200 MB, ${wrong} bytes wrong, memory up by ${most - idle} MB at most`);
   most = 0;
-  const idler = connect(Number(new URL(s.url).port), "127.0.0.1", () => (idler.pause(), idler.write("GET /large?mb=200 HTTP/1.1\r\nHost: x\r\n\r\n")));
+  const idler = connect(Number(new URL(s.url).port), "127.0.0.1", () => (idler.pause(), idler.write(`GET /large?mb=200&${tell} HTTP/1.1\r\nHost: x\r\n\r\n`)));
   await Bun.sleep(1500);
-  const { made } = await counts();
+  const made = told.made!;
   clearInterval(gauge);
-  say(s.name === "onebase" || made < 20 << 20, `${s.name}: a client that doesn't read has ${made >> 20} MB made for it`);
+  say(s.name === "onebase" || (made > 0 && made < 20), `${s.name}: a client that doesn't read has ${made} MB made for it`);
   idler.destroy();
 
   // What the dashboard shows live.
@@ -96,6 +97,7 @@ async function test(s: Server) {
   say(counted(), `${s.name}: they have the connections, live queries and memory there are`);
   client.close();
   await reader.cancel();
+  listener.stop(true);
 }
 
 await Promise.all(SERVERS.map(async (which, i) => {

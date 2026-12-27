@@ -2,11 +2,13 @@
 /// the script asks for comes from engines/postgres.c, which also says what the answers look like. Pools and transactions are
 /// up to js/postgres.ts.
 ///
-/// How to sign in, and most of what's said, is the work of Blood's own `pg` package. Its connections aren't used: they wait
-/// for each answer, however long it takes.
+/// Most of what's said is the work of Blood's own `pg` package. Its connections aren't used: they wait for each answer,
+/// however long it takes. Nor is its SCRAM, which can't be tied to an encrypted connection: that's scram.blood.
 ///
-/// What this can't do is left to libpq: encrypted connections, other ways to sign in than SCRAM, and settings it doesn't
-/// know. When the server turns out to want one of those, the connection is handed over.
+/// Encryption is OpenSSL's: engines/tls.c. When to encrypt and whom to trust is as with libpq, sslmode by sslmode.
+///
+/// What this can't do is left to libpq: some ways to sign in, and settings it doesn't know. When the server turns out to want
+/// one of those, the connection is handed over.
 namespace onebase.postgres
 
 /// Something that was sent and hasn't been answered. `id`: 0 if nobody waits for it.
@@ -38,13 +40,26 @@ priv enum Phase {
     Dialing
     /// It has asked whether the server wants to encrypt.
     Asking
+    /// They agree on how to, and the server shows who it is.
+    Shaking
     SigningIn
     Open
     /// It was lost, and the script hasn't closed it yet.
     Gone
-    /// Not a connection for the script: it tells the server to stop what another one does.
+    /// It has told the server to stop what another one does, and waits until that closes it.
     Cancelling
 }
+
+/// libpq's sslmode.
+@derive(Copy, Eq)
+priv enum Mode { Disable, Allow, Prefer, Require, VerifyCa, VerifyFull }
+
+/// libpq's channel_binding: whether to tie the password to the encrypted connection. See scram.blood.
+@derive(Copy, Eq)
+priv enum Binding { Disable, Prefer, Require }
+
+/// The database to connect to. `root`: sslrootcert.
+pub struct Target { priv config: pg.Config, priv mode: Mode, priv root: str, priv binding: Binding }
 
 priv struct Conn {
     number: i32
@@ -52,6 +67,23 @@ priv struct Conn {
     /// What the poller calls it: another for each socket.
     token: u64
     addresses: Vec<std.sys.SocketAddr>
+    /// The one it uses.
+    address: Option<std.sys.SocketAddr>
+    /// Whether it asks for encryption, and whether to try the opposite if that fails: see turn_around, which leaves in `before`
+    /// what went wrong.
+    encrypts: bool
+    again: bool
+    before: str
+    tls: Option<onebase.engine.Tls>
+    /// It's encrypted because the address insists on it. Only then the password itself may be sent.
+    safe: bool
+    /// More has arrived than was taken, which the poller doesn't know.
+    more: bool
+    /// OpenSSL has to say something before it can read on, or hear something before it can write on.
+    read_writes: bool
+    write_reads: bool
+    /// Not a connection for the script: it's there to tell the server to stop what the one with this `pid` does.
+    cancels: bool
     tx: Vec<u8>
     sent: u64
     rx: std.bytes.Bytes
@@ -62,7 +94,10 @@ priv struct Conn {
     opening: i64
     waiting: i64
     news: std.VecDeque<str>
-    scram: Option<pg.ScramClient>
+    binding: Binding
+    scram: Option<onebase.scram.Client>
+    /// It has sent the password, or something made from it, in one of the old ways.
+    told: bool
     /// Whether the server has shown that it knows the password too, and whether it has let us in.
     proven: bool
     welcome: bool
@@ -96,24 +131,73 @@ const MOST: u64 = 1_073_741_824
 const LOST: str = "Lost the connection to the database"
 
 /// How to reach a database from here, or nothing if that takes libpq.
-pub fn direct(url: str) -> Option<pg.Config> needs { onebase.engine.Js } {
+pub fn direct(url: str) -> Option<Target> needs { onebase.engine.Js } {
     if onebase.engine.Js.postgres_environment() != 0 { return .None }
-    let config: pg.Config = match (try pg.Config.from_url(url)) {
-        .Ok(c) => c
-        .Err(_) => return .None
-    }
+    let .Some(t) = target_of(url) else { return .None }
     // Other characters have to be normalized first, which `pg` doesn't do.
-    for b in std.bytes.of_str(config.password) { if b >= 0x80 { return .None } }
+    for b in std.bytes.of_str(t.config.password) { if b >= 0x80 { return .None } }
     // Several servers to choose from.
-    if config.host.contains(",") { return .None }
-    if config.sslmode is .Require | .VerifyFull { return .None }
-    .Some(config)
+    if t.config.host.contains(",") { return .None }
+    if t.mode != .Disable && onebase.engine.Js.tls_files() != 0 { return .None }
+    .Some(t)
 }
+
+/// Takes out what an address says about encryption, of which `pg` only knows a part. It refuses everything else it doesn't know.
+priv fn target_of(url: str) -> Option<Target> {
+    // libpq has no such thing, and would take it for a part of what's before it.
+    if url.contains("#") { return .None }
+    let mark = std.text.find_byte_in(url, 0, url.len(), '?')
+    let left: Vec<str> = []
+    let mode: Option<Mode> = .None
+    let root = ""
+    let binding: Binding = .Prefer
+    if mark < url.len() {
+        let query = url[mark + 1..url.len()].clone()
+        for part in query.split("&") {
+            let equals = std.text.find_byte_in(part, 0, part.len(), '=')
+            let .Some(key) = plain(part[0..equals]) else { return .None }
+            let .Some(value) = plain(if equals < part.len() { part[equals + 1..part.len()] } else { "" }) else { return .None }
+            if key == "sslmode" {
+                let .Some(known) = mode_of(value) else { return .None }
+                mode = .Some(known)
+            }
+            // As libpq reads what's written for Java's driver.
+            else if key == "ssl" && value == "true" { mode = .Some(.Require) }
+            else if key == "sslrootcert" { root = value }
+            else if key == "channel_binding" { binding = if value == "disable" { .Disable } else if value == "prefer" { .Prefer } else if value == "require" { .Require } else { return .None } }
+            else { left.push(part.clone()) }
+        }
+    }
+    let rest = if left.is_empty() { url[0..mark].clone() } else { "${url[0..mark]}?${std.text.join(left, "&")}" }
+    let .Ok(config) = (try pg.Config.from_url(rest)) else { return .None }
+    // libpq insists on this one with the system's certificates, which so many others have as well.
+    if root == "system" && (mode ?? .VerifyFull) != .VerifyFull { return .None }
+    .Some(Target { config, mode: mode ?? (if root == "system" { .VerifyFull } else { .Prefer }), root, binding })
+}
+
+priv fn plain(text: str) -> Option<str> {
+    let out = ""
+    if (try std.enc.push_percent_decode(mut out, text)) is .Err(_) || out.contains("\0") { return .None }
+    .Some(out)
+}
+
+priv fn mode_of(name: str) -> Option<Mode> {
+    if name == "disable" { .Some(.Disable) }
+    else if name == "allow" { .Some(.Allow) }
+    else if name == "prefer" { .Some(.Prefer) }
+    else if name == "require" { .Some(.Require) }
+    else if name == "verify-ca" { .Some(.VerifyCa) }
+    else if name == "verify-full" { .Some(.VerifyFull) }
+    else { .None }
+}
+
+/// Whether it's better not to connect than to do without encryption.
+priv fn insists(mode: Mode) -> bool { mode is .Require | .VerifyCa | .VerifyFull }
 
 priv fn fresh(number: i32, phase: Phase) -> Conn {
     Conn {
-        number, phase, token: 0, addresses: [], tx: [], sent: 0, rx: std.bytes.Bytes.new(), want_write: false, until: 0, opening: 0, waiting: 0, news: std.VecDeque.new(),
-        scram: .None, proven: false, welcome: false, pid: 0, secret: 0, asked: [], first: 0, quiet: false, text: std.bytes.Bytes.new(), rows: 0, fine: true, done: false, columns: [], known: [], spoiled: std.bytes.Bytes.new(),
+        number, phase, token: 0, addresses: [], address: .None, encrypts: false, again: false, before: "", tls: .None, safe: false, more: false, read_writes: false, write_reads: false, cancels: false, tx: [], sent: 0, rx: std.bytes.Bytes.new(), want_write: false, until: 0, opening: 0, waiting: 0, news: std.VecDeque.new(),
+        binding: .Prefer, scram: .None, told: false, proven: false, welcome: false, pid: 0, secret: 0, asked: [], first: 0, quiet: false, text: std.bytes.Bytes.new(), rows: 0, fine: true, done: false, columns: [], known: [], spoiled: std.bytes.Bytes.new(),
     }
 }
 
@@ -322,18 +406,38 @@ priv fn send(mut c: Conn, id: i64, mut a: Asked, now: u64) fails { pg.Error, std
 /// All the connections. Of `fds`, the one at the same place is a connection's socket.
 priv struct All {
     config: pg.Config
+    mode: Mode
+    root: str
+    binding: Binding
     conns: Vec<Conn>
     tokens: u64
 }
 
 priv fn interest(writes: bool) -> std.sys.Interest { if writes { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) } }
 
-priv fn hang_up(mut fds: Vec<Option<std.os.Fd>>, mut poller: std.sys.Poller, at: u64) needs { std.sys.Net, std.sys.Poll } {
+/// Has the poller say when a connection can be written to, or no longer.
+priv fn watch(mut c: Conn, fds: Vec<Option<std.os.Fd>>, mut poller: std.sys.Poller, at: u64, writes: bool) needs { std.sys.Poll } {
+    if writes == c.want_write { return }
+    c.want_write = writes
+    if fds[at] is .Some(fd) { let _ = try std.sys.Poll.modify_fd(mut poller, fd.borrow(), std.sys.Token { raw: c.token }, interest(writes)) }
+}
+
+priv fn hang_up(mut all: All, mut fds: Vec<Option<std.os.Fd>>, mut poller: std.sys.Poller, at: u64) needs { std.sys.Net, std.sys.Poll, onebase.engine.Js } {
+    end_encryption(mut all.conns[at])
     let old = std.mem.replace<Option<std.os.Fd>>(mut fds[at], .None)
     if move old is .Some(fd) {
         let _ = try std.sys.Poll.deregister_fd(mut poller, fd.borrow())
         std.sys.Net.close_quiet(move fd)
     }
+}
+
+/// While the socket is still open: it says goodbye.
+priv fn end_encryption(mut c: Conn) needs { onebase.engine.Js } {
+    if c.tls is .Some(tls) { onebase.engine.Js.tls_end(tls) }
+    c.tls = .None
+    c.more = false
+    c.read_writes = false
+    c.write_reads = false
 }
 
 /// A place for another connection.
@@ -350,11 +454,12 @@ priv fn place(mut all: All, mut fds: Vec<Option<std.os.Fd>>, move c: Conn) -> u6
 }
 
 /// Tries the next address. Returns whether there was one.
-priv fn dial(mut all: All, mut fds: Vec<Option<std.os.Fd>>, mut poller: std.sys.Poller, at: u64) -> bool needs { std.sys.Net, std.sys.Poll } {
-    hang_up(mut fds, mut poller, at)
+priv fn dial(mut all: All, mut fds: Vec<Option<std.os.Fd>>, mut poller: std.sys.Poller, at: u64) -> bool needs { std.sys.Net, std.sys.Poll, onebase.engine.Js } {
+    hang_up(mut all, mut fds, mut poller, at)
     while !all.conns[at].addresses.is_empty() {
         let address = all.conns[at].addresses[0]
         let _ = try all.conns[at].addresses.remove(0)
+        all.conns[at].address = .Some(address)
         let started = try std.sys.Net.connect_start(address)
         if move started is .Ok(start) {
             let fd = match move start {
@@ -368,7 +473,7 @@ priv fn dial(mut all: All, mut fds: Vec<Option<std.os.Fd>>, mut poller: std.sys.
             let old = std.mem.replace<Option<std.os.Fd>>(mut fds[at], .Some(move fd))
             if move old is .Some(left) { std.sys.Net.close_quiet(move left) }
             if watched is .Ok(_) { return true }
-            hang_up(mut fds, mut poller, at)
+            hang_up(mut all, mut fds, mut poller, at)
         }
     }
     false
@@ -383,15 +488,17 @@ priv fn where_to(config: pg.Config) -> Vec<std.sys.SocketAddr> needs { std.sys.D
 
 /// The connection is gone.
 priv fn lose(mut all: All, mut fds: Vec<Option<std.os.Fd>>, mut poller: std.sys.Poller, at: u64, why: str) needs { std.sys.Net, std.sys.Poll, onebase.engine.Js } {
-    let connecting = all.conns[at].phase is .Dialing | .Asking | .SigningIn
-    let message = if connecting { "Can't connect to the database: connection to server at \"${all.config.host}\", port ${all.config.port} failed: $why" } else { "$LOST: $why" }
+    let connecting = all.conns[at].phase is .Dialing | .Asking | .Shaking | .SigningIn
+    let before = all.conns[at].before.clone()
+    let both = if before.is_empty() || before == why { why.clone() } else { "$before; and ${if all.conns[at].encrypts { "with" } else { "without" }} encryption: $why" }
+    let message = if connecting { "Can't connect to the database: connection to server at \"${all.config.host}\", port ${all.config.port} failed: $both" } else { "$LOST: $why" }
     drop_it(mut all, mut fds, mut poller, at, message, "", .Gone)
 }
 
 priv fn drop_it(mut all: All, mut fds: Vec<Option<std.os.Fd>>, mut poller: std.sys.Poller, at: u64, message: str, code: str, then: Phase) needs { std.sys.Net, std.sys.Poll, onebase.engine.Js } {
-    hang_up(mut fds, mut poller, at)
+    hang_up(mut all, mut fds, mut poller, at)
     let number = all.conns[at].number
-    if all.conns[at].phase == .Cancelling {
+    if all.conns[at].cancels {
         all.conns[at] = fresh(0, .Free)
         return
     }
@@ -403,7 +510,9 @@ priv fn drop_it(mut all: All, mut fds: Vec<Option<std.os.Fd>>, mut poller: std.s
 priv fn cancel(mut all: All, mut fds: Vec<Option<std.os.Fd>>, mut poller: std.sys.Poller, at: u64, now: u64) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, onebase.engine.Js } {
     let c = all.conns[at]
     if c.first == c.asked.len() || c.pid == 0 { return }
-    let other = fresh(0, .Cancelling)
+    let other = fresh(0, .Dialing)
+    other.cancels = true
+    other.encrypts = c.tls is .Some(_)
     other.pid = c.pid
     other.secret = c.secret
     other.until = now + CONNECT_NS
@@ -419,6 +528,8 @@ priv enum Step {
     Fine
     /// Something only libpq can do.
     HandOver
+    /// It isn't possible this way, but maybe with encryption, or without.
+    Refused(str)
     In
     Failed(str)
 }
@@ -430,7 +541,15 @@ priv fn start_up(mut c: Conn, config: pg.Config) -> Step {
     if written is .None { .HandOver } else { .Fine }
 }
 
-priv fn sign_in(mut c: Conn, config: pg.Config, tag: u8, body: [u8]) -> Step needs { std.sys.Random } {
+/// The answer to a request for an MD5 password.
+priv fn md5_password(user: str, password: str, salt: [u8]) -> str {
+    let hex = std.enc.hex_str(std.crypto.md5(std.bytes.of_str("$password$user")))
+    let salted = std.bytes.of_str(hex)
+    salted.push_bytes(salt)
+    "md5${std.enc.hex_str(std.crypto.md5(salted))}"
+}
+
+priv fn sign_in(mut c: Conn, config: pg.Config, tag: u8, body: [u8]) -> Step needs { std.sys.Random, onebase.engine.Js } {
     try { sign_in_with(mut c, config, pg.decode_backend(tag, body)?)? } catch {
         pg.Error.Auth(why) => .Failed(why)
         pg.Error.Protocol(why) => .Failed(why)
@@ -438,52 +557,66 @@ priv fn sign_in(mut c: Conn, config: pg.Config, tag: u8, body: [u8]) -> Step nee
     }
 }
 
-priv fn sign_in_with(mut c: Conn, config: pg.Config, move m: pg.BackendMsg) -> Step needs { std.sys.Random } fails { pg.Error, std.Malformed } {
+priv fn sign_in_with(mut c: Conn, config: pg.Config, move m: pg.BackendMsg) -> Step needs { std.sys.Random, onebase.engine.Js } fails { pg.Error, std.Malformed } {
     match move m {
         .AuthOk => {
             // A server that skips the end of it hasn't shown that it knows the password.
             if c.scram is .Some(_) && !c.proven { fail pg.Error.Auth("the server let us in without proving who it is") }
+            // Then there was no question of a password, so nothing shows that this is the right server.
+            if c.binding == .Require && !tied(c) { fail pg.Error.Auth("channel_binding=require, but it let us in without that") }
             c.welcome = true
         }
         .AuthSasl { mechanisms } => {
-            if c.welcome || c.scram is .Some(_) { fail pg.Error.Protocol("it asked for the password twice") }
-            if config.password.is_empty() || !mechanisms.contains("SCRAM-SHA-256") { return .HandOver }
+            if c.welcome || c.told || c.scram is .Some(_) { fail pg.Error.Protocol("it asked for the password twice") }
+            let plus = mechanisms.contains("SCRAM-SHA-256-PLUS")
+            if plus && c.tls is .None { fail pg.Error.Auth("it offers to tie the password to an encrypted connection, but this one isn't: somebody on the way may have taken that off") }
+            let tied = plus && c.binding != .Disable
+            if c.binding == .Require && !tied { fail pg.Error.Auth("channel_binding=require, but it doesn't offer that${if c.tls is .None { " without encryption" } else { "" }}") }
+            if config.password.is_empty() || !(tied || mechanisms.contains("SCRAM-SHA-256")) { return .HandOver }
             let random: Vec<u8> = match (try std.sys.Random.bytes(18)) {
                 .Ok(b) => b
                 .Err(_) => return .Failed("no random bytes from the system")
             }
-            let (scram, first) = pg.ScramClient.client_first(std.enc.base64_str(random.view_of(), .Standard))?
+            let binding: onebase.scram.Binding = if tied { .To(certificate_hash(c)?) } else if c.tls is .None || c.binding == .Disable { .No } else { .NotOffered }
+            let (scram, first) = onebase.scram.start(std.enc.base64_str(random.view_of(), .Standard), binding)?
             c.scram = .Some(move scram)
-            pg.encode_sasl_initial_response("SCRAM-SHA-256", std.bytes.of_str(first).view_of(), mut c.tx)?
+            pg.encode_sasl_initial_response(if tied { "SCRAM-SHA-256-PLUS" } else { "SCRAM-SHA-256" }, std.bytes.of_str(first).view_of(), mut c.tx)?
         }
         .AuthSaslContinue { data } => {
-            if c.scram is .Some(_) && !c.proven {
-                let scram = std.mem.replace<Option<pg.ScramClient>>(mut c.scram, .None)
-                if move scram is .Some(s) {
-                    let last = s.handle_server_first(config.password, std.bytes.to_str(data.view_of())?)?
-                    c.scram = .Some(move s)
-                    pg.encode_sasl_response(std.bytes.of_str(last).view_of(), mut c.tx)?
-                }
+            if c.proven { fail pg.Error.Protocol("unexpected answer while signing in") }
+            let scram = std.mem.replace<Option<onebase.scram.Client>>(mut c.scram, .None)
+            if move scram is .Some(s) {
+                let last = s.answer(config.password, std.bytes.to_str(data.view_of())?)?
+                c.scram = .Some(move s)
+                pg.encode_sasl_response(std.bytes.of_str(last).view_of(), mut c.tx)?
             } else { fail pg.Error.Protocol("unexpected answer while signing in") }
         }
         .AuthSaslFinal { data } => {
-            if c.scram is .Some(_) && !c.proven {
-                let scram = std.mem.replace<Option<pg.ScramClient>>(mut c.scram, .None)
-                if move scram is .Some(s) {
-                    s.verify_server_final(std.bytes.to_str(data.view_of())?)?
-                    c.scram = .Some(move s)
-                    c.proven = true
-                }
+            if c.proven { fail pg.Error.Protocol("unexpected answer while signing in") }
+            let scram = std.mem.replace<Option<onebase.scram.Client>>(mut c.scram, .None)
+            if move scram is .Some(s) {
+                s.check(std.bytes.to_str(data.view_of())?)?
+                c.scram = .Some(move s)
+                c.proven = true
             } else { fail pg.Error.Protocol("unexpected answer while signing in") }
         }
-        .AuthCleartext => return .HandOver
-        .AuthMd5 { .. } => return .HandOver
-        .AuthUnknown(_) => return .HandOver
+        .AuthCleartext => {
+            if !old_way(mut c, config)? { return .HandOver }
+            pg.encode_password(config.password, mut c.tx)?
+        }
+        .AuthMd5 { salt } => {
+            if !old_way(mut c, config)? { return .HandOver }
+            pg.encode_password(md5_password(config.user, config.password, salt), mut c.tx)?
+        }
+        .AuthUnknown(_) => {
+            if c.binding == .Require { fail pg.Error.Auth(ELSEWISE) }
+            return .HandOver
+        }
         .BackendKeyData { pid, secret_key } => {
             c.pid = pid
             c.secret = secret_key
         }
-        .ErrorResponse(e) => return .Failed("${e.severity}: ${e.message}")
+        .ErrorResponse(e) => return if c.welcome { .Failed("${e.severity}: ${e.message}") } else { .Refused("${e.severity}: ${e.message}") }
         .ReadyForQuery { .. } => {
             if !c.welcome { fail pg.Error.Protocol("it's ready before it let us in") }
             return .In
@@ -492,6 +625,28 @@ priv fn sign_in_with(mut c: Conn, config: pg.Config, move m: pg.BackendMsg) -> S
         _ => {}
     }
     .Fine
+}
+
+const ELSEWISE: str = "channel_binding=require, but it wants us to sign in another way"
+
+/// Whether the server has proven that it knows the password, and that the certificate we saw is its own.
+priv fn tied(c: Conn) -> bool { if c.scram is .Some(s) { c.proven && s.bound } else { false } }
+
+priv fn certificate_hash(c: Conn) -> Vec<u8> needs { onebase.engine.Js } fails { pg.Error } {
+    let len: u64 = 0
+    if c.tls is .Some(tls) {
+        if onebase.engine.Js.tls_binding(tls, mut len) is .Some(hash) { return std.bytes.Bytes.into_vec(onebase.engine.read(hash, len)) }
+    }
+    fail pg.Error.Auth("the password can't be tied to a certificate that is signed without a hash of its own, such as Ed25519. channel_binding=disable does without")
+}
+
+/// Whether the password may be sent in a way that whoever listens could use.
+priv fn old_way(mut c: Conn, config: pg.Config) -> bool fails { pg.Error } {
+    if c.binding == .Require { fail pg.Error.Auth(ELSEWISE) }
+    if !c.safe || config.password.is_empty() { return false }
+    if c.told || c.welcome || c.scram is .Some(_) { fail pg.Error.Protocol("it asked for the password twice") }
+    c.told = true
+    true
 }
 
 // ---------- What the server says ----------
@@ -585,10 +740,36 @@ priv fn tell_news(mut c: Conn) needs { onebase.engine.Js } {
     }
 }
 
+/// Takes what has arrived encrypted. Returns why nothing more will come, if so.
+priv fn take_encrypted(mut c: Conn, tls: onebase.engine.Tls) -> Option<str> needs { onebase.engine.Js } {
+    let state: i32 = 0
+    for _ in 0..8 {
+        let n = onebase.engine.Js.tls_read(tls, mut state)
+        if n > 0 {
+            let old = c.rx.len()
+            c.rx.resize(old + n, 0)
+            let _ = onebase.engine.Js.copy(mut c.rx.slice_mut(old, old + n), onebase.engine.Js.tls_text(), n)
+        }
+        if state != TLS_FINE { break }
+    }
+    c.more = state == TLS_FINE
+    c.read_writes = state == TLS_WRITES
+    if state == TLS_CLOSED { .Some("the server closed it") } else if state == TLS_FAILED { .Some(tls_why()) } else { .None }
+}
+
+priv fn tls_why() -> str needs { onebase.engine.Js } {
+    let len: u64 = 0
+    let text = onebase.engine.Js.tls_why(mut len)
+    std.bytes.Bytes.into_str_lossy(onebase.engine.read(text, len))
+}
+
 /// Takes what has arrived.
 priv fn receive(mut all: All, mut fds: Vec<Option<std.os.Fd>>, mut poller: std.sys.Poller, at: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, onebase.engine.Js } {
     let ended: Option<str> = .None
-    for _ in 0..8 {
+    if all.conns[at].tls is .Some(tls) {
+        ended = take_encrypted(mut all.conns[at], tls)
+        watch(mut all.conns[at], fds, mut poller, at, wants_write(all.conns[at]))
+    } else { for _ in 0..8 {
         let got: Result<u64, std.sys.IoError> = if fds[at] is .Some(fd) { try std.sys.Net.recv_upto(fd, mut all.conns[at].rx, READ) } else { return }
         match got {
             .Ok(n) => {
@@ -600,7 +781,7 @@ priv fn receive(mut all: All, mut fds: Vec<Option<std.os.Fd>>, mut poller: std.s
                 break
             }
         }
-    }
+    } }
     if all.conns[at].phase == .Cancelling {
         if ended is .Some(_) { drop_it(mut all, mut fds, mut poller, at, "", "", .Free) }
         return
@@ -609,10 +790,24 @@ priv fn receive(mut all: All, mut fds: Vec<Option<std.os.Fd>>, mut poller: std.s
     let from: u64 = 0
     while true {
         let left = rx.len() - from
-        if all.conns[at].phase == .Asking && left > 0 && rx.byte(from) != 'E' {
+        if all.conns[at].phase == .Asking && left > 0 {
             let answer = rx.byte(from)
             from += 1
-            let step: Step = if answer == 'S' { .HandOver } else if answer == 'N' { start_up(mut all.conns[at], all.config) } else { .Failed("it doesn't speak Postgres's language") }
+            // Whatever comes before the handshake could be from anybody on the way: it mustn't be taken for a part of what's encrypted.
+            if answer == 'S' && left == 1 {
+                encrypt(mut all, mut fds, mut poller, at)
+                return
+            }
+            let step: Step = match answer {
+                'S' => .Failed("it sent something unencrypted after it had agreed to encrypt")
+                'N' => {
+                    all.conns[at].again = false
+                    if insists(all.mode) || all.conns[at].cancels { .Failed("the server doesn't encrypt, but sslmode asks for it") } else { start_up(mut all.conns[at], all.config) }
+                }
+                // Nobody knows yet who says so, so what it says isn't shown.
+                'E' => .Failed("it answered with an error when it was asked to encrypt")
+                _ => .Failed("it doesn't speak Postgres's language")
+            }
             if !follow_step(mut all, mut fds, mut poller, at, step) { return }
             continue
         }
@@ -652,9 +847,13 @@ priv fn follow_step(mut all: All, mut fds: Vec<Option<std.os.Fd>>, mut poller: s
             true
         }
         .HandOver => {
-            hang_up(mut fds, mut poller, at)
+            hang_up(mut all, mut fds, mut poller, at)
             onebase.engine.Js.postgres_hand_over(all.conns[at].opening, all.conns[at].number)
             all.conns[at] = fresh(0, .Free)
+            false
+        }
+        .Refused(why) => {
+            if all.conns[at].again { turn_around(mut all, mut fds, mut poller, at, why) } else { lose(mut all, mut fds, mut poller, at, why) }
             false
         }
         .Failed(why) => {
@@ -662,6 +861,79 @@ priv fn follow_step(mut all: All, mut fds: Vec<Option<std.os.Fd>>, mut poller: s
             false
         }
     }
+}
+
+/// Connects once more, without encryption if this was with it, and the other way round. It isn't given more time for that.
+priv fn turn_around(mut all: All, mut fds: Vec<Option<std.os.Fd>>, mut poller: std.sys.Poller, at: u64, why: str) needs { std.sys.Net, std.sys.Poll, onebase.engine.Js } {
+    hang_up(mut all, mut fds, mut poller, at)
+    let c = fresh(all.conns[at].number, .Dialing)
+    c.opening = all.conns[at].opening
+    c.until = all.conns[at].until
+    c.encrypts = !all.conns[at].encrypts
+    c.binding = all.binding
+    c.before = why.clone()
+    if all.conns[at].address is .Some(address) { c.addresses = [address] }
+    all.conns[at] = move c
+    if !dial(mut all, mut fds, mut poller, at) { lose(mut all, mut fds, mut poller, at, "no route to it") }
+}
+
+// ---------- Encryption ----------
+
+/// See engines/tls.h.
+const TLS_FINE: i32 = 0
+const TLS_READS: i32 = 1
+const TLS_WRITES: i32 = 2
+const TLS_CLOSED: i32 = 3
+const TLS_FAILED: i32 = 4
+
+/// The server has agreed to.
+priv fn encrypt(mut all: All, mut fds: Vec<Option<std.os.Fd>>, mut poller: std.sys.Poller, at: u64) needs { std.sys.Net, std.sys.Poll, onebase.engine.Js } {
+    let trust: i32 = match all.mode {
+        .VerifyFull => 2
+        .VerifyCa => 1
+        _ => 0
+    }
+    let host = std.bytes.of_str("${all.config.host}\0")
+    let root = std.bytes.of_str("${all.root}\0")
+    let started: Option<onebase.engine.Tls> = if fds[at] is .Some(fd) { onebase.engine.Js.tls_start(fd.borrow().raw_fd(), host.view_of(), trust, root.view_of()) } else { return }
+    if started is .Some(tls) {
+        all.conns[at].tls = .Some(tls)
+        all.conns[at].phase = .Shaking
+        shake(mut all, mut fds, mut poller, at)
+    } else { let _ = follow_step(mut all, mut fds, mut poller, at, .Refused(tls_why())) }
+}
+
+/// Goes on with the handshake.
+priv fn shake(mut all: All, mut fds: Vec<Option<std.os.Fd>>, mut poller: std.sys.Poller, at: u64) needs { std.sys.Net, std.sys.Poll, onebase.engine.Js } {
+    let state: i32 = if all.conns[at].tls is .Some(tls) { onebase.engine.Js.tls_shake(tls) } else { return }
+    if state == TLS_READS || state == TLS_WRITES {
+        watch(mut all.conns[at], fds, mut poller, at, state == TLS_WRITES)
+        return
+    }
+    if state != TLS_FINE {
+        let _ = follow_step(mut all, mut fds, mut poller, at, .Refused(tls_why()))
+        return
+    }
+    all.conns[at].safe = insists(all.mode)
+    // OpenSSL may have read further already.
+    all.conns[at].more = true
+    speak(mut all, mut fds, mut poller, at)
+}
+
+/// The first thing the server hears after the question of encryption is settled.
+priv fn speak(mut all: All, mut fds: Vec<Option<std.os.Fd>>, mut poller: std.sys.Poller, at: u64) needs { std.sys.Net, std.sys.Poll, onebase.engine.Js } {
+    if !all.conns[at].cancels {
+        let _ = follow_step(mut all, mut fds, mut poller, at, start_up(mut all.conns[at], all.config))
+        return
+    }
+    let c = all.conns[at]
+    let tx: Vec<u8> = []
+    tx.push_u32_be(16)
+    tx.push_u32_be(80_877_102)
+    tx.push_u32_be(c.pid)
+    tx.push_u32_be(c.secret)
+    all.conns[at].tx = move tx
+    all.conns[at].phase = .Cancelling
 }
 
 /// The socket has connected, or it couldn't.
@@ -679,20 +951,33 @@ priv fn dialed(mut all: All, mut fds: Vec<Option<std.os.Fd>>, mut poller: std.sy
         if !dial(mut all, mut fds, mut poller, at) { lose(mut all, mut fds, mut poller, at, why) }
         return
     }
-    if all.conns[at].phase == .Cancelling {
-        let c = all.conns[at]
-        let tx: Vec<u8> = []
-        tx.push_u32_be(16)
-        tx.push_u32_be(80_877_102)
-        tx.push_u32_be(c.pid)
-        tx.push_u32_be(c.secret)
-        all.conns[at].tx = move tx
-        all.conns[at].pid = 0
-    } else if all.config.sslmode is .Disable {
-        let _ = follow_step(mut all, mut fds, mut poller, at, start_up(mut all.conns[at], all.config))
-    } else {
+    if all.conns[at].encrypts && onebase.engine.Js.tls_there() == 0 {
+        if insists(all.mode) || all.conns[at].cancels {
+            lose(mut all, mut fds, mut poller, at, tls_why())
+            return
+        }
+        // As a libpq that was built without it.
+        all.conns[at].encrypts = false
+        all.conns[at].again = false
+    }
+    if all.conns[at].encrypts {
         all.conns[at].phase = .Asking
         pg.encode_ssl_request(mut all.conns[at].tx)
+    } else { speak(mut all, mut fds, mut poller, at) }
+}
+
+/// Whether what's left to send waits for room in the socket.
+priv fn wants_write(c: Conn) -> bool { c.read_writes || (c.sent < c.tx.len() && !c.write_reads) }
+
+/// Sends what there is, encrypted.
+priv fn send_encrypted(mut c: Conn, tls: onebase.engine.Tls) needs { onebase.engine.Js } {
+    let state: i32 = 0
+    c.sent += onebase.engine.Js.tls_write(tls, c.tx.view_of()[c.sent..c.tx.len()], c.tx.len() - c.sent, mut state)
+    c.write_reads = state == TLS_READS
+    if state == TLS_CLOSED || state == TLS_FAILED {
+        // As in flush().
+        c.tx.clear()
+        c.sent = 0
     }
 }
 
@@ -703,7 +988,8 @@ priv fn flush(mut all: All, mut fds: Vec<Option<std.os.Fd>>, mut poller: std.sys
         all.conns[at].quiet = false
     }
     let size = all.conns[at].tx.len()
-    while all.conns[at].sent < size {
+    if all.conns[at].tls is .Some(tls) { send_encrypted(mut all.conns[at], tls) }
+    else { while all.conns[at].sent < size {
         let took = if fds[at] is .Some(fd) { try std.sys.Net.send_vectored2(fd, all.conns[at].tx.view_of()[all.conns[at].sent..size], b"") } else { return }
         match took {
             .Ok(n) => all.conns[at].sent += n
@@ -717,15 +1003,13 @@ priv fn flush(mut all: All, mut fds: Vec<Option<std.os.Fd>>, mut poller: std.sys
                 break
             }
         }
-    }
+    } }
     let unsent = all.conns[at].sent < all.conns[at].tx.len()
     if !unsent && size > 0 {
         if all.conns[at].tx.cap() > 1_048_576 { all.conns[at].tx = [] } else { all.conns[at].tx.clear() }
         all.conns[at].sent = 0
     }
-    if unsent == all.conns[at].want_write { return }
-    all.conns[at].want_write = unsent
-    if fds[at] is .Some(fd) { let _ = try std.sys.Poll.modify_fd(mut poller, fd.borrow(), std.sys.Token { raw: all.conns[at].token }, interest(unsent)) }
+    watch(mut all.conns[at], fds, mut poller, at, wants_write(all.conns[at]))
 }
 
 // ---------- The task ----------
@@ -747,6 +1031,9 @@ priv fn follow(mut all: All, mut fds: Vec<Option<std.os.Fd>>, mut poller: std.sy
             c.opening = id
             c.until = now + CONNECT_NS
             c.addresses = where_to(all.config)
+            c.encrypts = all.mode != .Disable && all.mode != .Allow
+            c.again = all.mode is .Allow | .Prefer
+            c.binding = all.binding
             let known = !c.addresses.is_empty()
             let at = place(mut all, mut fds, move c)
             if !dial(mut all, mut fds, mut poller, at) { lose(mut all, mut fds, mut poller, at, if known { "no route to it" } else { "no such host" }) }
@@ -796,14 +1083,17 @@ priv fn send_it(mut c: Conn, id: i64, mut a: Asked, now: u64) fails { Unsent } {
 }
 
 /// Follows what's asked until it's told to stop.
-pub fn work(config: pg.Config) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, onebase.engine.Js } {
-    let all = All { config: config.clone(), conns: [], tokens: BELL }
+pub fn work(target: Target) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, onebase.engine.Js } {
+    let all = All { config: target.config.clone(), mode: target.mode, root: target.root.clone(), binding: target.binding, conns: [], tokens: BELL }
     let fds = Vec.new_linear<Option<std.os.Fd>>()
     if (try follow_all(mut all, mut fds)) is .Err(e) {
         std.sys.Stdio.eprintln("Waiting for the database failed: ${e.kind}")
         onebase.engine.Js.postgres_hand_over(0, 0)
     }
-    for at in 0..all.conns.len() { fail_all(mut all.conns[at], "$LOST: the server stops", "") }
+    for at in 0..all.conns.len() {
+        fail_all(mut all.conns[at], "$LOST: the server stops", "")
+        end_encryption(mut all.conns[at])
+    }
     Vec.drain_with<Option<std.os.Fd>>(move fds) { move fd =>
         if move fd is .Some(open) { std.sys.Net.close_quiet(move open) }
     }
@@ -816,17 +1106,22 @@ priv fn follow_all(mut all: All, mut fds: Vec<Option<std.os.Fd>>) needs { std.sy
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity(16)
     while true {
         let next: u64 = 0
-        for c in all.conns { if c.until > 0 && (next == 0 || c.until < next) { next = c.until } }
+        let more = false
+        for c in all.conns {
+            if c.until > 0 && (next == 0 || c.until < next) { next = c.until }
+            if c.more { more = true }
+        }
         let before = std.sys.Clock.now()
-        let rest: Option<u64> = if next == 0 { .None } else { .Some(if next > before { next - before } else { 0 }) }
+        let rest: Option<u64> = if more { .Some(0) } else if next == 0 { .None } else { .Some(if next > before { next - before } else { 0 }) }
         let _ = std.sys.Poll.wait(mut poller, mut events, rest)?
         let now = std.sys.Clock.now()
+        if more { for at in 0..all.conns.len() { if all.conns[at].more { receive(mut all, mut fds, mut poller, at, now) } } }
         for e in events {
             for at in 0..all.conns.len() {
                 if all.conns[at].token != e.token.raw || e.token.raw == BELL { continue }
-                let dialing = all.conns[at].phase == .Dialing || (all.conns[at].phase == .Cancelling && all.conns[at].pid != 0)
-                if dialing { dialed(mut all, mut fds, mut poller, at) }
-                else if e.readable || e.hangup || e.error { receive(mut all, mut fds, mut poller, at, now) }
+                if all.conns[at].phase == .Dialing { dialed(mut all, mut fds, mut poller, at) }
+                else if all.conns[at].phase == .Shaking { shake(mut all, mut fds, mut poller, at) }
+                else if e.readable || e.hangup || e.error || all.conns[at].read_writes { receive(mut all, mut fds, mut poller, at, now) }
                 break
             }
         }

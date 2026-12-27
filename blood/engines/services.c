@@ -6,6 +6,7 @@
 #include "services.h"
 #include <arpa/inet.h>
 #include <sys/socket.h>
+#include <dirent.h>
 #include <dlfcn.h>
 #include <malloc.h>
 #include <poll.h>
@@ -132,28 +133,28 @@ static int64_t number_in(const char *folder, const char *file, const char *name)
 
 /* Where the kernel says how much memory the server may have: the nearest limit that Docker, Kubernetes or systemd
    set (cgroup v2). Empty if there's none. */
-static const char *limited_in(void) {
-    static char folder[500];
-    static int looked;
-    if (!looked) {
-        looked = 1;
-        const char *guard = getenv("ONEBASE_MEMORY_GUARD");
-        char line[300], group[300] = "";
-        FILE *f = guard && (!strcmp(guard, "off") || !strcmp(guard, "0")) ? NULL : fopen("/proc/self/cgroup", "re");
-        while (f && fgets(line, sizeof line, f)) {
-            if (!strncmp(line, "0::/", 4)) snprintf(group, sizeof group, "%.*s", (int)strcspn(line + 3, "\n"), line + 3);
-        }
-        if (f) fclose(f);
-        while (*group) {
-            snprintf(folder, sizeof folder, "/sys/fs/cgroup%s", group);
-            if (number_in(folder, "memory.max", NULL) > 0) break;
-            folder[0] = 0;
-            if (!strcmp(group, "/")) break;
-            char *slash = strrchr(group, '/');
-            slash[slash == group] = 0;
-        }
+static char limited[500];
+static void limit_look(void) {
+    const char *guard = getenv("ONEBASE_MEMORY_GUARD");
+    char line[300], group[300] = "";
+    FILE *f = guard && (!strcmp(guard, "off") || !strcmp(guard, "0")) ? NULL : fopen("/proc/self/cgroup", "re");
+    while (f && fgets(line, sizeof line, f)) {
+        if (!strncmp(line, "0::/", 4)) snprintf(group, sizeof group, "%.*s", (int)strcspn(line + 3, "\n"), line + 3);
     }
-    return folder;
+    if (f) fclose(f);
+    while (*group) {
+        snprintf(limited, sizeof limited, "/sys/fs/cgroup%s", group);
+        if (number_in(limited, "memory.max", NULL) > 0) break;
+        limited[0] = 0;
+        if (!strcmp(group, "/")) break;
+        char *slash = strrchr(group, '/');
+        slash[slash == group] = 0;
+    }
+}
+static const char *limited_in(void) {
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, limit_look);
+    return limited;
 }
 
 /* The most memory the server can have, in bytes. */
@@ -215,12 +216,12 @@ uint64_t ob_cores(void) {
     return sched_getaffinity(0, sizeof cores, &cores) ? 1 : (uint64_t)CPU_COUNT(&cores);
 }
 
-/* Some tasks mostly wait: the first engine's, the background's, the one for pushed code and the two for slow queries. With
+/* Some tasks mostly wait: the first engine's, the background's, the one for pushed code and the two for slow queries, and those for actions. With
    Postgres, those of the engines for queries and the one that talks to the database take the place of these two.
    Each keeps a thread, so there have to be that many more than there are cores. Blood reads this before main(). */
 __attribute__((constructor)) static void enough_threads(void) {
     char n[24];
-    snprintf(n, sizeof n, "%d", (int)ob_cores() + 5 + OB_READERS);
+    snprintf(n, sizeof n, "%d", (int)ob_cores() + 5 + OB_READERS + OB_ACTORS);
     setenv("BLOOD_THREADS", n, 1);
 }
 
@@ -494,6 +495,9 @@ void ob_wal_tend(void) {
     pthread_mutex_unlock(&copying);
 }
 
+/* Takes over `head` and `body`, which came from malloc. */
+void ob_done_pass(int64_t id, int status, char *head, size_t head_len, char *body, size_t body_len) { finish(id, status, head, head_len, body, body_len); }
+
 /* For work done in Blood: `text` is the answer, or if `fine` is 0, what went wrong. */
 void ob_done_say(int64_t id, int fine, const char *text, size_t len) {
     char *head = malloc(len + 1);
@@ -666,19 +670,24 @@ static void *requests_thread(void *unused) {
     return unused;
 }
 
-static int curl_ready(void) {
+/* Libraries are looked for when somebody needs them. Several engines may do so at once. */
+static int curl_there, argon2_there, evp_there;
+
+static void curl_look(void) {
     static const char *const names[] = {
         "global_init", "easy_init", "easy_setopt", "easy_getinfo", "easy_cleanup", "easy_strerror", "slist_append", "slist_free_all",
         "multi_init", "multi_add_handle", "multi_remove_handle", "multi_perform", "multi_poll", "multi_wakeup", "multi_info_read",
     };
-    static int state; /* 1, ready; -1, it isn't there */
-    if (state) return state > 0;
-    state = -1;
     void *lib = dlopen("libcurl.so.4", RTLD_NOW);
     if (!lib) lib = dlopen("libcurl-gnutls.so.4", RTLD_NOW);
-    if (!lib || !load(lib, "curl_", names, (void **)&curl, sizeof names / sizeof *names)) return 0;
-    if (curl.global_init(3) || !(curl.multi = curl.multi_init()) || spawn(requests_thread, NULL)) return 0;
-    return state = 1;
+    if (!lib || !load(lib, "curl_", names, (void **)&curl, sizeof names / sizeof *names)) return;
+    if (curl.global_init(3) || !(curl.multi = curl.multi_init()) || spawn(requests_thread, NULL)) return;
+    curl_there = 1;
+}
+static int curl_ready(void) {
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, curl_look);
+    return curl_there;
 }
 
 /* `headers`: one to a line. */
@@ -722,7 +731,7 @@ void ob_fetch(int64_t id, const char *method, const char *url, const char *heade
 
 void ob_fetch_stop(int64_t id) {
     struct Stop *s = malloc(sizeof *s);
-    if (!s || !curl.multi) return free(s);
+    if (!s || !curl_ready()) return free(s);
     s->id = id;
     pthread_mutex_lock(&lock);
     s->next = stops, stops = s;
@@ -768,16 +777,15 @@ static void *password_thread(void *with) {
     return NULL;
 }
 
+static void argon2_look(void) {
+    void *lib = dlopen("libargon2.so.1", RTLD_NOW);
+    argon2_there = lib && (argon2.hash_encoded = dlsym(lib, "argon2id_hash_encoded")) && (argon2.verify = dlsym(lib, "argon2id_verify")) &&
+                   (argon2.error_message = dlsym(lib, "argon2_error_message"));
+}
 static void password_start(int64_t id, const void *password, size_t len, const char *hash) {
-    static int state;
-    if (!state) {
-        void *lib = dlopen("libargon2.so.1", RTLD_NOW);
-        state = lib && (argon2.hash_encoded = dlsym(lib, "argon2id_hash_encoded")) && (argon2.verify = dlsym(lib, "argon2id_verify")) &&
-                        (argon2.error_message = dlsym(lib, "argon2_error_message"))
-                    ? 1
-                    : -1;
-    }
-    if (state < 0) return finish_failed(id, "Passwords need libargon2 on this server (libargon2-1 in Debian and Ubuntu)");
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, argon2_look);
+    if (!argon2_there) return finish_failed(id, "Passwords need libargon2 on this server (libargon2-1 in Debian and Ubuntu)");
     Password *p = malloc(sizeof *p + len);
     if (!p) abort();
     p->id = id, p->len = len, p->hash = hash ? strdup(hash) : NULL;
@@ -917,6 +925,31 @@ uint64_t ob_file_there(int fd, int64_t at, uint64_t len) {
     return len;
 }
 
+/* What a server that was killed had of files still arriving. Another one may use the folder too, so only what nobody has added to
+   for longer than a client may be silent (IDLE_NS in server.blood). What was too young the first time is gone after the second. */
+#define ABANDONED 600
+
+static void *tidy_thread(void *folder) {
+    for (int again = 0; again < 2; again++) {
+        if (again) sleep(ABANDONED + 60);
+        DIR *d = opendir(folder);
+        for (struct dirent *f; d && (f = readdir(d));) {
+            struct stat st;
+            size_t n = strlen(f->d_name);
+            /* An id, and that. */
+            if (n != 25 || strspn(f->d_name, "0123456789abcdefghijklmnopqrstuvwxyz") != 20 || strcmp(f->d_name + 20, ".part") || fstatat(dirfd(d), f->d_name, &st, AT_SYMLINK_NOFOLLOW)) continue;
+            if (S_ISREG(st.st_mode) && time(NULL) - st.st_mtime > ABANDONED) unlinkat(dirfd(d), f->d_name, 0);
+        }
+        if (d) closedir(d);
+    }
+    free(folder);
+    return NULL;
+}
+void ob_file_tidy(const char *folder) {
+    char *own = strdup(folder);
+    if (own && spawn(tidy_thread, own)) free(own);
+}
+
 /* ---------- SHA-256, which signs function handles and names long indexes: used without libcrypto ---------- */
 
 static uint32_t turn(uint32_t x, int n) { return x >> n | x << (32 - n); }
@@ -1045,17 +1078,19 @@ static void *(*d2i_private)(void **, const uint8_t **, long);
 
 static const char no_crypto[] = "this needs libcrypto on this server (libssl3 in Debian and Ubuntu)";
 
-static int crypto_ready(void) {
+static void evp_look(void) {
     static const char *const names[] = {
         "get_digestbyname", "Digest", "MD_CTX_new", "MD_CTX_free", "DigestVerifyInit", "DigestVerify", "DigestSignInit", "DigestSign", "PKEY_CTX_ctrl_str",
         "PKEY_free", "CIPHER_CTX_new", "CIPHER_CTX_free", "CIPHER_CTX_ctrl", "aes_256_gcm", "CipherInit_ex", "CipherUpdate", "CipherFinal_ex",
     };
-    static int state;
-    if (state) return state > 0;
     void *lib = dlopen("libcrypto.so.3", RTLD_NOW);
-    int fine = lib && load(lib, "EVP_", names, (void **)&evp, sizeof names / sizeof *names);
-    if (fine) fine = (d2i_public = dlsym(lib, "d2i_PUBKEY")) && (d2i_private = dlsym(lib, "d2i_AutoPrivateKey"));
-    return (state = fine ? 1 : -1) > 0;
+    evp_there = lib && load(lib, "EVP_", names, (void **)&evp, sizeof names / sizeof *names) && (d2i_public = dlsym(lib, "d2i_PUBKEY")) &&
+                (d2i_private = dlsym(lib, "d2i_AutoPrivateKey"));
+}
+static int crypto_ready(void) {
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, evp_look);
+    return evp_there;
 }
 
 const char *ob_digest(const char *name, const void *data, size_t len, uint8_t out[64], unsigned *out_len) {

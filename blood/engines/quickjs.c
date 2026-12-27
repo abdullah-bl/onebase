@@ -1627,7 +1627,8 @@ NATIVE(read_file) {
     return result;
 }
 /* file(path, what): what 0, its size, or -1 if there's none; 1, removes it; 2, makes a folder and those above it;
-   3, how many bytes the disk has left; 4, and has in all; 5 and 6: what append() has made of it is all of it, or isn't wanted. */
+   3, how many bytes the disk has left; 4, and has in all; 5 and 6: what append() has made of it is all of it, or isn't wanted;
+   7: a folder where append() may have been cut short. */
 NATIVE(file) {
     int what;
     if (JS_ToInt32(ctx, &what, argv[1])) return JS_EXCEPTION;
@@ -1646,7 +1647,8 @@ NATIVE(file) {
         }
         got = mkdir(copy, 0755) && errno != EEXIST ? -1 : 0;
         free(copy);
-    } else if (what > 4) {
+    } else if (what == 7) ob_file_tidy(path);
+    else if (what > 4) {
         char tmp[4096];
         snprintf(tmp, sizeof tmp, "%s.part", path);
         got = what == 5 ? rename(tmp, path) : unlink(tmp) && errno != ENOENT ? -1 : 0;
@@ -1792,16 +1794,17 @@ NATIVE(postgres_now) {
     return out;
 }
 /* finished(): [id, status, head, body] of something that has ended, or undefined. With status 2, only rows() says what the
-   answer is: that's for whoever asked to call, as it may take more time or memory than there is. */
+   answer is, and with 3, a message from another engine, only message(): that's for whoever asked to call, as it may take more
+   time or memory than there is. */
 NATIVE(finished) {
     ObEngine *e = engine_of(ctx);
     ObDone *d = ob_done(e->owner);
     if (!d) return JS_UNDEFINED;
-    if (d->status == 2) {
+    if (d->status == 2 || d->status == 3) {
         if (e->answer) ob_done_free(e->answer);
         e->answer = d;
-        JSValue parts[2] = {JS_NewInt64(ctx, d->id & ((1ll << OB_OWN) - 1)), js_int32(2)};
-        return JS_NewArrayFrom(ctx, 2, parts);
+        JSValue parts[3] = {JS_NewInt64(ctx, d->id & ((1ll << OB_OWN) - 1)), js_int32(d->status), JS_NewStringLen(ctx, d->status == 3 ? d->head : "", d->status == 3 ? d->head_len : 0)};
+        return JS_NewArrayFrom(ctx, 3, parts);
     }
     JSValue parts[4] = {JS_NewInt64(ctx, d->id & ((1ll << OB_OWN) - 1)), js_int32(d->status), JS_NewStringLen(ctx, d->head ? d->head : "", d->head_len), new_bytes(ctx, d->body, d->body_len)};
     ob_done_free(d);
@@ -1821,6 +1824,127 @@ NATIVE(rows) {
     ob_done_free(d);
     return v;
 }
+
+/* ---------- Messages between engines ---------- */
+
+/* Bytes that are longer go next to a message, not in it, so that they're copied fewer times. */
+#define LARGE 65536
+
+/* Whether a value can go to another engine as it is. If not, workers.ts makes one that can: it knows files and the like. */
+static int can_go(ObEngine *e, JSValueConst v, int depth) {
+    JSContext *ctx = e->ctx;
+    if (!JS_IsObject(v)) return !JS_IsSymbol(v);
+    if (depth == DEPTH) return 0; /* it may be a circle */
+    JSObject *p = JS_VALUE_GET_OBJ(v);
+    if (p->class_id == e->document && document_open(ctx, v)) {
+        JS_FreeValue(ctx, JS_GetException(ctx));
+        return 0;
+    }
+    if (p->class_id == JS_CLASS_ARRAY) {
+        if (!p->fast_array) return 0;
+        for (uint32_t i = 0; i < p->u.array.count; i++)
+            if (!can_go(e, p->u.array.u.values[i], depth + 1)) return 0;
+        return 1;
+    }
+    if (p->class_id == JS_CLASS_DATE) return 1;
+    if (p->class_id == JS_CLASS_ARRAY_BUFFER) return p->u.array_buffer->byte_length <= LARGE;
+    if (is_typed_array(p->class_id)) {
+        JSTypedArray *t = p->u.typed_array;
+        size_t all = t->buffer->u.array_buffer->byte_length;
+        return all <= LARGE && t->length == all;
+    }
+    JSShape *sh = p->shape;
+    if (p->class_id != JS_CLASS_OBJECT || p->is_exotic || (sh->proto && sh->proto != JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_OBJECT]))) return 0;
+    JSShapeProperty *names = get_shape_prop(sh);
+    for (int i = 0; i < sh->prop_count; i++) {
+        if (names[i].atom == JS_ATOM_NULL) continue;
+        if ((names[i].flags & JS_PROP_TMASK) || !can_go(e, p->prop[i].u.value, depth + 1)) return 0;
+    }
+    return 1;
+}
+
+/* post(owner, id, about, value, large): `value` for what enqueue() called `id` in the engine that calls itself `owner`: see
+   ob_own(). It's a copy, as for a thread of Bun's. `about` is a short text, and `large` a list of bytes that go with it. Without
+   that list it first looks whether the value can go like this, and returns false if not. */
+NATIVE(post) {
+    ObEngine *e = engine_of(ctx);
+    int64_t owner, id;
+    if (JS_ToInt64(ctx, &owner, argv[0]) || JS_ToInt64(ctx, &id, argv[1])) return JS_EXCEPTION;
+    int64_t n = 0;
+    if (JS_IsUndefined(argv[4])) {
+        if (!can_go(e, argv[3], 0)) return JS_FALSE;
+    } else if (JS_GetLength(ctx, argv[4], &n)) return JS_EXCEPTION;
+    size_t len, about_len, room;
+    uint8_t *text = JS_WriteObject(ctx, &len, argv[3], JS_WRITE_OBJ_REFERENCE);
+    if (!text) return JS_EXCEPTION;
+    const char *about = JS_ToCStringLen(ctx, &about_len, argv[2]);
+    char *head = about ? malloc(about_len + 1) : NULL, *body = NULL;
+    if (!head) goto fail;
+    memcpy(head, about, about_len + 1);
+    room = 16 + len;
+    for (int64_t i = 0; i < n; i++) {
+        JSValue one = JS_GetPropertyInt64(ctx, argv[4], i);
+        size_t size;
+        const uint8_t *bytes = bytes_of(ctx, one, &size);
+        JS_FreeValue(ctx, one); /* the list still has it */
+        if (!bytes) goto fail;
+        room += 8 + size;
+    }
+    if (!(body = malloc(room))) {
+        JS_ThrowOutOfMemory(ctx);
+        goto fail;
+    }
+    /* How many large ones there are, how long the value is, the value, and then the large ones, each after its length. */
+    char *to = body;
+    uint64_t sizes[2] = {n, len};
+    memcpy(to, sizes, 16), to += 16;
+    memcpy(to, text, len), to += len;
+    for (int64_t i = 0; i < n; i++) {
+        JSValue one = JS_GetPropertyInt64(ctx, argv[4], i);
+        size_t size;
+        const uint8_t *bytes = bytes_of(ctx, one, &size);
+        uint64_t size64 = size;
+        memcpy(to, &size64, 8), to += 8;
+        memcpy(to, bytes, size), to += size;
+        JS_FreeValue(ctx, one);
+    }
+    JS_FreeCString(ctx, about);
+    js_free(ctx, text);
+    ob_done_pass(owner << OB_OWN | id, 3, head, about_len, body, room);
+    return JS_TRUE;
+fail:
+    if (about) JS_FreeCString(ctx, about);
+    free(head);
+    js_free(ctx, text);
+    return JS_EXCEPTION;
+}
+/* message(): the value that finished() has just told of, and the large bytes: [value, ...bytes]. */
+NATIVE(message) {
+    ObEngine *e = engine_of(ctx);
+    ObDone *d = e->answer;
+    if (!d) return refused(ctx, "There's no message.");
+    e->answer = NULL;
+    uint64_t sizes[2];
+    const uint8_t *at = (const uint8_t *)d->body + 16;
+    memcpy(sizes, d->body, 16);
+    JSValue all = JS_NewArray(ctx), v = JS_ReadObject(ctx, at, sizes[1], JS_READ_OBJ_REFERENCE);
+    int bad = JS_IsException(all) || JS_IsException(v) || JS_DefinePropertyValueInt64(ctx, all, 0, v, JS_PROP_C_W_E) < 0;
+    at += sizes[1];
+    for (uint64_t i = 0; i < sizes[0] && !bad; i++) {
+        uint64_t size;
+        memcpy(&size, at, 8), at += 8;
+        v = new_bytes(ctx, at, size);
+        bad = JS_IsException(v) || JS_DefinePropertyValueInt64(ctx, all, i + 1, v, JS_PROP_C_W_E) < 0;
+        at += size;
+    }
+    ob_done_free(d);
+    if (!bad) return all;
+    JS_FreeValue(ctx, all);
+    return JS_EXCEPTION;
+}
+/* owner(): what this engine calls itself for post(). The first engine is 0. */
+NATIVE(owner) { return JS_NewInt64(ctx, engine_of(ctx)->owner); }
+
 /* digest(name, bytes), hmac(key, bytes) */
 NATIVE(digest) {
     size_t n;
@@ -2429,7 +2553,7 @@ ObEngine *ob_js_new(sqlite3 *db, sqlite3 *reader, uint64_t memory) {
         {"context", native_context, 0}, {"wakeAt", native_wake_at, 1}, {"now", native_now, 0}, {"encode", native_encode, 1}, {"decode", native_decode, 1},
         {"writeFile", native_write_file, 2}, {"readFile", native_read_file, 1}, {"append", native_append, 4}, {"sha256", native_sha256, 2}, {"file", native_file, 2}, {"env", native_env, 0}, {"log", native_log, 2},
         {"fetch", native_fetch, 1}, {"password", native_password, 3}, {"finished", native_finished, 0}, {"digest", native_digest, 2}, {"hmac", native_hmac, 2},
-        {"verify", native_verify, 5}, {"sign", native_sign, 3}, {"aes", native_aes, 5}, {"postgres", native_postgres, 6}, {"rows", native_rows, 0}, {"postgresNow", native_postgres_now, 1},
+        {"verify", native_verify, 5}, {"sign", native_sign, 3}, {"aes", native_aes, 5}, {"postgres", native_postgres, 6}, {"rows", native_rows, 0}, {"post", native_post, 5}, {"message", native_message, 0}, {"owner", native_owner, 0}, {"postgresNow", native_postgres_now, 1},
         {"id", native_id, 1}, {"fits", native_fits, 3}, {"stored", native_stored, 1}, {"copy", native_copy, 2}, {"soon", native_soon, 5}, {"after", native_after, 4}, {"strays", native_strays, 0},
         {"wait", native_wait, 2}, {"last", native_last, 1}, {"settled", native_settled, 3},
         {"module", native_module, 4}, {"moduleOver", native_module_over, 1}, {"patience", native_patience, 1}, {"hurry", native_hurry, 2},

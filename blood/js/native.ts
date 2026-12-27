@@ -75,8 +75,8 @@ export type Native = {
   readFile(path: string, from?: number, to?: number): Uint8Array<ArrayBuffer>;
   /** Adds to a file that comes in pieces, on another thread. It's there once file(path, 5) says that was all. */
   append(id: number, path: string, bytes: ArrayBufferView, first: boolean): void;
-  /** 0: its size, or -1. 1: remove it. 2: make a folder. 3, 4: how much the disk has left, and in all. 5, 6: append() is over, or nobody wants what it made. */
-  file(path: string, what: 0 | 1 | 2 | 3 | 4 | 5 | 6): number;
+  /** 0: its size, or -1. 1: remove it. 2: make a folder. 3, 4: how much the disk has left, and in all. 5, 6: append() is over, or nobody wants what it made. 7: a folder where a server that was killed may have left some. */
+  file(path: string, what: 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7): number;
   env(): Record<string, string>;
   log(line: string, isError: boolean): void;
   fetch(id: number, method?: string, url?: string, headers?: string, body?: Uint8Array | null, redirects?: boolean): void;
@@ -90,10 +90,19 @@ export type Native = {
   postgres(id: number, what: 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7, conn: number, sql?: string, params?: (string | null)[], seconds?: number): number;
   /** Waits for the answer, as JSON. null: this server has no Postgres database. undefined: it didn't work. */
   postgresNow(sql: string): string | null | undefined;
-  /** Status 2: rows() has the answer. */
+  /** Status 2: rows() has the answer. 3: message() has it. */
   finished(): [id: number, status: number, head: string, body: Uint8Array<ArrayBuffer>] | undefined;
   /** The rows that finished() has just told of. As from sql(), `doc` is the whole document if there's an `id` and a `ct` before it. */
   rows(): any[] & { count: number };
+  /**
+   * A copy of the value for what listen() called `id` in the engine `owner`. false: it can't go as it is, see workers.ts. With a
+   * list of large bytes to go with it, it doesn't look, but throws.
+   */
+  post(owner: number, id: number, about: string, value: unknown, large?: Uint8Array[]): boolean;
+  /** The message that finished() has just told of, and the large bytes. */
+  message(): [value: any, ...large: Uint8Array<ArrayBuffer>[]];
+  /** What this engine is called there. The first is 0. */
+  owner(): number;
   digest(name: string, data: ArrayBufferView): Uint8Array<ArrayBuffer>;
   /** Nothing: a new hash. With bytes, adds them. With null, ends it. */
   sha256(): Uint8Array<ArrayBuffer>;

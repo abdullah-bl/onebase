@@ -649,6 +649,10 @@ export class FormData {
 
 export type BodyFrom = string | ArrayBuffer | ArrayBufferView | Blob | URLSearchParams | FormData | ReadableStream<Uint8Array> | null | undefined;
 
+/** What Bun makes of a file's type. */
+const WRITTEN: Record<string, string> = Object.fromEntries(["text/plain", "text/html", "text/css", "text/javascript", "application/json"].map((type) => [type, `${type};charset=utf-8`]));
+WRITTEN["application/javascript"] = WRITTEN["text/javascript"]!;
+
 /** What requests and responses share. */
 class Body {
   bodyUsed = false;
@@ -662,7 +666,7 @@ class Body {
     let type: string | null = null;
     if (body instanceof ReadableStream || body instanceof Blob) {
       this.held = body;
-      type = body instanceof Blob ? body.type : null;
+      type = body instanceof Blob ? (WRITTEN[body.type] ?? body.type) : null;
     } else if (body instanceof FormData) {
       const [bytes, multipart] = body.encode();
       this.held = bytes as Uint8Array<ArrayBuffer>;
@@ -676,6 +680,8 @@ class Body {
   }
   /** The file it is, if nobody has read it. */
   get file(): Blob | null { return this.held instanceof Blob ? this.held : null; }
+  /** @internal All of it, or null if there's nothing. undefined: it comes bit by bit, or somebody has read it. */
+  get whole(): Uint8Array<ArrayBuffer> | Blob | null | undefined { return this.held instanceof ReadableStream || this.bodyUsed ? undefined : this.held; }
   /** Whether what's in it may come bit by bit. */
   get streams(): boolean { return this.held instanceof ReadableStream; }
   get body(): ReadableStream<Uint8Array> | null {
@@ -694,7 +700,12 @@ class Body {
     for await (const chunk of held) parts.push(typeof chunk === "string" ? utf8(chunk) : toBytes(chunk));
     return joined(parts);
   }
-  async arrayBuffer() { return (await this.bytes()).slice().buffer; }
+  async arrayBuffer() {
+    const { streams } = this;
+    const bytes = await this.bytes();
+    // What was put together here is nobody else's.
+    return streams && bytes.length === bytes.buffer.byteLength ? bytes.buffer : bytes.slice().buffer;
+  }
   async text() { return native.decode(await this.bytes()).replace(/^\ufeff/, ""); }
   async json() { return JSON.parse(await this.text()); }
   async blob() { return new Blob([await this.bytes()], { type: this.headers.get("content-type") ?? "" }); }
@@ -759,12 +770,19 @@ export class Response extends Body {
   static error() { return new Response(null, { status: 0 }); }
 }
 
-export function structuredClone<T>(value: T, seen = new Map<unknown, unknown>()): T {
+/** `other`: something to have in place of an object, for messages to another engine. */
+export function structuredClone<T>(value: T, seen?: unknown, other?: (value: object) => unknown): T;
+export function structuredClone(value: any, seen: any, other: any): any {
+  return cloned(value, seen instanceof Map ? seen : new Map(), other);
+}
+function cloned<T>(value: T, seen: Map<unknown, unknown>, other?: (value: object) => unknown): T {
   if (typeof value === "function" || typeof value === "symbol") throw new DOMException("The object can not be cloned.", "DataCloneError");
   if (typeof value !== "object" || value === null) return value;
   if (seen.has(value)) return seen.get(value) as T;
   const keep = <C>(copy: C) => (seen.set(value, copy), copy);
-  const again = (v: unknown) => (structuredClone as any)(v, seen);
+  const again = (v: unknown) => cloned(v, seen, other);
+  const instead = other?.(value);
+  if (instead) return keep(instead) as T;
   if (value instanceof Date) return keep(new Date(value)) as T;
   if (value instanceof RegExp) return keep(new RegExp(value.source, value.flags)) as T;
   if (value instanceof ArrayBuffer) return keep(value.slice(0)) as T;

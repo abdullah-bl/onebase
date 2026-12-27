@@ -44,11 +44,14 @@ void ob_wal_gather(int on);
 #define OB_OWNERS 64
 /* So many engines may answer queries for a Postgres database: see reader.blood. */
 #define OB_READERS 8
+/* So many threads run actions: see acting.blood. */
+#define OB_ACTORS 16
 int64_t ob_own(int bell);
 void ob_disown(int64_t owner);
 int ob_done_waiting(int64_t owner);
 ObDone *ob_done(int64_t owner);
 void ob_done_free(ObDone *d);
+void ob_done_pass(int64_t id, int status, char *head, size_t head_len, char *body, size_t body_len);
 void ob_done_say(int64_t id, int fine, const char *text, size_t len);
 
 void ob_fetch(int64_t id, const char *method, const char *url, const char *headers, const void *body, size_t len, int redirects);
@@ -58,6 +61,8 @@ void ob_password_verify(int64_t id, const void *password, size_t len, const char
 
 void ob_sha256(const void *data, size_t len, uint8_t out[32]);
 #define OB_SHA256 128
+/* Removes what's left there of files that arrived when a server was killed, on a thread of its own. */
+void ob_file_tidy(const char *folder);
 /* Adds to a file, or starts it again. When it's done, ob_done() has 1, or -1 with the system's name for what went wrong as `head`. */
 void ob_file_append(int64_t id, const char *path, const void *data, size_t len, int first);
 void ob_sha256_start(void *state);

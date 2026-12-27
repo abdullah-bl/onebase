@@ -64,6 +64,7 @@ export async function load(source: string, id: string, ms: number): Promise<Proj
     throw new OnebaseError("schema.ts must `export default defineSchema({ ... })`.");
   }
   return {
+    source: { bundle: "", id }, // for workers.ts, whose engines get it from the database
     schema: project.schema ?? null,
     modules: project.modules,
     http: project.http ?? null,

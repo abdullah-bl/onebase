@@ -12,6 +12,11 @@ pub struct Engine { priv raw: u64 }
 @derive(Copy)
 pub struct Text { priv raw: u64 }
 
+/// What encrypts one connection, in C's memory.
+@repr(transparent)
+@derive(Copy)
+pub struct Tls { priv raw: u64 }
+
 pub shareable extern service Js {
     fn create(db: onebase.sqlite.Db, reader: onebase.sqlite.Db, memory: u64) -> Engine = "ob_js_new";
     fn free(e: Engine) = "ob_js_free";
@@ -68,6 +73,18 @@ pub shareable extern service Js {
     fn postgres_hand_over(id: i64, conn: i32) = "ob_pg_hand_over";
     fn postgres_tune(fd: i32) = "ob_pg_tune";
     fn postgres_stop() = "ob_pg_stop";
+    /// Encryption for postgres.blood: see tls.c. What a call returns or leaves in `state` is one of its OB_TLS_.
+    fn tls_there() -> i32 = "ob_tls_there";
+    fn tls_files() -> i32 = "ob_tls_files";
+    fn tls_start(fd: i32, @ptr host: [u8], mode: i32, @ptr root: [u8]) -> Option<Tls> = "ob_tls_start";
+    fn tls_shake(t: Tls) -> i32 = "ob_tls_shake";
+    /// The hash that the password is tied to, if there is one.
+    fn tls_binding(t: Tls, mut len: u64) -> Option<Text> = "ob_tls_binding";
+    fn tls_read(t: Tls, mut state: i32) -> u64 = "ob_tls_read";
+    fn tls_text() -> Text = "ob_tls_text";
+    fn tls_write(t: Tls, @ptr from: [u8], len: u64, mut state: i32) -> u64 = "ob_tls_write";
+    fn tls_end(t: Tls) = "ob_tls_end";
+    fn tls_why(mut len: u64) -> Text = "ob_tls_why";
     /// Files on their way to a client. `path` ends in a zero.
     fn file_open(@ptr path: [u8]) -> i32 = "ob_file_open";
     fn file_close(fd: i32) = "ob_file_close";

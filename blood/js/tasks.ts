@@ -8,7 +8,12 @@ type Done = (status: number, head: string, body: Uint8Array<ArrayBuffer>) => voi
 
 /** What AsyncLocalStorage held when the current turn began. */
 export let turn: unknown;
-export const beginTurn = (context: unknown = native.context()) => void (turn = context);
+/** When it began, by native.now(). */
+export let since = 0;
+export const beginTurn = (context: unknown = native.context()) => {
+  turn = context;
+  since = native.now();
+};
 
 /** Called when something goes on that a call waited for. */
 export const resumes: { call: ((context: unknown) => void) | null } = { call: null };
@@ -18,7 +23,7 @@ export function here<A extends unknown[]>(fn: (...args: A) => void): (...args: A
   const context = native.context();
   return (...args) => {
     native.context(context);
-    turn = context;
+    beginTurn(context);
     resumes.call?.(context);
     fn(...args);
   };
@@ -44,6 +49,8 @@ class Timer {
 const heap: Timer[] = [];
 const byNumber = new Map<number, Timer>();
 let count = 0;
+/** How many in the heap have been cleared, about. */
+let cleared = 0;
 const before = (a: Timer, b: Timer) => a.at < b.at || (a.at === b.at && a.order < b.order);
 
 function add(t: Timer) {
@@ -52,7 +59,7 @@ function add(t: Timer) {
   heap[i] = t;
 }
 function first(): Timer | undefined {
-  while (heap.length && !heap[0]!.fn) take();
+  while (heap.length && !heap[0]!.fn) take(), cleared--;
   return heap[0];
 }
 function take() {
@@ -88,7 +95,12 @@ export function clearTimeout(t: Timer | number | null | undefined) {
   const timer = typeof t === "number" ? byNumber.get(t) : t;
   if (!(timer instanceof Timer)) return;
   timer.fn = null;
-  byNumber.delete(timer.order);
+  if (!byNumber.delete(timer.order)) return;
+  // Every call has one for its time limit, which is minutes away for an action. They may not all stay until then.
+  if (++cleared < 1000 || cleared * 2 < heap.length) return;
+  const left = heap.filter((t) => t.fn);
+  heap.length = cleared = 0;
+  for (const t of left) add(t);
 }
 
 // ---------- Work done outside the engine ----------
@@ -101,12 +113,26 @@ export function enqueue(fn: Done): number {
   return requests;
 }
 
+/** The same for whatever comes for a number, until it's taken away. It belongs to nobody's turn. */
+const listening = new Map<number, (status: number, head: string) => void>();
+export function listen(fn: (status: number, head: string) => void): number {
+  listening.set(++requests, fn);
+  return requests;
+}
+export const unlisten = (id: number) => void listening.delete(id);
+
 // ---------- Turns ----------
 
 /** Does one thing that's due. */
 export function runNext() {
   const done = native.finished();
   if (done) {
+    const always = listening.get(done[0]);
+    if (always) {
+      native.context(undefined);
+      beginTurn(undefined);
+      return always(done[1], done[2]);
+    }
     const fn = whenFinished.get(done[0]);
     whenFinished.delete(done[0]);
     return fn?.(done[1], done[2], done[3]);

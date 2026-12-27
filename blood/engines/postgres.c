@@ -4,7 +4,7 @@
      {"rows":[{"id":"a","ct":5,"doc":{...}}],"count":1}        or when it failed        {"message":"...","code":"40001","lost":false}
 
    postgres.blood does the work: requests are written down for it here. What it can't do is left to libpq, in the second half
-   of this file: encrypted connections above all. libpq is only loaded for that. */
+   of this file: settings it doesn't know, and some ways to sign in. libpq is only loaded for that. */
 #define _GNU_SOURCE
 #include "postgres.h"
 #include "services.h"

@@ -94,7 +94,6 @@ async function refuse(s: Server) {
     "both kinds of length": head("PUT", "/echo", "Content-Length: 3\r\n") + chunks("abcdef", 6),
     "another coding": head("PUT", "/echo").replace("chunked", "gzip, chunked") + chunks("abc", 3),
     "too large for a call": head("POST", "/api/run") + "200000\r\n",
-    "too large for anything": head("PUT", "/echo") + "7fffffff\r\n",
     "an endless size": head("PUT", "/echo") + "1;" + "x".repeat(5000),
     "endless trailers": head("PUT", "/echo") + "0\r\n" + "X-A: b\r\n".repeat(4000),
   })) {

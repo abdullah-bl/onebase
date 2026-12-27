@@ -72,11 +72,15 @@ export type Native = {
   runs(needs: unknown[]): void;
   /** The code is another, with these tables: for each its name, its number, whether its documents can be written there, and what they have to be. */
   knows(none: null, generation: number, tables: unknown[]): void;
-  /** One of its functions that can run there. `slow`: when it takes longer than that. */
-  knows(known: object, name: string, fn: object, handler: unknown, args: object, returns: boolean, slow: number, query: boolean): void;
+  /** One of its functions. `slow`: when it takes longer than that. `type`: 0, a mutation that can run there; 1, such a query; 2, any other. `inside`: no client can call it. */
+  knows(known: object, name: string, fn: object, handler: unknown, args: object | null | undefined, returns: boolean, slow: number, type: 0 | 1 | 2, inside: boolean): void;
+  /** Notes that the app has read the clock or a random number. false: it's no call of the engine's. */
+  impure(): boolean;
+  /** What a mutation inside another still did is over: see closeInside() in fast.ts. */
+  nested(call: object): void;
   /** What such a call is from now on: a Query or Mutation. */
   full(call: object): object;
-  /** The getter for a part of ctx.db, by its number there. */
+  /** The getter for a part of ctx, by its number there. */
   part(which: number): () => unknown;
   /** How much more may be noted of what the transaction has done, if the engine has written since the last time. If not, -1. It asks before it does so again. */
   yields(): number;

@@ -1,0 +1,76 @@
+/// Who has lately sent requests over HTTP. Each brings the token of its session along, and onebase looks both the session and the user up
+/// every time. Here that's done once, by an engine of the event loop, and holds until the user's document is written, the session ends,
+/// or other code runs: all of that is heard of before anybody is told that it's done.
+namespace onebase.people
+
+/// `who`: as JSON.
+priv struct Person { who: str, user: str, session: str, until_ns: u64 }
+
+pub struct People {
+    priv by_token: std.SecureMap<str, Person>
+    /// The tokens of a user, and of a session.
+    priv tokens: std.SecureMap<str, Vec<str>>
+}
+
+/// How many are remembered: about 1 KB each.
+const MOST: u64 = 10_000
+/// Whoever is remembered is looked up again after this. It isn't needed, but costs next to nothing.
+const HOLDS_MS: u64 = 60_000
+/// What onebase's session tokens begin with. Others are for the app's own code to check, which may say something else each time.
+const SESSION: str = "ob_s_"
+
+pub fn People.new() -> People needs { std.sys.Random } fails { std.sys.IoError } { People { by_token: std.SecureMap.new()?, tokens: std.SecureMap.new()? } }
+
+/// The session's token in an Authorization header.
+pub fn token_in(header: str) -> Option<str> {
+    if !header.starts_with("Bearer $SESSION") { return .None }
+    .Some(header["Bearer ".len()..].clone())
+}
+
+pub fn People.find(p: People, token: str, now: u64) -> Option<str> {
+    if p.by_token.get_view(token) is .Some(known) && known.until_ns > now { return .Some(known.who.clone()) }
+    .None
+}
+
+/// Remembers what an engine said of a token: see `whose` in runtime.ts.
+pub fn People.note(mut p: People, token: str, about: str, who: str, now: u64) {
+    if p.by_token.len() >= MOST { p.forget_all() }
+    p.forget(token)
+    let user = onebase.app.text_of(about, "user")
+    let session = onebase.app.text_of(about, "session")
+    let ms = std.num.min(HOLDS_MS, std.num.parse_u64(onebase.app.raw_of(about, "ms")) ?? 0)
+    for name in [user.clone(), session.clone()] {
+        let all: Vec<str> = p.tokens.remove(name) ?? []
+        all.push(token.clone())
+        let _ = p.tokens.put(name.clone(), all)
+    }
+    let _ = p.by_token.put(token.clone(), Person { who: who.clone(), user, session, until_ns: now + ms * 1_000_000 })
+}
+
+priv fn People.forget(mut p: People, token: str) {
+    let .Some(known) = p.by_token.remove(token) else { return }
+    for name in [known.user.clone(), known.session.clone()] {
+        let all: Vec<str> = p.tokens.remove(name) ?? []
+        all.retain { t => t != token }
+        if !all.is_empty() { let _ = p.tokens.put(name.clone(), all) }
+    }
+}
+
+/// Documents have been written: these are their keys, as in live.blood.
+pub fn People.wrote(mut p: People, keys: Vec<str>) {
+    if p.tokens.len() == 0 { return }
+    for key in keys {
+        if key.starts_with("i|") { p.over(key[2..]) }
+    }
+}
+
+/// The session has ended, or the user's document is another.
+pub fn People.over(mut p: People, name: str) {
+    let .Some(all) = p.tokens.remove(name) else { return }
+    for token in all { p.forget(token) }
+}
+
+pub fn People.forget_all(mut p: People) {
+    p.by_token.clear()
+    p.tokens.clear()
+}

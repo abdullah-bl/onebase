@@ -93,6 +93,7 @@ const FASTER: Record<string, [from: string, to: string][]> = {
       `const known = new Map<string, string>();\nfunction numbered(sql: string): string {\n  const before = known.get(sql);\n  if (before !== undefined) return before;\n  let i = 0;\n  const made = sql.replace(/\\?/g, () => \`$\${++i}\`);\n  if (i && known.size < 1000) known.set(sql, made);\n  return made;\n}`,
     ],
   ],
+  "engine/guard.ts": [[`function markImpure() {\n`, `function markImpure() {\n  if (native.impure()) return;\n`]],
   "engine/calllog.ts": [
     [`const capture = new AsyncLocalStorage`, `export const capture = new AsyncLocalStorage`],
     [`function reasonOf(`, `export function reasonOf(`],
@@ -167,13 +168,16 @@ const entry = [
  */
 const REPEATED: Record<string, Record<string, string>> = {
   "api.ts": {
-    normalizeFunctionName: "f4302fc",
+    normalizeFunctionName: "f4302fc", getFunctionName: "5ae86a9a",
   },
   "values.ts": {
     validate: "6e787323", isPlainObject: "16874e1e",
   },
   "ids.ts": {
     tableTag: "2e122473", newId: "9918b758", isIdForTable: "e5d7d01d", ID_ALPHABET: "f5277c3b", ID_PATTERN: "85cd053",
+  },
+  "engine/auth.ts": {
+    identifySession: "4cd3edc3", identityFor: "7306faa9",
   },
   "engine/calllog.ts": {
     track: "e95f0e4", "CallLog.add": "81d036ed", "CallLog.measure": "8982e8c4", "TimeRing.add": "38683a97", FN_SLOT_MS: "dbb3355e", SLOW_MS: "4d759c4d",
@@ -194,8 +198,11 @@ const REPEATED: Record<string, Record<string, string>> = {
   "engine/driver.ts": {
     retrying: "a48f4710", savepoint: "f1ba3605", whileOpen: "ad450fba", "PostgresDriver.read": "788c0e3", "PostgresDriver.write": "6132228e", "SqliteDriver.exec": "636d5be5", "SqliteDriver.write": "7c0e3e70",
   },
+  "engine/files.ts": {
+    fileMetadata: "63f17386",
+  },
   "engine/guard.ts": {
-    surviveStrayErrors: "240234a1",
+    surviveStrayErrors: "240234a1", markImpure: "7fc89f79",
   },
   "engine/http.ts": {
     identityFromRequest: "74259826", fetch: "8b2924a2",
@@ -207,7 +214,7 @@ const REPEATED: Record<string, Record<string, string>> = {
     CallBudget: "ba730852",
   },
   "engine/runtime.ts": {
-    nextCreationTime: "a4728045", identify: "62c87c66", actionCtx: "caefb598", runHttpAction: "3fdd5170", runAction: "39303499", withWriter: "fbad4b09", notifyCommit: "9def0777", checkArgs: "e002cc24", checkReturn: "e1372692", newDb: "6dd84fdf", queryCtx: "e6762ba9", mutationCtx: "4c6302cf", invoke: "a5ff0439", runQuery: "6e4e7f9", queryHere: "836bf0f4", runMutation: "b6a33fa2", transact: "cccda2b0", "Deadline.guard": "a4297755", "Deadline.exec": "fd3e8e48", withinLimit: "97acc54e", nestedMutation: "abe2c4b2", flushHooks: "5076a107", resolve: "5346546a", identityFor: "ad5cfafc",
+    nextCreationTime: "a4728045", identify: "62c87c66", actionCtx: "caefb598", runHttpAction: "3fdd5170", runAction: "39303499", withWriter: "fbad4b09", notifyCommit: "9def0777", checkArgs: "e002cc24", checkReturn: "e1372692", newDb: "6dd84fdf", queryCtx: "e6762ba9", mutationCtx: "4c6302cf", invoke: "a5ff0439", runQuery: "6e4e7f9", queryHere: "836bf0f4", runMutation: "b6a33fa2", transact: "cccda2b0", "Deadline.guard": "a4297755", "Deadline.exec": "fd3e8e48", withinLimit: "97acc54e", nestedMutation: "abe2c4b2", flushHooks: "5076a107", resolve: "5346546a", identityFor: "ad5cfafc", authFor: "a8fb4a03", schedulerFor: "4b65d0b5", pokeScheduler: "6dbee971", storageReader: "83d066e4", fileUrl: "cae79ba7",
   },
   "engine/turns.ts": {
     Turns: "1ec76e4f",
@@ -264,7 +271,7 @@ const result = await Bun.build({
           if (!file) throw new Error(`The app uses ${path}, which isn't in this server.`);
           return { path: file };
         });
-        build.onLoad({ filter: /src\/(values|ids|engine\/sync|engine\/calllog|engine\/deployments|engine\/action-pool|engine\/action-thread|engine\/runtime|engine\/database)\.ts$/ }, async ({ path }) => {
+        build.onLoad({ filter: /src\/(values|ids|engine\/guard|engine\/sync|engine\/calllog|engine\/deployments|engine\/action-pool|engine\/action-thread|engine\/runtime|engine\/database)\.ts$/ }, async ({ path }) => {
           let contents = await Bun.file(path).text();
           const file = Object.keys(FASTER).find((f) => path.endsWith(`src/${f}`))!;
           for (const [from, to] of FASTER[file]!) {

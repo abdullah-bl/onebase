@@ -1,5 +1,5 @@
 // ctx.db.query() in every form, right and wrong.
-import { action, anyApi, mutation, query } from "onebase/server";
+import { action, anyApi, internalQuery, mutation, query } from "onebase/server";
 import { v } from "onebase/values";
 
 const { queries } = anyApi as any;
@@ -40,6 +40,10 @@ export const askThere = mutation({ args, handler: (ctx: any, { q }: any) => trie
 export const one = query({ args: { id: v.id("mixed") }, handler: async (ctx: any, { id }: any) => { const d = await ctx.db.get(id); return d && [d.name, d.a ?? null, d.b ?? null, d.c]; } });
 export const oneThere = mutation({ args: { id: v.id("mixed") }, handler: async (ctx: any, { id }: any) => { const d = await ctx.db.get(id); return d && [d.name, d.a ?? null, d.b ?? null, d.c]; } });
 export const ids = query({ args: {}, handler: async (ctx: any) => (await ctx.db.query("mixed").collect()).map((d: any) => d._id) });
+/** Two functions down. */
+export const askInside = query({ args, handler: (ctx: any, { q }: any) => ctx.runQuery(queries.askAgain, { q }) as any });
+export const askAgain = internalQuery({ args, handler: async (ctx: any, { q }: any) => await ctx.runQuery("queries:ask", { q }) });
+export const askInsideThere = mutation({ args, handler: (ctx: any, { q }: any) => ctx.runQuery(queries.askAgain, { q }) as any });
 export const askNested = action({ args, handler: (ctx: any, { q }: any) => ctx.runQuery(queries.ask, { q }) as any });
 
 const all: Record<string, (db: any, ctx: any) => unknown> = {

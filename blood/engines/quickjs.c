@@ -86,7 +86,7 @@ typedef struct {
     size_t memory, most;
 
     sqlite3 *db, *reader; /* the second sees only what has been committed */
-    Statement statements[MAX_STATEMENTS], own[11]; /* `own`: see own_sql */
+    Statement statements[MAX_STATEMENTS], own[14]; /* `own`: see own_sql */
     JSClassID document;
     JSShape *document_shape;
 
@@ -900,6 +900,9 @@ static uint8_t *bytes_of(JSContext *ctx, JSValueConst v, size_t *len) {
 
 static JSValue sql_failed(ObEngine *e, sqlite3 *db) {
     JS_ThrowPlainError(e->ctx, "%s", sqlite3_errmsg(db));
+    JSValue err = JS_GetException(e->ctx);
+    if (JS_IsObject(err) && !JS_IsUncatchableError(err)) JS_DefinePropertyValueStr(e->ctx, err, "name", JS_NewString(e->ctx, "SQLiteError"), JS_PROP_C_W_E); /* as Bun's */
+    JS_Throw(e->ctx, err);
     if (sqlite3_errcode(db) == SQLITE_FULL) {
         JSValue err = JS_GetException(e->ctx);
         JS_SetPropertyStr(e->ctx, err, "code", JS_NewString(e->ctx, "SQLITE_FULL"));
@@ -1180,6 +1183,8 @@ static const char *const own_sql[] = {
     NULL, /* the same, when no index changes by it */
     "SELECT id, tbl, ct, doc FROM documents WHERE id = ?", /* call.c's for the reader */
     "BEGIN", "COMMIT", /* of ob_js_together */
+    "INSERT INTO _scheduled (id, fn, run_at, args, state) VALUES (?, ?, ?, ?, 'pending')",
+    "SELECT 1 FROM _storage WHERE id = ?", "SELECT 1 FROM _storage WHERE id = ?", /* the second for the reader */
 };
 static Statement *own_statement(ObEngine *e, int which, int committed) {
     Statement *st = &e->own[committed && which < 4 ? 4 : which];
@@ -2587,7 +2592,7 @@ ObEngine *ob_js_new(sqlite3 *db, sqlite3 *reader, uint64_t memory) {
         {"module", native_module, 4}, {"moduleOver", native_module_over, 1}, {"patience", native_patience, 1}, {"hurry", native_hurry, 2},
         {"query", native_query, 2}, {"tables", native_tables, 7}, {"settle", native_settle, 3},
         {"plain", native_plain, 1}, {"change", native_change, 6}, {"written", native_written, 0}, {"spend", native_spend, 1}, {"rewrite", native_rewrite, 7}, {"row", native_row, 2}, {"put", native_put, 2},
-        {"runs", native_runs, 1}, {"knows", native_knows, 8}, {"part", native_part, 1}, {"full", native_full, 1}, {"yields", native_yields, 0}, {"noted", native_noted, 0}, {"redo", native_redo, 2}, {"forget", native_forget, 0},
+        {"runs", native_runs, 1}, {"knows", native_knows, 9}, {"impure", native_impure, 0}, {"nested", native_nested, 1}, {"part", native_part, 1}, {"full", native_full, 1}, {"yields", native_yields, 0}, {"noted", native_noted, 0}, {"redo", native_redo, 2}, {"forget", native_forget, 0},
         {"cut", native_cut, 0}, {"answer", native_answer, 0}, {"kept", native_kept, 0}, {"counts", native_counts, 1},
         {"header", native_header, 2}, {"url", native_url, 1}, {"promise", native_promise, 0}, {"fulfil", native_fulfil, 3},
     };

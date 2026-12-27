@@ -123,8 +123,13 @@ export const unlisten = (id: number) => void listening.delete(id);
 
 // ---------- Turns ----------
 
+/** So often what doesn't come from outside goes first: there may always be another answer by the time the last one is dealt with. */
+const TURNS = 16;
+let turns = 0;
+
 /** Does one thing that's due. */
 export function runNext() {
+  if (++turns % TURNS === 0 && (runTimer() || runSoon())) return;
   const done = native.finished();
   if (done) {
     const always = listening.get(done[0]);
@@ -137,14 +142,20 @@ export function runNext() {
     whenFinished.delete(done[0]);
     return fn?.(done[1], done[2], done[3]);
   }
+  runSoon() || runTimer();
+}
+/** These return whether there was one. */
+function runSoon(): boolean {
   const task = soon[from];
-  if (task) {
-    soon[from++] = undefined!;
-    if (from === soon.length) (soon = []), (from = 0);
-    return task();
-  }
+  if (!task) return false;
+  soon[from++] = undefined!;
+  if (from === soon.length) (soon = []), (from = 0);
+  task();
+  return true;
+}
+function runTimer(): boolean {
   const t = first();
-  if (!t || t.at > native.now()) return;
+  if (!t || t.at > native.now()) return false;
   take();
   const fn = t.fn!;
   if (t.every) {
@@ -154,6 +165,7 @@ export function runNext() {
     byNumber.delete(t.order);
   }
   fn();
+  return true;
 }
 
 /** Tells the Blood half when to call again. */

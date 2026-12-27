@@ -9,8 +9,11 @@ enum { OB_TLS_FINE = 0, OB_TLS_READS = 1, OB_TLS_WRITES = 2, OB_TLS_CLOSED = 3, 
 enum { OB_TLS_ANY = 0, OB_TLS_TRUSTED = 1, OB_TLS_FULL = 2 };
 
 int ob_tls_there(void);
-int ob_tls_files(void);
-ObTls *ob_tls_start(int fd, const char *host, int mode, const char *root);
+/* libpq's sslrootcert, sslcert, sslkey, sslpassword, sslcrl and sslcrldir; the least and the most TLS version, as OpenSSL numbers
+   them; and sslsni. An empty one means what it means to libpq. */
+enum { OB_TLS_ROOT, OB_TLS_CERT, OB_TLS_KEY, OB_TLS_KEY_PASSWORD, OB_TLS_CRL, OB_TLS_CRL_FOLDER, OB_TLS_LEAST, OB_TLS_MOST, OB_TLS_NAMES, OB_TLS_SETTINGS };
+void ob_tls_set(int which, const char *value);
+ObTls *ob_tls_start(int fd, const char *host, int mode);
 int ob_tls_shake(ObTls *t);
 const char *ob_tls_binding(ObTls *t, size_t *len);
 size_t ob_tls_read(ObTls *t, int *state);

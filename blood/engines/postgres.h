@@ -3,8 +3,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-void ob_pg_use(const char *url, int blood);
-int ob_pg_environment(void);
+void ob_pg_use(void);
 int ob_pg_open(int64_t id);
 int ob_pg_borrow(int64_t id, int most);
 void ob_pg_give(int64_t owner, int conn);
@@ -22,6 +21,9 @@ int ob_pg_now(const char *sql, char **answer);
 int ob_pg_bell(void);
 const char *ob_pg_take(size_t *len);
 void ob_pg_say(int64_t id, int fine, const char *text, size_t len);
-void ob_pg_hand_over(int64_t id, int conn);
-void ob_pg_tune(int fd);
+void ob_pg_tune(int fd, int alive, int idle, int interval, int count, int patience);
+int ob_pg_local(const char *path);
+const char *ob_pg_error(int number, size_t *len);
+const char *ob_pg_self(int what, size_t *len);
+const char *ob_pg_prepared(const char *password, size_t *len);
 void ob_pg_stop(void);

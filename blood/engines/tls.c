@@ -26,6 +26,11 @@ static struct {
     long (*SSL_CTX_ctrl)(void *ctx, int what, long n, void *p);
     int (*SSL_CTX_load_verify_locations)(void *ctx, const char *file, const char *folder);
     int (*SSL_CTX_set_default_verify_paths)(void *ctx);
+    int (*SSL_CTX_use_certificate_chain_file)(void *ctx, const char *file), (*SSL_CTX_use_PrivateKey_file)(void *ctx, const char *file, int type);
+    int (*SSL_CTX_check_private_key)(const void *ctx);
+    void (*SSL_CTX_set_default_passwd_cb)(void *ctx, int (*f)(char *, int, int, void *));
+    void *(*SSL_CTX_get_cert_store)(const void *ctx);
+    int (*X509_STORE_load_locations)(void *store, const char *file, const char *folder), (*X509_STORE_set_flags)(void *store, unsigned long flags);
     void *(*SSL_new)(void *ctx);
     void (*SSL_free)(void *ssl);
     long (*SSL_ctrl)(void *ssl, int what, long n, void *p);
@@ -61,7 +66,8 @@ static struct {
 } o;
 
 /* From OpenSSL's headers. They're part of what programs are compiled with, so they stay as they are. */
-enum { CTRL_MODE = 33, CTRL_READ_AHEAD = 41, CTRL_HOST_NAME = 55, CTRL_MIN_VERSION = 123, TLS_1_2 = 0x0303 };
+enum { CTRL_MODE = 33, CTRL_READ_AHEAD = 41, CTRL_HOST_NAME = 55, CTRL_MIN_VERSION = 123, CTRL_MAX_VERSION = 124, TLS_1_2 = 0x0303 };
+enum { FILE_PEM = 1, FILE_DER = 2, CHECK_REVOKED = 4, CHECK_ALL_REVOKED = 8 };
 enum { MODE_PARTIAL_WRITE = 1, MODE_MOVING_BUFFER = 2, VERIFY_PEER = 1 };
 enum { E_SSL = 1, E_WANT_READ = 2, E_WANT_WRITE = 3, E_SYSCALL = 5, E_ZERO_RETURN = 6, UNEXPECTED_EOF = 294 };
 enum { BIO_READS = 1, BIO_WRITES = 2, BIO_RETRY = 8, BIO_ANY = 15, BIO_FLUSH = 11, BIO_CUSTOM = 0x0400 | 127 };
@@ -104,6 +110,8 @@ static long socket_ctrl(void *bio, int what, long n, void *p) { return (void)bio
 int ob_tls_there(void) {
     static const char *const names[] = {
         "TLS_client_method", "SSL_CTX_new", "SSL_CTX_free", "SSL_CTX_ctrl", "SSL_CTX_load_verify_locations", "SSL_CTX_set_default_verify_paths",
+        "SSL_CTX_use_certificate_chain_file", "SSL_CTX_use_PrivateKey_file", "SSL_CTX_check_private_key", "SSL_CTX_set_default_passwd_cb",
+        "SSL_CTX_get_cert_store", "X509_STORE_load_locations", "X509_STORE_set_flags",
         "SSL_new", "SSL_free", "SSL_ctrl", "SSL_set_verify", "SSL_set_bio", "SSL_connect", "SSL_shutdown", "SSL_read", "SSL_write", "SSL_get_error",
         "SSL_get_verify_result", "SSL_get1_peer_certificate", "X509_get_signature_info", "X509_digest", "OBJ_nid2sn", "EVP_get_digestbyname", "ERR_clear_error", "ERR_get_error", "ERR_reason_error_string",
         "X509_verify_cert_error_string", "X509_free", "X509_check_host", "X509_check_ip_asc", "X509_get_ext_d2i", "GENERAL_NAMES_free",
@@ -137,16 +145,13 @@ static int at_home(char *path, size_t room, const char *name) {
     return home && *home && snprintf(path, room, "%s/.postgresql/%s", home, name) < (int)room;
 }
 
-/* Whether there are files that libpq would use without being told, and this can't: a certificate of one's own, and a list of
-   those that no longer count. */
-int ob_tls_files(void) {
-    static const char *const names[] = {"postgresql.crt", "root.crl"};
-    char path[1024];
-    struct stat s;
-    for (int i = 0; i < 2; i++)
-        if (at_home(path, sizeof path, names[i]) && (!stat(path, &s) || (errno != ENOENT && errno != ENOTDIR))) return 1;
-    return 0;
+/* What the address says about encryption, by the numbers in tls.h. Set before the first connection. */
+static char *settings[OB_TLS_SETTINGS];
+void ob_tls_set(int which, const char *value) {
+    free(settings[which]);
+    if (!(settings[which] = strdup(value))) abort();
 }
+static const char *setting(int which) { return settings[which] ? settings[which] : ""; }
 
 static const char *reason(void) {
     unsigned long e = o.ERR_get_error();
@@ -154,14 +159,74 @@ static const char *reason(void) {
     return text ? text : "unknown error";
 }
 
+/* The path somebody named, or where libpq looks. Returns whether there is one. */
+static int path_of(char *path, size_t room, const char *named, const char *at) {
+    return *named ? snprintf(path, room, "%s", named) < (int)room : at_home(path, room, at);
+}
+
+/* OpenSSL would ask whoever sits at the terminal. */
+static int key_password(char *to, int room, int writes, void *unused) {
+    (void)writes, (void)unused;
+    size_t n = strlen(setting(OB_TLS_KEY_PASSWORD));
+    if (n > (size_t)room) return 0;
+    memcpy(to, setting(OB_TLS_KEY_PASSWORD), n);
+    return n;
+}
+
+/* A certificate of our own, for servers that want one. Returns whether that's settled: without one, some let us in too. */
+static int show_ours(void *ctx) {
+    static int told;
+    char cert[1024], key[1024];
+    struct stat s;
+    const char *named = setting(OB_TLS_CERT);
+    if (!path_of(cert, sizeof cert, named, "postgresql.crt")) return 1;
+    if (stat(cert, &s)) {
+        if (errno != ENOENT && errno != ENOTDIR) return snprintf(why, sizeof why, "the certificate in %.300s can't be read: %s", cert, strerror(errno)), 0;
+        if (*named && !told) fprintf(stderr, "Postgres: there is no certificate in %.300s, so the server doesn't get one.\n", cert), told = 1;
+        return 1;
+    }
+    if (o.SSL_CTX_use_certificate_chain_file(ctx, cert) != 1) return snprintf(why, sizeof why, "the certificate in %.300s can't be used: %s", cert, reason()), 0;
+    if (!path_of(key, sizeof key, setting(OB_TLS_KEY), "postgresql.key") || stat(key, &s)) return snprintf(why, sizeof why, "there is a certificate in %.200s, but no key for it in %.200s", cert, key), 0;
+    if (!S_ISREG(s.st_mode)) return snprintf(why, sizeof why, "the key %.300s isn't a file", key), 0;
+    /* One that belongs to root may be for a group. */
+    if (s.st_mode & (s.st_uid ? S_IRWXG | S_IRWXO : S_IWGRP | S_IXGRP | S_IRWXO))
+        return snprintf(why, sizeof why, "others can read the key %.300s: it has to be u=rw (0600), or u=rw,g=r (0640) if it belongs to root", key), 0;
+    o.SSL_CTX_set_default_passwd_cb(ctx, key_password);
+    if (o.SSL_CTX_use_PrivateKey_file(ctx, key, FILE_PEM) != 1) {
+        char first[200];
+        snprintf(first, sizeof first, "%s", reason());
+        o.ERR_clear_error();
+        if (o.SSL_CTX_use_PrivateKey_file(ctx, key, FILE_DER) != 1) return snprintf(why, sizeof why, "the key in %.300s can't be used: %s", key, first), 0;
+    }
+    if (o.SSL_CTX_check_private_key(ctx) != 1) return snprintf(why, sizeof why, "the key in %.200s isn't for the certificate in %.200s: %s", key, cert, reason()), 0;
+    return 1;
+}
+
+/* The lists of certificates that no longer count. If somebody named one, it has to be there. */
+static int heed_revoked(void *ctx) {
+    char path[1024];
+    const char *file = setting(OB_TLS_CRL), *folder = setting(OB_TLS_CRL_FOLDER);
+    int named = *file || *folder;
+    if (!*file && !*folder) {
+        if (!at_home(path, sizeof path, "root.crl")) return 1;
+        file = path;
+    }
+    void *store = o.SSL_CTX_get_cert_store(ctx);
+    if (store && o.X509_STORE_load_locations(store, *file ? file : NULL, *folder ? folder : NULL) == 1) return o.X509_STORE_set_flags(store, CHECK_REVOKED | CHECK_ALL_REVOKED), 1;
+    if (named) return snprintf(why, sizeof why, "the list of revoked certificates in %.300s can't be used: %s", *file ? file : folder, reason()), 0;
+    o.ERR_clear_error();
+    return 1;
+}
+
 /* What connections have in common. `checks`: whether servers have to show a certificate from somebody who is trusted. */
-static void *make_context(int mode, const char *root, int *checks) {
+static void *trusting_context(int mode, int *checks) {
     static int told;
     char path[1024];
     struct stat s;
     o.ERR_clear_error();
     void *ctx = o.SSL_CTX_new(o.TLS_client_method());
-    if (!ctx || !o.SSL_CTX_ctrl(ctx, CTRL_MIN_VERSION, TLS_1_2, NULL)) {
+    long least = strtol(setting(OB_TLS_LEAST), NULL, 10), most = strtol(setting(OB_TLS_MOST), NULL, 10);
+    if (!ctx || !o.SSL_CTX_ctrl(ctx, CTRL_MIN_VERSION, least ? least : TLS_1_2, NULL) || !o.SSL_CTX_ctrl(ctx, CTRL_MAX_VERSION, most, NULL)) {
         snprintf(why, sizeof why, "OpenSSL can't be used: %s", reason());
         if (ctx) o.SSL_CTX_free(ctx);
         return NULL;
@@ -169,14 +234,21 @@ static void *make_context(int mode, const char *root, int *checks) {
     o.SSL_CTX_ctrl(ctx, CTRL_MODE, MODE_PARTIAL_WRITE | MODE_MOVING_BUFFER, NULL);
     o.SSL_CTX_ctrl(ctx, CTRL_READ_AHEAD, 1, NULL); /* one read for a message, not two */
     *checks = 1;
+    const char *root = setting(OB_TLS_ROOT);
     int named = *root != 0;
     if (!strcmp(root, "system")) {
-        if (o.SSL_CTX_set_default_verify_paths(ctx) == 1) return ctx;
-        snprintf(why, sizeof why, "the system's root certificates can't be used: %s", reason());
+        int fine = o.SSL_CTX_set_default_verify_paths(ctx) == 1;
+        /* A list that nobody named is for the certificates beside it. */
+        if (fine && ((!*setting(OB_TLS_CRL) && !*setting(OB_TLS_CRL_FOLDER)) || heed_revoked(ctx))) return ctx;
+        if (!fine) snprintf(why, sizeof why, "the system's root certificates can't be used: %s", reason());
     } else {
-        int found = named ? snprintf(path, sizeof path, "%s", root) < (int)sizeof path : at_home(path, sizeof path, "root.crt");
+        int found = path_of(path, sizeof path, root, "root.crt");
         if (found && !stat(path, &s)) {
-            if (o.SSL_CTX_load_verify_locations(ctx, path, NULL) == 1) return ctx;
+            if (o.SSL_CTX_load_verify_locations(ctx, path, NULL) == 1) {
+                if (heed_revoked(ctx)) return ctx;
+                o.SSL_CTX_free(ctx);
+                return NULL;
+            }
             snprintf(why, sizeof why, "the root certificates in %.300s can't be used: %s", path, reason());
         } else if (mode) {
             snprintf(why, sizeof why, "there are no root certificates in %.300s to check the server's with. Say where they are with sslrootcert, which can be \"system\"", found ? path : "~/.postgresql/root.crt");
@@ -192,10 +264,17 @@ static void *make_context(int mode, const char *root, int *checks) {
     return NULL;
 }
 
+static void *make_context(int mode, int *checks) {
+    void *ctx = trusting_context(mode, checks);
+    if (!ctx || show_ours(ctx)) return ctx;
+    o.SSL_CTX_free(ctx);
+    return NULL;
+}
+
 /* ---------- One connection ---------- */
 
 /* Starts to encrypt what goes over a socket. NULL: that's not possible, and ob_tls_why says why. */
-ObTls *ob_tls_start(int fd, const char *host, int mode, const char *root) {
+ObTls *ob_tls_start(int fd, const char *host, int mode) {
     /* There's one database, so one of these will do. Reading the certificates can take longer than all the rest, but they may be
        replaced while the server runs. */
     static void *ctx;
@@ -206,7 +285,7 @@ ObTls *ob_tls_start(int fd, const char *host, int mode, const char *root) {
     if (!ob_tls_there()) return NULL;
     if (ctx && now.tv_sec - made >= 60) o.SSL_CTX_free(ctx), ctx = NULL; /* connections that use it keep it */
     if (!ctx) {
-        if (!(ctx = make_context(mode, root, &checks))) return NULL;
+        if (!(ctx = make_context(mode, &checks))) return NULL;
         made = now.tv_sec;
     }
 
@@ -223,7 +302,7 @@ ObTls *ob_tls_start(int fd, const char *host, int mode, const char *root) {
     if (checks) o.SSL_set_verify(t->ssl, VERIFY_PEER, NULL);
     /* An address isn't a name, says RFC 6066. */
     int address = strspn(host, "0123456789.") == n - 1 || strchr(host, ':');
-    if (!address && o.SSL_ctrl(t->ssl, CTRL_HOST_NAME, 0, (void *)host) != 1) {
+    if (!address && *setting(OB_TLS_NAMES) != '0' && o.SSL_ctrl(t->ssl, CTRL_HOST_NAME, 0, (void *)host) != 1) {
         snprintf(why, sizeof why, "the host's name can't be sent: %s", reason());
         o.SSL_free(t->ssl), free(t);
         return NULL;

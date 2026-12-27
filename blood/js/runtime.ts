@@ -29,7 +29,7 @@ import { native } from "./native";
 import { basename, extname, join } from "./node/path";
 import { format } from "./node/util";
 import { hooks } from "./postgres";
-import { identifyFaster, query as queryThere } from "./remote";
+import { identifyFaster, query as queryThere, type Reading } from "./remote";
 import { beginTurn, clearTimeout, enqueue, here, later, resumes, runNext, sayWhen, setInterval, setTimeout, since, turn, whenFinished } from "./tasks";
 import { AbortController, type AbortSignal, Headers, ReadableStream, Request, Response } from "./web";
 import { act, isQuick, LONG_MS, tellLong, tellVariables, tookLong, turns } from "./workers";
@@ -102,9 +102,9 @@ function callLimit(name: string, mb: boolean): number | undefined {
 
 // ---------- Calls under way, and their limits ----------
 
-/** Something a client waits for. `expired`: why it no longer does. `saved`: a Postgres database has what it wrote. */
+/** Something a client waits for. `expired`: why it no longer does. `saved`: a Postgres database has what it wrote. `heard`: when that last answered. */
 /** `lost`, `job`: see `turns` in workers.ts. `fn`: an action or HTTP route that runs in the first engine. `again`: a mutation that can be put off, and what it takes to run it again. */
-type Scope = { id: number; name: string; kind: FunctionType | "other"; over: boolean; expired?: Error; saved?: boolean; again?: Again; unlogged?: boolean; lost?: (err: Error) => void; job?: number; fn?: object };
+type Scope = { id: number; name: string; kind: FunctionType | "other"; over: boolean; expired?: Error; saved?: boolean; heard?: number; again?: Again; unlogged?: boolean; lost?: (err: Error) => void; job?: number; fn?: object };
 const scopes = new AsyncLocalStorage<Scope>();
 
 function begin(id: number, name: string, kind: Scope["kind"]): Scope {
@@ -185,10 +185,13 @@ function withinLimit(kind: FunctionType, name: string, body: (limit: Running) =>
     body(r).then((value) => (end(), resolve(value)), (err) => (end(), reject(err)));
   });
 }
-const LIMIT_MS = { query: 0, mutation: 10_000, action: 10 * 60_000 };
-function startTimer(r: Running) {
+/** A query's own is for one that no client waits for by itself, like an action's: see limitWait() for the others. */
+const LIMIT_MS = { query: 10_000, mutation: 10_000, action: 10 * 60_000 };
+function startTimer(r: Running, again = false) {
   const ms = LIMIT_MS[r.kind];
   r.timer = setTimeout(() => {
+    // If it's the database that doesn't answer, the statement has a limit, and says so.
+    if (r.kind === "query" && !again && waiting.has(r.scope) && r.scope && native.now() - (r.scope.heard ?? 0) >= LATELY_MS) return startTimer(r, true);
     running.delete(r);
     r.end(new OnebaseError(`${r.name} didn't finish within the ${r.kind} time limit (${formatMs(ms)}).`));
   }, ms);
@@ -199,6 +202,7 @@ const waiting = new Map<Scope | undefined, number>();
 hooks.waiting = (by) => {
   const scope = scopes.getStore();
   const n = (waiting.get(scope) ?? 0) + by;
+  if (by < 0 && scope) scope.heard = native.now();
   if (n) waiting.set(scope, n);
   else waiting.delete(scope);
 };
@@ -206,6 +210,8 @@ hooks.waiting = (by) => {
 /** How long a client waits at most when a Postgres database doesn't answer. That includes waiting for the writes before it. */
 const PATIENCE_MS = { query: 10_000, mutation: 30_000 };
 const PATIENCE_CHECK_MS = 1000;
+/** A database that has answered this query so lately isn't what it has waited for. */
+const LATELY_MS = 5000;
 /** How long one statement may take, in seconds, and one that no client waits for. */
 const STATEMENT_S = 10;
 const OWN_STATEMENT_S = 60;
@@ -232,9 +238,29 @@ function losePatience() {
 
 function expire(scope: Scope, database: HostPostgres) {
   const mine = (context: unknown) => scopes.within(context) === scope;
+  const long = scope.kind === "query" && takesLong(scope);
+  if (long) {
+    const err = new OnebaseError(`${long} didn't finish within the query time limit (${formatMs(PATIENCE_MS.query)}).`);
+    endAll(scope, err); // whoever began it hears of that, and answers
+    return database.stop(mine, err);
+  }
   const unsure = database.committing(mine);
   if (unsure) database.doubt();
   const err = unreachable("The database didn't answer in time", true, scope.kind === "query" ? null : { unsure: unsure || !!scope.saved });
+  endAll(scope, err);
+  database.stop(mine, err);
+  failed(scope, err, { reads: [], lost: true });
+}
+/** The name of the query, if it isn't done though the database answers. */
+function takesLong(scope: Scope): string | null {
+  for (const r of running) {
+    if (r.scope !== scope) continue;
+    const { heard = 0, asked = 0 } = (r.tx ?? {}) as Partial<Reading>; // in remote.ts they know it themselves
+    if (native.now() - Math.max(heard, scope.heard ?? 0) < LATELY_MS || !(asked || waiting.has(scope))) return r.name;
+  }
+  return null;
+}
+function endAll(scope: Scope, err: Error) {
   scope.expired = err;
   for (const r of running) {
     if (r.scope !== scope) continue;
@@ -242,8 +268,6 @@ function expire(scope: Scope, database: HostPostgres) {
     if (r.timer) clearTimeout(r.timer);
     r.end(err);
   }
-  database.stop(mine, err);
-  failed(scope, err, { reads: [], lost: true });
 }
 
 hooks.seconds = () => (!ready ? 0 : scopes.getStore()?.id ? STATEMENT_S : OWN_STATEMENT_S);
@@ -277,7 +301,10 @@ function idle(): boolean {
   let more = false;
   for (const r of running) {
     if (r.kind === "query") {
-      if (waiting.has(r.scope) || (r.tx as { asked?: number } | null)?.asked) continue; // the second: see remote.ts
+      if (waiting.has(r.scope) || (r.tx as { asked?: number } | null)?.asked) { // the second: see remote.ts
+        if (!r.timer && r.scope?.kind !== "query") startTimer(r);
+        continue;
+      }
       running.delete(r);
       r.end(new OnebaseError(`${r.name} waits for something that doesn't come from the database, like a timer. A query can't: do it in an action.`));
       more = true;

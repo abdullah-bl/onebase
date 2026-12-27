@@ -6,7 +6,7 @@
 import { identityFor, sha256 } from "../../src/engine/auth";
 import { DatabaseImpl, type Doc, type ReadSet } from "../../src/engine/database";
 import { isIdForTable } from "../../src/engine/dialect";
-import type { Exec } from "../../src/engine/driver";
+import { numbered, type Exec } from "../../src/engine/driver";
 import { alreadyFinished } from "../../src/engine/guard";
 import { Unreachable, unreachable } from "./driver-postgres";
 import { checkReturn, contextOf, find, handle, host, readerCtx, readerDb, runtime, type Call, type Identity, type Known, type Scope } from "./fast";
@@ -20,18 +20,6 @@ type Statement = { sql: string; params: unknown[]; ok(rows: Rows): void; bad(err
 const BEGIN = "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY";
 /** How long a statement may take, in seconds, as for every call a client waits for: see runtime.ts. */
 const STATEMENT_S = 10;
-
-/** Statements with their parameters numbered, as Postgres wants them. onebase uses the same few again and again. */
-const numbers = new Map<string, string>();
-function numbered(sql: string): string {
-  const known = numbers.get(sql);
-  if (known !== undefined) return known;
-  let i = 0;
-  const made = sql.replace(/\?/g, () => `$${++i}`);
-  // Those without a parameter may have a name made up for them.
-  if (i && numbers.size < 1000) numbers.set(sql, made);
-  return made;
-}
 
 /** A transaction that only reads. It takes a connection when the first statement comes: see Transaction and Pool.begin() in postgres.ts. */
 export class Reading implements Exec {

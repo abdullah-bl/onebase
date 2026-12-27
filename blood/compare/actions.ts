@@ -62,6 +62,7 @@ async function answers(which: Which, port: number, threads: boolean) {
   for (const text of ["by a route", "forgotten by a route"]) await ask("count", { text });
   const records = (await admin(s, "calls")) as any[];
   for (const name of ["acts:writes", "acts:fails", "GET /breaks", "acts:gives", "acts:inner", "acts:strict", "acts:strictly", "acts:within", "GET /looks", "GET /refuses", "GET /under/x", "acts:every"]) all.push([`the log of ${name}`, records.filter((r) => r.name === name).map(({ type, source, ok, error, lines }) => ({ type, source, ok, error: error && !/BigInt|null|cyclic|circular/.test(error) ? error : typeof error, lines }))]);
+  for (let seed = 1; seed <= 200; seed++) await ask("together", { seed });
   await s.stop();
   return all;
 }

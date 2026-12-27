@@ -648,10 +648,16 @@ export class SqliteDriver implements Driver {
 
 const CHANNEL = "onebase_commits";
 
+const converted = new Map<string, string>();
 /** Converts `?` placeholders to $1, $2... (our SQL never has `?` inside literals). */
-function numbered(sql: string): string {
+export function numbered(sql: string): string {
+  const known = converted.get(sql);
+  if (known !== undefined) return known;
   let i = 0;
-  return sql.replace(/\?/g, () => `$${++i}`);
+  const made = sql.replace(/\?/g, () => `$${++i}`);
+  // The same few come again and again. Those without a placeholder may have a name of their own in them.
+  if (i && converted.size < 1000) converted.set(sql, made);
+  return made;
 }
 
 export class PostgresDriver implements Driver {

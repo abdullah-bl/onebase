@@ -2,6 +2,7 @@
 // go what onebase does around them, and makes what's in `ctx` when somebody asks for it. Queries and mutations they call go
 // the way of fast.ts too. What's out of the ordinary goes to onebase's own code.
 
+import type { CallSource } from "../../src/engine/calllog";
 import { functionPathSymbol } from "../../src/api";
 import { OnebaseError } from "../../src/engine/database";
 import type { HttpAction } from "../../src/server";
@@ -27,7 +28,7 @@ class Act {
   private readonly start = native.now();
 
   /** `ok` and `failed`: called once, one of them, when it's over. */
-  constructor(private readonly known: Known, readonly scope: Scope, readonly who: Identity, private readonly source: string, private readonly ok: (value: any) => void, private readonly failed: (err: unknown) => void) {
+  constructor(private readonly known: Known, readonly scope: Scope, readonly who: Identity, private readonly source: CallSource, private readonly ok: (value: any) => void, private readonly failed: (err: unknown) => void) {
     this.name = known.name;
     runtime.calls.active++;
     host.running.add(this);
@@ -126,7 +127,7 @@ function makeCtx() {
 // ---------- Calls ----------
 
 /** A client's call of an action. Returns false if onebase has to do it. */
-export function action(name: string, call: { id: number; args: unknown; who: Identity }, source: string): boolean {
+export function action(name: string, call: { id: number; args: unknown; who: Identity }, source: CallSource): boolean {
   const k = find(name, "action");
   if (!k) return false;
   const scope: Scope = { id: call.id, name, kind: "action", over: false };
@@ -176,7 +177,7 @@ function routeOf(method: string, path: string): Route | null {
   if (!found || found.mount) return null;
   const { handler, expectedMs } = found.handler;
   const frame = { type: "action" as const, name, handle: (ref: unknown) => runtime.createHandle(ref, null) };
-  const route: Route = { name, type: "http", inside: false, fn: { expectedMs } as Known["fn"], handler, frame, budget: null, counts: null, countsUntil: 0 };
+  const route: Route = { name, type: "http", inside: false, fn: { expectedMs } as Known["fn"], handler, frame, budget: null };
   if (routes.size < MOST_ROUTES) routes.set(name, route);
   return route;
 }

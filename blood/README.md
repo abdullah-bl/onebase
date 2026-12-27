@@ -90,7 +90,7 @@ On December 26, updating 500 live clients took 2.5 ms (median) on one core, and 
 
 A message sent took 70 µs in the first engine: 43 µs of JavaScript, 22 µs of waiting for the disk and 4 µs in SQLite. Three changes brought it to about 20:
 
-- **A short way for ordinary calls** (`js/fast.ts`). onebase takes a call through a dozen functions that wait for each other, and makes everything the function might use. This does the same in one go and makes things when they're asked for. Anything unusual still goes through onebase's code. Since this, `js/acts.ts` and what's in Blood repeat about 110 functions and constants of onebase, the build stops if one of them changes.
+- **A short way for ordinary calls.** onebase takes a call through a dozen functions that wait for each other, and makes everything the function might use. This does the same in one go and makes things when they're asked for. Anything unusual still goes through onebase's code. At first this was JavaScript (`js/fast.ts`). Now [the engine does it](#whats-written-twice).
 - **No waiting for the disk.** SQLite moves what was written from its log into the database now and then, which takes several milliseconds. That's now done on a thread of its own (`engines/services.c`). The log takes up to 64 MB for it, and a start after a crash up to half a second.
 - **A quicker QuickJS** (`engines/quickjs.patch`). Waiting for a promise, making objects and functions, and reading properties cost less. It takes 10 to 20% off every call. At about 800 changed lines in an engine that isn't memory-safe, it's also the riskiest of the three.
 
@@ -105,7 +105,7 @@ With [deploys](#deploys) in the server too, it was 54,828 a second on two cores 
 
 Then what every write does was [moved to Blood](#whats-in-blood-and-what-isnt). Changes that write little gained least: changing one field was no faster than in onebase on one core. Three things were left, and without them every kind of mutation is more than twice as fast as in onebase, also on one core:
 
-- **Ordinary mutations run without onebase's JavaScript** (`engines/call.c`). About 60 small functions around the app's own took 7.5 of the 12.7 µs that such a change took in the engine. Now the engine takes the message, calls the app's function, does what `ctx.db` is asked for, and writes the answer once it's saved. When anything is out of the ordinary, `js/fast.ts` goes on with the call from there: it has an error, reaches a limit, or waits for something that takes time.
+- **Ordinary mutations run without onebase's JavaScript** (`engines/call.c`). About 60 small functions around the app's own took 7.5 of the 12.7 µs that such a change took in the engine. Now the engine takes the message, calls the app's function, does what `ctx.db` is asked for, and writes the answer once it's saved. When anything is out of the ordinary, onebase's own code goes on with the call from there: it has an error, reaches a limit, or waits for something that takes time.
 - **Indexes are left alone if nothing in them changes** (`engines/sqlite.patch`). For every change, SQLite read each indexed field from the old document and the new one, took the entry out and put the same one in again. That was a second page to write each time. The engine reads from the database's schema which fields have an index. If a patch has none of those, SQLite is told so. If the schema has changed since, by a deploy here or in another process, that statement fails before it does anything and the usual one is used.
 - **SQLite finds pages faster** (`engines/sqlite.patch`). It looked for every page in the index of its log first, even if it had it in memory. Each commit adds an entry for the pages it changes, so for one that all of them change the search took longer and longer, up to 4,096 steps.
 
@@ -119,7 +119,7 @@ Per second, 120 clients, the median of three rounds:
 | Read one and change it | 37,323 | **127,357** | 36,189 | **74,386** |
 | Change one field | 47,713 | **138,274** | 46,946 | **98,566** |
 
-That's 2.1 to 3.2 times as many on one core and 2.9 to 3.7 on two. In a larger database, 100 clients that each like any of 60,000 messages get 56,300 a second on one core and 96,500 on two. onebase does 23,600 and 22,400. Mutations that use more of `ctx` are [further down](#how-the-rest-of-ctx-got-faster). All of those on Postgres still go through `js/fast.ts` or onebase's own code.
+That's 2.1 to 3.2 times as many on one core and 2.9 to 3.7 on two. In a larger database, 100 clients that each like any of 60,000 messages get 56,300 a second on one core and 96,500 on two. onebase does 23,600 and 22,400. Mutations that use more of `ctx` are [further down](#how-the-rest-of-ctx-got-faster). With Postgres, mutations still go through onebase's own code.
 
 When SQLite's log is full, all writes wait until the rest of it is in the database. That took about 20 ms each time and now takes about 6: the other thread copies until little is left and waits for the disk itself, and SQLite uses `fdatasync`.
 
@@ -135,7 +135,7 @@ On one core, a read of 50 messages went from 5,408 a second to 18,883:
 - The compiler is shown an app running first and arranges the engine and SQLite for it (`engines/build.sh`). That took 10 to 20% off every call.
 - The short way and the quicker engine help here too.
 - `ctx.db.query()` is [in Blood](#whats-in-blood-and-what-isnt). Ten documents by an index took 27.5 µs in the engine and now take about 8.
-- **Ordinary queries run without onebase's JavaScript** (`engines/call.c`), like [mutations](#how-writes-got-faster). The engine takes the message, calls the app's function, reads what it asks `ctx.db` for, notes what that was, and writes the answer. If something is out of the ordinary, `js/fast.ts` goes on with it from there.
+- **Ordinary queries run without onebase's JavaScript** (`engines/call.c`), like [mutations](#how-writes-got-faster). The engine takes the message, calls the app's function, reads what it asks `ctx.db` for, notes what that was, and writes the answer. If something is out of the ordinary, onebase's own code goes on with it from there.
 - **One look at the database for all queries that arrive together** (`src/app.blood`). SQLite locked and unlocked the database for every statement. Now the queries of one round share one state of it, taken after the server has heard of every write that was confirmed before.
 
 What's left of a small read is mostly the network: on one core, Linux takes about 60% of the time to receive the request and send the answer.
@@ -181,7 +181,7 @@ Calls per second from 50 clients, each time the median of three to five runs of 
 
 On one core the first two are 1.93 and 1.98 times as fast, the others more than twice. These are quick ones, in the first engine. Before, this server was slower than onebase in all six on two cores: an action that does nothing ran about 43,000 times a second, and the last route 8,700.
 
-- **A short way for them too** (`js/acts.ts`). What `ctx` offers is made when a function asks for it, and a query or mutation it calls takes the same short way as one from a client. Before, each went through onebase's code for calls between functions. Mounted components, and whatever else is out of the ordinary, still do.
+- **A short way for them too** (`js/acts.ts`). What `ctx` offers is made when a function asks for it, and a query or mutation it calls takes the same short way as one from a client. Before, each went through onebase's code for calls between functions. Mounted components, and whatever else is out of the ordinary, still do. Since this was measured, [the engine runs those too](#whats-written-twice), which made actions that call something 16 to 17% faster. If several mutations are called at the same time, they wait there for each other.
 - **Requests and answers** (`js/web.ts`, `engines/web.c`). A request's headers stay one text until somebody asks for one, a usual URL is taken apart in C, and the signal that a client has left is made when it's asked for.
 - **Answers while others still run** (`writer.blood`). What an action answers used to wait until all that had arrived with it was done, unless something had to be saved. While the first engine worked, the event loop had nothing to do, and the other way round. Now answers are passed on after 16, as with mutations. On two cores that's 20% more from one group of clients, and up to 50% from several.
 
@@ -191,12 +191,32 @@ QuickJS interprets JavaScript, so what every call does was moved out of it, the 
 
 - **Queries by an index:** which index and range are meant, whether they're allowed, the SQL and its prepared statement, reading the rows, and naming what was read, so that live queries hear of changes.
 - **Writes:** what a document's indexes say before and after, which live queries that concerns, and what one call may write. Putting the document together and checking it against the schema is C, since it's all about JavaScript's objects.
-- **The beginning and end of a call:** its turn, its limits, the answer and the call log, in C (`engines/call.c`), for ordinary queries and mutations of clients on SQLite.
+- **The beginning and end of a call:** its turn, its limits, the answer and the call log, in C (`engines/call.c`), for ordinary queries and mutations on SQLite, whether a client calls them or an action.
 - **Everything else those calls ask `ctx` for,** in C as well: accounts, the scheduler, files' URLs, the clock, and other functions.
 - **Still JavaScript:** the app's functions, everything about calls that aren't ordinary, undoing one, and saving many together (`js/driver.ts`).
 - **Anything unusual** still goes to onebase's own code: text search, filters, pages, hooks, and whatever is wrong with a call, so error messages stay the same.
 
 While comparing, a fault in onebase itself turned up: a live query for `true` doesn't hear of a document that has `1` there, though SQLite finds it. Here it does.
+
+### What's written twice
+
+What an ordinary call needs is written twice: in onebase and, faster, in the engine. The build knows 116 functions and constants that are repeated like that, and stops if one of them changes in onebase.
+
+Some of it was written three times, because `js/fast.ts` had its own `ctx`, its own way to write a document and its own counting for the call log. That's gone. Now it only passes a call on, and what's unusual about one is done with onebase's own `ctx`. For that the engine had to take the calls that still went through those copies:
+
+| Per second, SQLite, 1 core | onebase | Before | **Now** |
+|---|---|---|---|
+| Read one document, without `args` | 59,612 | 79,218 | **117,835** |
+| Insert one, without `args` | 18,486 | 41,621 | **56,193** |
+| Go on after a mutation it called has failed | 14,376 | 31,597 | **35,776** |
+| An action with a query | 30,758 | 52,002 | **60,618** |
+| An action with a mutation | 14,683 | 28,926 | **33,761** |
+| An action with four mutations at the same time | 3,972 | 5,355 | **5,626** |
+
+The last row is only 1.4 times as fast as onebase. Everything that already ran in the engine is within 3% of what it was.
+
+- **Some of it was good for onebase too,** and is now part of its own code: checking what can be stored, the letters in an id that name its table, numbering the parameters for Postgres, counting calls, and a commit that nobody is waiting for. The Bun server has them as well. There, checking a small document takes a third to a half less time.
+- **Still repeated in JavaScript** is what's around actions and routes (`js/acts.ts`) and around queries on Postgres (`js/remote.ts`). The engine doesn't do these.
 
 ### What the cache does
 

@@ -27,11 +27,11 @@ const MAX_LINE_CHARS = 2000;
 // Latency histograms: half-octave buckets from 0.1 ms to about 3.5 days. A percentile is its bucket's
 // top edge, so it can read up to 41% high. Whether a function is slow is counted exactly instead.
 const HIST_BUCKETS = 64;
-const bucketOf = (ms: number) => (ms <= 0.1 ? 0 : Math.min(HIST_BUCKETS - 1, Math.ceil(2 * Math.log2(ms / 0.1))));
+export const bucketOf = (ms: number) => (ms <= 0.1 ? 0 : Math.min(HIST_BUCKETS - 1, Math.ceil(2 * Math.log2(ms / 0.1))));
 const bucketTop = (i: number) => 0.1 * 2 ** (i / 2);
 
 // Function stats live in six 10-minute slots, so "the last hour" forgets old failures as it rolls.
-const FN_SLOT_MS = 600_000;
+export const FN_SLOT_MS = 600_000;
 const FN_SLOTS = 6;
 // HTTP calls are named after their path, which clients choose: past this, new names share one row.
 const MAX_FN_NAMES = 500;
@@ -41,7 +41,7 @@ const MAX_ERROR_CHARS = 500;
 /** Where arguments come from outside the app. Anywhere else, arguments that don't fit are the app's own bug. */
 const OUTSIDE = new Set<CallSource>(["client", "http", "subscription", "mcp", "dashboard"]);
 
-function reasonOf(err: unknown, name: string, source: CallSource): CallRecord["reason"] {
+export function reasonOf(err: unknown, name: string, source: CallSource): CallRecord["reason"] {
   if (err instanceof OneBaseError) return "refused";
   // Only this call's own arguments: a function that passes bad ones to another has a bug.
   return OUTSIDE.has(source) && (err as { argumentsOf?: string } | null)?.argumentsOf === name ? "arguments" : undefined;
@@ -79,7 +79,8 @@ class TimeRing {
     this.buckets = Array.from({ length: size }, () => ({ at: -1, ok: 0, err: 0, unexpected: 0, runs: 0, hist: new Uint32Array(HIST_BUCKETS) }));
   }
 
-  add(now: number, record: CallRecord, ms: number | null) {
+  /** `took`: which bucket of `hist` its duration belongs to, or null if it says nothing about how long functions take. */
+  add(now: number, record: CallRecord, took: number | null) {
     const at = Math.floor(now / this.widthMs);
     const b = this.buckets[at % this.size]!;
     if (b.at > at) return;
@@ -89,11 +90,13 @@ class TimeRing {
       b.hist.fill(0);
     }
     if (record.ok) b.ok++;
-    else b.err++;
-    if (isUnexpected(record)) b.unexpected++;
-    if (ms !== null) {
+    else {
+      b.err++;
+      if (isUnexpected(record)) b.unexpected++;
+    }
+    if (took !== null) {
       b.runs++;
-      b.hist[bucketOf(ms)]!++;
+      b.hist[took]!++;
     }
   }
 
@@ -175,7 +178,7 @@ type FnSlot = {
   badArguments: number;
   hist: Uint32Array;
 };
-const capture = new AsyncLocalStorage<LogLine[]>();
+export const capture = new AsyncLocalStorage<LogLine[]>();
 
 /** The running call's console lines, for output that arrives from elsewhere (an action worker). */
 export function callLines(): LogLine[] | undefined {
@@ -253,37 +256,38 @@ export class CallLog {
       this.head = (this.head + 1) % this.max;
       if (this.count < this.max) this.count++;
     }
-    for (const listener of this.listeners) listener(record);
+    if (this.listeners.size) for (const listener of this.listeners) listener(record);
   }
 
   /** Counts a finished call. Cached answers count as calls, but say nothing about how long functions take. */
   private measure(record: CallRecord, cached: boolean, expectedMs?: number) {
     const now = record.at + record.ms;
-    const ms = cached ? null : record.ms;
-    this.seconds.add(now, record, ms);
-    this.minutes.add(now, record, ms);
+    const took = cached ? null : bucketOf(record.ms);
+    this.seconds.add(now, record, took);
+    this.minutes.add(now, record, took);
 
     const at = Math.floor(now / FN_SLOT_MS);
-    let current = this.fnSlots.at(-1);
+    let current = this.fnSlots[this.fnSlots.length - 1];
     if (!current || current.at < at) {
       current = { at, fns: new Map() };
       this.fnSlots.push(current);
       if (this.fnSlots.length > FN_SLOTS) this.fnSlots.shift();
     }
-    const name = current.fns.has(record.name) || current.fns.size < MAX_FN_NAMES ? record.name : OTHER;
-    let stat = current.fns.get(name);
+    let stat = current.fns.get(record.name);
+    const name = stat || current.fns.size < MAX_FN_NAMES ? record.name : OTHER;
+    stat ??= current.fns.get(name);
     if (!stat) {
       stat = { type: record.type, calls: 0, errors: 0, cached: 0, runs: 0, over: 0, expectedMs: undefined, maxMs: 0, lastAt: 0, lastError: null, lastErrorAt: null, unexpected: 0, lastUnexpected: null, badArguments: 0, hist: new Uint32Array(HIST_BUCKETS) };
       current.fns.set(name, stat);
     }
     stat.calls++;
     stat.lastAt = now;
-    if (cached) stat.cached++;
+    if (took === null) stat.cached++;
     else {
       stat.runs++;
       stat.expectedMs = expectedMs;
       if (record.ms > (expectedMs ?? SLOW_MS[record.type])) stat.over++;
-      stat.hist[bucketOf(record.ms)]!++;
+      stat.hist[took]!++;
       if (record.ms > stat.maxMs) stat.maxMs = record.ms;
     }
     if (!record.ok) {

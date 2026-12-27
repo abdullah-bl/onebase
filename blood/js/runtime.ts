@@ -6,7 +6,7 @@ import { startupEnv, env, memory, FileBlob, served } from "./shims"; // first: i
 import type { FunctionType } from "../../src/api";
 import { createAdmin, loadAdminKey, type DashboardAssets } from "../../src/engine/admin";
 import { AuthError, identityFor, sha256 } from "../../src/engine/auth";
-import * as calllog from "../../src/engine/calllog";
+import { reasonOf } from "../../src/engine/calllog";
 import { getPath, OnebaseError, type ReadSet, type Write } from "../../src/engine/database";
 import * as deployments from "../../src/engine/deployments";
 import { EnvVars } from "../../src/engine/env-vars";
@@ -23,7 +23,7 @@ import { AsyncLocalStorage } from "./async_hooks";
 import { checkImports, load } from "./deploy";
 import { HostDriver, HURRY_MS, PUT_OFF, type Tx } from "./driver";
 import { HostPostgres, Unreachable, unreachable } from "./driver-postgres";
-import { Change, keyValue, mutate, query, setUp, type Again, type Call } from "./fast";
+import { Change, find, keyValue, setUp, type Again, type Call } from "./fast";
 import * as notes from "./log";
 import { native } from "./native";
 import { basename, extname, join } from "./node/path";
@@ -33,9 +33,6 @@ import { identifyFaster, query as queryThere, type Reading } from "./remote";
 import { beginTurn, clearTimeout, enqueue, here, later, resumes, runNext, sayWhen, setInterval, setTimeout, since, turn, whenFinished } from "./tasks";
 import { AbortController, type AbortSignal, Headers, ReadableStream, Request, Response } from "./web";
 import { act, isQuick, LONG_MS, tellLong, tellVariables, tookLong, turns } from "./workers";
-
-/** build.ts exports these. */
-const { capture, reasonOf } = calllog as any;
 
 // ---------- Messages ----------
 
@@ -128,8 +125,8 @@ function done(scope: Scope, value: unknown, about: object = {}) {
 }
 function failed(scope: Scope, err: unknown, about: object = {}) {
   if (scope.over) return;
-  // onebase's own errors, as for writing too much. Others may have to do with this engine.
-  if (rehearses) return rehearsed(scope, (err as Error)?.constructor === OnebaseError ? (err as Error).message : undefined);
+  // onebase's own errors, as for writing too much. Others may have to do with this engine, and arguments that don't fit are refused again.
+  if (rehearses) return rehearsed(scope, (err as Error)?.constructor === OnebaseError && !(err as OnebaseError).argumentsOf ? (err as Error).message : undefined);
   scope.over = true;
   // Not one that runs again in another engine: see `stopped`.
   if (!scope.unlogged) runtime.logFailure(scope.name, err);
@@ -384,7 +381,7 @@ function runLater(call: Again) {
   const at = Date.now(), start = native.now();
   const scope = begin(id, name, "mutation");
   rehearse(name, args, who, false).then(
-    () => (short && mutate(name, call, source, false)) || whole(id, name, args, who, source, false),
+    () => whole(id, name, args, who, source, false),
     (err) => {
       const log = runtime.calls as any;
       log.add({ id: log.nextId++, at, name, type: "mutation", source, ms: native.now() - start, ok: false, error: err.message, reason: reasonOf(err, name, source), lines: err.lines ?? [] }, false);
@@ -433,10 +430,9 @@ function rehearseInside() {
 /** In the engine that tries it: it's over. `why`: it went over a limit, and would again. */
 function rehearsed(scope: Scope | undefined, why?: string) {
   if (scope) scope.over = true;
-  emit({ rehearsed: 1, over: why, lines: why && (capture.within(turn) ?? []) });
+  emit({ rehearsed: 1, over: why, lines: why && (notes.lines.within(turn) ?? []) });
 }
 function tryOut({ rehearse: name, args, who, inside }: Rehearsal) {
-  if (!inside && short && mutate(name, { id: 0, args, who }, "client", false)) return;
   const scope = begin(0, name, "mutation");
   runtime.runMutation(name, args, { identity: who, allowInternal: inside, settle: "none" }).then(() => done(scope, null), (err) => failed(scope, err));
 }
@@ -581,7 +577,7 @@ async function boot(deployment: string | null, pushed?: Uint8Array) {
   };
   const isHere = (fn: object, scope: Scope) => (isQuick(fn) ? ((scope.fn = fn), true) : !runtime.actionPool);
   short = driver instanceof HostDriver && !options.long;
-  setUp({ runtime, driver: driver as HostDriver, short, scopes, running, done, failed, wrote, readKeys, whole, putOff, slow, isHere, last: (is) => void (final = is), patient });
+  setUp({ runtime, driver: driver as HostDriver, short, scopes, running, done, failed, wrote, readKeys, putOff, slow, isHere, last: (is) => void (final = is), patient });
   if (postgres) identifyFaster();
   if (options.reader) {
     if (postgres && pushed) return;
@@ -945,7 +941,8 @@ function step(m: Message, body?: Uint8Array<ArrayBuffer>) {
   if ("query" in m) {
     final = !!m.last;
     // null, from /api/run: whatever it is. It gets here only if it isn't a mutation or an action.
-    if ((m.as === "query" || m.as === null) && (short ? query(m.query, m as Call) : driver instanceof HostPostgres && queryThere(m.query, m))) return;
+    if (!short && (m.as === "query" || m.as === null) && driver instanceof HostPostgres && queryThere(m.query, m)) return;
+    if (short) find(m.query, "query"); // the engine takes the next one
     // Who that is comes first, also for what isn't called right.
     if (typeof m.who === "string") return emit({ id: m.id, again: 1 });
     const scope = begin(m.id, m.query, "query");
@@ -953,7 +950,7 @@ function step(m: Message, body?: Uint8Array<ArrayBuffer>) {
     try {
       const { name, fn, mount } = runtime.resolve(m.query, m.as, false);
       const start = native.now(), lines: any[] = [];
-      const result: Promise<{ value: unknown }> = capture.run(lines, () => (runtime as any).queryHere(name, fn, mount, m.args, { identity: m.who, readSet }));
+      const result: Promise<{ value: unknown }> = notes.lines.run(lines, () => (runtime as any).queryHere(name, fn, mount, m.args, { identity: m.who, readSet }));
       const noted = (bad: boolean, err?: unknown) => void (scope.unlogged || notes.note(name, m.from ?? "client", start, lines, fn.expectedMs, bad, err));
       result.then(() => noted(false), (err) => noted(true, err));
       limitWait(scope, "query", result);
@@ -967,7 +964,7 @@ function step(m: Message, body?: Uint8Array<ArrayBuffer>) {
     }
   } else if ("call" in m) {
     if (m.kind === "mutation" && slow.size && slow.has(m.call)) return runLater({ id: m.id, name: m.call, args: m.args, who: m.who, source: m.from });
-    if (m.kind === "mutation" && short && mutate(m.call, m, m.from)) return;
+    if (m.kind === "mutation" && short) find(m.call, "mutation"); // the engine takes the next one
     if (m.kind === "mutation") return whole(m.id, m.call, m.args, m.who, m.from);
     if (!options.long && action(m.call, m, m.from)) return;
     const scope = begin(m.id, m.call, m.kind);

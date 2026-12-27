@@ -1,5 +1,5 @@
 import { OneBaseError, v } from "onebase/values";
-import { mutation, query } from "onebase/server";
+import { anyApi, internalMutation, mutation, query } from "onebase/server";
 
 // What mutations mostly do, for kinds.ts to measure.
 
@@ -64,3 +64,25 @@ export const list = query({
 });
 
 export const ping = query({ args: {}, handler: async () => "pong" });
+
+// What many apps have, and isn't quite as usual.
+
+/** Neither says what its arguments are. */
+export const bareGet = query({ handler: async (ctx: any, { id }: any) => await ctx.db.get(id) });
+export const bareAdd = mutation({ handler: async (ctx: any, args: any) => await ctx.db.insert("tasks", { ...args, done: false }) });
+
+export const broken = internalMutation({
+  args: { project: v.id("projects") },
+  handler: async (ctx, { project }) => {
+    await ctx.db.insert("tasks", { project, title: "Undone", position: 0, done: false });
+    throw new OneBaseError("It's to be undone.");
+  },
+});
+/** Adds one. If `fails`, so did another that it called first, and what that has written is undone. */
+export const addAfter = mutation({
+  args: { project: v.id("projects"), title: v.string(), position: v.number(), fails: v.boolean() },
+  handler: async (ctx, { fails, ...task }) => {
+    if (fails) await ctx.runMutation(anyApi.tasks!.broken as any, { project: task.project }).catch(() => {});
+    return await ctx.db.insert("tasks", { ...task, done: false });
+  },
+});

@@ -1,12 +1,13 @@
 // Queries in the dashboard's logs and counts. onebase's call log is in the first engine, and queries run in others or, if the
 // answer is known, in none. So each engine notes what it ran, and now and then what has been noted goes there.
 
-import * as calllog from "../../src/engine/calllog";
-import type { CallLog, CallRecord, CallSource } from "../../src/engine/calllog";
+import { bucketOf, capture, reasonOf, SLOW_MS, type CallLog, type CallRecord, type CallSource } from "../../src/engine/calllog";
+import type { AsyncLocalStorage } from "./async_hooks";
 import { native } from "./native";
 
-// build.ts exports these.
-const { bucketOf, capture, reasonOf, SLOW_MS } = calllog as any;
+/** Where onebase's call log keeps the running call's lines, as what it is here. */
+export const lines = capture as unknown as AsyncLocalStorage<CallRecord["lines"]>;
+
 /** The clock without onebase's guard, as in fast.ts: a query that reads the other one is run again for everybody. */
 const clock = Date.now;
 
@@ -87,7 +88,7 @@ export function counted(queries: boolean): Notes | null {
     const [k, n, lastAt, over, maxMs, hist] = functions.slice(i, i + 6);
     tallies.push({ name: k.name, calls: n, lastAt, over, maxMs, hist, expectedMs: k.fn.expectedMs });
   }
-  for (let i = 0; i < calls.length; i += 5) records.push({ at: calls[i], ms: calls[i + 1], name: calls[i + 2].name, source: calls[i + 3] ?? "client", ok: true, lines: calls[i + 4]?.[capture.place] ?? [] });
+  for (let i = 0; i < calls.length; i += 5) records.push({ at: calls[i], ms: calls[i + 1], name: calls[i + 2].name, source: calls[i + 3] ?? "client", ok: true, lines: calls[i + 4]?.[lines.place] ?? [] });
   return { seconds: [{ at, tallies }], records };
 }
 /** Notes the queries among them. */

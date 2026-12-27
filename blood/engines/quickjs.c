@@ -57,7 +57,7 @@ enum { KIND, OPTIONAL, TABLE, ELEMENT, FIELDS, VALUES, MEMBERS, VALUE, NAMES };
 
 /* What fast.ts does for hot.c, and names hot.c looks up. */
 enum { WHOLE, READY, SLOW, WELL_FORMED, NOT_UNIQUE, HOSTS };
-enum { BUDGET, READS, EXCEEDED, READ, READ_SET, READ_KEYS, ID, CREATION, WRITES, BYTES, ATOMS };
+enum { BUDGET, READS, EXCEEDED, READ, READ_SET, READ_KEYS, ID, CREATION, ATOMS };
 #define PLANS 128
 /* What one call may write, and has written. */
 typedef struct {
@@ -122,7 +122,6 @@ typedef struct {
     JSAtom atoms[ATOMS];
     double most_reads;  /* how many documents a call may read, or 0 */
     Spent limits;
-    JSValue written;    /* what the last write changed, as keys */
     double bytes;       /* and how long its document is */
     Text made;          /* text that hot.blood puts together */
     uint32_t *words, tables; /* the tables, as hot.blood has written them down, and how often they've changed */
@@ -1195,34 +1194,6 @@ static Statement *own_statement(ObEngine *e, int which, int committed) {
     return bad ? statement_end(e, st), NULL : st;
 }
 
-/* row(on, id): a document's row, or null. `on`: 0, or 4 for what has been committed. undefined: it has to be read the usual way, which
-   says what's wrong. */
-NATIVE(row) {
-    ObEngine *e = engine_of(ctx);
-    int committed = JS_VALUE_GET_INT(argv[0]) >> 2;
-    Statement *st = own_statement(e, 0, committed);
-    JSValue row = JS_UNDEFINED;
-    if (st && !bind_value(e, st->s, 1, argv[1])) {
-        int got = sqlite3_step(st->s);
-        row = got == SQLITE_ROW ? statement_row(e, st, JS_UNDEFINED) : got == SQLITE_DONE ? JS_NULL : JS_UNDEFINED;
-    }
-    if (JS_IsUndefined(row) && JS_HasException(ctx)) JS_FreeValue(ctx, JS_GetException(ctx));
-    if (st) sqlite3_reset(st->s), sqlite3_clear_bindings(st->s);
-    return row;
-}
-
-/* put(which, params): one of the statements that write. */
-NATIVE(put) {
-    ObEngine *e = engine_of(ctx);
-    Statement *st = own_statement(e, JS_VALUE_GET_INT(argv[0]), 0);
-    if (!st) return JS_EXCEPTION;
-    int bad = statement_bind(e, st, argv[1]);
-    if (!bad && sqlite3_step(st->s) != SQLITE_DONE) sql_failed(e, e->db), bad = 1;
-    sqlite3_reset(st->s);
-    sqlite3_clear_bindings(st->s);
-    return bad ? JS_EXCEPTION : JS_UNDEFINED;
-}
-
 /* ---------- What Postgres answers ---------- */
 
 /* Adds JSON as Postgres writes it to a text, without the spaces after commas and colons. Returns where it ends, or NULL if it
@@ -2280,18 +2251,6 @@ static int storable(ObEngine *e, JSValueConst v, int depth) {
     return 1;
 }
 
-/* stored(document): the text it's stored as. undefined if there's anything about it that onebase's own code has to look at. */
-NATIVE(stored) {
-    ObEngine *e = engine_of(ctx);
-    if (!usual(e, argv[0]) || !storable(e, argv[0], 0)) return JS_UNDEFINED;
-    Text t = {0};
-    int r = write_json(e, &t, argv[0]);
-    /* Half a character: see wellFormedJson() in database.ts. */
-    JSValue s = r < 0 ? JS_EXCEPTION : !r || memmem(t.at, t.len, "\\ud", 3) ? JS_UNDEFINED : text_string(ctx, &t);
-    free(t.at);
-    return s;
-}
-
 /* copy(object, value): another with the same properties, but for the last one, which gets the value. Its getters aren't
    called, they're the same ones. */
 NATIVE(copy) {
@@ -2341,19 +2300,13 @@ static int again(JSContext *ctx, JSJobFunc *job, int argc, JSValueConst *argv) {
     return JS_EnqueueJob(ctx, job, argc, args) ? -1 : 1;
 }
 
-/* Settles argv[1] with argv[2], which is an error if argv[3]. Before that it calls argv[4], if that's a function, and waits
-   argv[5] rounds more. If it's a call of call.c, one of its writes is over. */
+/* Settles argv[1] with argv[2], which is an error if argv[3]. If argv[4] is a call of call.c, one of its writes is over before that, and
+   it waits argv[5] rounds more. */
 static JSValue answer_job(JSContext *ctx, int argc, JSValueConst *argv) {
     int r = again(ctx, answer_job, argc, argv);
     if (r) return r < 0 ? JS_EXCEPTION : JS_UNDEFINED;
     if (JS_IsObject(argv[4])) {
-        if (call_of(engine_of(ctx), argv[4])) {
-            call_over(engine_of(ctx), argv[4]);
-        } else {
-            JSValue v = JS_Call(ctx, argv[4], JS_UNDEFINED, 0, NULL);
-            if (JS_IsException(v)) return v;
-            JS_FreeValue(ctx, v);
-        }
+        call_over(engine_of(ctx), argv[4]);
         if (JS_VALUE_GET_INT(argv[5]) && !list_empty(&ctx->rt->job_list)) {
             JSValueConst args[6] = {argv[5], argv[1], argv[2], argv[3], JS_UNDEFINED, js_int32(0)};
             return JS_EnqueueJob(ctx, answer_job, 6, args) ? JS_EXCEPTION : JS_UNDEFINED;
@@ -2368,43 +2321,17 @@ static int answer(JSContext *ctx, JSValueConst rounds, JSValueConst promise, JSV
 }
 
 /* soon(rounds, value): a promise for the value. It mustn't be a promise itself.
-   soon(rounds, value, over, left, failed): calls over() then, and answers `left` rounds later. */
+   soon(rounds, err, true): one that fails. */
 NATIVE(soon) {
     JSValue promise = new_promise(ctx);
     if (JS_IsException(promise)) return promise;
-    if (!JS_VALUE_GET_INT(argv[0])) return fulfill_or_reject_promise(ctx, promise, argv[1], false), promise;
-    if (answer(ctx, argv[0], promise, argv[1], JS_IsBool(argv[4]) && JS_VALUE_GET_BOOL(argv[4]), argv[2], argv[3])) return JS_FreeValue(ctx, promise), JS_EXCEPTION;
+    if (!JS_VALUE_GET_INT(argv[0])) return fulfill_or_reject_promise(ctx, promise, argv[1], JS_IsBool(argv[2])), promise;
+    if (answer(ctx, argv[0], promise, argv[1], JS_IsBool(argv[2]), JS_UNDEFINED, JS_UNDEFINED)) return JS_FreeValue(ctx, promise), JS_EXCEPTION;
     return promise;
 }
 
 /* settle(rounds, promise, error): fails a promise that new_promise() made. */
 NATIVE(settle) { return answer(ctx, argv[0], argv[1], argv[2], true, JS_UNDEFINED, JS_UNDEFINED) ? JS_EXCEPTION : JS_UNDEFINED; }
-
-static JSValue call_job(JSContext *ctx, int argc, JSValueConst *argv) {
-    int r = again(ctx, call_job, argc, argv);
-    if (r) return r < 0 ? JS_EXCEPTION : JS_UNDEFINED;
-    JSValue v = JS_Call(ctx, argv[2], JS_UNDEFINED, 0, NULL);
-    if (JS_IsException(v)) {
-        if (JS_IsUncatchableError(ctx->rt->current_exception)) return v;
-        v = JS_GetException(ctx);
-        if (JS_IsFunction(ctx, argv[4])) r = answer(ctx, js_int32(1), argv[1], v, true, argv[4], js_int32(0));
-        else fulfill_or_reject_promise(ctx, argv[1], v, true);
-    } else {
-        r = answer(ctx, argv[3], argv[1], v, false, argv[4], js_int32(0));
-    }
-    JS_FreeValue(ctx, v);
-    return r ? JS_EXCEPTION : JS_UNDEFINED;
-}
-
-/* after(rounds, fn, more): calls fn, and answers with what it returned `more` rounds later.
-   after(rounds, fn, more, over): calls over() just before that, or a round after fn failed. */
-NATIVE(after) {
-    JSValue promise = new_promise(ctx);
-    if (JS_IsException(promise)) return promise;
-    JSValueConst args[5] = {argv[0], promise, argv[1], argv[2], argv[3]};
-    if (JS_EnqueueJob(ctx, call_job, 5, args)) return JS_FreeValue(ctx, promise), JS_EXCEPTION;
-    return promise;
-}
 
 static JSValue wait_job(JSContext *ctx, int argc, JSValueConst *argv) {
     int r = again(ctx, wait_job, argc, argv);
@@ -2587,12 +2514,12 @@ ObEngine *ob_js_new(sqlite3 *db, sqlite3 *reader, uint64_t memory) {
         {"writeFile", native_write_file, 2}, {"readFile", native_read_file, 1}, {"append", native_append, 4}, {"sha256", native_sha256, 2}, {"file", native_file, 2}, {"env", native_env, 0}, {"log", native_log, 2},
         {"fetch", native_fetch, 1}, {"password", native_password, 3}, {"finished", native_finished, 0}, {"digest", native_digest, 2}, {"hmac", native_hmac, 2},
         {"verify", native_verify, 5}, {"sign", native_sign, 3}, {"aes", native_aes, 5}, {"postgres", native_postgres, 6}, {"rows", native_rows, 0}, {"post", native_post, 5}, {"message", native_message, 0}, {"owner", native_owner, 0}, {"postgresNow", native_postgres_now, 1},
-        {"id", native_id, 1}, {"fits", native_fits, 3}, {"stored", native_stored, 1}, {"copy", native_copy, 2}, {"soon", native_soon, 5}, {"after", native_after, 4}, {"strays", native_strays, 0},
+        {"id", native_id, 1}, {"fits", native_fits, 3}, {"copy", native_copy, 2}, {"soon", native_soon, 3}, {"strays", native_strays, 0},
         {"wait", native_wait, 2}, {"last", native_last, 1}, {"settled", native_settled, 3},
         {"module", native_module, 4}, {"moduleOver", native_module_over, 1}, {"patience", native_patience, 1}, {"hurry", native_hurry, 2},
         {"query", native_query, 2}, {"tables", native_tables, 7}, {"settle", native_settle, 3},
-        {"plain", native_plain, 1}, {"change", native_change, 6}, {"written", native_written, 0}, {"spend", native_spend, 1}, {"rewrite", native_rewrite, 7}, {"row", native_row, 2}, {"put", native_put, 2},
-        {"runs", native_runs, 1}, {"knows", native_knows, 9}, {"impure", native_impure, 0}, {"nested", native_nested, 1}, {"part", native_part, 1}, {"full", native_full, 1}, {"yields", native_yields, 0}, {"noted", native_noted, 0}, {"redo", native_redo, 2}, {"forget", native_forget, 0},
+
+        {"runs", native_runs, 1}, {"begin", native_begin, 1}, {"rests", native_rests, 0}, {"knows", native_knows, 9}, {"impure", native_impure, 0}, {"nested", native_nested, 1}, {"part", native_part, 1}, {"full", native_full, 1}, {"yields", native_yields, 0}, {"noted", native_noted, 0}, {"redo", native_redo, 2}, {"forget", native_forget, 0},
         {"cut", native_cut, 0}, {"answer", native_answer, 0}, {"kept", native_kept, 0}, {"counts", native_counts, 1},
         {"header", native_header, 2}, {"url", native_url, 1}, {"promise", native_promise, 0}, {"fulfil", native_fulfil, 3},
     };
@@ -2709,13 +2636,13 @@ int ob_js_ready(ObEngine *e) { return JS_IsFunction(e->ctx, e->step) && JS_IsFun
 /* Calls a function of the script, and then runs whatever promises wait for. idle() is told when nothing is left
    to do, and may find something. Returns whether something was thrown. */
 static int turn(ObEngine *e, JSValueConst function, int argc, JSValueConst *argv) {
-    int own = argc == 2 && JS_IsUndefined(argv[1]) ? call_start(e, argv[0]) : 0;
+    int own = argc == 2 && JS_IsUndefined(argv[1]) ? call_start(e, argv[0], 0) : 0;
     if (own < 0) return 1;
     JSValue v = own ? JS_UNDEFINED : JS_Call(e->ctx, function, JS_UNDEFINED, argc, argv);
     for (;;) {
         if (JS_IsException(v) || e->late || e->full || run_jobs(e)) return JS_FreeValue(e->ctx, v), 1;
         JS_FreeValue(e->ctx, v);
-        int rests = own ? call_rests(e, 0) : 0;
+        int rests = call_rests(e, 0);
         if (rests) return rests < 0;
         own = 0;
         v = JS_Call(e->ctx, e->idle, JS_UNDEFINED, 0, NULL);
@@ -2761,7 +2688,7 @@ int ob_js_step(ObEngine *e, const char *text, size_t len, const uint8_t *body, s
         }
         e->most = most;
     }
-    if (e->calls->own) {
+    if (e->calls->own || JS_IsObject(e->calls->running)) {
         /* Something went wrong in the engine itself. */
         JSValue err = JS_GetException(e->ctx);
         call_stopped(e);

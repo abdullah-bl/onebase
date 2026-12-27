@@ -10,8 +10,6 @@ export type Native = {
   id(table?: string): string;
   /** Whether validate() in values.ts finds nothing wrong. false: it does, or it has to look. `tables`: its idTable, or null if a table's name is its own. */
   fits(validator: unknown, value: unknown, tables: ((table: string) => string) | null | undefined): boolean;
-  /** The text a document is stored as. undefined: onebase's own code has to look at it. */
-  stored(document: unknown): string | undefined;
   /** The same properties again, getters included, but `value` in the last one. */
   copy<T extends object>(object: T, value: unknown): T;
   /**
@@ -19,10 +17,8 @@ export type Native = {
    * side in an app depends on that.
    */
   soon<T>(rounds: number, value: T): Promise<T>;
-  /** The same, but it calls `over` after those rounds, and answers `left` rounds later. `failed`: the value is an error. */
-  soon<T>(rounds: number, value: T, over: () => void, left: number, failed?: boolean): Promise<T>;
-  /** Calls `fn` after some rounds, and answers with what it returned after some more. `over` is called just before the answer. */
-  after<T>(rounds: number, fn: () => T, more: number, over?: () => void): Promise<T>;
+  /** The same, but it fails with this error. */
+  soon(rounds: number, err: unknown, failed: true): Promise<never>;
   /** The errors that nobody has handled, each followed by what native.context() was then. undefined: there are none. */
   strays(): unknown[] | undefined;
   /** Calls `fn` after some rounds, or returns false: nothing else is queued, so there's nothing to wait for. */
@@ -43,23 +39,6 @@ export type Native = {
   query(db: object, table: number): unknown;
   /** The app's tables, as JSON, and what those queries need from fast.ts. false: the engine can't take queries of them. */
   tables(json: string, limits: object, ...hosts: ((...args: any[]) => unknown)[]): boolean;
-  /** Whether it's a plain object without an id or a creation time. */
-  plain(value: unknown): boolean;
-  /**
-   * The text a write stores: 0, a new document; 1, `before` with the fields of `value`; 2, `value` in its place. null for 3, nothing any more.
-   * undefined: onebase's own code has to look at it.
-   */
-  change(how: 0 | 1 | 2 | 3, table: number, id: string, before: object | null, value: unknown, validator: unknown): string | null | undefined;
-  /** What that changes, as keys: see Change in fast.ts. */
-  written(): string;
-  /** CallBudget.write() for the document change() saw last. false: that has to be asked itself. */
-  spend(budget: object): boolean;
-  /** A document's row. undefined: it can't be read this way. `on`: as `kind` in sql(). */
-  row(on: number, id: string): any;
-  /** Inserts, updates or deletes a document: see PUTS in driver.ts. */
-  put(which: 1 | 2 | 3, params: unknown[]): void;
-  /** change(), spend() and the UPDATE in one. undefined: nothing has happened, and these have to say why. */
-  rewrite(how: 1 | 2, table: number, id: string, before: object, value: unknown, validator: unknown, budget: object): string | undefined;
   /** Rejects a promise of the engine's with an error, after some rounds. */
   settle(rounds: number, promise: Promise<unknown>, err: unknown): void;
   /** A promise that fulfil() settles, right away. `failed`: with an error. */
@@ -76,6 +55,10 @@ export type Native = {
   knows(known: object, name: string, fn: object, handler: unknown, args: object | null | undefined, returns: boolean, slow: number, type: 0 | 1 | 2, inside: boolean): void;
   /** Notes that the app has read the clock or a random number. false: it's no call of the engine's. */
   impure(): boolean;
+  /** Runs a query or mutation that an action calls, and tells its `asked`. false: it can't, and nothing has happened. */
+  begin(call: object): 0 | 1 | 2;
+  /** The mutation that it runs, if there's one, goes on in the script: something else wants to write. */
+  rests(): void;
   /** What a mutation inside another still did is over: see closeInside() in fast.ts. */
   nested(call: object): void;
   /** What such a call is from now on: a Query or Mutation. */

@@ -126,28 +126,35 @@ export const MAX_NESTING = 1000;
 export const NESTING_ERROR = `nested more than ${MAX_NESTING.toLocaleString("en-US")} levels deep`;
 
 /** Rejects values that cannot round-trip through JSON, with a hint on how to store them. */
-function checkStorable(value: unknown, path: string, depth = 1): void {
-  if (value === null || typeof value === "string" || typeof value === "boolean") return;
-  if (typeof value === "number") {
-    if (!Number.isFinite(value)) throw new OnebaseError(`${path} is ${value}; only finite numbers can be stored.`);
-    return;
+function checkStorable(value: unknown, path: string): void {
+  const found = unstorable(value, 1);
+  if (found) throw new OnebaseError(found.says(path + found.at));
+}
+type Unstorable = { at: string; says: (path: string) => string };
+const wrong = (says: Unstorable["says"]): Unstorable => ({ at: "", says });
+/** What's wrong with a value, and where in it: that's put together only if something is. */
+function unstorable(value: unknown, depth: number): Unstorable | null {
+  if (value === null || typeof value === "string" || typeof value === "boolean") return null;
+  if (typeof value === "number") return Number.isFinite(value) ? null : wrong((path) => `${path} is ${value}; only finite numbers can be stored.`);
+  if (value instanceof Date) return wrong((path) => `${path} is a Date. Store a timestamp instead: date.getTime() with v.number().`);
+  if (depth > MAX_NESTING) return wrong((path) => `${path.slice(0, 40)}… is ${NESTING_ERROR}, which can't be stored.`);
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) {
+      const inside = i in value ? unstorable(value[i], depth + 1) : null;
+      if (inside) return { at: `[${i}]${inside.at}`, says: inside.says };
+    }
+    return null;
   }
-  if (value instanceof Date) {
-    throw new OnebaseError(`${path} is a Date. Store a timestamp instead: date.getTime() with v.number().`);
-  }
-  if (depth > MAX_NESTING) throw new OnebaseError(`${path.slice(0, 40)}… is ${NESTING_ERROR}, which can't be stored.`);
-  if (Array.isArray(value)) return value.forEach((item, i) => checkStorable(item, `${path}[${i}]`, depth + 1));
   if (isPlainObject(value)) {
     const proto = Object.getPrototypeOf(value);
-    if (proto !== Object.prototype && proto !== null) {
-      throw new OnebaseError(`${path} is a ${proto?.constructor?.name ?? "class instance"}; only plain objects can be stored.`);
+    if (proto !== Object.prototype && proto !== null) return wrong((path) => `${path} is a ${proto?.constructor?.name ?? "class instance"}; only plain objects can be stored.`);
+    for (const k of Object.keys(value)) {
+      const inside = value[k] === undefined ? null : unstorable(value[k], depth + 1);
+      if (inside) return { at: `.${k}${inside.at}`, says: inside.says };
     }
-    for (const [k, item] of Object.entries(value)) {
-      if (item !== undefined) checkStorable(item, `${path}.${k}`, depth + 1);
-    }
-    return;
+    return null;
   }
-  throw new OnebaseError(`${path} is a ${typeof value}, which can't be stored. Use strings, numbers, booleans, null, arrays or objects.`);
+  return wrong((path) => `${path} is a ${typeof value}, which can't be stored. Use strings, numbers, booleans, null, arrays or objects.`);
 }
 
 /**
@@ -160,7 +167,7 @@ function checkStorable(value: unknown, path: string, depth = 1): void {
 const wellFormedJson = (json: string) => (json.includes("\\ud") ? json.replace(/\\\\|\\ud[89a-f][0-9a-f]{2}/g, (m) => (m === "\\\\" ? m : "\ufffd")) : json);
 
 /** A value to compare documents with, made well-formed like the documents are. */
-function wellFormed(value: unknown): unknown {
+export function wellFormed(value: unknown): unknown {
   if (typeof value === "string") return value.toWellFormed();
   if (typeof value !== "object" || value === null) return value;
   const json = JSON.stringify(value);
@@ -1144,10 +1151,8 @@ export class DatabaseImpl {
     this.writes?.push({ table, id: before._id, before, after: { _id: before._id, _creationTime: before._creationTime, ...fields } });
   }
 
-  async patch(...args: unknown[]): Promise<void> {
-    const { table: expected, rest } = this.tableFirst(args, 2, "patch");
-    const [id, value] = rest;
-    const { table, doc } = await this.existing(id, "patch", expected);
+  /** The fields that a patch of `doc` stores. */
+  private patched(table: string, doc: Doc, value: unknown) {
     if (!isPlainObject(value)) throw new OnebaseError(`db.patch() needs an object, got ${describeValue(value)}.`);
     const { _id, _creationTime, ...current } = doc;
     for (const sys of ["_id", "_creationTime"] as const) {
@@ -1161,19 +1166,29 @@ export class DatabaseImpl {
       if (v === undefined) delete merged[k];
       else merged[k] = v;
     }
-    await this.writeDoc(table, doc, this.prepareValue(table, merged, "patch"));
+    return this.prepareValue(table, merged, "patch");
   }
 
-  async replace(...args: unknown[]): Promise<void> {
-    const { table: expected, rest } = this.tableFirst(args, 2, "replace");
-    let [id, value] = rest;
-    const { table, doc } = await this.existing(id, "replace", expected);
+  /** The fields that `value` in place of `doc` stores. */
+  private replaced(table: string, doc: Doc, value: unknown) {
     if (isPlainObject(value)) {
       const { _id, _creationTime, ...rest } = value;
       if (_id !== undefined && _id !== doc._id) throw new OnebaseError(`db.replace() can't change "_id".`);
       value = rest;
     }
-    await this.writeDoc(table, doc, this.prepareValue(table, value, "replace"));
+    return this.prepareValue(table, value, "replace");
+  }
+
+  async patch(...args: unknown[]): Promise<void> {
+    const { table: expected, rest } = this.tableFirst(args, 2, "patch");
+    const { table, doc } = await this.existing(rest[0], "patch", expected);
+    await this.writeDoc(table, doc, this.patched(table, doc, rest[1]));
+  }
+
+  async replace(...args: unknown[]): Promise<void> {
+    const { table: expected, rest } = this.tableFirst(args, 2, "replace");
+    const { table, doc } = await this.existing(rest[0], "replace", expected);
+    await this.writeDoc(table, doc, this.replaced(table, doc, rest[1]));
   }
 
   async delete(...args: unknown[]): Promise<void> {

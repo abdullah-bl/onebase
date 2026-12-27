@@ -575,7 +575,6 @@ static int is_nameless(ObEngine *e, JSValueConst v) {
     }
     return 1;
 }
-NATIVE(plain) { return js_bool(is_nameless(engine_of(ctx), argv[0])); }
 
 /* What a write stores: 0, a new document; 1, `before` with the fields of `value`; 2, `value` in place of `before`; 3, nothing any
    more. The text goes to `text`, and what changes by it to e->made, as keys. Returns 0 if onebase's own code has to do it, and -1
@@ -616,58 +615,6 @@ no:
     return done;
 }
 
-/* change(how, table, id, before, value, validator): the text a write stores, or null, and written() has what changes by it. undefined:
-   onebase's own code has to do it. */
-NATIVE(change) {
-    ObEngine *e = engine_of(ctx);
-    JSValue text;
-    int done = changed(e, JS_VALUE_GET_INT(argv[0]), JS_VALUE_GET_INT(argv[1]), argv[2], argv[3], argv[4], argv[5], &text);
-    if (done <= 0) return done ? JS_EXCEPTION : JS_UNDEFINED;
-    JS_FreeValue(ctx, e->written);
-    e->written = text_string(ctx, &e->made);
-    if (!JS_IsException(e->written)) return text;
-    e->written = JS_UNDEFINED;
-    JS_FreeValue(ctx, text);
-    return JS_EXCEPTION;
-}
-NATIVE(written) {
-    ObEngine *e = engine_of(ctx);
-    JSValue v = e->written;
-    e->written = JS_UNDEFINED;
-    return v;
-}
-
-/* spend(budget): counts the document of the last change() as written, as CallBudget.write(). false: onebase's own code has to, which
-   says what's wrong. */
-NATIVE(spend) {
-    ObEngine *e = engine_of(ctx);
-    JSValue exceeded = JS_GetProperty(ctx, argv[0], e->atoms[EXCEEDED]);
-    int fine = JS_IsNull(exceeded);
-    JS_FreeValue(ctx, exceeded);
-    if (!fine) return JS_FALSE;
-    Spent b = e->limits;
-    b.writes = number_of(ctx, argv[0], e->atoms[WRITES]), b.bytes = number_of(ctx, argv[0], e->atoms[BYTES]);
-    if (b.writes < 0 || b.bytes < 0 || !ob_blood_may_write(b, e->bytes)) return JS_FALSE;
-    if (JS_SetProperty(ctx, argv[0], e->atoms[WRITES], js_number(b.writes + 1)) < 0 || JS_SetProperty(ctx, argv[0], e->atoms[BYTES], js_number(b.bytes + e->bytes)) < 0) return JS_EXCEPTION;
-    return JS_TRUE;
-}
-
-/* rewrite(how, table, id, before, value, validator, budget): change(), spend() and the UPDATE in one, for a document that's there. If one
-   of the first two can't, nothing has happened, and it's undefined. */
-NATIVE(rewrite) {
-    ObEngine *e = engine_of(ctx);
-    JSValue text = native_change(ctx, this_val, 6, argv);
-    if (!JS_IsString(text)) return text;
-    JSValue counted = native_spend(ctx, this_val, 1, argv + 6);
-    if (JS_IsException(counted) || !JS_VALUE_GET_BOOL(counted)) return JS_FreeValue(ctx, text), JS_IsException(counted) ? counted : JS_UNDEFINED;
-    Statement *st = own_statement(e, 2, 0);
-    int bad = !st || bind_value(e, st->s, 1, text) || bind_value(e, st->s, 2, argv[2]);
-    if (!bad && sqlite3_step(st->s) != SQLITE_DONE) sql_failed(e, e->db), bad = 1;
-    if (st) sqlite3_reset(st->s), sqlite3_clear_bindings(st->s);
-    if (bad) return JS_FreeValue(ctx, text), JS_EXCEPTION;
-    return text;
-}
-
 /* tables(json, limits, whole, ready, slow, wellFormed, notUnique): see fast.ts. Returns whether hot.blood can use them. */
 NATIVE(tables) {
     ObEngine *e = engine_of(ctx);
@@ -702,11 +649,10 @@ static const JSCFunctionListEntry range_methods[] = {
 };
 
 static void hot_start(ObEngine *e) {
-    static const char *const atoms[ATOMS] = {"budget", "reads", "exceeded", "read", "readSet", "keys", "_id", "_creationTime", "writes", "bytes"};
+    static const char *const atoms[ATOMS] = {"budget", "reads", "exceeded", "read", "readSet", "keys", "_id", "_creationTime"};
     JSContext *ctx = e->ctx;
     for (int i = 0; i < ATOMS; i++) e->atoms[i] = JS_NewAtom(ctx, atoms[i]);
     for (int i = 0; i < HOSTS; i++) e->hosts[i] = JS_UNDEFINED;
-    e->written = JS_UNDEFINED;
     JS_NewClassID(e->rt, &e->query);
     JS_NewClass(e->rt, e->query, &query_class);
     JSValue proto = JS_NewObject(ctx);
@@ -721,5 +667,5 @@ static void hot_end(ObEngine *e) {
     free(e->words), free(e->names_text), free(e->made.at);
     for (int i = 0; i < ATOMS; i++) JS_FreeAtom(e->ctx, e->atoms[i]);
     for (int i = 0; i < HOSTS; i++) JS_FreeValue(e->ctx, e->hosts[i]);
-    JS_FreeValue(e->ctx, e->range), JS_FreeValue(e->ctx, e->written);
+    JS_FreeValue(e->ctx, e->range);
 }

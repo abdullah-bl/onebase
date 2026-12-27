@@ -209,7 +209,7 @@ export class SubscriptionManager {
     // Another instance's commits arrive late, so a cached read could miss a write that was already
     // acknowledged. A single SQLite server sees every commit before the writer gets its answer.
     this.cacheBytes = runtime.driver.shared ? 0 : (opts.cacheBytes ?? (envNumber("ONEBASE_QUERY_CACHE_MB") ?? QUERY_CACHE_MB) * 2 ** 20);
-    runtime.onCommit((event) => this.invalidate(event));
+    runtime.onCommit(Object.assign((event: CommitEvent) => this.invalidate(event), { idle: () => this.idle }));
     runtime.stats.subscriptions = () => this.size;
     runtime.stats.sync = () => ({ ...this.counts, waiting: this.backlog.size });
   }
@@ -483,11 +483,17 @@ export class SubscriptionManager {
     await Promise.all(all.filter((e) => e.listeners.size > 0).map((e) => this.refresh(e)));
   }
 
+  /** Nobody has asked for a query, so no commit concerns this. */
+  private get idle() {
+    return !this.entries.size && !this.executing.size;
+  }
+
   /**
    * Re-runs affected queries. Resolves once the ones `event.settle` asks for have delivered their
    * new results: a caller's own, all of them, or (by default) none. The rest re-run in the background.
    */
   async invalidate(event: CommitEvent): Promise<void> {
+    if (this.idle) return;
     for (const e of this.executing) e.pending.push(event);
     // Large commits from another instance only name tables: check everything, as before.
     const pool = event.tables ? [...this.entries.values()] : this.index.candidates(event.writes);

@@ -63,33 +63,27 @@ Next to endless actions and routes, other writes took up to 31 ms.
 
 ## What running TypeScript costs
 
-Requests per second, December 26, 2026, the same machine and the median of three rounds:
-
-| | onebase, 5 cores | **Blood, 5 cores** | onebase, 1 core | **Blood, 1 core** |
-|---|---|---|---|---|
-| Smallest call | 77,087 | **98,159** | 76,311 | **49,051** |
-| Read 50 messages | 19,222 | **48,550** | 17,126 | **18,883** |
-| The same read, repeated through `/api/query` | not tested | not tested | 77,711 | **146,347** |
-| Send a message | 26,368 | **53,957** | 21,380 | **37,371** |
-| Update 500 live clients, median | not tested | not tested | 4.2 ms | **2.5 ms** |
-
-These were measured before results were [kept for every kind of read](#what-the-cache-does) and before the latest changes to [writes](#how-writes-got-faster) and [reads](#how-reads-got-faster). With all of it, December 27, 2026:
+Requests per second on December 27, 2026, by turns with onebase on the same machine, the median of three or four rounds:
 
 | | onebase, 2 cores | **Blood, 2 cores** | onebase, 1 core | **Blood, 1 core** |
 |---|---|---|---|---|
 | Send a message | 22,334 | **82,681** | 21,617 | **56,649** |
 | Change one field | 47,713 | **138,274** | 46,946 | **98,566** |
-| Smallest call | 77,473 | **104,873** | 76,452 | **86,230** |
-| Find 10 documents by an index | 29,950 | **66,212** | 29,672 | **57,914** |
-| Read one document | 61,550 | **70,592** | 59,461 | **55,110** |
+| Smallest call | 76,664 | **143,949** | 76,339 | **143,187** |
+| Find 10 documents by an index | 28,573 | **113,364** | 27,743 | **95,358** |
+| Read one document | 60,180 | **127,620** | 56,255 | **117,773** |
 | Read 50 messages, always the same 200 channels | 17,316 | **107,732** | 15,919 | **111,912** |
 
-The last row comes from the [cache](#what-the-cache-does). These calls went through `/api/run`, for which onebase keeps nothing. For the three reads above it, which nobody asked for before, this table had 17 to 45% more on December 26. The server of that day, measured again next to this one, is about 12% faster on one core for the smallest call and for one document: what was added since costs each read a little. The rest of the difference is the machine. So one document that isn't in the cache is read a little slower than in onebase on one core.
+The last row comes from the [cache](#what-the-cache-does), the three reads above it don't: nothing was kept for those. These calls went through `/api/run`, for which onebase keeps nothing either. The smallest call is a query that does nothing. It's 1.9 times as fast as in onebase, everything else more than twice.
+
+The three reads in the middle were lower here before, partly because of a mistake in measuring: the server was confined to its cores only after it had started, so it had prepared for all cores of the machine. Now it's confined from the start (`compare/servers.ts`). The first two rows and the last were measured the old way. Changing one field came out the same again.
+
+On December 26, updating 500 live clients took 2.5 ms (median) on one core, and 4.2 ms in onebase.
 
 - **QuickJS has no compiler,** so whatever runs in JavaScript takes longer than in onebase. A function that only computes takes six to seven times as long.
 - **Most calls run little of an app's code.** What cost the most was onebase's own code around it, so that's what was cut.
-- **Reads use several cores,** where onebase answers simple queries on one: 2.5 times the reads for 2.7 times the processor time. Writes happen one after another, so they need the first engine to be quick.
-- **Memory:** 18 MB idle, where onebase has 49 MB, and 24 MB after a few seconds of reads and writes on one core, where onebase has 91. Under load, counting database pages that the system can take back, both peaked at about 140 MB on one core.
+- **Reads use several cores,** where onebase answers simple queries on one. With two, small reads gain little more, since most of their time goes to the network. Writes happen one after another, so they need the first engine to be quick.
+- **Memory:** 24 MB idle, where onebase has 49 MB. On December 26 it was 24 MB after a few seconds of reads and writes on one core, where onebase has 91. Under load, counting database pages that the system can take back, both peaked at about 140 MB on one core.
 - **Size:** one file of 4.4 MB. onebase's is 147 MB.
 
 ### How writes got faster
@@ -141,6 +135,10 @@ On one core, a read of 50 messages went from 5,408 a second to 18,883:
 - The compiler is shown an app running first and arranges the engine and SQLite for it (`engines/build.sh`). That took 10 to 20% off every call.
 - The short way and the quicker engine help here too.
 - `ctx.db.query()` is [in Blood](#whats-in-blood-and-what-isnt). Ten documents by an index took 27.5 µs in the engine and now take about 8.
+- **Ordinary queries run without onebase's JavaScript** (`engines/call.c`), like [mutations](#how-writes-got-faster). The engine takes the message, calls the app's function, reads what it asks `ctx.db` for, notes what that was, and writes the answer. If a query asks for more, like who is calling or what time it is, `js/fast.ts` goes on with it from there.
+- **One look at the database for all queries that arrive together** (`src/app.blood`). SQLite locked and unlocked the database for every statement. Now the queries of one round share one state of it, taken after the server has heard of every write that was confirmed before.
+
+What's left of a small read is mostly the network: on one core, Linux takes about 60% of the time to receive the request and send the answer.
 
 ### How actions and routes got faster
 
@@ -167,8 +165,8 @@ QuickJS interprets JavaScript, so what every call does was moved out of it, the 
 
 - **Queries by an index:** which index and range are meant, whether they're allowed, the SQL and its prepared statement, reading the rows, and naming what was read, so that live queries hear of changes.
 - **Writes:** what a document's indexes say before and after, which live queries that concerns, and what one call may write. Putting the document together and checking it against the schema is C, since it's all about JavaScript's objects.
-- **The beginning and end of a mutation:** its turn, its limits, the answer and the call log, in C (`engines/call.c`), for ordinary mutations of clients on SQLite.
-- **Still JavaScript:** the app's functions, everything about mutations that aren't ordinary, undoing one, and saving many together (`js/driver.ts`).
+- **The beginning and end of a call:** its turn, its limits, the answer and the call log, in C (`engines/call.c`), for ordinary queries and mutations of clients on SQLite.
+- **Still JavaScript:** the app's functions, everything about calls that aren't ordinary, undoing one, and saving many together (`js/driver.ts`).
 - **Anything unusual** still goes to onebase's own code: text search, filters, pages, hooks, and whatever is wrong with a call, so error messages stay the same.
 
 While comparing, a fault in onebase itself turned up: a live query for `true` doesn't hear of a document that has `1` there, though SQLite finds it. Here it does.
@@ -287,7 +285,7 @@ A push goes through these steps:
 2. **The first engine loads it too,** checks the documents and saves the deploy in one transaction. Nobody else writes from then until its code is in place, or a write by the old code would be missing from a new index. Mutations that waited run the new code, or are told that it no longer has them.
 3. **The event loop swaps its engines** before it passes on any answer from the new code, or says that the deploy is done. Results that were kept are forgotten and live queries run again. A slow query that began with the old code starts over.
 
-What was pushed imports onebase and Node's modules from the server (`js/deploy.ts`), so the server's own bundle has all of them now. That made it about 120 KB larger, an idle server 2 MB larger, and reads that aren't kept up to 4% slower than in the tables above.
+What was pushed imports onebase and Node's modules from the server (`js/deploy.ts`), so the server's own bundle has all of them now. That made it about 120 KB larger, an idle server 2 MB larger, and reads that aren't kept up to 4% slower than before.
 
 What differs from onebase:
 
@@ -367,7 +365,7 @@ It follows the rules onebase has since [#89](https://github.com/abdullah-bl/oneb
 Each of these makes the same calls to onebase and to this server and compares every answer and error message. When a server with SQLite stops, its database has to pass SQLite's `integrity_check`, which also finds an index that doesn't say what the documents do.
 
 - [`compare/features.ts`](compare/features.ts), 214 answers: indexes, ranges, filters, text search, pages, nested calls, wrong arguments.
-- [`compare/writes.ts`](compare/writes.ts), 1,957 answers: odd values, every form of query right and wrong, 60 live queries while documents change, the call log and its counts, what an app can do with `ctx`, how many steps each call takes, and hundreds of made-up mutations that write side by side, also after they have returned or failed. 6,000 more of those didn't differ either. On Postgres the made-up ones are left out: what comes back first depends on the network, and there onebase differs from itself just as often.
+- [`compare/writes.ts`](compare/writes.ts), 2,065 answers: odd values, every form of query right and wrong, live queries and single documents that are followed while they change, the call log and its counts, what an app can do with `ctx`, how many steps each call takes, and hundreds of made-up mutations that write side by side, also after they have returned or failed. 6,000 more of those didn't differ either. On Postgres the made-up ones are left out: what comes back first depends on the network, and there onebase differs from itself just as often.
 - [`compare/calls.ts`](compare/calls.ts), 19 answers: queries in the dashboard's logs and counts, over HTTP and sockets, live, from the cache, and failing in every way.
 - [`compare/endless.ts`](compare/endless.ts): endless mutations next to other writes, called by clients, actions, jobs and other mutations. No confirmed write was lost, and nothing of a mutation that was only tried was saved.
 - [`compare/actions.ts`](compare/actions.ts), 159 answers: actions and HTTP routes, every kind of value they can get and give, URLs and headers, what they call, their errors and what they log. Once on threads of their own and once in the first engine, and on SQLite and Postgres. In the first engine a function, a symbol or an object of the app's own class may pass between functions, which threads refuse: those nine cases are left out there. Then endless and greedy ones next to other calls, also one that used to be quick and one that calls something endless. After 60,000 short ones memory is where it was.
@@ -386,7 +384,7 @@ Each of these makes the same calls to onebase and to this server and compares ev
 - [`compare/postgres.ts`](compare/postgres.ts), 58 checks: 40 clients writing one document, made-up documents that have to come back as the same text, endless queries next to other calls, how many connections there are, two servers on one database, 400 writes at once of which some fail, `kill -9` during writes, and a database that restarts or freezes. No answered write was lost. The first three comparisons were also run on Postgres, with the same result; of `writes.ts` that's 1,051 answers. Besides, connections were cut in the middle of an answer and right before or after a `COMMIT`, and the database was killed seven times: every confirmed write was there once, and none that was said to have failed.
 - [`compare/tls.ts`](compare/tls.ts), 310 situations: every `sslmode` with right, wrong, expired and foreign certificates, with `libpq` next to it, which has to connect or refuse in the same places. The same for every `channel_binding`, with eight kinds of certificates, every way to sign in, and somebody in the middle who passes the sign-in along, takes the offer to tie the password out, or asks for it in the clear. Then messages slipped in before the encryption starts, connections that break off or go silent in the handshake, documents of 12 MB, 3,000 calls at once, cancelling, a restart, and 150 times all connections cut.
 - [`limits/stress.ts`](limits/stress.ts): endless and greedy functions, large uploads, clients that read large answers slowly or never, and searching while vectors change.
-- The engine alone, with the compiler's checks for wrong use of memory: 2,290 odd mutations of `writes.ts`, and memory running out at 252 points of a mutation. Nothing was found that's still there, and nothing was left behind.
+- The engine alone, with the compiler's checks for wrong use of memory: 2,290 odd mutations and 882 odd queries of `writes.ts`, and memory running out at 284 points of a mutation and 516 of a query, after which the engine has to answer as before. Nothing was found that's still there, and nothing was left behind.
 - The `chat`, `jobs` and `notes-auth` examples run on it as they are. `chat` was used in a browser, the other two over HTTP.
 
 ## Older results
@@ -433,7 +431,7 @@ BLOOD_APP=$PWD/platform.js BLOOD_APP_NEXT=$PWD/platform-next.js BLOOD_APP_WRONG=
 SECONDS=1.2 SERVER_CPUS=5-9 LOAD_CPUS=15-19 bun compare/bench.ts
 bun js/build.ts compare/kinds kinds.js && export BLOOD_APP=$PWD/kinds.js
 bun compare/undo.ts
-LOAD_CPUS=15-19 taskset -c 5-6 bun compare/kinds.ts     # other kinds of mutation
+SERVER_CPUS=5-6 LOAD_CPUS=15-19 bun compare/kinds.ts     # kinds of reads and writes
 bun js/build.ts compare/postgres postgres.js && BLOOD_APP=$PWD/postgres.js bun compare/tls.ts     # needs Docker and openssl
 ```
 

@@ -549,7 +549,7 @@ async function boot(deployment: string | null, pushed?: Uint8Array) {
   };
   const isHere = (fn: object, scope: Scope) => (isQuick(fn) ? ((scope.fn = fn), true) : !runtime.actionPool);
   short = driver instanceof HostDriver && !options.long;
-  setUp({ runtime, driver: driver as HostDriver, short, scopes, running, done, failed, wrote, readKeys, whole, putOff, slow, isHere });
+  setUp({ runtime, driver: driver as HostDriver, short, scopes, running, done, failed, wrote, readKeys, whole, putOff, slow, isHere, last: (is) => void (final = is) });
   if (options.reader) {
     if (postgres && pushed) return;
     const key = await driver.read((tx) => tx.get(`SELECT value FROM _meta WHERE "key" = 'handles'`));

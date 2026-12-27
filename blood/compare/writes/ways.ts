@@ -134,6 +134,22 @@ const all: Record<string, (ctx: any) => unknown> = {
     return [...before, await found("other"), (await ctx.db.query("timed").withIndex("by_time").first()).name];
   },
 
+  // More than ctx.db, after it has been used, and it again.
+  clock: async (ctx) => { const id = "0".repeat(20); const before = [await ctx.db.get(id), (await ctx.db.query("docs").collect()).length]; const at = [typeof Date.now(), typeof Math.random(), typeof new Date().getTime()]; return [before, at, await ctx.db.get(id), (await ctx.db.query("docs").first())?.name ?? null]; },
+  asksLate: async (ctx) => { const all = await ctx.db.query("docs").collect(); const who = await ctx.auth.getUserIdentity(); return [all.length, who?.subject ?? null, all[0] && (await ctx.db.get(all[0]._id))?.name, (await ctx.db.query("loose").collect()).length]; },
+  asksAtOnce: async (ctx) => await Promise.all([ctx.db.get("0".repeat(20)), ctx.auth.getUserIdentity(), ctx.db.query("docs").first().then((d: any) => d?.name ?? null), ctx.runQuery(ways.innerQuery, { n: 3 })]),
+  refused: async (ctx) => { const seen = []; for (const fn of [() => ctx.db.get(5), () => ctx.db.get("nope", "x"), () => ctx.db.query("nope").first(), () => ctx.db.normalizeId("docs", "x")]) seen.push(await tried(fn), (await ctx.db.query("docs").collect()).length); return seen; },
+  normal: async (ctx) => { const d = await ctx.db.query("docs").first(); const id = d?._id ?? "0".repeat(20); return [ctx.db.normalizeId("docs", id) === id, ctx.db.normalizeId("loose", id), ctx.db.normalizeId("docs", id.toUpperCase()) === id, said(() => ctx.db.normalizeId("nope", id)), said(() => ctx.db.normalizeId())]; },
+  /** Goes on reading after its answer, once in each round. */
+  readsOn: (ctx) => { void (async () => { for (let i = 0; i < 40; i++) { await null; void ctx.db.query("docs").collect(); void ctx.db.get("0".repeat(20)); } })(); return "read on"; },
+  readsOnAndFails: (ctx) => { void (async () => { for (let i = 0; i < 40; i++) { await null; void ctx.db.get("0".repeat(20)); } })(); throw new Error("at once"); },
+  hands: (ctx) => ctx.db.query("docs").collect().then((l: any[]) => l.length),
+  settledBefore: (ctx) => { const p = ctx.db.query("docs").first(); return p.then(() => p).then((d: any) => d?.name ?? "none"); },
+  bigAnswer: () => ({ list: Array.from({ length: 5000 }, (_, i) => ({ i, text: "é\"\\\n" })), none: undefined }),
+  bytes: () => new Uint8Array([1, 2, 3]),
+  buffer: () => new Uint8Array([1, 2, 3]).buffer,
+  strange: () => ({ n: -0, big: 1e21, small: 1e-7, half: "\ud83e", nested: { a: undefined, b: [undefined, null] } }),
+
   // Too long.
   neverEnds: async (ctx) => { await add(ctx, "never saved"); await new Promise(() => {}); },
   loops: async (ctx) => { await add(ctx, "never saved"); for (;;); },

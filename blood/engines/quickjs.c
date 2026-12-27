@@ -86,7 +86,7 @@ typedef struct {
     size_t memory, most;
 
     sqlite3 *db, *reader; /* the second sees only what has been committed */
-    Statement statements[MAX_STATEMENTS], own[8]; /* `own`: see own_sql */
+    Statement statements[MAX_STATEMENTS], own[11]; /* `own`: see own_sql */
     JSClassID document;
     JSShape *document_shape;
 
@@ -941,6 +941,7 @@ static int statement_start(ObEngine *e, sqlite3 *db, Statement *st, JSValueConst
         return -1;
     }
     JSValue row = JS_NewObject(ctx);
+    if (JS_IsException(row)) return -1;
     for (int i = 0; i < st->columns; i++) {
         const char *name = sqlite3_column_name(st->s, i);
         if (!strcmp(name, "id")) st->id = i;
@@ -1177,9 +1178,11 @@ static const char *const own_sql[] = {
     /* For call.c, which writes what it has just read: this way it's looked for once. The id too, as the row may be another's by then. */
     "SELECT id, tbl, ct, doc, rowid FROM documents WHERE id = ?", "UPDATE documents SET doc = ? WHERE rowid = ? AND id = ?",
     NULL, /* the same, when no index changes by it */
+    "SELECT id, tbl, ct, doc FROM documents WHERE id = ?", /* call.c's for the reader */
+    "BEGIN", "COMMIT", /* of ob_js_together */
 };
 static Statement *own_statement(ObEngine *e, int which, int committed) {
-    Statement *st = &e->own[committed ? 4 : which];
+    Statement *st = &e->own[committed && which < 4 ? 4 : which];
     if (st->s) return st;
     JSValue sql = JS_NewString(e->ctx, own_sql[which]);
     int bad = JS_IsException(sql) || statement_start(e, committed ? e->reader : e->db, st, sql);
@@ -2584,8 +2587,8 @@ ObEngine *ob_js_new(sqlite3 *db, sqlite3 *reader, uint64_t memory) {
         {"module", native_module, 4}, {"moduleOver", native_module_over, 1}, {"patience", native_patience, 1}, {"hurry", native_hurry, 2},
         {"query", native_query, 2}, {"tables", native_tables, 7}, {"settle", native_settle, 3},
         {"plain", native_plain, 1}, {"change", native_change, 6}, {"written", native_written, 0}, {"spend", native_spend, 1}, {"rewrite", native_rewrite, 7}, {"row", native_row, 2}, {"put", native_put, 2},
-        {"runs", native_runs, 1}, {"knows", native_knows, 7}, {"part", native_part, 1}, {"full", native_full, 1}, {"yields", native_yields, 0}, {"noted", native_noted, 0}, {"redo", native_redo, 2}, {"forget", native_forget, 0},
-        {"cut", native_cut, 0}, {"answer", native_answer, 0}, {"kept", native_kept, 0}, {"counts", native_counts, 0},
+        {"runs", native_runs, 1}, {"knows", native_knows, 8}, {"part", native_part, 1}, {"full", native_full, 1}, {"yields", native_yields, 0}, {"noted", native_noted, 0}, {"redo", native_redo, 2}, {"forget", native_forget, 0},
+        {"cut", native_cut, 0}, {"answer", native_answer, 0}, {"kept", native_kept, 0}, {"counts", native_counts, 1},
         {"header", native_header, 2}, {"url", native_url, 1}, {"promise", native_promise, 0}, {"fulfil", native_fulfil, 3},
     };
     static const char *const names[NAMES] = {"kind", "isOptional", "tableName", "element", "fields", "values", "members", "value"};
@@ -2649,6 +2652,18 @@ uint64_t ob_js_time(ObEngine *e) { return time_of(e) / 1000000; }
 int ob_private_snapshot(sqlite3 *db, int take);
 int ob_js_snapshot(ObEngine *e, int take) { return ob_private_snapshot(e->db, take); }
 
+/* The queries from here on see one state of the database, the one that the first of them finds, so that it's locked once for all of
+   them and not for each statement. With 0 no longer. */
+void ob_js_together(ObEngine *e, int on) {
+    /* The transaction may have ended with an error. If one can't be had, each statement has its own. */
+    if (on != sqlite3_get_autocommit(e->reader)) return;
+    Statement *st = own_statement(e, on ? 9 : 10, 1);
+    int got = st ? sqlite3_step(st->s) : SQLITE_NOMEM;
+    if (st) sqlite3_reset(st->s);
+    else JS_FreeValue(e->ctx, JS_GetException(e->ctx));
+    if (!on && got != SQLITE_DONE) sqlite3_exec(e->reader, "ROLLBACK", NULL, NULL, NULL);
+}
+
 /* What its code asks for from outside comes to it from now on, and rings `bell`, if that's above 0. Below 0: no longer. */
 void ob_js_waits(ObEngine *e, int bell) {
     ob_disown(e->owner);
@@ -2695,7 +2710,8 @@ static int turn(ObEngine *e, JSValueConst function, int argc, JSValueConst *argv
     for (;;) {
         if (JS_IsException(v) || e->late || e->full || run_jobs(e)) return JS_FreeValue(e->ctx, v), 1;
         JS_FreeValue(e->ctx, v);
-        if (own && call_rests(e)) return 0;
+        int rests = own ? call_rests(e, 0) : 0;
+        if (rests) return rests < 0;
         own = 0;
         v = JS_Call(e->ctx, e->idle, JS_UNDEFINED, 0, NULL);
         if (JS_IsException(v)) return 1;

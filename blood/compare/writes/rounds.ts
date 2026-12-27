@@ -1,5 +1,6 @@
 // After how many rounds of the queue of jobs each thing a function can do is done: what an app does side by side depends on that.
 import { action, anyApi, internalMutation, internalQuery, mutation, query } from "onebase/server";
+import { v } from "onebase/values";
 
 const { rounds } = anyApi as any;
 let round = 0;
@@ -66,6 +67,14 @@ export const write = internalMutation({ handler: async (ctx: any, { fail }: any)
 export const make = mutation({ handler: async (ctx: any) => await ctx.db.insert("docs", { name: "r" }) });
 export const ask = query({ handler: async (ctx: any, { id }: any) => await all(ctx, reading, id) });
 export const change = mutation({ handler: async (ctx: any, { id }: any) => await all(ctx, { ...reading, ...changing }, id) });
+/** The same with `args`, as nearly every function has them: the Blood server's engine runs those itself. */
+const args = { id: v.any() };
+export const askKnown = query({ args, handler: async (ctx: any, { id }: any) => await all(ctx, reading, id) });
+export const changeKnown = mutation({ args, handler: async (ctx: any, { id }: any) => await all(ctx, { ...reading, ...changing }, id) });
+/** Each on its own, before anything else has asked for more than ctx.db. */
+export const oneOf = query({ args: { id: v.any(), what: v.string() }, handler: async (ctx: any, { id, what }: any) => await counted(async () => await (reading as any)[what](ctx, id)) });
+export const oneOfThere = mutation({ args: { id: v.any(), what: v.string() }, handler: async (ctx: any, { id, what }: any) => await counted(async () => await ({ ...reading, ...changing } as any)[what](ctx, id)) });
+export const names = query({ args: {}, handler: async () => [Object.keys(reading), Object.keys(changing)] });
 export const viaAction = action({ handler: async (ctx: any, { id }: any) => [await ctx.runQuery(rounds.ask, { id }), await ctx.runMutation(rounds.change, { id })] });
 /** Goes on writing after its answer, once in each round. */
 export const goesOn = mutation({ handler: async (ctx: any) => { void (async () => { for (let i = 0; i < 40; i++) { await null; void ctx.db.insert("docs", { name: `on ${i}` }); } })(); } });

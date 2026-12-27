@@ -3,6 +3,7 @@ What onebase changes in QuickJS 0.19.0 to run faster. engines/build.sh applies i
 - The shapes that objects go through while they get their properties are kept until the next garbage collection.
 - The bytecode remembers where a property was found the last time.
 - Functions, object literals and {...x} are made in one go.
+- bind() doesn't crash when it runs out of memory halfway.
 --- a/quickjs-amalgam.c
 +++ b/quickjs-amalgam.c
 @@ -10010,6 +10010,21 @@
@@ -445,7 +446,25 @@ What onebase changes in QuickJS 0.19.0 to run faster. engines/build.sh applies i
  // releases the reference an open var_ref holds on its coroutine
  static void js_release_coro(JSRuntime *rt, JSGCObjectHeader *coro)
  {
-@@ -19613,6 +19847,11 @@
+@@ -19461,6 +19695,8 @@
+     JSBoundFunction *bf = p->u.bound_function;
+     int i;
+ 
++    if (!bf)
++        return;
+     JS_FreeValueRT(rt, bf->func_obj);
+     JS_FreeValueRT(rt, bf->this_val);
+     for(i = 0; i < bf->argc; i++) {
+@@ -19476,6 +19712,8 @@
+     JSBoundFunction *bf = p->u.bound_function;
+     int i;
+ 
++    if (!bf)
++        return;
+     JS_MarkValue(rt, bf->func_obj, mark_func);
+     JS_MarkValue(rt, bf->this_val, mark_func);
+     for(i = 0; i < bf->argc; i++)
+@@ -19613,6 +19851,11 @@
      case JS_TAG_FUNCTION_BYTECODE:
          {
              JSGCObjectHeader *p = JS_VALUE_GET_PTR(v);
@@ -457,7 +476,7 @@ What onebase changes in QuickJS 0.19.0 to run faster. engines/build.sh applies i
              if (rt->gc_phase != JS_GC_PHASE_REMOVE_CYCLES) {
                  list_del(&p->link);
                  list_add(&p->link, &rt->gc_zero_ref_count_list);
-@@ -19793,8 +20032,7 @@
+@@ -19793,8 +20036,7 @@
              JSAsyncFunctionData *s = (JSAsyncFunctionData *)gp;
              if (s->is_active)
                  async_func_mark(rt, &s->func_state, mark_func);
@@ -467,7 +486,7 @@ What onebase changes in QuickJS 0.19.0 to run faster. engines/build.sh applies i
          }
          break;
      case JS_GC_OBJ_TYPE_SHAPE:
-@@ -19938,6 +20176,8 @@
+@@ -19938,6 +20180,8 @@
  
  void JS_RunGC(JSRuntime *rt)
  {
@@ -476,7 +495,7 @@ What onebase changes in QuickJS 0.19.0 to run faster. engines/build.sh applies i
      /* decrement the reference of the children of each object. mark =
         1 after this pass. */
      gc_decref(rt);
-@@ -20640,6 +20880,15 @@
+@@ -20640,6 +20884,15 @@
  #define JS_BACKTRACE_FLAG_SINGLE_LEVEL     (1 << 1)
  #define JS_BACKTRACE_FLAG_FILTER_FUNC      (1 << 2)
  
@@ -492,7 +511,7 @@ What onebase changes in QuickJS 0.19.0 to run faster. engines/build.sh applies i
  static bool js_is_async_function_frame(JSStackFrame *sf)
  {
      JSObject *p;
-@@ -20656,32 +20905,24 @@
+@@ -20656,32 +20909,24 @@
  // async funtion in |sf|, or NULL if there is more than one awaiter
  static JSStackFrame *js_async_caller_frame(JSStackFrame *sf)
  {
@@ -528,7 +547,7 @@ What onebase changes in QuickJS 0.19.0 to run faster. engines/build.sh applies i
      if (!s->is_active)
          return NULL;
      return &s->func_state.frame;
-@@ -23419,7 +23660,8 @@
+@@ -23419,7 +23664,8 @@
  static JSProperty *add_property(JSContext *ctx,
                                  JSObject *p, JSAtom prop, int prop_flags)
  {
@@ -538,7 +557,7 @@ What onebase changes in QuickJS 0.19.0 to run faster. engines/build.sh applies i
  
      if (unlikely(p->is_prototype)) {
          /* track addition of small integer properties to
-@@ -23432,6 +23674,9 @@
+@@ -23432,6 +23678,9 @@
      }
      sh = p->shape;
      if (sh->is_hashed) {
@@ -548,7 +567,7 @@ What onebase changes in QuickJS 0.19.0 to run faster. engines/build.sh applies i
          /* try to find an existing shape */
          new_sh = find_hashed_shape_prop(ctx->rt, sh, prop, prop_flags);
          if (new_sh) {
-@@ -23446,6 +23691,7 @@
+@@ -23446,6 +23695,7 @@
                  p->prop = new_prop;
              }
              p->shape = js_dup_shape(new_sh);
@@ -556,7 +575,7 @@ What onebase changes in QuickJS 0.19.0 to run faster. engines/build.sh applies i
              js_free_shape(ctx->rt, sh);
              return &p->prop[new_sh->prop_count - 1];
          } else if (JS_REF_COUNT(sh) != 1) {
-@@ -23458,11 +23704,14 @@
+@@ -23458,11 +23708,14 @@
              js_shape_hash_link(ctx->rt, new_sh);
              js_free_shape(ctx->rt, p->shape);
              p->shape = new_sh;
@@ -571,7 +590,7 @@ What onebase changes in QuickJS 0.19.0 to run faster. engines/build.sh applies i
      return &p->prop[p->shape->prop_count - 1];
  }
  
-@@ -24896,14 +25145,17 @@
+@@ -24896,14 +25149,17 @@
  }
  
  
@@ -591,7 +610,7 @@ What onebase changes in QuickJS 0.19.0 to run faster. engines/build.sh applies i
      prs = find_own_property(&pr, JS_VALUE_GET_OBJ(obj), JS_ATOM_name);
      if (!prs)
          return false;
-@@ -24913,26 +25165,39 @@
+@@ -24913,26 +25169,39 @@
      if (JS_VALUE_GET_TAG(val) != JS_TAG_STRING)
          return true;
      p = JS_VALUE_GET_STRING(val);
@@ -638,7 +657,7 @@ What onebase changes in QuickJS 0.19.0 to run faster. engines/build.sh applies i
          JSAtom prop;
          JSValue name_str;
          prop = JS_ValueToAtom(ctx, str);
-@@ -30668,6 +30933,37 @@
+@@ -30668,6 +30937,37 @@
      return -1;
  }
  
@@ -676,7 +695,7 @@ What onebase changes in QuickJS 0.19.0 to run faster. engines/build.sh applies i
  static __exception int JS_CopyDataProperties(JSContext *ctx,
                                               JSValue target,
                                               JSValue source,
-@@ -30690,6 +30986,9 @@
+@@ -30690,6 +30990,9 @@
          pexcl = JS_VALUE_GET_OBJ(excluded);
  
      p = JS_VALUE_GET_OBJ(source);
@@ -686,7 +705,7 @@ What onebase changes in QuickJS 0.19.0 to run faster. engines/build.sh applies i
  
      gpn_flags = JS_GPN_STRING_MASK | JS_GPN_SYMBOL_MASK | JS_GPN_ENUM_ONLY;
      if (p->is_exotic) {
-@@ -30915,7 +31214,22 @@
+@@ -30915,7 +31218,22 @@
      JSAtom name_atom;
  
      b = JS_VALUE_GET_PTR(bfunc);
@@ -710,7 +729,7 @@ What onebase changes in QuickJS 0.19.0 to run faster. engines/build.sh applies i
      if (JS_IsException(func_obj)) {
          JS_FreeValue(ctx, bfunc);
          return JS_EXCEPTION;
-@@ -30925,11 +31239,6 @@
+@@ -30925,11 +31243,6 @@
          /* bfunc has been freed */
          goto fail;
      }
@@ -722,7 +741,7 @@ What onebase changes in QuickJS 0.19.0 to run faster. engines/build.sh applies i
  
      if (b->func_kind & JS_FUNC_GENERATOR) {
          JSValue proto;
-@@ -31278,6 +31587,7 @@
+@@ -31278,6 +31591,7 @@
      OP_SPECIAL_OBJECT_VAR_OBJECT,
      OP_SPECIAL_OBJECT_IMPORT_META,
      OP_SPECIAL_OBJECT_NULL_PROTO,
@@ -730,7 +749,7 @@ What onebase changes in QuickJS 0.19.0 to run faster. engines/build.sh applies i
  } OPSpecialObjectEnum;
  
  #define FUNC_RET_AWAIT      0
-@@ -31700,6 +32010,10 @@
+@@ -31700,6 +32014,10 @@
  DEF(        is_null, 1, 1, 1, none)
  DEF(typeof_is_undefined, 1, 1, 1, none)
  DEF( typeof_is_function, 1, 1, 1, none)
@@ -741,7 +760,7 @@ What onebase changes in QuickJS 0.19.0 to run faster. engines/build.sh applies i
  
  #undef DEF
  #undef def
-@@ -31712,6 +32026,9 @@
+@@ -31712,6 +32030,9 @@
  #define DEFAULT         case_default
  #define BREAK           SWITCH(pc)
  #endif
@@ -751,7 +770,7 @@ What onebase changes in QuickJS 0.19.0 to run faster. engines/build.sh applies i
  
      if (js_poll_interrupts(caller_ctx))
          return JS_EXCEPTION;
-@@ -31947,6 +32264,12 @@
+@@ -31947,6 +32268,12 @@
          CASE(OP_special_object):
              {
                  int arg = *pc++;
@@ -764,7 +783,7 @@ What onebase changes in QuickJS 0.19.0 to run faster. engines/build.sh applies i
                  switch(arg) {
                  case OP_SPECIAL_OBJECT_ARGUMENTS:
                      *sp++ = js_build_arguments(ctx, argc, argv);
-@@ -33181,6 +33504,47 @@
+@@ -33181,6 +33508,47 @@
              }
              BREAK;
  
@@ -812,7 +831,7 @@ What onebase changes in QuickJS 0.19.0 to run faster. engines/build.sh applies i
          CASE(OP_get_field):
              {
                  JSValue val, obj;
-@@ -33229,6 +33593,46 @@
+@@ -33229,6 +33597,46 @@
              }
              BREAK;
  
@@ -859,7 +878,7 @@ What onebase changes in QuickJS 0.19.0 to run faster. engines/build.sh applies i
          CASE(OP_get_field2):
              {
                  JSValue val, obj;
-@@ -33276,6 +33680,37 @@
+@@ -33276,6 +33684,37 @@
              }
              BREAK;
  
@@ -897,7 +916,7 @@ What onebase changes in QuickJS 0.19.0 to run faster. engines/build.sh applies i
          CASE(OP_put_field):
              {
                  int ret;
-@@ -33375,6 +33810,15 @@
+@@ -33375,6 +33814,15 @@
                  atom = get_u32(pc);
                  pc += 4;
  
@@ -913,7 +932,7 @@ What onebase changes in QuickJS 0.19.0 to run faster. engines/build.sh applies i
                  ret = JS_DefinePropertyValue(ctx, sp[-2], atom, sp[-1],
                                               JS_PROP_C_W_E | JS_PROP_THROW);
                  sp--;
-@@ -35103,8 +35547,7 @@
+@@ -35103,8 +35551,7 @@
  static void js_async_function_free0(JSRuntime *rt, JSAsyncFunctionData *s)
  {
      js_async_function_terminate(rt, s);
@@ -923,7 +942,7 @@ What onebase changes in QuickJS 0.19.0 to run faster. engines/build.sh applies i
      remove_gc_object(&s->header);
      js_free_rt(rt, s);
  }
-@@ -35136,35 +35579,10 @@
+@@ -35136,35 +35583,10 @@
      }
  }
  
@@ -960,7 +979,7 @@ What onebase changes in QuickJS 0.19.0 to run faster. engines/build.sh applies i
  
      func_ret = async_func_resume(ctx, &s->func_state);
      if (JS_IsException(func_ret)) {
-@@ -35173,19 +35591,10 @@
+@@ -35173,19 +35595,10 @@
              is_success = false;
          } else {
              JSValue error = JS_GetException(ctx);
@@ -982,7 +1001,7 @@ What onebase changes in QuickJS 0.19.0 to run faster. engines/build.sh applies i
          js_async_function_terminate(ctx->rt, s);
      } else {
          JSValue value;
-@@ -35193,36 +35602,36 @@
+@@ -35193,36 +35606,36 @@
          s->func_state.frame.cur_sp[-1] = JS_UNDEFINED;
          if (JS_IsUndefined(func_ret)) {
              /* function returned */
@@ -1036,7 +1055,7 @@ What onebase changes in QuickJS 0.19.0 to run faster. engines/build.sh applies i
              if (res)
                  goto fail;
          }
-@@ -35230,21 +35639,11 @@
+@@ -35230,21 +35643,11 @@
      return is_success;
  }
  
@@ -1062,7 +1081,7 @@ What onebase changes in QuickJS 0.19.0 to run faster. engines/build.sh applies i
      s->func_state.throw_flag = is_reject;
      if (is_reject) {
          JS_Throw(ctx, js_dup(arg));
-@@ -35270,12 +35669,12 @@
+@@ -35270,12 +35673,12 @@
      JS_REF_COUNT(s) = 1;
      add_gc_object(ctx->rt, &s->header, JS_GC_OBJ_TYPE_ASYNC_FUNCTION);
      s->is_active = false;
@@ -1078,7 +1097,7 @@ What onebase changes in QuickJS 0.19.0 to run faster. engines/build.sh applies i
  
      if (async_func_init(ctx, &s->func_state, func_obj, this_obj, argc, argv)) {
      fail:
-@@ -36497,6 +36896,10 @@
+@@ -36497,6 +36900,10 @@
  DEF(        is_null, 1, 1, 1, none)
  DEF(typeof_is_undefined, 1, 1, 1, none)
  DEF( typeof_is_function, 1, 1, 1, none)
@@ -1089,7 +1108,7 @@ What onebase changes in QuickJS 0.19.0 to run faster. engines/build.sh applies i
  
  #undef DEF
  #undef def
-@@ -39304,13 +39707,16 @@
+@@ -39304,13 +39711,16 @@
  {
      JSAtom name = JS_ATOM_NULL;
      const uint8_t *start_ptr;
@@ -1109,7 +1128,7 @@ What onebase changes in QuickJS 0.19.0 to run faster. engines/build.sh applies i
      has_proto = false;
      while (s->token.val != '}') {
          /* specific case for getter/setter */
-@@ -39402,6 +39808,7 @@
+@@ -39402,6 +39812,7 @@
          JS_FreeAtom(s->ctx, name);
      next:
          name = JS_ATOM_NULL;
@@ -1117,7 +1136,7 @@ What onebase changes in QuickJS 0.19.0 to run faster. engines/build.sh applies i
          if (s->token.val != ',')
              break;
          if (next_token(s))
-@@ -39409,6 +39816,8 @@
+@@ -39409,6 +39820,8 @@
      }
      if (js_parse_expect(s, '}'))
          goto fail;
@@ -1126,7 +1145,7 @@ What onebase changes in QuickJS 0.19.0 to run faster. engines/build.sh applies i
      return 0;
   fail:
      JS_FreeAtom(s->ctx, name);
-@@ -50407,8 +50816,22 @@
+@@ -50407,8 +50820,22 @@
                      dbuf_putc(&bc_out, OP_get_length);
                      break;
                  }
@@ -1150,7 +1169,7 @@ What onebase changes in QuickJS 0.19.0 to run faster. engines/build.sh applies i
  
          case OP_push_atom_value:
              {
-@@ -50492,8 +50915,9 @@
+@@ -50492,8 +50919,9 @@
                  if (cc.line_num >= 0) line_num = cc.line_num;
                  if (cc.col_num >= 0) col_num = cc.col_num;
                  add_pc2line_info(s, bc_out.size, line_num, col_num);
@@ -1161,7 +1180,7 @@ What onebase changes in QuickJS 0.19.0 to run faster. engines/build.sh applies i
                  pos_next = cc.pos;
                  break;
              }
-@@ -50681,8 +51105,9 @@
+@@ -50681,8 +51109,9 @@
                      if (cc.col_num >= 0) col_num = cc.col_num;
                      add_pc2line_info(s, bc_out.size, line_num, col_num);
                      dbuf_putc(&bc_out, OP_dec + (op - OP_post_dec));
@@ -1172,7 +1191,7 @@ What onebase changes in QuickJS 0.19.0 to run faster. engines/build.sh applies i
                      pos_next = cc.pos;
                      break;
                  }
-@@ -50738,8 +51163,9 @@
+@@ -50738,8 +51167,9 @@
              }
              goto no_change;
  
@@ -1184,7 +1203,7 @@ What onebase changes in QuickJS 0.19.0 to run faster. engines/build.sh applies i
                  if (cc.line_num >= 0) line_num = cc.line_num;
                  if (cc.col_num >= 0) col_num = cc.col_num;
                  add_pc2line_info(s, bc_out.size, line_num, col_num);
-@@ -70053,6 +70479,9 @@
+@@ -70053,6 +70483,9 @@
              res = js_dup(arg);
          }
      } else {
@@ -1194,7 +1213,7 @@ What onebase changes in QuickJS 0.19.0 to run faster. engines/build.sh applies i
          res = JS_Call(ctx, handler, JS_UNDEFINED, 1, &arg);
      }
      is_reject = JS_IsException(res);
-@@ -70061,6 +70490,12 @@
+@@ -70061,6 +70494,12 @@
              return JS_EXCEPTION;
          res = JS_GetException(ctx);
      }
@@ -1207,7 +1226,7 @@ What onebase changes in QuickJS 0.19.0 to run faster. engines/build.sh applies i
      func = argv[is_reject];
      /* as an extension, we support undefined as value to avoid
         creating a dummy promise in the 'await' implementation of async
-@@ -70206,8 +70641,9 @@
+@@ -70206,8 +70645,9 @@
      sr->already_resolved = false; /* must be shared between the two functions */
      ret = 0;
      for(i = 0; i < 2; i++) {
@@ -1219,7 +1238,7 @@ What onebase changes in QuickJS 0.19.0 to run faster. engines/build.sh applies i
          if (JS_IsException(obj))
              goto fail;
          s = js_malloc(ctx, sizeof(*s));
-@@ -70223,7 +70659,6 @@
+@@ -70223,7 +70663,6 @@
          s->presolved = sr;
          s->promise = js_dup(promise);
          JS_SetOpaqueInternal(obj, s);
@@ -1227,7 +1246,7 @@ What onebase changes in QuickJS 0.19.0 to run faster. engines/build.sh applies i
          resolving_funcs[i] = obj;
      }
      js_promise_resolve_function_free_resolved(ctx->rt, sr);
-@@ -70258,20 +70693,24 @@
+@@ -70258,20 +70697,24 @@
  {
      JSObject *p = JS_VALUE_GET_OBJ(func_obj);
      JSPromiseFunctionData *s;
@@ -1261,7 +1280,7 @@ What onebase changes in QuickJS 0.19.0 to run faster. engines/build.sh applies i
  #ifdef ENABLE_DUMPS // JS_DUMP_PROMISE
      if (check_dump_flag(ctx->rt, JS_DUMP_PROMISE)) {
          printf("js_promise_resolving_function_call: is_reject=%d resolution=", is_reject);
-@@ -70281,7 +70720,7 @@
+@@ -70281,7 +70724,7 @@
  #endif
      if (is_reject || !JS_IsObject(resolution)) {
          goto done;
@@ -1270,7 +1289,7 @@ What onebase changes in QuickJS 0.19.0 to run faster. engines/build.sh applies i
          JS_ThrowTypeError(ctx, "promise self resolution");
          goto fail_reject;
      }
-@@ -70290,20 +70729,19 @@
+@@ -70290,20 +70733,19 @@
          JSValue error;
      fail_reject:
          error = JS_GetException(ctx);
@@ -1294,7 +1313,7 @@ What onebase changes in QuickJS 0.19.0 to run faster. engines/build.sh applies i
  }
  
  static void js_promise_finalizer(JSRuntime *rt, JSValueConst val)
-@@ -70346,7 +70784,8 @@
+@@ -70346,7 +70788,8 @@
      JS_MarkValue(rt, s->promise_result, mark_func);
  }
  
@@ -1304,7 +1323,7 @@ What onebase changes in QuickJS 0.19.0 to run faster. engines/build.sh applies i
  static JSValue js_promise_new(JSContext *ctx, JSValueConst new_target,
                                 JSValue *resolving_funcs)
  {
-@@ -70368,7 +70807,8 @@
+@@ -70368,7 +70811,8 @@
      init_list_head(&s->promise_reactions[1]);
      s->promise_result = JS_UNDEFINED;
      JS_SetOpaqueInternal(obj, s);
@@ -1314,7 +1333,7 @@ What onebase changes in QuickJS 0.19.0 to run faster. engines/build.sh applies i
          JS_FreeValue(ctx, obj);
          return JS_EXCEPTION;
      }
-@@ -70514,6 +70954,12 @@
+@@ -70514,6 +70958,12 @@
      return result_promise;
  }
  
@@ -1327,7 +1346,7 @@ What onebase changes in QuickJS 0.19.0 to run faster. engines/build.sh applies i
  static JSValue js_promise_resolve(JSContext *ctx, JSValueConst this_val,
                                    int argc, JSValueConst *argv, int magic)
  {
-@@ -70533,6 +70979,12 @@
+@@ -70533,6 +70983,12 @@
          if (is_same)
              return js_dup(argv[0]);
      }
@@ -1340,7 +1359,7 @@ What onebase changes in QuickJS 0.19.0 to run faster. engines/build.sh applies i
      result_promise = js_new_promise_capability(ctx, resolving_funcs, this_val);
      if (JS_IsException(result_promise))
          return result_promise;
-@@ -70911,6 +71363,43 @@
+@@ -70911,6 +71367,43 @@
      goto done;
  }
  
@@ -1384,7 +1403,7 @@ What onebase changes in QuickJS 0.19.0 to run faster. engines/build.sh applies i
  static __exception int perform_promise_then(JSContext *ctx,
                                              JSValueConst promise,
                                              JSValueConst *resolve_reject,
-@@ -70984,7 +71473,15 @@
+@@ -70984,7 +71477,15 @@
          link = (JSValueLink){rt->parent_promise, this_val};
          rt->parent_promise = &link;
      }
@@ -1401,7 +1420,7 @@ What onebase changes in QuickJS 0.19.0 to run faster. engines/build.sh applies i
      if (have_promise_hook)
          rt->parent_promise = link.next;
      JS_FreeValue(ctx, ctor);
-@@ -71351,8 +71848,6 @@
+@@ -71351,8 +71852,6 @@
          rt->class_array[JS_CLASS_PROMISE_RESOLVE_FUNCTION].call = js_promise_resolve_function_call;
          rt->class_array[JS_CLASS_PROMISE_REJECT_FUNCTION].call = js_promise_resolve_function_call;
          rt->class_array[JS_CLASS_ASYNC_FUNCTION].call = js_async_function_call;

@@ -6,7 +6,7 @@ import type { CallLog, CallRecord, CallSource } from "../../src/engine/calllog";
 import { native } from "./native";
 
 // build.ts exports these.
-const { bucketOf, reasonOf, SLOW_MS } = calllog as any;
+const { bucketOf, capture, reasonOf, SLOW_MS } = calllog as any;
 /** The clock without onebase's guard, as in fast.ts: a query that reads the other one is run again for everybody. */
 const clock = Date.now;
 
@@ -33,6 +33,12 @@ let until = 0, offset = 0;
 const byName = new Map<string, Tally>();
 /** Called when there's something to tell again. */
 export const notes: { first: (() => void) | null } = { first: null };
+let told = true;
+export function something() {
+  if (!told) return;
+  told = false;
+  notes.first?.();
+}
 
 function another(end: number) {
   offset = clock() - native.now();
@@ -40,7 +46,7 @@ function another(end: number) {
   until = (at + 1) * 1000 - offset;
   byName.clear();
   seconds.push((second = { at, tallies: [] }));
-  if (seconds.length === 1) notes.first?.();
+  something();
 }
 
 /** Notes a query that has run since `start`. `failed`: with this error. */
@@ -71,8 +77,33 @@ export function note(name: string, source: CallSource, start: number, lines: Lin
   if (records.length < MOST_RECORDS) records.push(failed ? { at: Math.floor(offset + start), name, source, ms, ok: false, error, reason, lines } : { at: Math.floor(offset + start), name, source, ms, ok: true, lines });
 }
 
+/** What the engine has counted of the queries or mutations it runs itself: see engines/call.c. */
+export function counted(queries: boolean): Notes | null {
+  const all = native.counts(queries);
+  if (!all) return null;
+  const [at, functions, calls] = all;
+  const tallies = [], records: Noted[] = [];
+  for (let i = 0; i < functions.length; i += 6) {
+    const [k, n, lastAt, over, maxMs, hist] = functions.slice(i, i + 6);
+    tallies.push({ name: k.name, calls: n, lastAt, over, maxMs, hist, expectedMs: k.fn.expectedMs });
+  }
+  for (let i = 0; i < calls.length; i += 5) records.push({ at: calls[i], ms: calls[i + 1], name: calls[i + 2].name, source: calls[i + 3] ?? "client", ok: true, lines: calls[i + 4]?.[capture.place] ?? [] });
+  return { seconds: [{ at, tallies }], records };
+}
+/** Notes the queries among them. */
+export function gather() {
+  const all = counted(true);
+  if (!all) return;
+  seconds.push(...(all.seconds as Second[]));
+  if (!records.length) return void (records = all.records);
+  // In the order in which they ended.
+  records = [...records, ...all.records].sort((a, b) => a.at + a.ms - b.at - b.ms).slice(0, MOST_RECORDS);
+}
+
 /** What has been noted since the last time. */
 export function take(): Notes | null {
+  gather();
+  told = true;
   if (!seconds.length) return null;
   const all = { seconds, records };
   seconds = [];

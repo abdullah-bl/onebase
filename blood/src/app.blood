@@ -405,11 +405,13 @@ pub fn App.run_all(mut a: App, asks: [Ask], lines: Lines) -> Vec<Answer>
     let out: Vec<Answer> = []
     if a.engines.len() == 1 || asks.len() < 2 {
         let made: u64 = 0
+        if asks.len() > 1 { onebase.engine.Js.together(a.engines[0], 1) }
         for i in 0..asks.len() {
             if made > MAX_MADE { break }
             out.push(run(a.engines[0], first + i, asks[i], QUICK_MS, false))
             made += weight(out[i])
         }
+        if asks.len() > 1 { onebase.engine.Js.together(a.engines[0], 0) }
         return move out
     }
     let all = a.engines.view_of()
@@ -418,6 +420,7 @@ pub fn App.run_all(mut a: App, asks: [Ask], lines: Lines) -> Vec<Answer>
     let made = std.sync.Atomic.new(0u64)
     let done = std.tasks.run_workers(lanes, { lane =>
         let mine: Vec<(u64, Answer)> = []
+        onebase.engine.Js.together(all[lane], 1)
         // The queries are taken in order, so the ones that are answered are always the first ones.
         while std.sync.Atomic.load(made, .Relaxed) <= MAX_MADE {
             let at = std.sync.Atomic.fetch_add(next, 1, .Relaxed)
@@ -426,6 +429,7 @@ pub fn App.run_all(mut a: App, asks: [Ask], lines: Lines) -> Vec<Answer>
             let _ = std.sync.Atomic.fetch_add(made, weight(answer), .Relaxed)
             mine.push((at, move answer))
         }
+        onebase.engine.Js.together(all[lane], 0)
         mine
     })
     let placed: Vec<Option<Answer>> = []

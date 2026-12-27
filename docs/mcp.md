@@ -150,6 +150,10 @@ Agents connected this way get an access token only, with no refresh token, becau
 - **Codes and PKCE:** authorization codes work once, for five minutes, only for the client they were issued to, and only with the right `code_verifier` (S256). Pending requests expire after ten minutes.
 - **Redirect URIs:** must use https, http on `localhost`, `127.0.0.1` or `[::1]` (on any port, per RFC 8252), or an app's own scheme such as `cursor://`. An unregistered redirect gets an error page and is never followed.
 - **Rate limiting:** `--rate-limit` also counts registrations, token requests and `/mcp` calls.
+- **Registrations:** registering needs no account, so what it can store is limited, with or without `--rate-limit`:
+  - **Size:** a request can be 16 KB, and the name and redirect URIs together 2 KB. Other metadata is ignored.
+  - **Number:** 60 an hour from one address and 600 an hour in all, counted in memory by each instance. More get a 429 with `Retry-After`. Behind a proxy, pass `--trust-proxy`: without it, visitors share the proxy's address, and one on a private network is only held to the 600.
+  - **Lifetime:** an agent has a day to be approved for the first time; after that it has to register again. Approved agents stay while they're connected, and otherwise as long as a refresh token lasts.
 
 ## Not supported yet
 

@@ -167,3 +167,18 @@ export const together = action({
 
 /** What it had for this call only, once others run beside it. */
 export const beside = action({ ...any, handler: async (ctx: any, { n }: any) => { console.log("begins", n); const got = await ctx.runQuery(acts.strict, { n }); await ctx.runMutation(acts.add, { text: `beside ${n}` }); console.log("ends", n); return got; } });
+
+/** Goes over a limit after writing, unless `how` is "well". */
+export const spoils = internalMutation({
+  ...any,
+  handler: async (ctx: any, { text, how }: any) => {
+    await ctx.db.insert("notes", { text });
+    if (how === "endless") for (;;);
+    if (how === "hungry") for (const all: string[][] = []; ; ) all.push(new Array(100_000).fill(text));
+  },
+});
+/** Four mutations side by side, the third of which goes over a limit. Returns which of them were done. */
+export const spoilt = action({
+  ...any,
+  handler: async (ctx: any, { text, how }: any) => await Promise.all([0, 1, 2, 3].map((i) => ctx.runMutation(acts.spoils, { text: `${text} ${i}`, how: i === 2 ? how : "well" }).then(() => true, () => false))),
+});

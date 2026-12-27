@@ -166,8 +166,15 @@ class Running {
     };
   }
 }
+/** Those that idle() has yet to look at: they have no time limit, or are queries, which may have nothing left to wait for. */
+let fresh: Running[] = [];
 /** Also the calls in fast.ts, which are like it. */
-const running = new Set<Running>();
+const running = new (class extends Set<Running> {
+  override add(r: Running) {
+    fresh.push(r);
+    return super.add(r);
+  }
+})();
 
 function withinLimit(kind: FunctionType, name: string, body: (limit: Running) => Promise<unknown>): Promise<unknown> {
   return new Promise((resolve, reject) => {
@@ -296,16 +303,24 @@ function idle(): boolean {
   const strays = ready ? native.strays() : undefined;
   for (let i = 0; strays && i < strays.length; i += 2) logStray(strays[i], strays[i + 1]);
   let more = false;
-  for (const r of running) {
-    if (r.kind === "query") {
+  if (fresh.length) {
+    const queries: Running[] = [];
+    for (const r of fresh) {
+      if (!running.has(r)) continue;
+      if (r.kind !== "query") {
+        if (!r.timer) startTimer(r);
+        continue;
+      }
       if (waiting.has(r.scope) || (r.tx as { asked?: number } | null)?.asked) { // the second: see remote.ts
         if (!r.timer && r.scope?.kind !== "query") startTimer(r);
+        queries.push(r);
         continue;
       }
       running.delete(r);
       r.end(new OnebaseError(`${r.name} waits for something that doesn't come from the database, like a timer. A query can't: do it in an action.`));
       more = true;
-    } else if (!r.timer) startTimer(r);
+    }
+    fresh = queries;
   }
   if (more) return true;
   if (written.length) {

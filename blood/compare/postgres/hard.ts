@@ -16,6 +16,10 @@ export const bump = mutation({
 });
 export const count = query({ args: { name: v.string() }, handler: async (ctx: any, { name }: any) => (await find(ctx, name))?.n ?? 0 });
 export const put = mutation({ args: { x: v.any() }, handler: async (ctx: any, { x }: any) => (await ctx.db.get(await ctx.db.insert("any", { x }))).x });
+/** Keeps its transaction open for a while. */
+export const slowly = mutation({ args: {}, handler: async (ctx: any) => { await ctx.db.insert("any", { x: 1 }); await new Promise((r) => setTimeout(r, 5)); } });
+/** What a mutation sees. */
+export const sees = mutation({ args: { name: v.string() }, handler: async (ctx: any, { name }: any) => (await find(ctx, name))?.n ?? 0 });
 /** A document of so many bytes, larger than a request may be: up and back in one transaction, and then what's left of it. */
 export const large = mutation({
   args: { bytes: v.number() },

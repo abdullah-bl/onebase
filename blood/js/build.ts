@@ -33,8 +33,6 @@ const FASTER: Record<string, [from: string, to: string][]> = {
   ],
   "ids.ts": [
     [`export function newId(table?: string): string {\n`, `export function newId(table?: string): string {\n  return native.id(table);\n`],
-    [`function tableTag(table: string): string {\n`, `const tags = new Map<string, string>();\nfunction tableTag(table: string): string {\n  const known = tags.get(table);\n  if (known) return known;\n`],
-    [`  return tag;\n`, `  if (tags.size < 10_000) tags.set(table, tag);\n  return tag;\n`],
   ],
   // Not every action goes to another engine: see workers.ts.
   // run() in async_hooks.ts takes one round of the queue of jobs more than Bun's. What runs side by side in an app would notice.
@@ -85,27 +83,10 @@ const FASTER: Record<string, [from: string, to: string][]> = {
       job.body = response.body?.getReader();\n`,
     ],
   ],
-  // For fast.ts.
-  // The same few statements again and again. Those without a value may have a name made up for them, so they aren't kept.
-  "engine/driver.ts": [
-    [
-      `function numbered(sql: string): string {\n  let i = 0;\n  return sql.replace(/\\?/g, () => \`$\${++i}\`);\n}`,
-      `const known = new Map<string, string>();\nfunction numbered(sql: string): string {\n  const before = known.get(sql);\n  if (before !== undefined) return before;\n  let i = 0;\n  const made = sql.replace(/\\?/g, () => \`$\${++i}\`);\n  if (i && known.size < 1000) known.set(sql, made);\n  return made;\n}`,
-    ],
-  ],
   "engine/guard.ts": [[`function markImpure() {\n`, `function markImpure() {\n  if (native.impure()) return;\n`]],
   "engine/calllog.ts": [
-    [`const capture = new AsyncLocalStorage`, `export const capture = new AsyncLocalStorage`],
-    [`function reasonOf(`, `export function reasonOf(`],
-    [`const bucketOf =`, `export const bucketOf =`],
-    [`const FN_SLOT_MS =`, `export const FN_SLOT_MS =`],
     // It runs again later, and counts then.
     [`    } catch (err) {\n      const error =`, `    } catch (err) {\n      if ((err as any)?.putOff) throw err;\n      const error =`],
-  ],
-  // The Blood half has the live queries. This one only has those asked for over HTTP with a token.
-  "engine/sync.ts": [
-    [`runtime.onCommit((event) => this.invalidate(event));`, `runtime.onCommit(Object.assign((event: CommitEvent) => this.invalidate(event), { idle: () => !this.entries.size && !this.executing.size }));`],
-    [`  async invalidate(event: CommitEvent): Promise<void> {\n`, `  async invalidate(event: CommitEvent): Promise<void> {\n    if (!this.entries.size && !this.executing.size) return;\n`],
   ],
   // What a deployment serves is made before it's saved: afterwards nothing may go wrong any more. See runtime.ts.
   "engine/deployments.ts": [
@@ -114,35 +95,10 @@ const FASTER: Record<string, [from: string, to: string][]> = {
       `export const made = new WeakMap<StoredDeployment, Deployment>();\nexport function toDeployment(stored: StoredDeployment): Deployment {\n  const before = made.get(stored);\n  if (before) return before;\n`,
     ],
   ],
-  "engine/database.ts": [
-    [`function wellFormed(value`, `export function wellFormed(value`],
-    [
-      `function checkStorable(value: unknown, path: string, depth = 1): void {\n`,
-      `/** Whether checkStorable() finds nothing wrong. */
-function storable(value: any, depth: number): boolean {
-  switch (typeof value) {
-    case "string": case "boolean": return true;
-    case "number": return Number.isFinite(value);
-    case "object": break;
-    default: return false;
-  }
-  if (value === null) return true;
-  if (depth > MAX_NESTING) return false;
-  if (Array.isArray(value)) {
-    for (let i = 0; i < value.length; i++) if (i in value && !storable(value[i], depth + 1)) return false;
-    return true;
-  }
-  const proto = Object.getPrototypeOf(value);
-  if (proto !== Object.prototype && proto !== null) return false;
-  for (const k of Object.keys(value)) if (value[k] !== undefined && !storable(value[k], depth + 1)) return false;
-  return true;
-}
-function checkStorable(value: unknown, path: string, depth = 1): void {
-  if (storable(value, depth)) return;
-`,
-    ],
-  ],
 };
+
+/** The files that it changes: these, and database.ts for where documents come from. */
+const CHANGED = new RegExp(`/src/(${[...Object.keys(FASTER), "engine/database.ts"].join("|").replaceAll(".", "\\.")})$`);
 
 /** What code that's deployed later can import: see deploy.ts. */
 const provided = [...SERVER_MODULES, ...Object.keys(NODE)];
@@ -161,10 +117,11 @@ const entry = [
 ].join("\n");
 
 /**
- * What fast.ts, acts.ts, hot.blood and native_* in engines/quickjs.c, hot.c and call.c do in place of onebase, as it was when they were written: every function between a
- * client's call and its handler, and between ctx.db and the SQL. Also those that say whether that's right for a call (which function
- * and tables it means, what a document may be), and those with an `await` on the way: see `soon` in native.ts. Not what is only
- * called, or only says what's wrong.
+ * What's done in place of onebase, as it was when that was written: every function between a client's call and its handler, and between
+ * ctx.db and the SQL. The engine does most of it (hot.blood, and native_* in engines/quickjs.c, hot.c and call.c), fast.ts and driver.ts
+ * how a mutation begins and ends, acts.ts what's around actions, remote.ts and driver-postgres.ts queries on Postgres. Also here are
+ * those that say whether that's right for a call (which function and tables it means, what a document may be), and those with an `await`
+ * on the way: see `soon` in native.ts. Not what is only called, or only says what's wrong.
  */
 const REPEATED: Record<string, Record<string, string>> = {
   "api.ts": {
@@ -174,13 +131,13 @@ const REPEATED: Record<string, Record<string, string>> = {
     validate: "6e787323", isPlainObject: "16874e1e",
   },
   "ids.ts": {
-    tableTag: "2e122473", newId: "9918b758", isIdForTable: "e5d7d01d", ID_ALPHABET: "f5277c3b", ID_PATTERN: "85cd053",
+    tableTag: "ea8d9fda", newId: "9918b758", isIdForTable: "e5d7d01d", ID_ALPHABET: "f5277c3b", ID_PATTERN: "85cd053",
   },
   "engine/auth.ts": {
     identifySession: "4cd3edc3", identityFor: "7306faa9",
   },
   "engine/calllog.ts": {
-    track: "e95f0e4", "CallLog.add": "81d036ed", "CallLog.measure": "8982e8c4", "TimeRing.add": "38683a97", FN_SLOT_MS: "dbb3355e", SLOW_MS: "4d759c4d",
+    track: "e95f0e4", "CallLog.add": "dc6585f4", "CallLog.measure": "7b559ef6", "TimeRing.add": "d7c24531", SLOW_MS: "4d759c4d",
   },
   "engine/catalog.ts": {
     tableMount: "3b176c04", validatesTable: "3bcf870d", "TableScope.table": "ef89e4fb", "TableScope.owns": "cc13be7", indexIdent: "d543f943",
@@ -189,8 +146,8 @@ const REPEATED: Record<string, Record<string, string>> = {
     lookupFunction: "610e71d5", lookupRoute: "6de688a1",
   },
   "engine/database.ts": {
-    checkStorable: "696e8355", prepareValue: "eef4b286", loadRaw: "d1562f90", tableFirst: "bca44c5d", get: "b629fb2e", insert: "9cced50f", prepareInsert: "5cc8568a", store: "72e43a1b", withTx: "c1f96de9", existing: "c4997d67", writeDoc: "c04456fb", patch: "8a104deb", replace: "b3c18ab5", delete: "ebcf1e1e", readerView: "81f6be83", writerView: "c5dae3f5", cleanDocument: "594edcb8", "DatabaseImpl.constructor": "db7c0ad4", withScope: "259db359", checkTable: "704f74aa", validateDoc: "dcab571e", requireId: "43f36800", syncSearch: "3e2bbfc0", syncVectors: "44383c25",
-    "QueryImpl.withIndex": "395201c6", "QueryImpl.checkRange": "55b85b57", "QueryImpl.order": "77ea0f8", "QueryImpl.keys": "8d97bea", "QueryImpl.condSql": "bbe65840", "QueryImpl.run": "9056aaa1", "QueryImpl.rows": "966f448b", "QueryImpl.shouldNameIndex": "9978b703", "QueryImpl.recordRead": "db4f7254", "QueryImpl.collect": "883fff82", "QueryImpl.take": "3b765817", "QueryImpl.first": "ef45d6d1", "QueryImpl.unique": "59f60ec3", condSql: "5e9e1679", checkPlan: "86cdbbed", indexFields: "af9c5d79", "DatabaseImpl.query": "bd513187", getPath: "99585240", wellFormed: "7476b6b6",
+    checkStorable: "fd1502dc", prepareValue: "eef4b286", loadRaw: "d1562f90", tableFirst: "bca44c5d", get: "b629fb2e", insert: "9cced50f", prepareInsert: "5cc8568a", store: "72e43a1b", withTx: "c1f96de9", existing: "c4997d67", patched: "149386b6", replaced: "aa922362", writeDoc: "c04456fb", patch: "e47b7b40", replace: "92fb57b2", delete: "ebcf1e1e", readerView: "81f6be83", writerView: "c5dae3f5", cleanDocument: "594edcb8", "DatabaseImpl.constructor": "db7c0ad4", withScope: "259db359", checkTable: "704f74aa", validateDoc: "dcab571e", requireId: "43f36800", syncSearch: "3e2bbfc0", syncVectors: "44383c25",
+    "QueryImpl.withIndex": "395201c6", "QueryImpl.checkRange": "55b85b57", "QueryImpl.order": "77ea0f8", "QueryImpl.keys": "8d97bea", "QueryImpl.condSql": "bbe65840", "QueryImpl.run": "9056aaa1", "QueryImpl.rows": "966f448b", "QueryImpl.shouldNameIndex": "9978b703", "QueryImpl.recordRead": "db4f7254", "QueryImpl.collect": "883fff82", "QueryImpl.take": "3b765817", "QueryImpl.first": "ef45d6d1", "QueryImpl.unique": "59f60ec3", condSql: "5e9e1679", checkPlan: "86cdbbed", indexFields: "af9c5d79", "DatabaseImpl.query": "bd513187", getPath: "99585240",
   },
   "engine/dialect.ts": {
     sqliteEncode: "ba8a4296", tableLiteral: "16e2e97", sqliteDialect: "6a998c0f",
@@ -247,7 +204,7 @@ async function checkRepeated() {
       if (is !== was) changed.push(`${file}: ${name} (${is})`);
     }
   }
-  if (changed.length) throw new Error(`js/fast.ts, js/acts.ts, js/remote.ts, hot.blood and the engine repeat functions of onebase that have changed:\n  ${changed.join("\n  ")}`);
+  if (changed.length) throw new Error(`The engine, js/fast.ts, js/acts.ts and js/remote.ts repeat functions of onebase that have changed:\n  ${changed.join("\n  ")}`);
 }
 await checkRepeated();
 
@@ -271,10 +228,10 @@ const result = await Bun.build({
           if (!file) throw new Error(`The app uses ${path}, which isn't in this server.`);
           return { path: file };
         });
-        build.onLoad({ filter: /src\/(values|ids|engine\/guard|engine\/sync|engine\/calllog|engine\/deployments|engine\/action-pool|engine\/action-thread|engine\/runtime|engine\/database)\.ts$/ }, async ({ path }) => {
+        build.onLoad({ filter: CHANGED }, async ({ path }) => {
           let contents = await Bun.file(path).text();
-          const file = Object.keys(FASTER).find((f) => path.endsWith(`src/${f}`))!;
-          for (const [from, to] of FASTER[file]!) {
+          const file = path.slice(src.length + 1);
+          for (const [from, to] of FASTER[file] ?? []) {
             if (contents.split(from).length !== 2) throw new Error(`${file} has changed: build.ts doesn't find ${JSON.stringify(from)} in it once.`);
             contents = contents.replace(from, () => to);
           }

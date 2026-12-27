@@ -46,6 +46,9 @@ const changing = {
   patch: (ctx: any, id: string) => ctx.db.patch(id, { n: 1 }),
   patchWithId: (ctx: any, id: string) => ctx.db.patch(id, { _id: id, n: 1 }),
   patchWrong: (ctx: any, id: string) => ctx.db.patch(id, { n: "x" }),
+  // Only onebase's own code knows what to do with half a character.
+  patchHalf: (ctx: any, id: string) => ctx.db.patch(id, { name: "r\ud800" }),
+  replaceHalf: (ctx: any, id: string) => ctx.db.replace(id, { name: "r\ud800" }),
   replace: (ctx: any, id: string) => ctx.db.replace("docs", id, { name: "s" }),
   runMutation: (ctx: any) => ctx.runMutation(rounds.write, { fail: false }),
   runFailing: (ctx: any) => ctx.runMutation(rounds.write, { fail: true }),

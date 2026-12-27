@@ -53,6 +53,10 @@ for (let round = 0; round < ROUNDS; round++) {
       get: ids.map((id) => ({ path: "tasks:get", args: { id } })),
       list: projects.map((project) => ({ path: "tasks:list", args: { project } })),
       ping: [{ path: "tasks:ping", args: {} }],
+      bareGet: ids.map((id) => ({ path: "tasks:bareGet", args: { id } })),
+      bareAdd: projects.map((project, i) => ({ path: "tasks:bareAdd", args: { project, title: "Something that has to be done", position: i } })),
+      // One in 100 has something undone.
+      undone: Array.from({ length: 100 }, (_, i) => ({ path: "tasks:addAfter", args: { project: projects[i % projects.length], title: "Something that has to be done", position: i, fails: !i } })),
       // What more of ctx costs: over sockets, but for the last two.
       mine: signedIn("query", "mine", () => ({})),
       seen: signedIn("query", "seen", (id) => ({ id })),

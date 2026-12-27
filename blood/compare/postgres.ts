@@ -41,6 +41,31 @@ async function bump(servers: Server[], name: string, clients: number, each: numb
   say(count === answers.length && new Set(answers).size === count, `${servers.map((s) => s.name).join(" + ")}: ${clients} clients on one document: ${answers.length} confirmed, ${failed} refused, count ${count}`);
 }
 
+/** What `from` has confirmed is there for a mutation at `to`, however busy that is with other writes: they may share a transaction. */
+async function known(from: Server, to: Server) {
+  let on = true;
+  let missed = 0;
+  let failed = 0;
+  let others = 0;
+  const busy = Array.from({ length: 4 }, async () => {
+    for (; on; others++) if ("error" in (await call(to, "slowly"))) failed++;
+  });
+  await Promise.all(
+    Array.from({ length: 20 }, async () => {
+      for (let k = 0; k < 40; k++) {
+        const name = crypto.randomUUID();
+        const first: any = await call(from, "bump", { name });
+        const second: any = await call(to, "sees", { name });
+        if (first.error || second.error) failed++;
+        else if (second.value !== 1) missed++;
+      }
+    }),
+  );
+  on = false;
+  await Promise.all(busy);
+  say(!missed && !failed, `saved on ${from.name}, then read in a mutation on ${to.name}: ${missed} of 800 weren't there yet, next to ${others} other writes, ${failed} failed`);
+}
+
 // ---------- The same calls to both ----------
 
 const both = [await start("onebase", port, undefined, "postgres"), await start("blood", port + 1)] as const;
@@ -331,6 +356,8 @@ for (const which of ["blood", "onebase"] satisfies Which[]) {
   }
   await seen(pair[0], pair[1], false);
   await seen(pair[1], pair[0], false);
+  await known(pair[0], pair[1]);
+  await known(pair[1], pair[0]);
   await bump([...pair], `both ${which}`, 40, 10);
   for (const s of pair) await s.stop();
 }

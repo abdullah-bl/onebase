@@ -52,10 +52,6 @@ export function failure(err: unknown, kind: number) {
   if (kind < READER && (err as { undone?: boolean }).undone) gone = err;
   return (err as { code?: string }).code === "SQLITE_FULL" ? new StorageFullError(describeFullDisk(path)) : err;
 }
-/** Those that native.row() and native.put() run. */
-const READ = "SELECT id, tbl, ct, doc FROM documents WHERE id = ?";
-const PUTS = ["", "INSERT INTO documents (id, tbl, ct, doc) VALUES (?, ?, ?, ?)", "UPDATE documents SET doc = ? WHERE id = ?", "DELETE FROM documents WHERE id = ?"] as const;
-export const [, INSERT, UPDATE, DELETE] = [0, 1, 2, 3] as const;
 let path = "";
 
 /** Stands for a statement of onebase's that fills a new vector index: see `fill` below. The index's name comes after it. */
@@ -115,40 +111,6 @@ export class Tx implements Exec {
   private refusal() {
     return this.dead === ENDED ? alreadyFinished() : this.dead!;
   }
-  /** A document's row. */
-  row(id: string): Row | null {
-    const on = this.on_;
-    let row: Row | null | undefined;
-    return on < 0 || (row = native.row(on, id)) === undefined ? (this.send(GET, READ, [id])[0] ?? null) : row;
-  }
-  /** Writes a document. `size`: about how much there is in the parameters. */
-  put(which: 1 | 2 | 3, params: unknown[], size: number) {
-    if (this.on_) return void this.send(RUN, PUTS[which], params); // that says why it can't
-    try {
-      native.put(which, params);
-    } catch (err) {
-      throw failure(err, RUN);
-    }
-    if (redo && room > 0) {
-      redo.push(RUN, PUTS[which], params);
-      room -= 1000 + size;
-    }
-  }
-  /** native.rewrite(), noted like put(). undefined: it has to be done step by step. */
-  rewrite(how: 1 | 2, table: number, id: string, before: object, value: unknown, validator: unknown, budget: object): string | undefined {
-    if (this.on_) return undefined;
-    let text: string | undefined;
-    try {
-      text = native.rewrite(how, table, id, before, value, validator, budget);
-    } catch (err) {
-      throw failure(err, RUN);
-    }
-    if (text !== undefined && redo && room > 0) {
-      redo.push(RUN, PUTS[UPDATE], [text, id]);
-      room -= 1000 + text.length;
-    }
-    return text;
-  }
   /** Which connection a statement would go to now, 0 or READER. -1: neither, it's refused. */
   get on_() {
     return this.dead || (!this.on && gone) ? -1 : this.on;
@@ -190,7 +152,7 @@ export class Tx implements Exec {
   }
   private refuse(err: unknown): Promise<never> {
     if (!this.rounds) return Promise.reject(err);
-    return native.after(this.rounds, () => { throw err; }, 0);
+    return native.soon(this.rounds, err, true);
   }
 }
 
@@ -257,6 +219,8 @@ export class HostDriver implements Driver {
   private partial = false;
   /** Mutations that the engine runs itself. Those one after another are one write here: see `ran` in fast.ts. */
   ran: Write | null = null;
+  /** The one it runs has a savepoint. */
+  private alone = false;
   /** Asked to commit while a write was waiting for something. */
   private wanted = false;
   private changed: [string, string][] = [];
@@ -332,7 +296,11 @@ export class HostDriver implements Driver {
     });
   }
 
+  /** Adds those that were asked for before it, and wait for the engine: see fast.ts. */
+  earlier: (() => void) | null = null;
   add(w: Write) {
+    native.rests(); // see ready()
+    this.earlier?.();
     if (this.running || this.due || (this.held && !w.deploys)) this.queue.push(w);
     else this.start(w);
   }
@@ -364,6 +332,7 @@ export class HostDriver implements Driver {
 
   private start(w: Write) {
     this.running = w;
+    this.alone = false;
     if (w.deploys) this.left = native.patience(0);
     const before = native.context(w.context);
     try {
@@ -400,24 +369,44 @@ export class HostDriver implements Driver {
 
   // ---------- Mutations that the engine runs itself: see engines/call.c ----------
 
-  /** It wants to: how much it may note, or 0 if one can't begin right now, or needs a savepoint. */
+  /** It wants to: how much it may note, or 0 if one can't begin right now. -1: the next one has a savepoint instead, and it's to ask again after that. */
   ready(): number {
-    if (this.running || this.due || this.held || this.queue.length || this.partial || this.careful || this.readOnly || this.rehearses) return 0;
+    if (this.running || this.due || this.held || this.queue.length || this.partial || this.readOnly || this.rehearses) return 0;
+    const left = native.yields();
+    if (left >= 0) room = left;
     try {
       if (!this.open) this.begin();
+      if (gone) return 0;
+      if (redo && room > 0) return room;
+      if (this.careful) this.careful--;
+      redo = null;
+      native.cut();
+      perform(RUN, "SAVEPOINT one", NOTHING);
     } catch {
       return 0; // the usual way says why
     }
-    return gone || !redo ? 0 : Math.max(0, room);
+    this.alone = true;
+    return -1;
   }
   /** It has kept one, and will keep others as part of the same write until native.cut(). */
   kept() {
     if (!this.group.length) this.host.opened();
     this.group.push(this.ran!);
+    if (!this.alone) return;
+    this.alone = false;
+    native.cut();
+    try {
+      perform(RUN, "RELEASE one", NOTHING);
+    } catch {} // there's no transaction any more, and commit() says so
   }
   /** One that it runs goes on as `w`. `from`: the first statement of it that's noted. Returns where in `redo` those from `others` on are, for back(). */
   take(w: Write, from: number, others: number[]): number[] {
     this.running = w;
+    if (this.alone) {
+      this.alone = false;
+      this.mark = -1;
+      return [];
+    }
     const left = native.yields();
     if (left >= 0) room = left;
     const at = (n: number) => (gather(n), redo!.length);

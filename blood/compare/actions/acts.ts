@@ -144,5 +144,26 @@ export const inOrder = action({
     return [seen.length, texts, await ctx.runQuery(acts.count, { text: "seen at once" })];
   },
 });
+export const pauses = mutation({ ...any, handler: async (ctx: any, { text }: any) => { await ctx.db.insert("notes", { text }); await new Promise((r) => setTimeout(r, 3)); return (await ctx.db.query("notes").collect()).at(-1).text; } });
+export const last = query({ ...any, handler: async (ctx: any, { n }: any) => (await ctx.db.query("notes").order("desc").take(n)).map((note: any) => note.text) });
+export const strictAdd = mutation({ args: { text: v.string() }, handler: async (ctx: any, { text }: any) => void (await ctx.db.insert("notes", { text })) });
+/** Mutations and queries side by side: each has to see all that the mutations before it did. `seed`: which ones. */
+export const together = action({
+  ...any,
+  handler: async (ctx: any, { seed }: any) => {
+    const roll = (n: number) => ((seed = (seed * 1103515245 + 12345) % 2 ** 31), Math.floor(seed / 2 ** 16) % n);
+    const ended: number[] = [];
+    const some = Array.from({ length: 2 + roll(6) }, (_, i) => {
+      const text = `t${i}`;
+      const one = [
+        () => ctx.runMutation(acts.add, { text }), () => ctx.runMutation(acts.strictAdd, { text }), () => ctx.runMutation(acts.add, { text, fail: true }), () => ctx.runMutation(acts.within, { fail: !roll(2) }),
+        () => ctx.runMutation(acts.pauses, { text }), () => ctx.runMutation(acts.strictAdd, { text: i }), () => ctx.runMutation(acts.fetchesWrongly, {}), () => ctx.runMutation("acts:none", {}), () => ctx.runQuery(acts.ping),
+      ][roll(9)]!();
+      return message(one.then((got: any) => (/^[0-9a-z]{20}$/.test(got) ? "an id" : got)).finally(() => ended.push(i)));
+    });
+    return [await Promise.all(some), await ctx.runQuery(acts.last, { n: 4 }), ended.length];
+  },
+});
+
 /** What it had for this call only, once others run beside it. */
 export const beside = action({ ...any, handler: async (ctx: any, { n }: any) => { console.log("begins", n); const got = await ctx.runQuery(acts.strict, { n }); await ctx.runMutation(acts.add, { text: `beside ${n}` }); console.log("ends", n); return got; } });

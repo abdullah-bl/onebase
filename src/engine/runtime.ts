@@ -289,6 +289,9 @@ const MAX_PRECHECK_WRITES = 100_000;
 /** What changed in a commit: exact writes, or (when too large to broadcast) just the tables. */
 export type CommitEvent = ({ writes: Write[]; tables?: undefined } | { tables: string[]; writes?: undefined }) & { settle?: Settle };
 
+/** `idle`: whether it has nothing to do about any commit at the moment. */
+export type CommitListener = ((event: CommitEvent) => Promise<void>) & { idle?: () => boolean };
+
 /**
  * Which live queries a write waits for before it returns: the ones subscribed by an owner (a
  * connection, so its client gets the result and its updates together), "all", or none.
@@ -413,7 +416,7 @@ export class Runtime {
   private readonly mutations: SerialQueue | Semaphore;
   /** Deploys and rollbacks, one at a time, so the code running is always the one recorded. */
   private readonly deploys = new SerialQueue();
-  private commitListeners: ((event: CommitEvent) => Promise<void>)[] = [];
+  private commitListeners: CommitListener[] = [];
   /** Scheduled jobs: the timer, claims, leases and recovery (scheduler.ts). */
   private readonly scheduler = new Scheduler(this);
   private uploadSweeper: ReturnType<typeof setInterval> | null = null;
@@ -1180,7 +1183,7 @@ export class Runtime {
   }
 
   /** Calls `listener` after every commit (local or from another instance); returns an unsubscribe function. */
-  onCommit(listener: (event: CommitEvent) => Promise<void>): () => void {
+  onCommit(listener: CommitListener): () => void {
     this.commitListeners.push(listener);
     return () => {
       this.commitListeners = this.commitListeners.filter((l) => l !== listener);

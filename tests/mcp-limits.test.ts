@@ -1,5 +1,5 @@
-// Registering an MCP client needs no account and stores a row, so it's limited: how big a request
-// and a row can be, how many there can be, and how long one that nobody approved is kept.
+// Registering an MCP client and starting an approval need no account and store a row, so they're
+// limited: how big a request and a row can be, how many there can be, and how long they're kept.
 
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -27,7 +27,7 @@ const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
 const callback = "https://agent.example/callback";
 
-describe("limits on registering", () => {
+describe("limits without an account", () => {
   let app: Awaited<ReturnType<typeof startApp>>;
   let dataDir: string;
   let base: string;
@@ -138,6 +138,83 @@ describe("limits on registering", () => {
     expect(total).toBeLessThan(620);
     expect(await stored()).toHaveLength(total);
   });
+
+  const verifier = "v".repeat(43);
+  const start = async (clientId: string, ip: string, params: Record<string, string> = {}) => {
+    const q = new URLSearchParams({ response_type: "code", client_id: clientId, redirect_uri: callback, code_challenge: sha256(verifier), code_challenge_method: "S256", ...params });
+    const res = await fetch(`${base}/api/mcp/oauth/authorize?${q}`, { headers: { "X-Forwarded-For": ip }, redirect: "manual" });
+    return { status: res.status, headers: res.headers, location: res.headers.get("Location"), text: await res.text() };
+  };
+  const requests = async () => (await app.runtime.withReader((tx) => tx.all("SELECT data FROM _auth_codes WHERE kind = 'mcp_request'"))).map((r) => r.data as string);
+
+  test("an approval request can't store a long state, and an ordinary one comes back whole", async () => {
+    const id = (await register({ redirect_uris: [callback] })).body.client_id as string;
+    const signIn = await fetch(`${base}/api/auth/signin`, { method: "POST", body: JSON.stringify({ provider: "password", params: { flow: "signUp", email: "ada@example.com", password: "correct horse" } }) });
+    const { token } = (await signIn.json()) as any;
+
+    const state = "s".repeat(3000); // far more than agents send
+    const started = await start(id, "203.0.113.1", { state });
+    expect(new URL(started.location!).pathname).toBe("/connect");
+    const answer = await fetch(`${base}/api/mcp/authorize`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ request: new URL(started.location!).searchParams.get("request"), approve: true }),
+    });
+    expect(new URL(((await answer.json()) as any).redirect).searchParams.get("state")).toBe(state);
+
+    // Too long goes back to the agent as an error. Counted as stored: a newline is two bytes in JSON.
+    for (const long of ["s".repeat(4000), "\n".repeat(2000), "😀".repeat(1000)]) {
+      const back = new URL((await start(id, "203.0.113.1", { state: long })).location!);
+      expect(back.origin + back.pathname).toBe(callback);
+      expect(back.searchParams.get("error")).toBe("invalid_request");
+    }
+    expect(await requests()).toHaveLength(0);
+  });
+
+  test("a loopback redirect can't carry the bytes instead", async () => {
+    const id = (await register({ redirect_uris: ["http://127.0.0.1/cb"] })).body.client_id as string;
+    await start(id, "203.0.113.1", { redirect_uri: `http://${"u".repeat(5000)}@127.0.0.1:5000/cb` });
+    await start(id, "203.0.113.1", { redirect_uri: `http://127.0.0.1:5000/cb#${"u".repeat(5000)}` });
+    expect(await requests()).toHaveLength(0);
+  });
+
+  test("one address can start 60 approvals in ten minutes", async () => {
+    const id = (await register({ redirect_uris: [callback] })).body.client_id as string;
+    const statuses = await Promise.all(Array.from({ length: 65 }, () => start(id, "203.0.113.1").then((r) => r.status)));
+    expect(statuses.filter((s) => s === 302)).toHaveLength(60);
+    const refused = await start(id, "203.0.113.1");
+    expect(refused.status).toBe(429);
+    expect(refused.headers.get("Content-Type")).toContain("text/html"); // a person sees it
+    expect(refused.text).toContain("Too many attempts to connect an agent.");
+    expect(Number(refused.headers.get("Retry-After"))).toBeGreaterThan(0);
+    expect(await requests()).toHaveLength(60);
+    // Registering has its own limit, and others aren't affected.
+    expect((await register({ redirect_uris: [callback] })).status).toBe(201);
+    expect((await start(id, "203.0.113.2")).status).toBe(302);
+  });
+
+  test("all addresses together can start 3,000 in ten minutes", async () => {
+    const id = (await register({ redirect_uris: [callback] })).body.client_id as string;
+    let total = 0;
+    for (let i = 1; i <= 52; i++) total += (await Promise.all(Array.from({ length: 60 }, () => start(id, `198.51.100.${i}`)))).filter((r) => r.status === 302).length;
+    // Five come free every second while this runs.
+    expect(total).toBeGreaterThanOrEqual(3000);
+    expect(total).toBeLessThan(3110);
+    expect(await requests()).toHaveLength(total);
+  }, 30_000);
+});
+
+test("--rate-limit counts approval requests too", async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "onebase-mcp-reg-"));
+  const app = await startApp({ schema, modules, dataDir, port: 0, hostname: "127.0.0.1", dev: false, quiet: true, rateLimit: { max: 3, windowMs: 60_000 }, auth: { methods: [password()] } });
+  try {
+    const statuses = [];
+    for (let i = 0; i < 4; i++) statuses.push((await fetch(`http://127.0.0.1:${app.server.port}/api/mcp/oauth/authorize`)).status);
+    expect(statuses).toEqual([400, 400, 400, 429]);
+  } finally {
+    await app.close();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
 });
 
 test("RateLimiter.peek says how long the wait is without taking a token", () => {
@@ -207,6 +284,18 @@ describe.each(DRIVERS)("how long a registration is kept ($name)", ({ make }) => 
     expect(tokens.status).toBe(200);
     return tokens.body as { access_token: string; refresh_token: string };
   };
+
+  test("unanswered approval requests go once they expire, without anyone signing in", async () => {
+    const id = await register();
+    const old = new URL((await start(id)).location!).searchParams.get("request")!;
+    await runtime.withWriter((tx) => tx.run("UPDATE _auth_codes SET expires = ? WHERE code_hash = ?", [Date.now() - 1000, sha256(old)]));
+    const pending = new URL((await start(id)).location!).searchParams.get("request")!;
+    McpService.cleanupChance = 1;
+    await start(id);
+    const has = async (request: string) => Boolean(await runtime.withReader((tx) => tx.get("SELECT kind FROM _auth_codes WHERE code_hash = ?", [sha256(request)])));
+    expect(await has(old)).toBe(false);
+    expect(await has(pending)).toBe(true);
+  });
 
   test("one nobody approved goes after a day, by registrations alone", async () => {
     const old = await register();

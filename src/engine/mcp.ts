@@ -38,6 +38,8 @@ const MAX_REDIRECTS = 10;
 const MAX_REGISTRATION_BYTES = 16 * 1024;
 /** The most one registration may store: its name and redirect URIs together, as JSON. */
 const MAX_CLIENT_BYTES = 2048;
+/** The most one approval request may store, as JSON. Nearly all of it is the agent's `state`, usually under 1 KB. */
+const MAX_REQUEST_BYTES = 4096;
 /** How long a registered client may wait for its first approval to start. After that it has to register again. */
 const UNAPPROVED_TTL = DAY;
 /**
@@ -51,6 +53,8 @@ const APPROVED = '%"approved":true%';
 type Tool = { name: string; fn: string; info: McpToolInfo; args?: AnyValidator; returns?: AnyValidator };
 
 type Limited = { message: string; retryMs: number } | null;
+/** What anyone can do without an account that stores a row. */
+export type Anonymous = "register" | "authorize";
 
 type ClientData = { name: string; redirectUris: string[]; approved?: true };
 
@@ -90,11 +94,11 @@ const MCP_CORS = {
 const json = (body: unknown, status = 200, headers: Record<string, string> = {}) =>
   Response.json(body, { status, headers: { "Cache-Control": "no-store", ...MCP_CORS, ...headers } });
 
-function page(status: number, message: string): Response {
+function page(status: number, message: string, headers: Record<string, string> = {}): Response {
   const text = message.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]!);
   return new Response(`<!doctype html><meta charset="utf-8"><title>Connect an agent</title><p style="font:16px system-ui;margin:3em auto;max-width:32em">${text}</p>`, {
     status,
-    headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" },
+    headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", ...headers },
   });
 }
 
@@ -188,9 +192,9 @@ export class McpService {
 
   /**
    * Handles /mcp, the OAuth discovery documents and /api/mcp/*; null for anything else. `limited`
-   * counts a request, and `registering` a client registration, which needs no account and is stored.
+   * counts a request, and `storing` one that needs no account and stores a row.
    */
-  async handle(req: Request, url: URL, limited: () => Limited, registering: () => Limited): Promise<Response | null> {
+  async handle(req: Request, url: URL, limited: () => Limited, storing: (what: Anonymous) => Limited): Promise<Response | null> {
     const path = url.pathname;
     const ours =
       path === "/mcp" ||
@@ -200,9 +204,15 @@ export class McpService {
       path.startsWith("/api/mcp/");
     if (!ours) return null;
     if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: MCP_CORS });
-    const counted = req.method === "POST" && path !== "/api/mcp/connections";
-    const limit = (counted ? limited() : null) ?? (req.method === "POST" && path === "/api/mcp/oauth/register" ? registering() : null);
-    if (limit) return json({ error: "rate_limited", error_description: limit.message }, 429, { "Retry-After": String(Math.ceil(limit.retryMs / 1000)) });
+    const stores: Anonymous | null =
+      req.method === "POST" && path === "/api/mcp/oauth/register" ? "register" : req.method === "GET" && path === "/api/mcp/oauth/authorize" ? "authorize" : null;
+    const counted = stores !== null || (req.method === "POST" && path !== "/api/mcp/connections");
+    const limit = (counted ? limited() : null) ?? (stores ? storing(stores) : null);
+    if (limit) {
+      const headers = { "Retry-After": String(Math.ceil(limit.retryMs / 1000)) };
+      if (stores === "authorize") return page(429, limit.message, headers); // the user's browser is here
+      return json({ error: "rate_limited", error_description: limit.message }, 429, headers);
+    }
     try {
       if (path === "/mcp") return await this.endpoint(req);
       if (path.startsWith("/.well-known/oauth-protected-resource") && req.method === "GET") return json(this.resourceMetadata());
@@ -608,9 +618,12 @@ export class McpService {
       return back("invalid_target", `This server is ${this.resource}.`);
     }
     if (!this.config.consentUrl) return back("access_denied", "This app only accepts API keys for MCP.");
+    const data = { clientId: client.id, clientName: client.name, redirectUri, challenge, state, scopes: this.grantable(p("scope")) };
+    // Nobody has signed in yet, so what's kept for the consent page has to be small.
+    if (Buffer.byteLength(JSON.stringify(data)) > MAX_REQUEST_BYTES) return back("invalid_request", "The request is too long: send a shorter state.");
     const request = randomToken();
     await this.renew(client);
-    await this.saveCode(request, "mcp_request", { clientId: client.id, clientName: client.name, redirectUri, challenge, state, scopes: this.grantable(p("scope")) }, REQUEST_TTL);
+    await this.saveCode(request, "mcp_request", data, REQUEST_TTL);
     return Response.redirect(withParams(new URL(this.config.consentUrl, this.site + "/").toString(), { request }), 302);
   }
 
@@ -824,9 +837,12 @@ export class McpService {
   // ---- One-time codes (in _auth_codes, shared with built-in auth) ----
 
   private saveCode(code: string, kind: string, data: Record<string, unknown>, ttl: number) {
-    return this.runtime.withWriter((tx) =>
-      tx.run("INSERT INTO _auth_codes (code_hash, kind, data, expires) VALUES (?, ?, ?, ?)", [sha256(code), kind, JSON.stringify(data), Date.now() + ttl]),
-    );
+    const now = Date.now();
+    return this.runtime.withWriter(async (tx) => {
+      await tx.run("INSERT INTO _auth_codes (code_hash, kind, data, expires) VALUES (?, ?, ?, ?)", [sha256(code), kind, JSON.stringify(data), now + ttl]);
+      // Built-in sign-in tidies this table too, but an app may not use it, or be quiet.
+      if (Math.random() < McpService.cleanupChance) await tx.run("DELETE FROM _auth_codes WHERE expires < ?", [now]);
+    });
   }
 
   private async peekCode(code: string, kind: string): Promise<Record<string, any> | null> {

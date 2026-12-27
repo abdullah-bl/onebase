@@ -93,6 +93,8 @@ pub struct Answer {
     pub late: bool = false
     /// The database couldn't be reached: this is no answer to the query.
     pub lost: bool = false
+    /// It wasn't run: onebase's own code has to find out who is calling. See remote.ts.
+    pub again: bool = false
 }
 
 /// A query to run. `kind`: what the caller takes it for, `args` and `who` is calling: as JSON. `from`: how it came, for the logs.

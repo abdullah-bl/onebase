@@ -23,12 +23,13 @@ import { AsyncLocalStorage } from "./async_hooks";
 import { checkImports, load } from "./deploy";
 import { HostDriver, HURRY_MS, PUT_OFF, type Tx } from "./driver";
 import { HostPostgres, Unreachable, unreachable } from "./driver-postgres";
-import { Change, keyValue, mutate, query, setUp, type Again } from "./fast";
+import { Change, keyValue, mutate, query, setUp, type Again, type Call } from "./fast";
 import * as notes from "./log";
 import { native } from "./native";
 import { basename, extname, join } from "./node/path";
 import { format } from "./node/util";
 import { hooks } from "./postgres";
+import { identifyFaster, query as queryThere } from "./remote";
 import { beginTurn, clearTimeout, enqueue, here, later, resumes, runNext, sayWhen, setInterval, setTimeout, since, turn, whenFinished } from "./tasks";
 import { AbortController, type AbortSignal, Headers, ReadableStream, Request, Response } from "./web";
 import { act, isQuick, LONG_MS, tellLong, tellVariables, tookLong, turns } from "./workers";
@@ -52,7 +53,8 @@ type Message =
   | Rehearsal
   | { drop: 1 }
   /** `from`: "client" if it isn't there. `last`: nobody runs it again if it takes too long. */
-  | { id: number; query: string; as: FunctionType | null; args: unknown; who: Identity; from?: "http" | "subscription"; last?: 1 }
+  /** `who`: with Postgres it may be the token of a session. Then the answer may be `again`, for onebase's own code to find out who that is. */
+  | { id: number; query: string; as: FunctionType | null; args: unknown; who: Identity | string; from?: "http" | "subscription"; last?: 1 }
   /** To hear what queries it has run, or with a body, what others have: see log.ts. */
   | { log: 1 }
   | { id: number; call: string; kind: "mutation" | "action"; args: unknown; who: Identity; from: "client" | "http" }
@@ -208,20 +210,21 @@ const PATIENCE_CHECK_MS = 1000;
 const STATEMENT_S = 10;
 const OWN_STATEMENT_S = 60;
 /** The calls clients wait for, and until when. */
-const patient = { query: new Map<Scope, number>(), mutation: new Map<Scope, number>() };
+const waited = { query: new Map<Scope, number>(), mutation: new Map<Scope, number>() };
 
+const patient = (scope: Scope, waits: boolean) => void (waits ? waited.query.set(scope, native.now() + PATIENCE_MS.query) : waited.query.delete(scope));
 function limitWait(scope: Scope, kind: "query" | "mutation", result: Promise<unknown>) {
   if (!(driver instanceof HostPostgres)) return;
-  patient[kind].set(scope, native.now() + PATIENCE_MS[kind]);
-  const end = () => void patient[kind].delete(scope);
+  waited[kind].set(scope, native.now() + PATIENCE_MS[kind]);
+  const end = () => void waited[kind].delete(scope);
   result.then(end, end);
 }
 
 function losePatience() {
   for (const kind of ["query", "mutation"] as const) {
-    for (const [scope, until] of patient[kind]) {
+    for (const [scope, until] of waited[kind]) {
       if (!scope.over && until > native.now()) break;
-      patient[kind].delete(scope);
+      waited[kind].delete(scope);
       if (!scope.over) expire(scope, driver as HostPostgres);
     }
   }
@@ -274,7 +277,7 @@ function idle(): boolean {
   let more = false;
   for (const r of running) {
     if (r.kind === "query") {
-      if (waiting.has(r.scope)) continue;
+      if (waiting.has(r.scope) || (r.tx as { asked?: number } | null)?.asked) continue; // the second: see remote.ts
       running.delete(r);
       r.end(new OnebaseError(`${r.name} waits for something that doesn't come from the database, like a timer. A query can't: do it in an action.`));
       more = true;
@@ -551,7 +554,8 @@ async function boot(deployment: string | null, pushed?: Uint8Array) {
   };
   const isHere = (fn: object, scope: Scope) => (isQuick(fn) ? ((scope.fn = fn), true) : !runtime.actionPool);
   short = driver instanceof HostDriver && !options.long;
-  setUp({ runtime, driver: driver as HostDriver, short, scopes, running, done, failed, wrote, readKeys, whole, putOff, slow, isHere, last: (is) => void (final = is) });
+  setUp({ runtime, driver: driver as HostDriver, short, scopes, running, done, failed, wrote, readKeys, whole, putOff, slow, isHere, last: (is) => void (final = is), patient });
+  if (postgres) identifyFaster();
   if (options.reader) {
     if (postgres && pushed) return;
     const key = await driver.read((tx) => tx.get(`SELECT value FROM _meta WHERE "key" = 'handles'`));
@@ -914,7 +918,9 @@ function step(m: Message, body?: Uint8Array<ArrayBuffer>) {
   if ("query" in m) {
     final = !!m.last;
     // null, from /api/run: whatever it is. It gets here only if it isn't a mutation or an action.
-    if ((m.as === "query" || m.as === null) && short && query(m.query, m)) return;
+    if ((m.as === "query" || m.as === null) && (short ? query(m.query, m as Call) : driver instanceof HostPostgres && queryThere(m.query, m))) return;
+    // Who that is comes first, also for what isn't called right.
+    if (typeof m.who === "string") return emit({ id: m.id, again: 1 });
     const scope = begin(m.id, m.query, "query");
     const readSet: ReadSet = { ids: new Set(), ranges: [] };
     try {

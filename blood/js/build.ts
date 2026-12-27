@@ -247,7 +247,7 @@ async function checkRepeated() {
       if (is !== was) changed.push(`${file}: ${name} (${is})`);
     }
   }
-  if (changed.length) throw new Error(`js/fast.ts, js/acts.ts, hot.blood and the engine repeat functions of onebase that have changed:\n  ${changed.join("\n  ")}`);
+  if (changed.length) throw new Error(`js/fast.ts, js/acts.ts, js/remote.ts, hot.blood and the engine repeat functions of onebase that have changed:\n  ${changed.join("\n  ")}`);
 }
 await checkRepeated();
 

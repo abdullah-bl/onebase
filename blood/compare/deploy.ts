@@ -1,5 +1,5 @@
 // `onebase deploy` to a running server: the same pushes to both, by onebase's own CLI and as it sends them, and what each server
-// then answers; then pushes while many clients read, write and watch. bun compare/deploy.ts [answers] [load] [waiting] [memory] [shared],
+// then answers; then pushes while many clients read, write and watch. bun compare/deploy.ts [answers] [load] [waiting] [memory] [editing] [shared],
 // with BLOOD_APP a bundle of compare/deploy/one. ONEBASE_SERVER is also the CLI. `shared` needs COMPARE_DB (an empty Postgres
 // database, without WHICH): there, two servers use the same one.
 import { cpSync, mkdirSync, readFileSync, rmSync } from "node:fs";
@@ -277,6 +277,14 @@ if (wants("answers")) {
 /** Which deploy an answer came from. */
 const numberIn = (value: unknown) => Number(/^v(\d+);/.exec(String(value))?.[1] ?? NaN);
 /** onebase takes seconds for each under this load. */
+function textsIn(s: Server): string[] {
+  const db = new Database(join(s.data, "db.sqlite"), { readonly: true });
+  try {
+    return (db.query(`SELECT json_extract(doc, '$.text') AS text FROM documents WHERE tbl = 'notes'`).all() as { text: string }[]).map((r) => r.text);
+  } finally {
+    db.close();
+  }
+}
 const DEPLOYS = { onebase: 6, blood: 30, rust: 0 };
 async function load(s: Server) {
   const deploys = DEPLOYS[s.name as Which];
@@ -355,7 +363,8 @@ async function load(s: Server) {
   const left = new Set(loops.keys());
   loops.forEach((loop, i) => void loop.then(() => left.delete(i)));
   await until(() => left.size, (n) => !n, 10_000);
-  const there = (await run(s, "notes:texts")) as string[];
+  // Not all in one query, where a fast server has written more than fits in one's memory.
+  const there = process.env.COMPARE_DB ? ((await run(s, "notes:texts")) as string[]) : textsIn(s);
   const kept = new Set(there);
   const lost = saved.filter((t) => !kept.has(t));
   took.sort((a, b) => a - b);
@@ -498,6 +507,71 @@ if (wants("waiting")) {
   for (const [i, which] of SERVERS.entries()) {
     const s = await start(which, PORT + 8 + i, undefined, "deploy/one");
     await waiting(s);
+    await s.stop();
+  }
+}
+
+// ---------- Documents that change while their index comes and goes ----------
+
+/** With an index on the text or not. A patch of anything else leaves that one alone in Blood, so it has to know which there are: see engines/call.c. */
+async function editingApp(indexed: boolean) {
+  const dir = join(work, `editing-${indexed}`);
+  mkdirSync(dir, { recursive: true });
+  const v = `import { v } from "onebase/values";`;
+  await Bun.write(join(dir, "schema.ts"), `import { defineSchema, defineTable } from "onebase/server";\n${v}
+export default defineSchema({ notes: defineTable({ text: v.string(), n: v.optional(v.number()) })${indexed ? `.index("by_text", ["text"])` : ""} });`);
+  await Bun.write(join(dir, "notes.ts"), `import { mutation, query } from "onebase/server";\n${v}
+export const make = mutation({ args: { many: v.number() }, handler: async (ctx: any, { many }: any) => {
+  const ids = [];
+  for (let i = 0; i < many; i++) ids.push(await ctx.db.insert("notes", { text: "new" }));
+  return ids;
+} });
+export const edit = mutation({ args: { id: v.id("notes"), text: v.optional(v.string()), n: v.optional(v.number()) }, handler: async (ctx: any, { id, ...change }: any) => { await ctx.db.patch(id, change); return "STAMP-one"; } });
+export const all = query({ args: {}, handler: async (ctx: any) => (await ctx.db.query("notes").collect()).map((d: any) => [d._id, d.text, d.n]) });
+${indexed ? `export const found = query({ args: { text: v.string() }, handler: async (ctx: any, { text }: any) => (await ctx.db.query("notes").withIndex("by_text", (q: any) => q.eq("text", text)).collect()).map((d: any) => d._id) });` : ""}`);
+  return (await bundleProject(dir)).code;
+}
+async function editing(s: Server) {
+  const apps = [await editingApp(false), await editingApp(true)];
+  await deployed(s, apps[0]!.replace("STAMP-one", "v0;"));
+  const ids = (await run(s, "notes:make", { many: 50 })) as string[];
+  const want = new Map(ids.map((id) => [id, ["new", undefined] as [string, number | undefined]]));
+  let on = true;
+  const wrong: string[] = [];
+  const clients = await Promise.all(Array.from({ length: 5 }, () => connect(s)));
+  // Each has documents of its own, of which it changes the text and the number in turns.
+  const loops = clients.map(async (client, c) => {
+    for (let n = 0; on; n++) {
+      await Promise.all(ids.filter((_, i) => i % 5 === c).map(async (id, i) => {
+        const change = (n + i) % 3 ? { n } : { text: `t${n % 7}` };
+        const value = await client.call("mutation", "notes:edit", { id, ...change });
+        if (!/^v\d+;$/.test(value)) return void wrong.push(JSON.stringify(value));
+        const [text, was] = want.get(id)!;
+        want.set(id, ["text" in change ? change.text! : text, "n" in change ? change.n : was]);
+      }));
+    }
+  });
+  for (let n = 1; n <= 9; n++) {
+    await Bun.sleep(100);
+    await deployed(s, apps[n % 2]!.replace("STAMP-one", `v${n};`));
+  }
+  await Bun.sleep(100);
+  on = false;
+  await Promise.all(loops);
+  const all = (await run(s, "notes:all")) as [string, string, number | undefined][];
+  const differ = all.filter(([id, text, n]) => !Bun.deepEquals(want.get(id), [text, n ?? undefined]));
+  say(!wrong.length && !differ.length, `${s.name}: edits that failed while an index came and went: ${wrong.length} ${wrong.slice(0, 2)}, documents that aren't as they were left: ${differ.length}`);
+  let missing = 0;
+  for (const text of new Set(all.map(([, text]) => text))) {
+    const found = (await run(s, "notes:found", { text })) as string[];
+    if (!Bun.deepEquals(found.toSorted(), all.filter((d) => d[1] === text).map(([id]) => id).toSorted())) missing++;
+  }
+  say(!missing, `${s.name}: texts for which that index has other documents: ${missing}`);
+}
+if (wants("editing")) {
+  for (const [i, which] of SERVERS.entries()) {
+    const s = await start(which, PORT + 12 + i, undefined, "deploy/one");
+    await editing(s);
     await s.stop();
   }
 }

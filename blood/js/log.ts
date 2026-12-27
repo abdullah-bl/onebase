@@ -93,7 +93,7 @@ export function fromKnown({ known, records }: Known): Notes {
 
 const MAX_ERROR_CHARS = 500;
 /** Adds it all to onebase's log, as its add() would have one by one. */
-export function merge(to: CallLog, { seconds, records }: Notes) {
+export function merge(to: CallLog, { seconds, records }: Notes, type: CallRecord["type"] = "query") {
   const log = to as any;
   for (const { at, tallies } of seconds) {
     for (const t of tallies) {
@@ -102,7 +102,7 @@ export function merge(to: CallLog, { seconds, records }: Notes) {
       log.totals.calls += t.calls;
       log.totals.errors += errors;
       // One as if it had been cached: that finds or makes the places to count in. The others go there.
-      log.measure({ at: now, ms: 0, ok: true, name: t.name, type: "query", source: "client" }, true);
+      log.measure({ at: now, ms: 0, ok: true, name: t.name, type, source: "client" }, true);
       for (const [ring, width] of [[log.seconds, 1000], [log.minutes, 60_000]]) {
         const b = ring.buckets[Math.floor(now / width) % ring.size];
         if (b.at !== Math.floor(now / width)) continue;
@@ -133,7 +133,7 @@ export function merge(to: CallLog, { seconds, records }: Notes) {
     }
   }
   for (const noted of records) {
-    const record = { id: log.nextId++, type: "query", ...noted };
+    const record = { id: log.nextId++, type, ...noted };
     if (log.max > 0) {
       log.records[log.head] = record;
       log.head = (log.head + 1) % log.max;

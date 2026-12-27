@@ -420,9 +420,10 @@ void ob_wal_gather(int on) {
    several times. Left alone, SQLite does one after every 1000 pages, on the thread that commits. Here another thread
    does them, while writes go on. But the WAL only starts from the front again when a checkpoint has reached its end,
    which that one never does while there's always more. So when the WAL is full, the writer does the last bit itself. */
-#define COPY_EVERY 5000 /* pages. A page that has changed several times by then is copied once. */
-#define COPY_LAST 1000  /* one more when so many are left until the WAL is full, so that little is left for the writer */
-#define WAL_FULL 16384  /* 64 MB, as onebase's journal_size_limit */
+#define COPY_EVERY 10000 /* pages. A page that has changed several times by then is copied once. */
+#define COPY_LAST 4000   /* from so many before the WAL is full it copies again and again, */
+#define COPY_FEW 1000    /* until no more than these are left for the writer */
+#define WAL_FULL 16384   /* 64 MB, as onebase's journal_size_limit */
 /* The WAL file is cut back after nothing much was written for this long. */
 #define QUIET_S 300
 
@@ -452,6 +453,10 @@ static void *copier(void *with) {
         more = 0;
         /* One that fails is tried again after the next commit. */
         sqlite3_wal_checkpoint_v2(db, NULL, quiet ? SQLITE_CHECKPOINT_TRUNCATE : SQLITE_CHECKPOINT_PASSIVE, NULL, &copied);
+        /* SQLite leaves this to whoever reaches the end of the WAL: the writer, which would wait for all of it. */
+        sqlite3_file *file = NULL;
+        sqlite3_file_control(db, "main", SQLITE_FCNTL_FILE_POINTER, &file);
+        if (file && file->pMethods) file->pMethods->xSync(file, SQLITE_SYNC_NORMAL | SQLITE_SYNC_DATAONLY);
     }
     has_copier = 0;
     pthread_mutex_unlock(&copying);
@@ -467,27 +472,25 @@ void ob_wal_watch(sqlite3 *db) {
 
 /* For the writer's thread, between transactions. */
 void ob_wal_tend(void) {
-    static int seen;
+    static int seen, again; /* it has started from the front again */
     if (wal_pages == seen || !sqlite3_get_autocommit(writer_db)) return;
-    int again = wal_pages < seen;
+    if (wal_pages < seen) again = 1, wal_full = WAL_FULL;
     seen = wal_pages;
-    if (again) wal_full = WAL_FULL;
-    if (seen >= wal_full) {
-        pthread_mutex_lock(&copying);
+    int full = seen >= wal_full;
+    if (full) pthread_mutex_lock(&copying);
+    /* If the other thread is at work, the next commit will do. */
+    else if (pthread_mutex_trylock(&copying)) return;
+    if (again) again = copied = 0;
+    int left = seen - copied, ends = seen >= wal_full - COPY_LAST;
+    if (full || (ends && left <= COPY_FEW)) {
         /* Whoever still reads an old part of the WAL keeps it from starting again. The larger it is, the longer it's
            worth waiting for them: 10 ms at first, 500 at most. If it's no use, it's tried again after another 64 MB. */
         int ms = seen / (WAL_FULL / 10);
         sqlite3_busy_timeout(writer_db, ms < 500 ? ms : 500);
         sqlite3_wal_checkpoint_v2(writer_db, NULL, SQLITE_CHECKPOINT_RESTART, NULL, &copied);
         sqlite3_busy_timeout(writer_db, 5000);
-        pthread_mutex_unlock(&copying);
         wal_full = seen + WAL_FULL;
-        return;
-    }
-    /* If it's at work, the next commit will do. */
-    if (pthread_mutex_trylock(&copying)) return;
-    if (again) copied = 0;
-    if (seen - copied >= COPY_EVERY || (seen >= wal_full - COPY_LAST && copied < wal_full - COPY_LAST)) {
+    } else if (left >= COPY_EVERY || ends) {
         if (!has_copier) has_copier = !spawn(copier, NULL);
         more = 1;
         pthread_cond_signal(&wake_copier);

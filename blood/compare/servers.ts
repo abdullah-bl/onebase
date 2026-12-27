@@ -1,5 +1,6 @@
 // Starts the servers being compared, each on its own port and an empty data folder.
-import { mkdtempSync, rmSync } from "node:fs";
+import { Database } from "bun:sqlite";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -49,9 +50,21 @@ export async function start(which: Which, port: number, data = mkdtempSync(join(
     async stop() {
       proc.kill();
       await proc.exited;
+      const wrong = existsSync(join(data, "db.sqlite")) ? integrity(join(data, "db.sqlite")) : [];
+      if (wrong.length) throw new Error(`${which}'s database is broken, see ${data}: ${wrong.slice(0, 5).join("; ")}`);
       rmSync(data, { recursive: true, force: true });
     },
   };
+}
+
+/** What SQLite finds wrong with a database: a page, or an index that doesn't say what its documents do. */
+function integrity(file: string): string[] {
+  const db = new Database(file);
+  try {
+    return (db.query("PRAGMA integrity_check").all() as { integrity_check: string }[]).map((r) => r.integrity_check).filter((x) => x !== "ok");
+  } finally {
+    db.close();
+  }
 }
 
 export async function call(url: string, path: string, args: unknown = {}): Promise<any> {

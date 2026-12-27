@@ -86,7 +86,7 @@ typedef struct {
     size_t memory, most;
 
     sqlite3 *db, *reader; /* the second sees only what has been committed */
-    Statement statements[MAX_STATEMENTS], own[5]; /* `own`: see own_sql */
+    Statement statements[MAX_STATEMENTS], own[8]; /* `own`: see own_sql */
     JSClassID document;
     JSShape *document_shape;
 
@@ -132,7 +132,16 @@ typedef struct {
         uint64_t plan;
         sqlite3_stmt *s;
     } plans[PLANS * 2]; /* on the first connection, then on the reader */
+
+    /* call.c's. */
+    struct Calls *calls;
 } ObEngine;
+
+/* A mutation the engine runs itself: see call.c. */
+typedef struct Call Call;
+static Call *call_of(ObEngine *e, JSValueConst v);
+static JSValue context_out(ObEngine *e, JSValueConst v);
+static void call_over(ObEngine *e, JSValueConst v);
 
 static inline ObEngine *engine_of(JSContext *ctx) { return JS_GetRuntimeOpaque(ctx->rt); }
 
@@ -1164,6 +1173,10 @@ end:
 static const char *const own_sql[] = {
     "SELECT id, tbl, ct, doc FROM documents WHERE id = ?", "INSERT INTO documents (id, tbl, ct, doc) VALUES (?, ?, ?, ?)",
     "UPDATE documents SET doc = ? WHERE id = ?", "DELETE FROM documents WHERE id = ?",
+    NULL, /* the first for the reader */
+    /* For call.c, which writes what it has just read: this way it's looked for once. The id too, as the row may be another's by then. */
+    "SELECT id, tbl, ct, doc, rowid FROM documents WHERE id = ?", "UPDATE documents SET doc = ? WHERE rowid = ? AND id = ?",
+    NULL, /* the same, when no index changes by it */
 };
 static Statement *own_statement(ObEngine *e, int which, int committed) {
     Statement *st = &e->own[committed ? 4 : which];
@@ -1455,9 +1468,10 @@ static void contexts_keep(ObEngine *e) {
 /* context(), context(value): what AsyncLocalStorage holds. */
 NATIVE(context) {
     ObEngine *e = engine_of(ctx);
-    if (!argc) return js_dup(e->context);
+    if (!argc) return context_out(e, e->context);
     contexts_keep(e);
-    JSValue old = e->context;
+    JSValue old = context_out(e, e->context);
+    JS_FreeValue(ctx, e->context);
     e->context = js_dup(argv[0]);
     return old;
 }
@@ -1524,7 +1538,7 @@ NATIVE(strays) {
     if (!e->strays_used) return JS_UNDEFINED;
     JSValue list = JS_NewArray(ctx);
     for (int i = 0, n = 0; i < e->strays_used; i++) {
-        if (JS_SetPropertyUint32(ctx, list, n++, js_dup(e->strays[i].reason)) < 0 || JS_SetPropertyUint32(ctx, list, n++, js_dup(e->strays[i].context)) < 0) {
+        if (JS_SetPropertyUint32(ctx, list, n++, js_dup(e->strays[i].reason)) < 0 || JS_SetPropertyUint32(ctx, list, n++, context_out(e, e->strays[i].context)) < 0) {
             JS_FreeValue(ctx, list);
             list = JS_EXCEPTION;
             break;
@@ -2135,13 +2149,18 @@ static JSValueConst part(ObEngine *e, JSObject *validator, int which) {
     return name && !(name->flags & JS_PROP_TMASK) ? found->u.value : JS_UNDEFINED;
 }
 
+static int is_id(JSString *id) {
+    if (id->len != 20 || id->is_wide_char) return 0;
+    for (int i = 0; i < 20; i++)
+        if (!str8(id)[i] || !strchr(alphabet, str8(id)[i])) return 0;
+    return 1;
+}
+
 /* isIdForTable(). `tables`: which table a name stands for: a function, or null if it's that one. */
 static int fits_id(ObEngine *e, JSObject *validator, JSString *id, JSValueConst tables) {
     JSContext *ctx = e->ctx;
     JSValueConst named = part(e, validator, TABLE);
-    if (id->len != 20 || id->is_wide_char || JS_VALUE_GET_TAG(named) != JS_TAG_STRING) return 0;
-    for (int i = 0; i < 20; i++)
-        if (!str8(id)[i] || !strchr(alphabet, str8(id)[i])) return 0;
+    if (!is_id(id) || JS_VALUE_GET_TAG(named) != JS_TAG_STRING) return 0;
     if (JS_VALUE_GET_STRING(named)->len && string_get(JS_VALUE_GET_STRING(named), 0) == '_') return 1;
     JSValue table = JS_IsNull(tables) ? js_dup(named) : JS_Call(ctx, tables, JS_UNDEFINED, 1, &named);
     if (JS_VALUE_GET_TAG(table) == JS_TAG_STRING_ROPE) {
@@ -2309,20 +2328,24 @@ static JSValue new_promise(JSContext *ctx) {
 static int again(JSContext *ctx, JSJobFunc *job, int argc, JSValueConst *argv) {
     int rounds = JS_VALUE_GET_INT(argv[0]) - 1;
     if (rounds <= 0 || list_empty(&ctx->rt->job_list)) return 0;
-    JSValueConst args[6] = {js_int32(rounds)};
+    JSValueConst args[10] = {js_int32(rounds)};
     for (int i = 1; i < argc; i++) args[i] = argv[i];
     return JS_EnqueueJob(ctx, job, argc, args) ? -1 : 1;
 }
 
 /* Settles argv[1] with argv[2], which is an error if argv[3]. Before that it calls argv[4], if that's a function, and waits
-   argv[5] rounds more. */
+   argv[5] rounds more. If it's a call of call.c, one of its writes is over. */
 static JSValue answer_job(JSContext *ctx, int argc, JSValueConst *argv) {
     int r = again(ctx, answer_job, argc, argv);
     if (r) return r < 0 ? JS_EXCEPTION : JS_UNDEFINED;
-    if (JS_IsFunction(ctx, argv[4])) {
-        JSValue v = JS_Call(ctx, argv[4], JS_UNDEFINED, 0, NULL);
-        if (JS_IsException(v)) return v;
-        JS_FreeValue(ctx, v);
+    if (JS_IsObject(argv[4])) {
+        if (call_of(engine_of(ctx), argv[4])) {
+            call_over(engine_of(ctx), argv[4]);
+        } else {
+            JSValue v = JS_Call(ctx, argv[4], JS_UNDEFINED, 0, NULL);
+            if (JS_IsException(v)) return v;
+            JS_FreeValue(ctx, v);
+        }
         if (JS_VALUE_GET_INT(argv[5]) && !list_empty(&ctx->rt->job_list)) {
             JSValueConst args[6] = {argv[5], argv[1], argv[2], argv[3], JS_UNDEFINED, js_int32(0)};
             return JS_EnqueueJob(ctx, answer_job, 6, args) ? JS_EXCEPTION : JS_UNDEFINED;
@@ -2497,6 +2520,7 @@ NATIVE(hurry) {
 }
 
 #include "hot.c"
+#include "call.c"
 #include "web.c"
 
 /* ---------- The calls engine.blood makes ---------- */
@@ -2560,12 +2584,15 @@ ObEngine *ob_js_new(sqlite3 *db, sqlite3 *reader, uint64_t memory) {
         {"module", native_module, 4}, {"moduleOver", native_module_over, 1}, {"patience", native_patience, 1}, {"hurry", native_hurry, 2},
         {"query", native_query, 2}, {"tables", native_tables, 7}, {"settle", native_settle, 3},
         {"plain", native_plain, 1}, {"change", native_change, 6}, {"written", native_written, 0}, {"spend", native_spend, 1}, {"rewrite", native_rewrite, 7}, {"row", native_row, 2}, {"put", native_put, 2},
+        {"runs", native_runs, 1}, {"knows", native_knows, 7}, {"part", native_part, 1}, {"full", native_full, 1}, {"yields", native_yields, 0}, {"noted", native_noted, 0}, {"redo", native_redo, 2}, {"forget", native_forget, 0},
+        {"cut", native_cut, 0}, {"answer", native_answer, 0}, {"kept", native_kept, 0}, {"counts", native_counts, 0},
         {"header", native_header, 2}, {"url", native_url, 1}, {"promise", native_promise, 0}, {"fulfil", native_fulfil, 3},
     };
     static const char *const names[NAMES] = {"kind", "isOptional", "tableName", "element", "fields", "values", "members", "value"};
     for (int i = 0; i < NAMES; i++) e->names[i] = JS_NewAtom(ctx, names[i]);
     for (size_t i = 0; i < countof(calls); i++) JS_SetPropertyStr(ctx, native, calls[i].name, JS_NewCFunction(ctx, calls[i].call, calls[i].name, calls[i].args));
     hot_start(e);
+    calls_start(e);
     JS_SetPropertyStr(ctx, global, "onebaseNative", native);
     JS_SetPropertyStr(ctx, json, "stringify", JS_NewCFunction(ctx, native_stringify, "stringify", 3));
     JS_SetPropertyStr(ctx, json, "parse", JS_NewCFunction(ctx, native_parse, "parse", 2));
@@ -2585,7 +2612,8 @@ void ob_js_free(ObEngine *e) {
     JS_SetHostPromiseRejectionTracker(e->rt, NULL, NULL);
     drop_strays(e);
     for (int i = 0; i < MAX_STATEMENTS; i++) statement_end(e, &e->statements[i]);
-    for (int i = 0; i < 5; i++) statement_end(e, &e->own[i]);
+    for (int i = 0; i < countof(e->own); i++) statement_end(e, &e->own[i]);
+    calls_end(e);
     hot_end(e);
     for (int i = 0; i < TEMPLATES; i++) js_free_shape_null(e->rt, e->templates[i].shape);
     for (int i = 0; i < KEYS; i++) JS_FreeAtom(e->ctx, e->keys[i].atom);
@@ -2599,8 +2627,11 @@ void ob_js_free(ObEngine *e) {
     ob_disown(e->owner);
     if (e->answer) ob_done_free(e->answer);
     JS_FreeContext(e->ctx);
+    /* What a call that never ended holds on to is only garbage once the call is gone, which is too late for the one time that
+       JS_FreeRuntime() looks for it. */
+    JS_RunGC(e->rt);
     JS_FreeRuntime(e->rt);
-    free(e->stack), free(e->wide), free(e->out.at), free(e->spare.at), free(e->contexts), free(e->strays), free(e);
+    free(e->stack), free(e->wide), free(e->out.at), free(e->spare.at), free(e->contexts), free(e->strays), free(e->calls), free(e);
 }
 
 /* One that only answers queries, with its connection. */
@@ -2658,10 +2689,14 @@ int ob_js_ready(ObEngine *e) { return JS_IsFunction(e->ctx, e->step) && JS_IsFun
 /* Calls a function of the script, and then runs whatever promises wait for. idle() is told when nothing is left
    to do, and may find something. Returns whether something was thrown. */
 static int turn(ObEngine *e, JSValueConst function, int argc, JSValueConst *argv) {
-    JSValue v = JS_Call(e->ctx, function, JS_UNDEFINED, argc, argv);
+    int own = argc == 2 && JS_IsUndefined(argv[1]) ? call_start(e, argv[0]) : 0;
+    if (own < 0) return 1;
+    JSValue v = own ? JS_UNDEFINED : JS_Call(e->ctx, function, JS_UNDEFINED, argc, argv);
     for (;;) {
         if (JS_IsException(v) || e->late || e->full || run_jobs(e)) return JS_FreeValue(e->ctx, v), 1;
         JS_FreeValue(e->ctx, v);
+        if (own && call_rests(e)) return 0;
+        own = 0;
         v = JS_Call(e->ctx, e->idle, JS_UNDEFINED, 0, NULL);
         if (JS_IsException(v)) return 1;
         if (JS_VALUE_GET_TAG(v) != JS_TAG_BOOL || !JS_VALUE_GET_BOOL(v)) break;
@@ -2696,6 +2731,7 @@ int ob_js_step(ObEngine *e, const char *text, size_t len, const uint8_t *body, s
         JS_RunGC(e->rt);
         start_turn(e, 1000);
         e->most += 16 << 20;
+        call_stopped(e);
         JSValue reason = js_int32(why);
         if (turn(e, e->stopped, 1, vc(&reason))) {
             JS_FreeValue(e->ctx, JS_GetException(e->ctx));
@@ -2703,6 +2739,12 @@ int ob_js_step(ObEngine *e, const char *text, size_t len, const uint8_t *body, s
             why = 4;
         }
         e->most = most;
+    }
+    if (e->calls->own) {
+        /* Something went wrong in the engine itself. */
+        JSValue err = JS_GetException(e->ctx);
+        call_stopped(e);
+        JS_Throw(e->ctx, err);
     }
     e->deadline = e->hurry = 0;
     /* Left alone, it looks for garbage each time the heap has grown by half, and the heap is small. */

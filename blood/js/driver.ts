@@ -48,7 +48,7 @@ function perform(kind: number, sql: string, params: unknown[]): any {
     throw failure(err, kind);
   }
 }
-function failure(err: unknown, kind: number) {
+export function failure(err: unknown, kind: number) {
   if (kind < READER && (err as { undone?: boolean }).undone) gone = err;
   return (err as { code?: string }).code === "SQLITE_FULL" ? new StorageFullError(describeFullDisk(path)) : err;
 }
@@ -64,6 +64,14 @@ let fill: (tx: Tx, index: string) => Promise<{ changes: number }>;
 
 /** What the open transaction has done: a kind, a statement and its parameters, one after another. null: its writes have savepoints. */
 let redo: unknown[] | null = null;
+/** In `redo`, for statements the engine has noted itself: it's followed by the first of them and the one after the last. */
+const ENGINE = -1;
+/** How many of those are in `redo`. */
+let gathered = 0;
+function gather(until: number) {
+  if (redo && until > gathered) redo.push(ENGINE, gathered, until);
+  gathered = until;
+}
 /** How much more may be noted: characters, and 1000 for each statement. Once it's used up nothing more is noted, and the writes after the running one get savepoints. */
 let room = 0;
 const ROOM = 4_000_000;
@@ -247,6 +255,8 @@ export class HostDriver implements Driver {
   private careful = 0;
   /** The transaction doesn't have all it should: again() didn't get to its end. */
   private partial = false;
+  /** Mutations that the engine runs itself. Those one after another are one write here: see `ran` in fast.ts. */
+  ran: Write | null = null;
   /** Asked to commit while a write was waiting for something. */
   private wanted = false;
   private changed: [string, string][] = [];
@@ -358,18 +368,13 @@ export class HostDriver implements Driver {
     const before = native.context(w.context);
     try {
       if (this.partial) this.lose(new Error(INTERRUPTED));
-      if (!this.open) {
-        gone = redo = null;
-        perform(RUN, "BEGIN IMMEDIATE", NOTHING);
-        this.open = true;
-        if (!this.careful) {
-          redo = [];
-          room = ROOM;
-        }
-      }
+      if (!this.open) this.begin();
+      const left = native.yields();
+      if (left >= 0) room = left;
       if (this.careful) this.careful--;
       native.hurry(w.canWait ? HURRY_MS : 0, this.group.length > 0);
       if (redo && w.light && room > 0) {
+        gather(native.noted());
         this.mark = redo.length;
       } else {
         this.mark = -1;
@@ -382,6 +387,42 @@ export class HostDriver implements Driver {
     } finally {
       native.context(before);
     }
+  }
+
+  private begin() {
+    gone = redo = null;
+    perform(RUN, "BEGIN IMMEDIATE", NOTHING);
+    this.open = true;
+    if (this.careful) return;
+    redo = [];
+    room = ROOM;
+  }
+
+  // ---------- Mutations that the engine runs itself: see engines/call.c ----------
+
+  /** It wants to: how much it may note, or 0 if one can't begin right now, or needs a savepoint. */
+  ready(): number {
+    if (this.running || this.due || this.held || this.queue.length || this.partial || this.careful || this.readOnly || this.rehearses) return 0;
+    try {
+      if (!this.open) this.begin();
+    } catch {
+      return 0; // the usual way says why
+    }
+    return gone || !redo ? 0 : Math.max(0, room);
+  }
+  /** It has kept one, and will keep others as part of the same write until native.cut(). */
+  kept() {
+    if (!this.group.length) this.host.opened();
+    this.group.push(this.ran!);
+  }
+  /** One that it runs goes on as `w`. `from`: the first statement of it that's noted. */
+  take(w: Write, from: number) {
+    this.running = w;
+    const left = native.yields();
+    if (left >= 0) room = left;
+    gather(from);
+    this.mark = redo!.length;
+    gather(native.noted());
   }
 
   /** The next one gets no more time than it would have. */
@@ -401,6 +442,7 @@ export class HostDriver implements Driver {
     }
     w.tx.end();
     if (!this.group.length) this.host.opened();
+    native.cut();
     this.group.push(w);
     this.over(w);
     if (w.deploys) this.held = true;
@@ -442,20 +484,34 @@ export class HostDriver implements Driver {
     perform(RUN, "BEGIN IMMEDIATE", NOTHING);
     // Between the two, another program could have written to the file. What was read then may be wrong now.
     if (version() !== before) throw new Error(INTERRUPTED);
-    for (let i = 0; i < n; i += 3) perform(all[i] as number, all[i + 1] as string, all[i + 2] as unknown[]);
+    for (let i = 0; i < n; i += 3) {
+      if (all[i] !== ENGINE) perform(all[i] as number, all[i + 1] as string, all[i + 2] as unknown[]);
+      else native.redo(all[i + 1] as number, all[i + 2] as number);
+    }
     this.partial = false;
   }
 
   /** Nothing in the open transaction was saved. */
   private lose(err: unknown) {
     this.open = this.partial = false;
-    gone = redo = null;
+    this.forget();
+    gone = null;
     try {
       perform(RUN, "ROLLBACK", []);
     } catch {}
     this.changed = [];
     this.made = [];
-    for (const w of this.group.splice(0)) this.answer(w, () => w.failed(err));
+    for (const w of this.all()) this.answer(w, () => w.failed(err));
+  }
+  /** What has been noted. */
+  private forget() {
+    redo = null;
+    gathered = 0;
+    native.forget();
+  }
+  /** Those that are in the group, each by itself. */
+  private all(): Write[] {
+    return this.group.splice(0).flatMap((w) => (w === this.ran ? (native.kept() as Write[]) : [w]));
   }
 
   private answer(w: Write, fn: () => void) {
@@ -489,7 +545,7 @@ export class HostDriver implements Driver {
       return this.lose(err);
     }
     this.open = false;
-    redo = null;
+    this.forget();
     if (this.changed.length || this.made.length) this.host.vectors(this.changed.splice(0), this.made.splice(0));
     for (const w of this.group.splice(0)) w.saved();
   }

@@ -4,7 +4,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { call, SERVERS, start } from "./servers";
 
-const { SERVER_CPUS, LOAD_CPUS } = process.env;
+const { LOAD_CPUS } = process.env;
 const ROUNDS = Number(process.env.ROUNDS ?? 3);
 const SECONDS = Number(process.env.SECONDS ?? 2);
 const CLIENTS = Number(process.env.CLIENTS ?? 120);
@@ -25,7 +25,6 @@ const found: Record<string, number[]> = {};
 for (let round = 0; round < ROUNDS; round++) {
   for (const which of round % 2 ? [...SERVERS].reverse() : SERVERS) {
     const s = await start(which, Number(process.env.COMPARE_PORT ?? 5250), undefined, "kinds");
-    if (SERVER_CPUS) Bun.spawnSync(["taskset", "-a", "-p", "-c", SERVER_CPUS, String(s.pid)]);
     const projects: string[] = [];
     const ids: string[] = [];
     for (let i = 0; i < 20; i++) {

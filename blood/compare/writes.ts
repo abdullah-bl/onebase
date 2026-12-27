@@ -25,6 +25,7 @@ const { LOOPS } = process.env;
 /** Rounds of 1000 and more stand for the network, and a step that doesn't wait for it any more says so. The order of steps side by side depends on it too. */
 function apart(name: string, x: unknown): unknown {
   if (!process.env.COMPARE_DB) return x;
+  if (name.startsWith("rounds:oneOf")) return JSON.parse(JSON.stringify(x), (key, v) => (key !== "value" ? v : Array.isArray(v) ? v[1] : null));
   if (name.startsWith("rounds:")) return JSON.parse(JSON.stringify(x), (_, v) => (Array.isArray(v) && typeof v[0] === "string" && v.length === 2 ? [v[0], Array.isArray(v[1]) ? v[1][1] : null] : v));
   if (name.startsWith("side by side")) return JSON.parse(JSON.stringify(x), (key, v) => (key === "value" && Array.isArray(v) ? v.map((e) => JSON.stringify(e)).sort() : v));
   return x;
@@ -190,7 +191,11 @@ async function run(s: Server): Promise<Step[]> {
 
   // How long everything takes, in rounds of the queue of jobs.
   await raw("chains:clear");
-  for (const path of ["ask", "change", "viaAction"]) await call(`rounds:${path}`, { id: await raw("rounds:make").then((x) => x[1].value) });
+  const aRow = async () => (await raw("rounds:make"))[1].value;
+  for (const path of ["ask", "change", "askKnown", "changeKnown", "viaAction"]) await call(`rounds:${path}`, { id: await aRow() });
+  const [reads, writes] = (await raw("rounds:names"))[1].value as string[][];
+  for (const what of reads!) await call("rounds:oneOf", { id: await aRow(), what });
+  for (const what of [...reads!, ...writes!]) await call("rounds:oneOfThere", { id: await aRow(), what });
   await docs("rounds");
   await call("rounds:goesOn");
   await docs("goesOn");
@@ -217,15 +222,17 @@ async function run(s: Server): Promise<Step[]> {
   for (let i = 0; i < MANY * 2; i++) await call(`queries:${["ask", "askThere", "askNested"][i % 3]}`, { q: made() });
   // Whatever changes, who follows a query hears of it.
   const follower = new OnebaseClient(s.url);
-  const followed = Array.from({ length: MANY ? 60 : 0 }, () => ({ q: made(), last: undefined as any }));
-  for (const f of followed) follower.onUpdate("queries:ask" as any, { q: f.q } as any, (x: any) => (f.last = x));
+  type Followed = { path: string; args: any; last: any };
+  const followed: Followed[] = Array.from({ length: MANY ? 60 : 0 }, () => ({ path: "ask", args: { q: made() }, last: undefined }));
+  if (MANY) for (const id of (await raw("queries:ids"))[1].value as string[]) followed.push({ path: "one", args: { id }, last: undefined });
+  for (const f of followed) follower.onUpdate(`queries:${f.path}` as any, f.args, (x: any) => (f.last = x));
   const missed: unknown[] = [];
   for (let i = 0; i < 12 && followed.length; i++) {
     for (let k = 0; k < 6; k++) await raw("queries:change", { n: roll(1000), a: roll(23), b: roll(23), how: ["insert", "patch", "replace", "delete"][roll(4)] });
     await Bun.sleep(60);
     for (const f of followed) {
-      const now = (await raw("queries:askThere", { q: f.q }))[1].value;
-      if (!Bun.deepEquals(f.last, now)) missed.push([JSON.stringify(f.q), f.last, now]);
+      const now = (await raw(`queries:${f.path}There`, f.args))[1].value;
+      if (!Bun.deepEquals(f.last, now)) missed.push([JSON.stringify(f.args), f.last, now]);
     }
   }
   follower.close();

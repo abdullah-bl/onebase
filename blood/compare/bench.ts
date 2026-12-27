@@ -6,7 +6,7 @@ import { call, SERVERS, start, type Server } from "./servers";
 const SECONDS = Number(process.env.SECONDS ?? 3);
 const ROUNDS = Number(process.env.ROUNDS ?? 3);
 const LOADERS = 4;
-const { SERVER_CPUS, LOAD_CPUS } = process.env;
+const { LOAD_CPUS } = process.env;
 const pin = (cpus: string | undefined) => (cpus ? ["taskset", "-c", cpus] : []);
 
 const cpuMs = (pid: number) => {
@@ -70,7 +70,6 @@ for (let round = 0; round < ROUNDS; round++) {
     const at = performance.now();
     const s = await start(which, 3971);
     add(which, "start, ms", performance.now() - at);
-    if (SERVER_CPUS) Bun.spawnSync(["taskset", "-a", "-p", "-c", SERVER_CPUS, String(s.pid)]);
     await Bun.sleep(1000);
     add(which, "memory idle, MB", memoryMb(s.pid));
     const channels: string[] = [];

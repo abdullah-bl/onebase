@@ -17,7 +17,7 @@ import { Turns } from "../../src/engine/turns";
 import type { RegisteredFunction, UserIdentity } from "../../src/server";
 import type { AsyncLocalStorage } from "./async_hooks";
 import { DELETE, failure, INSERT, PUT_OFF, READER, Tx, UPDATE, type HostDriver, type Write } from "./driver";
-import { merge, note } from "./log";
+import { counted, gather, merge, note, something } from "./log";
 import { native } from "./native";
 import { beginTurn, clearTimeout, later, type setTimeout } from "./tasks";
 
@@ -54,6 +54,8 @@ export type Host = {
   slow: Set<string>;
   /** Whether an action or HTTP route runs in this engine, and not on a thread of its own. */
   isHere(fn: object, scope: Scope): boolean;
+  /** Whether the query that runs now won't run again if it takes too long. */
+  last(is: boolean): void;
 };
 export let host: Host;
 export let runtime: any;
@@ -188,7 +190,8 @@ function learn(name: string): Known | null {
   const budget = fn.type === "action" ? null : new CallBudget(name, fn.type, runtime.callLimits);
   const k = { name, type: fn.type, inside: fn.visibility === "internal", fn, frame, budget, counts: null, countsUntil: 0 };
   known.set(name, k);
-  if (host.short && k.type === "mutation" && !k.inside && !hooked && fn.args?.kind === "object") native.knows(k, name, fn, fn.handler, fn.args, !!fn.returns, fn.expectedMs ?? SLOW_MS.mutation);
+  if (host.short && !k.inside && fn.args?.kind === "object" && (k.type === "query" || (k.type === "mutation" && !hooked)))
+    native.knows(k, name, fn, fn.handler, fn.args, !!fn.returns, fn.expectedMs ?? SLOW_MS[k.type], k.type === "query");
   return k;
 }
 
@@ -500,12 +503,15 @@ const bound = (name: string) => (call: { ctxDb: any; again?: () => any }) => {
   return db[name].bind(db);
 };
 const refusals = readerView(DatabaseImpl.prototype) as any;
-const readerDb = template<Query>(refusals, { get: bound("get"), query: bound("query"), normalizeId: bound("normalizeId"), insert: null, patch: null, replace: null, delete: null });
+const readerParts = { get: bound("get"), query: bound("query"), normalizeId: bound("normalizeId"), insert: null, patch: null, replace: null, delete: null };
+const readerDb = template<Query>(refusals, readerParts);
 const WRITER = ["get", "query", "normalizeId", "insert", "patch", "replace", "delete"] as const;
 const writerParts = Object.fromEntries(WRITER.map((name) => [name, bound(name)]));
 const writerDb = template<Mutation>({}, writerParts);
-/** That of a mutation the engine runs itself, by the same numbers in engines/call.c. */
-const engineDb = template<Mutation>({}, writerParts, {}, Object.fromEntries(WRITER.map((name, i) => [name, native.part(i)])));
+/** Those of a mutation and of a query the engine runs itself, by the same numbers in engines/call.c. */
+const engineParts = Object.fromEntries(WRITER.map((name, i) => [name, native.part(i)]));
+const engineDb = template<Mutation>({}, writerParts, {}, engineParts);
+const engineReaderDb = template<Query>(refusals, readerParts, {}, engineParts);
 
 /** All of it, as onebase makes it. */
 const queryParts = (q: Query) => (q.all ??= runtime.queryCtx(q.ctxDb, q.who, null));
@@ -850,6 +856,8 @@ class Mutation implements Write {
   }
 }
 
+const nothingRead = () => ({ ids: new Set(), ranges: [], keys: [] }) as ReadSet;
+
 /** A query. */
 class Query {
   declare readonly name: string;
@@ -858,19 +866,35 @@ class Query {
   declare readonly reads: ReadSet;
   declare made: Record<string, unknown> | null;
   declare all: any;
-  private readonly start = native.now();
+  private start = native.now();
   private over = false;
 
   /** `asked`: null for a client's. */
-  constructor(private readonly known: Known, readonly scope: Scope, readonly who: Identity, private readonly source: any, readonly lines: any[], private readonly asked: Asked | null = null) {
+  constructor(private readonly known: Known, readonly scope: Scope, readonly who: Identity, private readonly source: any, readonly lines: any[], private readonly asked: Asked | null = null, reads = nothingRead()) {
     this.name = known.name;
-    this.reads = { ids: new Set(), ranges: [], keys: [] } as ReadSet;
+    this.reads = reads;
     this.tx = new Tx(READER);
     this.tx.rounds = 2;
     this.made = this.all = null;
     const db = (this.ctxDb = database(common, known));
     db.tx = this.tx;
     db.readSet = this.reads;
+  }
+  /** The engine has run it so far: see engines/call.c. `count`: how many documents it has read, and `keys`: which, as readKeys() names them. */
+  static take(known: Known, { who, from, last }: Call & { last?: 1 }, start: number, context: any[], runs: boolean, count: number, keys: string[]): Query {
+    const { reads } = context[(currentFunction as any).place] as { reads: ReadSet };
+    const q = new Query(known, context[host.scopes.place] as Scope, who, from ?? "client", context[capture.place], null, reads);
+    q.start = start;
+    q.ctxDb.budget.reads = count;
+    for (const key of keys) (reads as any).keys.push(key);
+    if (runs) {
+      host.running.add(q);
+      host.last(!!last);
+    } else {
+      q.over = true;
+      q.tx.end();
+    }
+    return q;
   }
   get kind() { return "query" as const; }
   get timer() { return null; }
@@ -880,12 +904,18 @@ class Query {
     const ctx = native.copy(readerCtx, this);
     ctx.db = native.copy(readerDb, this);
     try {
-      handle(this.known, ctx, args, (value) => native.wait(4, () => this.finish(value)) || this.finish(value), (err) => this.failed(err));
+      handle(this.known, ctx, args, (value) => this.settled(value, 0), (err) => this.failed(err));
     } catch (err) {
       this.failed(err);
     }
   }
-  private finish(value: unknown) {
+  /** Its function's promise has, or `how` it ended without one: see Mutation. */
+  settled(value: unknown, how: 0 | 1 | 2 | 3) {
+    if (how === 0) native.wait(4, () => this.finish(value)) || this.finish(value);
+    else if (how === 2) Promise.resolve(value).then((value) => this.settled(value, 0), (err) => this.failed(err));
+    else this.failed(value);
+  }
+  finish(value: unknown) {
     if (this.over) return;
     host.running.delete(this);
     try {
@@ -920,20 +950,12 @@ class Query {
   }
 }
 
-// ---------- Mutations that the engine runs itself: see engines/call.c ----------
+// ---------- Calls that the engine runs itself: see engines/call.c ----------
 
-/** Has the call log know of all of them. It's told when somebody looks, or a second is over. */
+/** Has the call log know of all the mutations among them. It's told when somebody looks, or a second is over. */
 function tellCalls() {
-  const all = native.counts();
-  if (!all) return;
-  const [at, counted, last] = all;
-  const tallies = [], records = [];
-  for (let i = 0; i < counted.length; i += 6) {
-    const [k, calls, lastAt, over, maxMs, hist] = counted.slice(i, i + 6);
-    tallies.push({ name: k.name, calls, lastAt, over, maxMs, hist, expectedMs: k.fn.expectedMs });
-  }
-  for (let i = 0; i < last.length; i += 5) records.push({ at: last[i], ms: last[i + 1], name: last[i + 2].name, source: last[i + 3], ok: true, lines: last[i + 4]?.[capture.place] ?? [] });
-  merge(runtime.calls, { seconds: [{ at, tallies }], records }, "mutation");
+  const all = counted(false);
+  if (all) merge(runtime.calls, all, "mutation");
 }
 
 /** Those that are saved together, for the driver. */
@@ -953,27 +975,29 @@ function letEngine() {
   const { driver, slow } = host;
   const { calls } = runtime;
   driver.ran = ran;
-  const database = (m: Mutation) => m.ctxDb ?? m.again();
+  const database = (m: Mutation | Query) => (m.ctxDb ?? (m as Mutation).again()) as Own;
   // In the order of the names in call.c.
   native.runs([
-    runtime, slow, writerCtx, engineDb, of, host.scopes.place,
+    runtime, slow, writerCtx, engineDb, readerCtx, engineReaderDb, of, host.scopes.place,
     () => driver.ready(),
-    (k: Known, { id }: Call) => contextOf({ id, name: k.name, kind: "mutation", over: false }, [], k.frame),
+    (k: Known, { id }: Call) => contextOf({ id, name: k.name, kind: k.type as "query" | "mutation", over: false }, [], k.type === "query" ? { ...k.frame, reads: nothingRead() } : k.frame),
     Mutation.take,
     beginTurn,
-    (m: Mutation, part: number) => ((m.made ??= {})[WRITER[part]!] ??= bound(WRITER[part]!)(m)),
-    (m: Mutation, part: number, ...args: unknown[]) => (database(m) as any)[WRITER[part]!](...args),
+    (m: Mutation | Query, part: number) => ((m.made ??= {})[WRITER[part]!] ??= bound(WRITER[part]!)(m)),
+    (m: Mutation | Query, part: number, ...args: unknown[]) => (database(m) as any)[WRITER[part]!](...args),
     database,
     (m: Mutation, how: 1 | 2 | 3, table: string, id: string, doc: Doc, ct: number, value: unknown) => database(m).write(how, table, id, doc, ct, value),
     (m: Mutation) => m.over(),
     (err: unknown) => failure(err, 0),
-    (m: Mutation, value: unknown, how: 0 | 1 | 2 | 3) => m.settled(value, how),
-    (m: Mutation, value: unknown) => m.close(value),
+    (m: Mutation | Query, value: unknown, how: 0 | 1 | 2 | 3) => m.settled(value, how),
+    (m: Mutation | Query, value: unknown) => (m.kind === "query" ? m.finish(value) : m.close(value)),
     (m: Mutation) => m.finish(),
     checkReturn,
     () => (runtime.calls.active++, driver.kept()),
     (m: Mutation) => m.saved(),
-    tellCalls,
+    (queries: boolean) => (queries ? gather() : tellCalls()),
+    Query.take,
+    (queries: boolean) => void (queries && something()),
   ]);
   // Whoever looks at the call log gets to see them.
   for (const name of ["recent", "metrics", "listen"] as const) {

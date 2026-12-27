@@ -44,6 +44,8 @@ static int call_runs(ObEngine *e, JSValueConst db);           /* it does so now 
 static JSValue call_db(ObEngine *e, JSValueConst db);         /* from here on fast.ts does: its database */
 static int call_read(ObEngine *e, JSValueConst db, int n);    /* counts documents it has read, or 0: that isn't up to the engine */
 static double call_reads_left(ObEngine *e, JSValueConst db);  /* or -1, for the same reason */
+static int is_query(ObEngine *e, JSValueConst db);            /* and no mutation */
+static int call_noted(ObEngine *e, JSValueConst db, const char *key, size_t n); /* notes what it has read, or 0: that's for fast.ts */
 
 /* ---------- For hot.blood ---------- */
 
@@ -329,17 +331,23 @@ static int count_reads(ObEngine *e, Query *q, int n) {
 /* What was read, for the call's list of that. */
 static int note_read(ObEngine *e, Query *q, uint64_t plan) {
     JSContext *ctx = e->ctx;
-    if (call_of(e, q->db)) return 0; /* a mutation's aren't noted */
-    JSValue set = JS_GetProperty(ctx, q->db, e->atoms[READ_SET]);
-    if (!JS_IsObject(set)) return JS_IsException(set) ? -1 : 0;
-    JSValue values[MOST_BOUNDS], keys = JS_GetProperty(ctx, set, e->atoms[READ_KEYS]);
-    JS_FreeValue(ctx, set);
-    if (JS_IsException(keys)) return -1;
+    JSValue values[MOST_BOUNDS], keys = JS_UNDEFINED, key = JS_UNDEFINED;
+    int runs = call_runs(e, q->db);
+    if (runs) {
+        if (!is_query(e, q->db)) return 0; /* a mutation's aren't noted */
+    } else {
+        JSValue db = query_db(e, q), set = JS_IsException(db) ? JS_EXCEPTION : JS_GetProperty(ctx, db, e->atoms[READ_SET]);
+        JS_FreeValue(ctx, db);
+        if (!JS_IsObject(set)) return JS_IsException(set) ? -1 : 0;
+        keys = JS_GetProperty(ctx, set, e->atoms[READ_KEYS]);
+        JS_FreeValue(ctx, set);
+        if (JS_IsException(keys)) return -1;
+    }
     for (int i = 0; i < q->n; i++) values[i] = q->bounds[i].value;
     text_clear(&e->made);
     int bad = !ob_blood_read_key(e, TABLES, plan, values, q->n);
-    JSValue key = JS_UNDEFINED;
     if (bad) JS_ThrowInternalError(ctx, "a read that can't be noted"); /* never seen: what it compares with is plain */
+    else if (runs && call_noted(e, q->db, e->made.at, e->made.len)) return 0;
     else bad = JS_IsException(key = text_string(ctx, &e->made));
     if (!bad) {
         JSValue v = JS_Invoke(ctx, keys, JS_ATOM_push, 1, vc(&key));
@@ -470,7 +478,9 @@ static JSValue query_job(JSContext *ctx, int argc, JSValueConst *argv) {
     JS_ToFloat64(ctx, &most, argv[5]);
     /* Which connection, if it needn't wait. */
     int kind = 0;
-    if (!call_runs(e, q->db)) {
+    if (call_runs(e, q->db)) {
+        kind = is_query(e, q->db) ? 4 : 0;
+    } else {
         JSValue db = query_db(e, q), on = JS_IsException(db) ? JS_EXCEPTION : JS_Call(ctx, e->hosts[READY], JS_UNDEFINED, 1, vc(&db));
         JS_FreeValue(ctx, db);
         if (JS_IsException(on)) return on;

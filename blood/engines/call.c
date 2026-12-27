@@ -1,30 +1,32 @@
-/* An ordinary mutation of a client, from its message to its answer, without the script around the app's function. Part of
+/* An ordinary query or mutation of a client, from its message to its answer, without the script around the app's function. Part of
    quickjs.c, like hot.c.
 
-   It does what the class Mutation in js/fast.ts does, and as that in as many rounds of the queue of jobs. As soon as anything is
-   out of the ordinary, the call goes on there: it asks for more than ctx.db, has an error or goes over a limit, or waits for
-   something when the turn is over. take() in fast.ts makes a Mutation of all there is about it by then. So between two turns none
-   runs here, and nothing has to be done in both places but what nearly every mutation does. */
+   It does what the classes Query and Mutation in js/fast.ts do, and as those in as many rounds of the queue of jobs. As soon as
+   anything is out of the ordinary, the call goes on there: it asks for more than ctx.db, has an error or goes over a limit, or waits
+   for something when the turn is over. take() in fast.ts makes a Query or Mutation of all there is about it by then. So between two
+   turns none runs here, and nothing has to be done in both places but what nearly every call does. */
 
 enum { GET, QUERY, NORMALIZE, INSERT, PATCH, REPLACE, REMOVE, PARTS, RETURNED = PARTS, FAILED };
 /* What it needs from fast.ts, in this order. */
-enum { READY_, CONTEXT, TAKE_OVER, TURN, PART, FORWARD, DATABASE, WRITE, OVER, SQL_FAILED, SETTLED, CLOSE, FINISH, CHECKED, KEPT, SAVED, COUNTED, CALL_HOSTS };
-enum { A_CALL, A_KIND, A_ARGS, A_ID, A_FROM, A_DB, A_GENERATION, A_PRECHECK, A_LAST_TIME, A_OVER, CALL_ATOMS };
+enum { READY_, CONTEXT, TAKE_OVER, TURN, PART, FORWARD, DATABASE, WRITE, OVER, SQL_FAILED, SETTLED, CLOSE, FINISH, CHECKED, KEPT, SAVED, COUNTED, TAKE_QUERY, FIRST_COUNTED, CALL_HOSTS };
+enum { A_CALL, A_KIND, A_ARGS, A_ID, A_FROM, A_DB, A_GENERATION, A_PRECHECK, A_LAST_TIME, A_OVER, A_QUERY, A_AS, CALL_ATOMS };
 
 /* As HURRY_MS in driver.ts. */
 #define HURRY_NS 100000000ll
 #define RECORDS 1000 /* as many as onebase's call log holds */
+#define QUERY_RECORDS 250 /* as MOST_RECORDS in log.ts */
 #define SEEN 1024
 #define BUCKETS 64
 
-/* One of the app's mutations. */
+/* One of the app's queries or mutations. */
 typedef struct Known {
-    int refs;
+    JSValueConst self; /* an object that has this one, for the garbage collector: the app's code can hold on to a call of its own function */
+    int query;
     JSAtom name;
     JSValue k, fn, handler, args; /* as fast.ts knows it, onebase's function, its handler, and what its arguments have to be */
     int returns;                  /* it says what it returns */
     double expected;              /* how many ms it may take before it counts as slow */
-    /* What it has done in Calls.second. */
+    /* What it has done in Counted.second. */
     uint32_t n, over, hist[BUCKETS];
     double most, last;
     struct Known *next;
@@ -41,7 +43,7 @@ typedef struct {
 
 struct Call {
     Known *k;
-    JSValue message, context, full, value;
+    JSValue known, message, context, full, value;
     JSValue parts[PARTS]; /* of ctx.db, once they've been asked for */
     double at, start, reads, writes, bytes;
     int writing;          /* its writes that run now */
@@ -70,10 +72,18 @@ typedef struct {
     JSValue source, context;
 } Record;
 
+/* What the call log hasn't heard of yet. */
+typedef struct {
+    int64_t second;
+    Known *known;
+    Record *records; /* of mutations the last ones, of queries the first */
+    int n, at;
+} Counted;
+
 struct Calls {
-    JSClassID class, part;
+    JSClassID class, part, known;
     JSAtom of, atoms[CALL_ATOMS];
-    JSValue runtime, slow, ctx, db, hosts[CALL_HOSTS];
+    JSValue runtime, slow, ctx[2], db[2], hosts[CALL_HOSTS]; /* those of mutations, then of queries */
     int scope;                /* where that is in what AsyncLocalStorage holds */
     double generation;
     Known **knowns;           /* by their names; as many places as a power of two */
@@ -97,24 +107,34 @@ struct Calls {
     JSAtom *indexed;          /* fields that an index is on, in any table: see same_keys() */
     int indexed_n;
 
-    int64_t second;
-    Known *counted;
-    Record *records;
-    int records_n, records_at;
+    Counted counted[2]; /* mutations, queries */
     Text keys;
     struct { uint32_t hash, at, len; } *seen;
+
+    /* What the query that runs has read, each once, as readKeys() in runtime.ts names it. `of`: the query a place was last used in. */
+    Text read;
+    struct { uint32_t hash, at, len, of; } *reads;
+    uint32_t reads_n, reads_room, reads_of;
 };
 
 static Call *call_of(ObEngine *e, JSValueConst v) {
     return JS_IsObject(v) && JS_VALUE_GET_OBJ(v)->class_id == e->calls->class ? JS_VALUE_GET_OBJ(v)->u.opaque : NULL;
 }
 
-static void known_free(JSRuntime *rt, Known *k) {
-    if (--k->refs) return;
+static void known_end(JSRuntime *rt, JSValueConst v) {
+    Known *k = JS_VALUE_GET_OBJ(v)->u.opaque;
+    if (!k) return;
     JS_FreeAtomRT(rt, k->name);
     JS_FreeValueRT(rt, k->k), JS_FreeValueRT(rt, k->fn), JS_FreeValueRT(rt, k->handler), JS_FreeValueRT(rt, k->args);
     free(k);
 }
+static void known_mark(JSRuntime *rt, JSValueConst v, JS_MarkFunc *mark) {
+    Known *k = JS_VALUE_GET_OBJ(v)->u.opaque;
+    if (k) JS_MarkValue(rt, k->k, mark), JS_MarkValue(rt, k->fn, mark), JS_MarkValue(rt, k->handler, mark), JS_MarkValue(rt, k->args, mark);
+}
+static const JSClassDef known_class = {"Known", .finalizer = known_end, .gc_mark = known_mark};
+static Known *known_keep(Known *k) { return js_dup(k->self), k; }
+static void known_free(JSRuntime *rt, Known *k) { JS_FreeValueRT(rt, unsafe_unconst(k->self)); }
 
 static void call_free(JSRuntime *rt, JSValueConst v) {
     Call *c = JS_VALUE_GET_OBJ(v)->u.opaque;
@@ -127,14 +147,13 @@ static void call_free(JSRuntime *rt, JSValueConst v) {
         js_free_rt(rt, w->keys);
     }
     js_free_rt(rt, c->wrote);
-    known_free(rt, c->k);
+    JS_FreeValueRT(rt, c->known); /* not by way of c->k, which may be gone if both are garbage */
     js_free_rt(rt, c);
 }
-/* What its Known has isn't here: that isn't the call's alone, and never points back to one. */
 static void call_mark(JSRuntime *rt, JSValueConst v, JS_MarkFunc *mark) {
     Call *c = JS_VALUE_GET_OBJ(v)->u.opaque;
     if (!c) return;
-    JS_MarkValue(rt, c->message, mark), JS_MarkValue(rt, c->context, mark), JS_MarkValue(rt, c->full, mark), JS_MarkValue(rt, c->value, mark);
+    JS_MarkValue(rt, c->known, mark), JS_MarkValue(rt, c->message, mark), JS_MarkValue(rt, c->context, mark), JS_MarkValue(rt, c->full, mark), JS_MarkValue(rt, c->value, mark);
     for (int i = 0; i < PARTS; i++) JS_MarkValue(rt, c->parts[i], mark);
     for (int i = 0; i < c->n; i++) JS_MarkValue(rt, c->wrote[i].before, mark);
 }
@@ -156,6 +175,52 @@ static JSValue context_out(ObEngine *e, JSValueConst v) {
     return js_dup(call_context(e, c));
 }
 
+static int is_query(ObEngine *e, JSValueConst v) { return call_of(e, v)->k->query; }
+
+/* The query that runs has read this. */
+static void read_place(struct Calls *all, uint32_t hash, uint32_t at, uint32_t len) {
+    uint32_t i = hash;
+    while (all->reads[i & (all->reads_room - 1)].of == all->reads_of) i++;
+    all->reads[i & (all->reads_room - 1)] = (typeof(all->reads[0])){hash, at, len, all->reads_of};
+}
+static void read_note(struct Calls *all, const char *key, size_t n) {
+    uint32_t hash = 2166136261u;
+    for (size_t i = 0; i < n; i++) hash = (hash ^ (uint8_t)key[i]) * 16777619;
+    if (all->reads_n * 2 >= all->reads_room) {
+        typeof(all->reads) old = all->reads;
+        uint32_t room = all->reads_room;
+        all->reads_room = room ? room * 2 : 64;
+        if (!(all->reads = calloc(all->reads_room, sizeof *old))) abort();
+        for (uint32_t i = 0; i < room; i++)
+            if (old[i].of == all->reads_of) read_place(all, old[i].hash, old[i].at, old[i].len);
+        free(old);
+    }
+    for (uint32_t i = hash;; i++) {
+        typeof(all->reads[0]) *r = &all->reads[i & (all->reads_room - 1)];
+        if (r->of != all->reads_of) break;
+        if (r->hash == hash && r->len == n && !memcmp(all->read.at + r->at, key, n)) return;
+    }
+    read_place(all, hash, all->read.len, n);
+    all->reads_n++;
+    text_add(&all->read, key, n);
+    text_byte(&all->read, '\n'); /* there's none in a key: a value is there as JSON */
+}
+static void reads_clear(struct Calls *all) {
+    text_clear(&all->read);
+    all->reads_n = 0;
+    if (++all->reads_of) return;
+    memset(all->reads, 0, all->reads_room * sizeof *all->reads);
+    all->reads_of = 1;
+}
+
+/* Notes what a query of ctx.db read, by its key. 0: it isn't up to the engine. */
+static int call_noted(ObEngine *e, JSValueConst db, const char *key, size_t n) {
+    Call *c = call_of(e, db);
+    if (!c || !JS_IsUndefined(c->full)) return 0;
+    if (c->k->query) read_note(e->calls, key, n);
+    return 1;
+}
+
 static void drop_parts(ObEngine *e, Call *c) {
     for (int i = 0; i < PARTS; i++) {
         JSValue part = c->parts[i];
@@ -166,7 +231,25 @@ static void drop_parts(ObEngine *e, Call *c) {
 
 static int is_running(ObEngine *e, JSValueConst v) { return JS_IsObject(e->calls->running) && JS_VALUE_GET_OBJ(e->calls->running) == JS_VALUE_GET_OBJ(v); }
 
-/* The Mutation it is from here on. An exception if it can't be made. */
+/* A query's take(). */
+static JSValue take_query(ObEngine *e, JSValueConst v, JSValueConst context) {
+    JSContext *ctx = e->ctx;
+    struct Calls *all = e->calls;
+    Call *c = call_of(e, v);
+    JSValue keys = JS_NewArray(ctx);
+    int bad = JS_IsException(keys), runs = is_running(e, v);
+    const char *key = all->read.at, *end = key + all->read.len;
+    for (int at = 0; runs && !bad && key < end; at++) {
+        const char *to = memchr(key, '\n', end - key);
+        bad = JS_SetPropertyUint32(ctx, keys, at, JS_NewStringLen(ctx, key, to - key)) < 0;
+        key = to + 1;
+    }
+    JSValue full = bad ? JS_EXCEPTION : host(e, TAKE_QUERY, 7, (JSValueConst[]){c->k->k, c->message, js_number(c->start), context, js_bool(runs), js_number(c->reads), keys});
+    JS_FreeValue(ctx, keys);
+    return full;
+}
+
+/* The Query or Mutation it is from here on. An exception if it can't be made. */
 static JSValueConst call_full(ObEngine *e, JSValueConst v) {
     JSContext *ctx = e->ctx;
     struct Calls *all = e->calls;
@@ -174,7 +257,12 @@ static JSValueConst call_full(ObEngine *e, JSValueConst v) {
     if (!JS_IsUndefined(c->full)) return c->full;
     JSValueConst context = call_context(e, c);
     if (JS_IsException(context)) return c->context = JS_UNDEFINED, JS_EXCEPTION;
-    JSValue wrote = JS_NewArray(ctx);
+    JSValue full, wrote = JS_UNDEFINED;
+    if (c->k->query) {
+        full = take_query(e, v, context);
+        goto taken;
+    }
+    wrote = JS_NewArray(ctx);
     int bad = JS_IsException(wrote);
     for (int i = 0, at = 0; i < c->n && !bad; i++) {
         Wrote *w = &c->wrote[i];
@@ -183,7 +271,8 @@ static JSValueConst call_full(ObEngine *e, JSValueConst v) {
     }
     JSValueConst args[] = {c->k->k, c->message, js_number(c->at), js_number(c->start), context, js_bool(is_running(e, v)), js_bool(c->closed), js_int32(c->writing),
         js_number(c->reads), js_number(c->writes), js_number(c->bytes), wrote, c->value, js_number(c->note)};
-    JSValue full = bad ? JS_EXCEPTION : host(e, TAKE_OVER, countof(args), args);
+    full = bad ? JS_EXCEPTION : host(e, TAKE_OVER, countof(args), args);
+taken:
     JS_FreeValue(ctx, wrote);
     if (JS_IsException(full)) return JS_EXCEPTION;
     c->full = full;
@@ -241,10 +330,10 @@ static int table_of(ObEngine *e, JSValueConst name) {
     return s ? table_named(e, (const char *)str8(s), s->len) : -1;
 }
 
-/* Finds a document. 1: here it is; 0, there's none; -1, only fast.ts can tell. */
-static int find_document(ObEngine *e, JSValueConst id, JSValue *doc, double *ct, int *table, int64_t *row) {
+/* Finds a document. `committed`: as queries see it. 1: here it is; 0, there's none; -1, only fast.ts can tell. */
+static int find_document(ObEngine *e, int committed, JSValueConst id, JSValue *doc, double *ct, int *table, int64_t *row) {
     JSContext *ctx = e->ctx;
-    Statement *st = own_statement(e, 5, 0);
+    Statement *st = own_statement(e, committed ? 8 : 5, committed);
     JSString *s = plain_text(id);
     int found = -1;
     if (st && s && s->len && !sqlite3_bind_text(st->s, 1, (const char *)str8(s), s->len, SQLITE_STATIC)) {
@@ -402,8 +491,15 @@ static JSValue get_document(ObEngine *e, JSValueConst v, int argc, JSValueConst 
     JSValue doc = JS_NULL, promise;
     double ct;
     int64_t row;
-    int found = find_document(e, id, &doc, &ct, &table, &row);
+    int query = is_query(e, v), found = find_document(e, query, id, &doc, &ct, &table, &row);
     if (found < 0 || (found && named && table != wanted) || !call_read(e, v, found)) return JS_FreeValue(ctx, doc), JS_UNDEFINED;
+    if (query) {
+        Text *key = &e->made;
+        text_clear(key);
+        text_add(key, "i|", 2);
+        text_add(key, (const char *)str8(plain_text(id)), plain_text(id)->len);
+        read_note(e->calls, key->at, key->len);
+    }
     promise = new_promise(ctx);
     if (!JS_IsException(promise) && answer(ctx, js_int32(4), promise, doc, false, JS_UNDEFINED, JS_UNDEFINED)) JS_FreeValue(ctx, promise), promise = JS_EXCEPTION;
     JS_FreeValue(ctx, doc);
@@ -482,7 +578,7 @@ static JSValue change_document(ObEngine *e, JSValueConst v, int how, int argc, J
     JSValue doc = JS_NULL, promise;
     double ct;
     int64_t row;
-    if (find_document(e, id, &doc, &ct, &table, &row) <= 0) return JS_UNDEFINED;
+    if (find_document(e, 0, id, &doc, &ct, &table, &row) <= 0) return JS_UNDEFINED;
     /* Deleting a user ends their sign-ins too. */
     if (!all->tables[table].simple || (named && table_of(e, argv[0]) != table) || (how == 3 && same_text(all->tables[table].name, "users", 5))) return JS_FreeValue(ctx, doc), JS_UNDEFINED;
     promise = new_promise(ctx);
@@ -510,11 +606,44 @@ static JSValue call_settled(ObEngine *e, JSValueConst v, JSValueConst value, int
     return JS_IsException(full) ? JS_EXCEPTION : free_result(e, host(e, SETTLED, 3, (JSValueConst[]){full, value, js_int32(how)}));
 }
 
+static int call_answer(ObEngine *e, Call *c);
+static void call_count(ObEngine *e, Call *c, double now);
+
+/* As Query.finish(). */
+static JSValue query_close(ObEngine *e, JSValueConst v, JSValueConst value) {
+    JSContext *ctx = e->ctx;
+    struct Calls *all = e->calls;
+    Call *c = call_of(e, v);
+    /* If somebody has asked for its context, it may have read the clock or who is calling. */
+    if (JS_IsUndefined(c->full) && JS_IsUndefined(c->context)) {
+        JSValue checked = c->k->returns ? host(e, CHECKED, 2, (JSValueConst[]){c->k->k, value}) : JS_IsUndefined(value) ? JS_NULL : js_dup(value);
+        if (JS_IsException(checked)) {
+            if (JS_IsUncatchableError(ctx->rt->current_exception)) return checked;
+            JSValue err = JS_GetException(ctx), r = call_settled(e, v, err, REJECTED);
+            JS_FreeValue(ctx, err);
+            return r;
+        }
+        c->value = checked;
+        if (JS_IsUndefined(c->full) && JS_IsUndefined(c->context) && call_answer(e, c)) {
+            c->closed = 1;
+            drop_parts(e, c);
+            call_count(e, c, clock_ms(CLOCK_MONOTONIC));
+            JSValue running = all->running;
+            all->running = JS_UNDEFINED;
+            JS_FreeValue(ctx, running);
+            return JS_UNDEFINED;
+        }
+    }
+    JSValueConst full = call_full(e, v);
+    return JS_IsException(full) ? JS_EXCEPTION : free_result(e, host(e, CLOSE, 2, (JSValueConst[]){full, value}));
+}
+
 /* As Mutation.close() and finish(). */
 static JSValue call_close(ObEngine *e, JSValueConst v, JSValueConst value) {
     JSContext *ctx = e->ctx;
     struct Calls *all = e->calls;
     Call *c = call_of(e, v);
+    if (c->k->query) return query_close(e, v, value);
     if (JS_IsUndefined(c->full) && !c->writing) {
         JSValue checked = c->k->returns ? host(e, CHECKED, 2, (JSValueConst[]){c->k->k, value}) : JS_IsUndefined(value) ? JS_NULL : js_dup(value);
         if (JS_IsException(checked)) {
@@ -579,7 +708,7 @@ static JSValue part_run(JSContext *ctx, JSValueConst part, JSValueConst this_val
     JSValueConst v = part_call(part);
     if (which == RETURNED && JS_IsUndefined(call_of(e, v)->full)) {
         if (list_empty(&ctx->rt->job_list)) return call_close(e, v, argv[0]);
-        return JS_EnqueueJob(ctx, close_job, 3, (JSValueConst[]){js_int32(1), v, argv[0]}) ? JS_EXCEPTION : JS_UNDEFINED;
+        return JS_EnqueueJob(ctx, close_job, 3, (JSValueConst[]){js_int32(is_query(e, v) ? 4 : 1), v, argv[0]}) ? JS_EXCEPTION : JS_UNDEFINED;
     }
     if (which >= RETURNED) return call_settled(e, v, argv[0], which == FAILED ? REJECTED : FULFILLED);
     JSValue r = JS_UNDEFINED;
@@ -642,35 +771,46 @@ static JSValueConst own_value(JSObject *p, JSAtom name) {
     return own && !(own->flags & JS_PROP_TMASK) ? found->u.value : JS_UNDEFINED;
 }
 
-/* Runs the mutation that a message asks for. 0: it isn't one, or it's for fast.ts, and nothing has happened. -1: something was thrown. */
+/* Runs the query or mutation that a message asks for. 0: it isn't one, or it's for fast.ts, and nothing has happened. -1: something was
+   thrown. */
 static int call_start(ObEngine *e, JSValueConst message) {
     JSContext *ctx = e->ctx;
     struct Calls *all = e->calls;
     JSObject *m = JS_IsUndefined(all->runtime) ? NULL : usual(e, message);
-    if (!m || !same_text(own_value(m, all->atoms[A_KIND]), "mutation", 8)) return 0;
+    if (!m) return 0;
+    JSValueConst called = own_value(m, all->atoms[A_QUERY]);
+    int query = !JS_IsUndefined(called);
+    if (query) {
+        /* null: whatever it is. */
+        JSValueConst as = own_value(m, all->atoms[A_AS]);
+        if (!JS_IsNull(as) && !same_text(as, "query", 5)) return 0;
+    } else {
+        if (!same_text(own_value(m, all->atoms[A_KIND]), "mutation", 8)) return 0;
+        called = own_value(m, all->atoms[A_CALL]);
+        /* Some may have to be tried elsewhere first. */
+        JSMapState *slow = JS_GetOpaque(all->slow, JS_CLASS_SET);
+        if (!slow || slow->record_count) return 0;
+    }
     if (number_of(ctx, all->runtime, all->atoms[A_GENERATION]) != all->generation) return 0;
-    /* Some may have to be tried elsewhere first. */
-    JSMapState *slow = JS_GetOpaque(all->slow, JS_CLASS_SET);
-    if (!slow || slow->record_count) return 0;
-    JSAtom name = JS_ValueToAtom(ctx, own_value(m, all->atoms[A_CALL]));
+    JSAtom name = JS_ValueToAtom(ctx, called);
     Known *k = known_named(all, name);
     JS_FreeAtom(ctx, name);
-    if (!k) return JS_HasException(ctx) ? -1 : 0;
+    if (!k || k->query != query) return JS_HasException(ctx) ? -1 : 0;
     JSValue args = js_dup(own_value(m, all->atoms[A_ARGS]));
     if (JS_IsUndefined(args) || JS_IsNull(args)) args = JS_NewObject(ctx);
     int fine = JS_IsException(args) ? -1 : fits(e, k->args, args, JS_NULL);
-    if (fine > 0 && !all->writes) {
+    if (fine > 0 && !query && !all->writes) {
         JSValue left = host(e, READY_, 0, NULL);
         all->left = JS_VALUE_GET_TAG(left) == JS_TAG_INT ? JS_VALUE_GET_INT(left) : 0;
         if (JS_IsException(left)) fine = -1;
         all->writes = all->left > 0;
     }
-    if (fine <= 0 || !all->writes || all->left <= 0) return JS_FreeValue(ctx, args), fine < 0 ? -1 : 0;
+    if (fine <= 0 || (!query && (!all->writes || all->left <= 0))) return JS_FreeValue(ctx, args), fine < 0 ? -1 : 0;
 
     Call *c = js_mallocz(ctx, sizeof *c);
     JSValue v = c ? JS_NewObjectClass(ctx, all->class) : JS_EXCEPTION;
     if (JS_IsException(v)) return js_free(ctx, c), JS_FreeValue(ctx, args), -1;
-    c->k = k, k->refs++;
+    c->k = k, c->known = js_dup(k->self);
     c->message = js_dup(message);
     c->context = c->full = c->value = JS_UNDEFINED;
     for (int i = 0; i < PARTS; i++) c->parts[i] = JS_UNDEFINED;
@@ -683,11 +823,13 @@ static int call_start(ObEngine *e, JSValueConst message) {
     JSValue before = e->context;
     e->context = js_dup(v);
     JS_FreeValue(ctx, before);
-    e->hurry = time_of(e) + HURRY_NS, e->others = all->others;
+    if (query) reads_clear(all);
+    else e->hurry = time_of(e) + HURRY_NS, e->others = all->others;
 
     int bad = 0;
-    JSValue context = native_copy(ctx, JS_UNDEFINED, 2, (JSValueConst[]){all->ctx, v}), db = native_copy(ctx, JS_UNDEFINED, 2, (JSValueConst[]){all->db, v}), result = JS_EXCEPTION;
-    if (!JS_IsException(context) && !JS_IsException(db) && JS_SetProperty(ctx, context, all->atoms[A_DB], db) >= 0) result = JS_Call(ctx, k->handler, k->fn, 2, (JSValueConst[]){context, args});
+    JSValue context = native_copy(ctx, JS_UNDEFINED, 2, (JSValueConst[]){all->ctx[query], v}), result = JS_EXCEPTION;
+    JSValue db = JS_IsException(context) ? JS_EXCEPTION : native_copy(ctx, JS_UNDEFINED, 2, (JSValueConst[]){all->db[query], v});
+    if (!JS_IsException(db) && JS_SetProperty(ctx, context, all->atoms[A_DB], db) >= 0) result = JS_Call(ctx, k->handler, k->fn, 2, (JSValueConst[]){context, args});
     JS_FreeValue(ctx, context);
     if (JS_IsException(result) && JS_IsUncatchableError(ctx->rt->current_exception)) {
         bad = -1;
@@ -707,15 +849,22 @@ static int call_start(ObEngine *e, JSValueConst message) {
     return bad ? -1 : 1;
 }
 
-/* The turn a call began is over. Whatever it still waits for, fast.ts looks after. Returns whether there's nothing more to do. */
-static int call_rests(ObEngine *e) {
+/* The turn a call began is over. Whatever it still waits for, fast.ts looks after. Returns whether there's nothing more to do, or -1: there
+   wasn't enough memory for that, and it's still the call that runs. `last`: then it's forgotten. */
+static int call_rests(ObEngine *e, int last) {
     struct Calls *all = e->calls;
     int done = 1;
     if (!all->own) return 0;
     if (JS_IsObject(all->running)) {
         JSValue v = js_dup(all->running);
-        if (JS_IsException(call_full(e, v))) JS_FreeValue(e->ctx, JS_GetException(e->ctx));
+        int bad = JS_IsException(call_full(e, v));
         JS_FreeValue(e->ctx, v);
+        if (bad && !last) return -1;
+        if (bad) {
+            JS_FreeValue(e->ctx, JS_GetException(e->ctx));
+            v = all->running, all->running = JS_UNDEFINED;
+            JS_FreeValue(e->ctx, v);
+        }
     }
     Call *c = call_of(e, all->turn);
     if (all->looked || e->strays_used || !JS_IsUndefined(c->full)) {
@@ -733,50 +882,55 @@ static int call_rests(ObEngine *e) {
 /* It was stopped: the script has to know what ran. */
 static void call_stopped(ObEngine *e) {
     e->calls->looked = 1;
-    call_rests(e);
+    call_rests(e, 1);
 }
 
 /* ---------- Once it's saved ---------- */
 
 /* As CallLog.add(), but it goes there only when somebody looks or the second is over. */
 static void call_count(ObEngine *e, Call *c, double now) {
-    struct Calls *all = e->calls;
     Known *k = c->k;
+    Counted *all = &e->calls->counted[k->query];
     double ms = now - c->start, time = c->at + ms;
     int64_t second = (int64_t)floor(time / 1000);
-    if (second != all->second && all->counted) {
-        JSValue v = host(e, COUNTED, 0, NULL);
+    if (second != all->second && all->known) {
+        JSValue v = host(e, COUNTED, 1, (JSValueConst[]){js_bool(k->query)});
         JS_FreeValue(e->ctx, JS_IsException(v) ? JS_GetException(e->ctx) : v);
     }
     all->second = second;
-    if (!k->n) k->next = all->counted, all->counted = k, k->refs++;
+    if (!all->known) {
+        JSValue v = host(e, FIRST_COUNTED, 1, (JSValueConst[]){js_bool(k->query)});
+        JS_FreeValue(e->ctx, JS_IsException(v) ? JS_GetException(e->ctx) : v);
+    }
+    if (!k->n) k->next = all->known, all->known = known_keep(k);
     k->n++;
     k->last = time;
     if (ms > k->expected) k->over++;
     if (ms > k->most) k->most = ms;
     int bucket = ms <= 0.1 ? 0 : (int)ceil(2 * log2(ms / 0.1));
     k->hist[bucket < BUCKETS ? bucket : BUCKETS - 1]++;
-    Record *r = &all->records[(all->records_at + all->records_n) % RECORDS];
-    if (all->records_n == RECORDS) {
-        r = &all->records[all->records_at];
-        all->records_at = (all->records_at + 1) % RECORDS;
+    if (k->query && all->n == QUERY_RECORDS) return;
+    Record *r = &all->records[(all->at + all->n) % RECORDS];
+    if (all->n == RECORDS) {
+        r = &all->records[all->at];
+        all->at = (all->at + 1) % RECORDS;
         known_free(e->rt, r->k), JS_FreeValue(e->ctx, r->source), JS_FreeValue(e->ctx, r->context);
     } else {
-        all->records_n++;
+        all->n++;
     }
-    k->refs++;
-    *r = (Record){c->at, ms, k, js_dup(own_value(JS_VALUE_GET_OBJ(c->message), all->atoms[A_FROM])), js_dup(c->context)};
+    known_keep(k);
+    *r = (Record){c->at, ms, k, js_dup(own_value(JS_VALUE_GET_OBJ(c->message), e->calls->atoms[A_FROM])), js_dup(c->context)};
 }
 
-/* counts(): what has been counted since the last time, or undefined: the second, then for each function six things about it, and for
-   each of the last calls five. See counted() in fast.ts. */
+/* counts(queries): what has been counted of them or of mutations since the last time, or undefined: the second, then for each function six things about it, and for
+   each call that's told of five. See counted() in log.ts. */
 NATIVE(counts) {
     ObEngine *e = engine_of(ctx);
-    struct Calls *all = e->calls;
-    if (!all->counted) return JS_UNDEFINED;
+    Counted *all = &e->calls->counted[JS_ToBool(ctx, argv[0])];
+    if (!all->known) return JS_UNDEFINED;
     JSValue lists[3] = {JS_NewArray(ctx), JS_NewArray(ctx), JS_NewArray(ctx)};
     int at = 0;
-    for (Known *k = all->counted, *next; k; k = next) {
+    for (Known *k = all->known, *next; k; k = next) {
         JSValue hist[BUCKETS];
         for (int i = 0; i < BUCKETS; i++) hist[i] = js_number(k->hist[i]);
         JSValue parts[] = {js_dup(k->k), js_number(k->n), js_number(floor(k->last)), js_number(k->over), js_number(k->most), JS_NewArrayFrom(ctx, BUCKETS, hist)};
@@ -786,18 +940,30 @@ NATIVE(counts) {
         memset(k->hist, 0, sizeof k->hist);
         known_free(e->rt, k);
     }
-    all->counted = NULL;
+    all->known = NULL;
     at = 0;
-    for (int i = 0; i < all->records_n; i++) {
-        Record *r = &all->records[(all->records_at + i) % RECORDS];
+    for (int i = 0; i < all->n; i++) {
+        Record *r = &all->records[(all->at + i) % RECORDS];
         JSValue parts[] = {js_number(r->at), js_number(r->ms), js_dup(r->k->k), r->source, r->context};
         for (int j = 0; j < countof(parts); j++) JS_SetPropertyUint32(ctx, lists[2], at++, parts[j]);
         known_free(e->rt, r->k);
     }
-    all->records_n = all->records_at = 0;
+    all->n = all->at = 0;
     JS_FreeValue(ctx, lists[0]);
     lists[0] = JS_NewInt64(ctx, all->second);
     return JS_NewArrayFrom(ctx, 3, lists);
+}
+
+/* A key as JSON. */
+static void add_quoted(Text *t, const char *s, size_t n) {
+    text_byte(t, '"');
+    for (size_t from = 0, i = 0; i <= n; i++) {
+        if (i < n && s[i] != '"' && s[i] != '\\') continue; /* what's below a space is a \u already */
+        text_add(t, s + from, i - from);
+        if (i < n) text_byte(t, '\\');
+        from = i;
+    }
+    text_byte(t, '"');
 }
 
 /* The answer, as done() in runtime.ts. 0: it can't be written here. */
@@ -819,14 +985,22 @@ static int call_answer(ObEngine *e, Call *c) {
     double id = 0;
     JS_ToFloat64(ctx, &id, own_value(JS_VALUE_GET_OBJ(c->message), all->atoms[A_ID]));
     char head[HEAD + 40];
-    int n = snprintf(head + HEAD, sizeof head - HEAD, "{\"id\":%.0f}", id);
-    text_add(&e->out, head, HEAD + n);
+    text_add(&e->out, head, HEAD + snprintf(head + HEAD, sizeof head - HEAD, "{\"id\":%.0f", id));
+    if (c->k->query) {
+        text_add(&e->out, ",\"reads\":[", 10);
+        for (const char *key = all->read.at, *end = key + all->read.len, *to; key < end; key = to + 1) {
+            if (key > all->read.at) text_byte(&e->out, ',');
+            add_quoted(&e->out, key, (to = memchr(key, '\n', end - key)) - key);
+        }
+        text_byte(&e->out, ']');
+    }
+    text_byte(&e->out, '}');
     size_t from = e->out.len;
     int r = write_json(e, &e->out, c->value);
     if (r < 0) return JS_FreeValue(ctx, JS_GetException(ctx)), e->out.len = start, 0;
     if (!r) text_add(&e->out, "null", 4);
     char lengths[HEAD + 1];
-    snprintf(lengths, sizeof lengths, "%010d %010zu\n", n, e->out.len - from);
+    snprintf(lengths, sizeof lengths, "%010zu %010zu\n", from - start - HEAD, e->out.len - from);
     memcpy(e->out.at + start, lengths, HEAD);
     return 1;
 }
@@ -959,7 +1133,7 @@ static void knowns_clear(ObEngine *e) {
 
 /* knows(null, generation, tables): the code is another. For each table its name, its number for hot.c, whether its documents can be
    written here, and what they have to be.
-   knows(known, name, function, handler, args, returns): one of its mutations can run here. */
+   knows(known, name, function, handler, args, returns, slow, query): one of its functions can run here. */
 NATIVE(knows) {
     ObEngine *e = engine_of(ctx);
     struct Calls *all = e->calls;
@@ -983,13 +1157,17 @@ NATIVE(knows) {
         }
         return JS_UNDEFINED;
     }
+    JSValue self = JS_NewObjectClass(ctx, all->known);
+    if (JS_IsException(self)) return self;
     Known *k = calloc(1, sizeof *k);
     if (!k) abort();
-    k->refs = 1;
+    JS_SetOpaque(self, k);
+    k->self = vc(&self)[0];
     k->name = JS_ValueToAtom(ctx, argv[1]);
     k->k = js_dup(argv[0]), k->fn = js_dup(argv[2]), k->handler = js_dup(argv[3]), k->args = js_dup(argv[4]);
     k->returns = JS_ToBool(ctx, argv[5]);
     JS_ToFloat64(ctx, &k->expected, argv[6]);
+    k->query = JS_ToBool(ctx, argv[7]);
     if (known_named(all, k->name)) return known_free(e->rt, k), JS_UNDEFINED;
     if (all->knowns_n * 2 >= all->knowns_room) {
         Known **old = all->knowns;
@@ -1011,19 +1189,22 @@ NATIVE(knows) {
     return JS_UNDEFINED;
 }
 
-/* runs([runtime, slow, ctx, db, of, scope, ...hosts]): from now on it runs them. See setUp() in fast.ts. */
+/* runs([runtime, slow, ctx, db, queries' ctx, queries' db, of, scope, ...hosts]): from now on it runs them. See setUp() in fast.ts. */
 NATIVE(runs) {
     ObEngine *e = engine_of(ctx);
     struct Calls *all = e->calls;
-    JSValue v[6 + CALL_HOSTS];
+    JSValue v[8 + CALL_HOSTS];
     for (int i = 0; i < countof(v); i++) v[i] = JS_GetPropertyUint32(ctx, argv[0], i);
-    all->runtime = v[0], all->slow = v[1], all->ctx = v[2], all->db = v[3];
-    all->of = JS_ValueToAtom(ctx, v[4]);
-    JS_FreeValue(ctx, v[4]);
-    all->scope = JS_VALUE_GET_INT(v[5]);
-    for (int i = 0; i < CALL_HOSTS; i++) all->hosts[i] = v[6 + i];
-    all->records = malloc(RECORDS * sizeof *all->records), all->seen = malloc(SEEN * sizeof *all->seen);
-    if (!all->records || !all->seen) abort();
+    all->runtime = v[0], all->slow = v[1];
+    for (int i = 0; i < 2; i++) all->ctx[i] = v[2 + i * 2], all->db[i] = v[3 + i * 2];
+    all->of = JS_ValueToAtom(ctx, v[6]);
+    JS_FreeValue(ctx, v[6]);
+    all->scope = JS_VALUE_GET_INT(v[7]);
+    for (int i = 0; i < CALL_HOSTS; i++) all->hosts[i] = v[8 + i];
+    all->seen = malloc(SEEN * sizeof *all->seen);
+    for (int i = 0; i < 2; i++)
+        if (!(all->counted[i].records = malloc((i ? QUERY_RECORDS : RECORDS) * sizeof(Record)))) abort();
+    if (!all->seen) abort();
     return JS_UNDEFINED;
 }
 
@@ -1032,14 +1213,16 @@ static JSValue db_getter(JSContext *ctx, JSValueConst this_val, int argc, JSValu
 NATIVE(part) { return JS_NewCFunctionMagic(ctx, db_getter, "get", 0, JS_CFUNC_generic_magic, JS_VALUE_GET_INT(argv[0])); }
 
 static void calls_start(ObEngine *e) {
-    static const char *const names[CALL_ATOMS] = {"call", "kind", "args", "id", "from", "db", "codeGeneration", "precheck", "lastCreationTime", "over"};
+    static const char *const names[CALL_ATOMS] = {"call", "kind", "args", "id", "from", "db", "codeGeneration", "precheck", "lastCreationTime", "over", "query", "as"};
     struct Calls *all = e->calls = calloc(1, sizeof *all);
     if (!all) abort();
     for (int i = 0; i < CALL_ATOMS; i++) all->atoms[i] = JS_NewAtom(e->ctx, names[i]);
-    all->runtime = all->slow = all->ctx = all->db = all->running = all->turn = JS_UNDEFINED;
+    all->runtime = all->slow = all->ctx[0] = all->ctx[1] = all->db[0] = all->db[1] = all->running = all->turn = JS_UNDEFINED;
     for (int i = 0; i < CALL_HOSTS; i++) all->hosts[i] = JS_UNDEFINED;
     JS_NewClassID(e->rt, &all->class);
     JS_NewClass(e->rt, all->class, &call_class);
+    JS_NewClassID(e->rt, &all->known);
+    JS_NewClass(e->rt, all->known, &known_class);
     JS_NewClassID(e->rt, &all->part);
     JS_NewClass(e->rt, all->part, &part_class);
     JS_SetClassProto(e->ctx, all->part, js_dup(e->ctx->function_proto));
@@ -1051,12 +1234,13 @@ static void calls_end(ObEngine *e) {
     native_forget(ctx, JS_UNDEFINED, 0, NULL);
     JS_FreeValue(ctx, all->running), JS_FreeValue(ctx, all->turn);
     while (all->kept_from < all->kept_n) JS_FreeValue(ctx, all->kept[all->kept_from++]);
-    JS_FreeValue(ctx, native_counts(ctx, JS_UNDEFINED, 0, NULL));
+    for (int i = 0; i < 2; i++) JS_FreeValue(ctx, native_counts(ctx, JS_UNDEFINED, 1, (JSValueConst[]){js_bool(i)})), free(all->counted[i].records);
     knowns_clear(e);
     for (int i = 0; i < all->tables_n; i++) JS_FreeValue(ctx, all->tables[i].name), JS_FreeValue(ctx, all->tables[i].validator);
-    JS_FreeValue(ctx, all->runtime), JS_FreeValue(ctx, all->slow), JS_FreeValue(ctx, all->ctx), JS_FreeValue(ctx, all->db);
+    JS_FreeValue(ctx, all->runtime), JS_FreeValue(ctx, all->slow);
+    for (int i = 0; i < 2; i++) JS_FreeValue(ctx, all->ctx[i]), JS_FreeValue(ctx, all->db[i]);
     for (int i = 0; i < CALL_HOSTS; i++) JS_FreeValue(ctx, all->hosts[i]);
     for (int i = 0; i < CALL_ATOMS; i++) JS_FreeAtom(ctx, all->atoms[i]);
     JS_FreeAtom(ctx, all->of);
-    free(all->tables), free(all->notes), free(all->kept), free(all->records), free(all->keys.at), free(all->seen);
+    free(all->tables), free(all->notes), free(all->kept), free(all->keys.at), free(all->seen), free(all->read.at), free(all->reads);
 }

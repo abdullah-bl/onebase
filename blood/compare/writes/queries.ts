@@ -36,6 +36,10 @@ async function asked(db: any, { index, range, order, end, n, filter }: Asked) {
 const args = { q: v.any() };
 export const ask = query({ args, handler: (ctx: any, { q }: any) => tried(() => asked(ctx.db, q)) as any });
 export const askThere = mutation({ args, handler: (ctx: any, { q }: any) => tried(() => asked(ctx.db, q)) as any });
+/** One document, for whoever follows it. */
+export const one = query({ args: { id: v.id("mixed") }, handler: async (ctx: any, { id }: any) => { const d = await ctx.db.get(id); return d && [d.name, d.a ?? null, d.b ?? null, d.c]; } });
+export const oneThere = mutation({ args: { id: v.id("mixed") }, handler: async (ctx: any, { id }: any) => { const d = await ctx.db.get(id); return d && [d.name, d.a ?? null, d.b ?? null, d.c]; } });
+export const ids = query({ args: {}, handler: async (ctx: any) => (await ctx.db.query("mixed").collect()).map((d: any) => d._id) });
 export const askNested = action({ args, handler: (ctx: any, { q }: any) => ctx.runQuery(queries.ask, { q }) as any });
 
 const all: Record<string, (db: any, ctx: any) => unknown> = {

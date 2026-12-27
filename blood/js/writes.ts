@@ -7,6 +7,8 @@ import { later, setTimeout } from "./tasks";
 
 type Outcome = { value: unknown } | { err: unknown };
 type Write = {
+  /** They're counted as they come. */
+  readonly number: number;
   /** What AsyncLocalStorage holds for it. */
   readonly context: unknown;
   readonly fn: (tx: Transaction) => Promise<unknown>;
@@ -29,6 +31,7 @@ const ATTEMPTS = 8;
 
 export class Writes {
   private readonly queue: Write[] = [];
+  private added = 0;
   private busy = false;
   /** How many may share a transaction now: fewer after a conflict, since all of them have to run again then. */
   private room = GROUP;
@@ -46,7 +49,7 @@ export class Writes {
   add<T>(fn: (tx: Transaction) => Promise<T>): Promise<T> {
     return new Promise<T>((resolve, reject) => {
       const answer = (how: Outcome) => ("err" in how ? reject(how.err) : resolve(how.value as T));
-      this.queue.push({ context: native.context(), fn, answer, seconds: hooks.seconds(), over: false, careful: false, outcome: null });
+      this.queue.push({ number: ++this.added, context: native.context(), fn, answer, seconds: hooks.seconds(), over: false, careful: false, outcome: null });
       if (!this.busy) this.start();
     });
   }
@@ -124,11 +127,15 @@ export class Writes {
   private async fill(on: Connection) {
     const until = native.now() + GROUP_MS;
     let open = false;
-    while (!on.broken && this.queue.length && this.done.length < this.room && (!open || native.now() < until)) {
+    // The database shows a transaction everything as it was at its first statement. A write that comes after that may have been
+    // called because of something that another server has saved since, so it has to wait for the next one.
+    let last = 0;
+    while (!on.broken && this.queue.length && this.done.length < this.room && (!open || (this.queue[0]!.number <= last && native.now() < until))) {
       const alone = !this.done.length;
       if (!alone && (this.queue[0]!.careful || this.done[0]!.careful)) break;
       const w = this.queue.shift()!;
       if (!open) on.tell("BEGIN ISOLATION LEVEL SERIALIZABLE", [], w.seconds);
+      if (!open) last = this.added;
       open = true;
       if (!alone) on.tell("SAVEPOINT one", [], w.seconds);
       const tx = new Transaction(on, null, w.careful);

@@ -2497,6 +2497,7 @@ NATIVE(hurry) {
 }
 
 #include "hot.c"
+#include "web.c"
 
 /* ---------- The calls engine.blood makes ---------- */
 
@@ -2559,6 +2560,7 @@ ObEngine *ob_js_new(sqlite3 *db, sqlite3 *reader, uint64_t memory) {
         {"module", native_module, 4}, {"moduleOver", native_module_over, 1}, {"patience", native_patience, 1}, {"hurry", native_hurry, 2},
         {"query", native_query, 2}, {"tables", native_tables, 7}, {"settle", native_settle, 3},
         {"plain", native_plain, 1}, {"change", native_change, 6}, {"written", native_written, 0}, {"spend", native_spend, 1}, {"rewrite", native_rewrite, 7}, {"row", native_row, 2}, {"put", native_put, 2},
+        {"header", native_header, 2}, {"url", native_url, 1}, {"promise", native_promise, 0}, {"fulfil", native_fulfil, 3},
     };
     static const char *const names[NAMES] = {"kind", "isOptional", "tableName", "element", "fields", "values", "members", "value"};
     for (int i = 0; i < NAMES; i++) e->names[i] = JS_NewAtom(ctx, names[i]);

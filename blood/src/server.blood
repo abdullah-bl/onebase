@@ -155,6 +155,8 @@ priv struct Conn {
     want_write: bool = false
     /// Close once everything is sent.
     closing: bool = false
+    /// Its client wants no more than this one answer.
+    last: bool = false
     /// Close at the end of this round.
     dead: bool = false
     /// The next request has to wait for the answer to the last one, or over a socket, for who it is.
@@ -751,6 +753,10 @@ priv fn take_requests(mut s: Server, slot: u64) {
 
 /// The client has its answer: its next request may come.
 priv fn free_conn(mut s: Server, slot: u64) {
+    if s.conns[slot].last {
+        s.conns[slot].closing = true
+        s.active.push(slot)
+    }
     s.conns[slot].busy = false
     s.held -= s.conns[slot].holds
     s.conns[slot].holds = 0
@@ -916,6 +922,7 @@ priv fn next_request(mut s: Server, slot: u64) -> bool {
     let get = parts[0] == "GET"
     let target = parts[1].clone()
     let head = s.conns[slot].rx.view_of()[line_end + 2..end]
+    if header(head, "connection") is .Some(how) { s.conns[slot].last = how.lower() == "close" }
 
     if s.conns[slot].extra {
         if !crowded(s) {
@@ -1043,6 +1050,7 @@ priv fn next_request(mut s: Server, slot: u64) -> bool {
         let deployment = if s.app.deployment is .Some(id) { "\"$id\"" } else { "null" }
         let body = "{\"ok\":true,\"functions\":$functions,\"subscriptions\":${s.hub.watched},\"deployment\":$deployment}"
         respond(mut s.conns[slot], "200 OK", body, "")
+        s.conns[slot].closing = s.conns[slot].closing || s.conns[slot].last
         s.active.push(slot)
     } else {
         let kind = if target == "/api/run" { "null" } else { "\"${target["/api/".len()..]}\"" }
@@ -1296,25 +1304,81 @@ priv fn request_message(method: str, url: str, ip: str, head: [u8]) -> str {
     std.json.push_str(mut out, method)
     out.push_str(",\"url\":")
     std.json.push_str(mut out, url)
-    out.push_str(",\"ip\":\"$ip\",\"headers\":[")
-    let first = true
-    for line in (std.bytes.to_str(head) ?? "").split("\r\n") {
+    out.push_str(",\"ip\":\"$ip\",\"headers\":")
+    // As `Headers.received` in js/web.ts takes them, or in pairs if something is wrong with one: then the script says so.
+    let lines = std.bytes.Bytes.with_capacity(head.len() + 1)
+    let usual = true
+    let text = from_latin(head)
+    for line in text.split("\r\n") {
         let colon: u64 = 0
         while colon < line.len() && line.byte(colon) != ':' { colon += 1 }
-        if colon > 0 && colon < line.len() {
-            let name = line[0..colon]
-            let value = line[colon + 1..].trim()
-            if !first { out.push_byte(',') }
-            first = false
-            out.push_byte('[')
-            std.json.push_str(mut out, name)
-            out.push_byte(',')
-            std.json.push_str(mut out, value)
-            out.push_byte(']')
+        if colon == 0 || colon == line.len() { continue }
+        lines.push_byte('\n')
+        for i in 0..colon {
+            usual = usual && is_token(line.byte(i))
+            lines.push_byte(lower(line.byte(i)))
         }
+        lines.push_byte(':')
+        let value = line[colon + 1..].trim()
+        for i in 0..value.len() {
+            let c = value.byte(i)
+            usual = usual && c != 0 && c != '\n' && c != '\r'
+        }
+        lines.push_str(value)
+    }
+    if usual {
+        std.json.push_str(mut out, std.bytes.to_str(lines.view_of()) ?? "")
+        out.push_byte('}')
+        return std.bytes.Bytes.into_str_lossy(move out)
+    }
+    out.push_byte('[')
+    let first = true
+    for line in text.split("\r\n") {
+        let colon: u64 = 0
+        while colon < line.len() && line.byte(colon) != ':' { colon += 1 }
+        if colon == 0 || colon == line.len() { continue }
+        if !first { out.push_byte(',') }
+        first = false
+        out.push_byte('[')
+        std.json.push_str(mut out, line[0..colon])
+        out.push_byte(',')
+        std.json.push_str(mut out, line[colon + 1..].trim())
+        out.push_byte(']')
     }
     out.push_str("]}")
     std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// In headers each byte is a character: ISO 8859-1, of which ASCII is a part.
+priv fn from_latin(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    for i in 0..bytes.len() {
+        let c = bytes[i]
+        if c < 128 { out.push_byte(c) } else {
+            out.push_byte(192 | (c >> 6))
+            out.push_byte(128 | (c & 63))
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+/// The other way. What isn't in it goes as UTF-8.
+priv fn push_latin(mut out: std.bytes.Bytes, text: str) {
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if (c == 194 || c == 195) && i + 1 < text.len() {
+            out.push_byte(((c & 3) << 6) | (text.byte(i + 1) & 63))
+            i += 2
+        } else {
+            out.push_byte(c)
+            i += 1
+        }
+    }
+}
+
+/// Whether a header's name may have this in it.
+priv fn is_token(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '!' || c == '#' || c == '$' || c == '%' || c == '&' || c == 39 || c == '*' || c == '+' || c == '^' || c == '`' || c == '|' || c == '~'
 }
 
 /// What to do with a call to a function. One that's named wrongly is refused with the reads.
@@ -1763,7 +1827,9 @@ priv fn respond_with(mut c: Conn, about: str, body: [u8], head_only: bool) {
                 if name == "content-length" {
                     if head_only { length = value }
                 } else if name != "connection" && name != "transfer-encoding" && !value.contains("\r") && !value.contains("\n") {
-                    c.tx.push_str("$name: $value\r\n")
+                    c.tx.push_str("$name: ")
+                    push_latin(mut c.tx, value)
+                    c.tx.push_str("\r\n")
                 }
             } else {
                 more = false

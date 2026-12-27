@@ -5,9 +5,9 @@ Steps 1 to 5 work: a real onebase app runs on [the new server](README.md). What 
 1. **Run users' TypeScript.** Done, in QuickJS. onebase's own code runs in there. [What it costs](README.md#what-running-typescript-costs): sending messages is twice as fast as onebase on one core and 2.5 times on two. Finding documents by an index is 2.6 and 3.2 times as fast.
    - *Open:* mutations that only change a document are 1.55 times as fast on two cores and 1.17 times on one. One step from JavaScript instead of five made that [3 to 6% better](README.md#how-writes-got-faster), and no single large cost is left. Reading one document is 1.65 and 1.45 times as fast. Twice as fast isn't possible for them on one core with an interpreter: [the numbers](README.md#how-writes-got-faster).
    - *Open:* `hot.blood` has the queries and writes. The beginning and end of a mutation are still JavaScript.
-   - *Open:* `js/fast.ts` and `hot.blood` repeat about 90 functions and constants of onebase. In the real next version, onebase's own code should take the short way, so that there's one of each.
+   - *Open:* `js/fast.ts`, `js/acts.ts` and `hot.blood` repeat about 100 functions and constants of onebase. In the real next version, onebase's own code should take the short way, so that there's one of each.
    - *Open:* `engines/quickjs.patch` needs QuickJS's own test suite (test262) run on it, or its parts offered to the project.
-   - *Open:* actions and HTTP routes are [no faster than in onebase](README.md#whats-missing), and some routes a fifth to two fifths slower on two cores. That hasn't been worked on yet.
+   - Actions and HTTP routes are [2.2 to 4.2 times as fast](README.md#how-actions-and-routes-got-faster) as in onebase on two cores and 1.9 to 3.2 times on one.
    - *Open:* functions that compute a lot are six to seven times slower. An app like that is better off with today's onebase.
 2. **Contain them.** Done: limits on time and memory for each call, and threads, so a stuck or greedy function doesn't stop the server.
    - An endless mutation [doesn't hold up other writes](README.md#mutations-that-take-long) any more. Nor does [an endless action or HTTP route](README.md#actions-that-take-long).

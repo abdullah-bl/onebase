@@ -568,18 +568,10 @@ The version ported by hand is compared with onebase and Rust in the [Rust experi
 
 ## Run it
 
-The server is a native program with no Bun in it. To build it you need Blood 0.0.23, Clang 16 or newer, and Bun, which turns the TypeScript that its JavaScript engine runs into one file. The C sources aren't kept here. This takes QuickJS 0.19.0 from its release page, and the copy of SQLite that the Rust experiment uses (3.53.2), and needs Cargo. The two files from SQLite's own amalgamation download do as well. From this folder:
+The server is a native program with no Bun in it. To build it you need Blood 0.0.23, Clang 16 or newer, and Bun, which turns the TypeScript that its JavaScript engine runs into one file. The C sources aren't kept here. From this folder, this downloads SQLite 3.53.2, QuickJS 0.19.0 and ICU 79.1 (34 MB), checks that they're the right ones and puts them in `vendor/`:
 
 ```sh
-(cd ../experiments/rust && cargo fetch)
-mkdir -p vendor
-cp ~/.cargo/registry/src/*/libsqlite3-sys-0.38.2/sqlite3/sqlite3.{c,h} vendor/
-curl -fsSLO https://github.com/quickjs-ng/quickjs/releases/download/v0.19.0/quickjs-amalgam.zip
-echo "755a7a2f1c432402e31d7b7e903be09ce30d73a3be6ed4c9f219e1c0621946c7  quickjs-amalgam.zip" | sha256sum -c
-unzip quickjs-amalgam.zip -d vendor && rm quickjs-amalgam.zip
-curl -fsSLO https://github.com/unicode-org/icu/releases/download/release-79.1/icu4c-79.1-sources.tgz
-echo "06fa63ecb521048f8082f12ad988f6b678d90cbd88aafce24cbc94902b191d99  icu4c-79.1-sources.tgz" | sha256sum -c
-tar xzf icu4c-79.1-sources.tgz -C vendor icu/LICENSE icu/source/common icu/source/i18n icu/source/data/in && rm icu4c-79.1-sources.tgz
+sh engines/sources.sh
 ```
 
 ICU's license asks that its notice, `vendor/icu/LICENSE`, goes along with the program when you pass it on.
@@ -593,22 +585,18 @@ sh engines/build.sh
 For `fetch`, passwords and signed tokens the server uses the system's `libcurl`, `libargon2` and `libcrypto`, once an app needs them, and `libssl` for encrypted connections to Postgres.
 
 ```sh
+blood pkg fetch     # Blood's own http and pg, the first time
 blood test
 blood build -o onebase_blood
 bun js/build.ts compare/onebase app.js     # turns the app into one file; needs `bun install` at the top
 ./onebase_blood app.js 8090 app.sqlite
 ```
 
-To compare it with onebase, run `bun install && bun run build:binary` at the top of the repository, then here:
+To compare it with onebase, run `bun install && bun run build:binary` at the top of the repository, then the following here. [`compare/all.ts`](compare/all.ts) runs most comparisons, and [CI](../.github/workflows/ci.yml) does that for every change, on Intel and on ARM.
 
 ```sh
 export BLOOD_SERVER=$PWD/onebase_blood BLOOD_APP=$PWD/app.js ONEBASE_SERVER=$PWD/../dist/onebase
-bun compare/check.ts
-bun js/build.ts compare/features features.js && BLOOD_APP=$PWD/features.js bun compare/features.ts
-for a in platform platform-next platform-wrong; do bun js/build.ts compare/$a $a.js; done
-bun js/build.ts compare/deploy/one deploy.js && BLOOD_APP=$PWD/deploy.js bun compare/deploy.ts
-BLOOD_APP=$PWD/platform.js BLOOD_APP_NEXT=$PWD/platform-next.js BLOOD_APP_WRONG=$PWD/platform-wrong.js bun compare/platform.ts
-bun js/build.ts compare/intl intl.js && BLOOD_APP=$PWD/intl.js bun compare/intl.ts
+bun compare/all.ts     # COMPARE_PG=postgres://user:password@host:port for the ones on Postgres too
 SECONDS=1.2 SERVER_CPUS=5-9 LOAD_CPUS=15-19 bun compare/bench.ts
 bun js/build.ts compare/kinds kinds.js && export BLOOD_APP=$PWD/kinds.js
 bun compare/undo.ts

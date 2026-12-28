@@ -8,7 +8,8 @@ set -e
 cd "$(dirname "$0")/.."
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-profdata=$(command -v llvm-profdata || ls /usr/bin/llvm-profdata-* | tail -1)
+profdata=$(clang -print-prog-name=llvm-profdata) # of the same version, where several are installed
+command -v "$profdata" > /dev/null || profdata=$(ls /usr/bin/llvm-profdata-* | tail -1)
 icu=vendor/icu/source
 flags="-I$work -Ivendor -Iengines -I$icu/common -I$icu/i18n -w -O3 -fPIC"
 # The flags are the ones SQLite's own guide recommends for speed: one thread uses a connection, and nobody asks for its

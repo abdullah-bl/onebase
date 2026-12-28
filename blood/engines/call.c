@@ -445,9 +445,8 @@ static int find_document(ObEngine *e, int committed, JSValueConst id, JSValue *d
 }
 
 static int may_write(ObEngine *e, Call *c, double size) {
-    Spent b = e->limits;
-    b.writes = c->writes, b.bytes = c->bytes;
-    return ob_blood_may_write(b, size);
+    const Spent *most = &e->limits;
+    return ob_blood_may_write(most->document_bytes, most->most_writes, most->most_bytes, c->writes, c->bytes, size);
 }
 
 /* ---------- Patches that change no index ----------

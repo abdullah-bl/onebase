@@ -145,7 +145,7 @@ async function people(s: Server, steps: Step[], raw: (path: string, args?: unkno
 async function run(s: Server): Promise<Step[]> {
   const steps: Step[] = [];
   const raw = async (path: string, args: unknown = {}, token?: string) => {
-    const res = await fetch(`${s.url}/api/run`, { method: "POST", headers: token ? { Authorization: `Bearer ${token}` } : {}, body: JSON.stringify({ path, args }) });
+    const res = await fetch(`${s.url}/api/run`, { method: "POST", headers: token ? { Authorization: `Bearer ${token}` } : {}, body: JSON.stringify({ path, args }) }).catch((err) => { throw new Error(`${s.name}: ${path} got no answer, after ${steps.at(-1)?.name}`, { cause: err }); });
     return [res.status, await res.json()] as [number, any];
   };
   const call = async (path: string, args: unknown = {}, token?: string) => {

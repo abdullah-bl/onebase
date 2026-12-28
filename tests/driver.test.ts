@@ -72,6 +72,35 @@ describe("libsql driver", () => {
     expect(err.message).toBe("Too many requests (429)");
     expect(calls).toBe(1);
   });
+
+  test("starts while another server holds the write lock", async () => {
+    let batches = 0;
+    // Speaks as much of libSQL's HTTP protocol as one batch needs. The first two find the database locked.
+    const server = Bun.serve({
+      port: 0,
+      async fetch(req) {
+        if (req.method === "GET") return new Response(null, { status: new URL(req.url).pathname === "/v2" ? 200 : 404 });
+        const { requests } = (await req.json()) as any;
+        const results = requests.map((r: any) => {
+          if (r.type !== "batch") return { type: "ok", response: { type: r.type } };
+          const locked = ++batches <= 2, ran = { cols: [], rows: [], affected_row_count: 0, last_insert_rowid: null };
+          return { type: "ok", response: { type: "batch", result: {
+            step_results: r.batch.steps.map(() => (locked ? null : ran)),
+            step_errors: r.batch.steps.map((_: unknown, i: number) => (locked && i === 0 ? { message: "SQLite error: database is locked", code: "SQLITE_BUSY" } : null)),
+          } } };
+        });
+        return Response.json({ baton: null, base_url: null, results });
+      },
+    });
+    const driver = new LibsqlDriver(`http://127.0.0.1:${server.port}`);
+    try {
+      await driver.init();
+      expect(batches).toBe(3);
+    } finally {
+      await driver.close();
+      await server.stop(true);
+    }
+  });
 });
 
 describe("sqlite planner statistics", () => {

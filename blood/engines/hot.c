@@ -18,7 +18,7 @@ sqlite3_stmt *ob_blood_prepare(const uint32_t *words, size_t n, const uint8_t *t
 int32_t ob_blood_read_key(ObEngine *e, const uint32_t *words, size_t n, const uint8_t *text, size_t len, uint64_t plan, const JSValue *values, size_t count);
 int32_t ob_blood_rows(ObEngine *e, sqlite3_stmt *s, uint64_t most);
 int32_t ob_blood_write_keys(ObEngine *e, const uint32_t *words, size_t n, const uint8_t *text, size_t len, uint32_t table, const uint8_t *id, size_t id_len, const JSValue *docs, size_t count);
-int32_t ob_blood_may_write(Spent b, double size);
+int32_t ob_blood_may_write(double document_bytes, double most_writes, double most_bytes, double writes, double bytes, double size);
 #define TABLES e->words, e->words_len, e->names_text, e->names_len
 
 enum { NO_INDEX = 255, MOST_BOUNDS = 12 };

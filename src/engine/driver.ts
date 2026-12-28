@@ -818,10 +818,9 @@ export class LibsqlDriver implements Driver {
     const { createClient } = await import("@libsql/client/web");
     // Queries run inside mutations, where user code may not call fetch().
     this.client = createClient({ url: this.url, authToken: this.authToken, fetch: unguardedFetch });
-    await this.client.batch(
-      [...this.dialect.ddl, "CREATE TABLE IF NOT EXISTS _commits (id TEXT PRIMARY KEY, at REAL NOT NULL, payload TEXT NOT NULL)"],
-      "write",
-    );
+    const ddl = [...this.dialect.ddl, "CREATE TABLE IF NOT EXISTS _commits (id TEXT PRIMARY KEY, at REAL NOT NULL, payload TEXT NOT NULL)"];
+    // Another server may be writing while this one starts.
+    await retrying(() => this.client.batch(ddl, "write"), libsqlRetryable);
   }
 
   private async transaction<T>(mode: "read" | "write", fn: (tx: Exec) => Promise<T>): Promise<T> {

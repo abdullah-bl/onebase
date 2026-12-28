@@ -47,7 +47,7 @@ export async function start(which: Which, port: number, data = mkdtempSync(join(
   let ends = false; // because it's told to
   /** Its connections are closed a moment before its end is known, so stop() asks too. */
   const lastWords = async () => console.error(`${which} on port ${port} ended by itself: ${proc.signalCode ?? `exit code ${proc.exitCode}`}\n${(await said) ?? ""}`);
-  void proc.exited.then(() => ends || lastWords());
+  void proc.exited.then(() => (ends ? undefined : lastWords()));
   const until = Date.now() + 10_000;
   while (!(await fetch(`${url}/api/health`).then((r) => r.ok, () => false))) {
     if (Date.now() > until || proc.exitCode !== null) throw new Error(`${which} didn't start`);

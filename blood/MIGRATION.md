@@ -12,7 +12,7 @@ Steps 1 to 5 work: a real onebase app runs on [the new server](README.md). What 
    - *Open:* `engines/sqlite.patch` needs SQLite's own test suite run on it. Its source and Tcl have to be downloaded for that. The fixes in both patches could be offered to the projects.
    - Actions and HTTP routes are [2.2 to 4.2 times as fast](README.md#how-actions-and-routes-got-faster) as in onebase on two cores and 1.9 to 3.2 times on one.
    - Mutations that actions call are [saved together](README.md#mutations-that-actions-call). Four at the same time are 2.2 times as fast as in onebase on one core and 2.5 times on two, up from 1.4.
-   - *Open:* [`Intl` is missing](README.md#whats-missing), and `toLocaleString()` and `localeCompare()` answer differently without saying so. An app that writes out money or dates, or sorts names, isn't ready to move over.
+   - Numbers, money, dates and sorting [follow the language](README.md#languages-and-regions), with the library that Bun uses. The program grew from 5 to 34 MB for it. *Open:* `Temporal` is missing.
    - *Open:* [functions that compute](README.md#functions-that-compute) are 2 to 6 times slower if they work with objects and texts, and 10 to 40 times if they only calculate. Only a compiler would change that. An app like that is better off with today's onebase.
 2. **Contain them.** Done: limits on time and memory for each call, and threads, so a stuck or greedy function doesn't stop the server.
    - An endless mutation [doesn't hold up other writes](README.md#mutations-that-take-long) any more. Nor does [an endless action or HTTP route](README.md#actions-that-take-long).

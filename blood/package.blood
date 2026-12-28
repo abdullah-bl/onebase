@@ -13,14 +13,14 @@ Package {
         Grant { via: ["http", "tls"], caps: [.Fs] }
         Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
     ]
-    // The real SQLite, compiled in, as the JavaScript engine is: engines/build.sh compiles both. Get vendor/ with the
+    // The real SQLite, compiled in, as the JavaScript engine and ICU are: engines/build.sh compiles them. Get vendor/ with the
     // command in README.md.
     ffi: Ffi {
         symbols: ["sqlite3_*", "memcpy", "strlen", "ob_*"]
         common: Link {
             c_sources: ["engines/services.c", "engines/postgres.c", "engines/saslprep.c", "engines/tls.c", "engines/private.c"]
-            // engines/quickjs.c, which includes the whole JavaScript engine, and SQLite.
-            libs: ["engine"]
+            // engines/quickjs.c, which includes the whole JavaScript engine, and SQLite. What they know about languages is ICU's.
+            libs: ["engine", "icu"]
             ld_flags: ["-Lvendor/lib"]
             include_dirs: ["vendor", "engines"]
             c_flags: ["-O3"]

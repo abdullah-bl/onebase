@@ -114,6 +114,7 @@ jobs:
           sudo sysctl -q -w kernel.core_pattern="$RUNNER_TEMP/core.%e.%p"
           ulimit -c unlimited
           for i in $(seq 60); do docker exec postgres pg_isready -h 127.0.0.1 -U postgres && break; sleep 1; done
+          for i in 1 2 3 4 5 6; do SHORT=1 bun blood/compare/all.ts writes; done # to find a crash on Intel
           bun blood/compare/all.ts
         env:
           COMPARE_PG: postgres://postgres:onebase@127.0.0.1:5432

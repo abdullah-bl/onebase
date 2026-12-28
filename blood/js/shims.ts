@@ -9,6 +9,7 @@ import { Pool } from "./postgres";
 import { S3Client } from "./s3";
 import { enqueue, setImmediate, setInterval, setTimeout, clearTimeout, whenFinished } from "./tasks";
 import * as web from "./web";
+import "./intl";
 
 // ---------- The process, with the variables stored in the database ----------
 

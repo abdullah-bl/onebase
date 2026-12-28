@@ -5,7 +5,7 @@ onebase's next server, in [Blood](https://github.com/anomalyco/blood). It isn't 
 | | |
 |---|---|
 | [`src/`](src) | The server, and its unit tests |
-| [`engines/`](engines) | What's in C: around the JavaScript engine, OpenSSL and the system |
+| [`engines/`](engines) | What's in C: around the JavaScript engine, ICU, OpenSSL and the system |
 | [`js/`](js) | What runs in the JavaScript engine, around onebase's own code from [`../src`](../src) |
 | [`compare/`](compare) | Tests that make the same calls to this server and to onebase, and the apps they use |
 | [`limits/`](limits) | What happens on a small server under too much load |
@@ -83,8 +83,8 @@ On December 26, updating 500 live clients took 2.5 ms (median) on one core, and 
 - **QuickJS has no compiler,** so whatever runs in JavaScript takes longer than in onebase. How much depends on what it does: see [functions that compute](#functions-that-compute).
 - **Most calls run little of an app's code.** What cost the most was onebase's own code around it, so that's what was cut.
 - **Reads use several cores,** where onebase answers simple queries on one. With two, small reads gain little more, since most of their time goes to the network. Writes happen one after another, so they need the first engine to be quick.
-- **Memory:** 24 MB idle, where onebase has 49 MB. On December 26 it was 24 MB after a few seconds of reads and writes on one core, where onebase has 91. Under load, counting database pages that the system can take back, both peaked at about 140 MB on one core.
-- **Size:** one file of 4.4 MB. onebase's is 147 MB.
+- **Memory:** 30 MB idle, where onebase has 49 MB. Without [languages](#languages-and-regions) it was 25. On December 26 it was 24 MB after a few seconds of reads and writes on one core, where onebase has 91. Under load, counting database pages that the system can take back, both peaked at about 140 MB on one core.
+- **Size:** one file of 34 MB, 29 of them for [languages and regions](#languages-and-regions). onebase's is 147 MB.
 
 ### Functions that compute
 
@@ -455,9 +455,33 @@ To 50 clients that read at once, on two cores, the same 5 MB go out at 6.0 GB/s 
 
 2,000 clients that all read the same 5 MB from two cores were all served, with 226 MB at most. When each wanted another 5 MB, half were told to try again.
 
+## Languages and regions
+
+QuickJS has no `Intl`, and its `toLocaleString()` ignored what it was asked for without saying so: 1234567.891 in US dollars came out as `1234567.891`. Now the server has `Intl`, and everything that depends on a language: `toLocaleString()` of numbers and dates, `localeCompare()` and `toLocaleUpperCase()`. They answer as in onebase.
+
+The answers come from [ICU](https://icu.unicode.org) 79.1, the library that Bun uses too, compiled in with its data for all languages. An older one would write many things differently: with ICU 74, one answer in nine wasn't onebase's. `engines/intl.c` only asks ICU. What JavaScript's rules say about options, defaults and errors is in `js/intl.ts`.
+
+Requests per second on December 28, 2026, one core, 50 clients, the median of three rounds by turns. Each is an action that does this once:
+
+| | onebase | **Blood** | |
+|---|---|---|---|
+| Write 20 prices and 20 dates with `toLocaleString()` | 5,744 | **17,036** | 3.0x |
+| The same with two formatters made in each call | 19,127 | **25,624** | 1.3x |
+| Sort 100 names with `localeCompare()` | 37,625 | **26,452** | 0.7x |
+
+- **Sorting names is slower,** because QuickJS takes longer to call the function that compares two of them. The comparing itself is done in C.
+- **What it costs:** the program is 34 MB instead of 5, most of it data. It's read when it's needed and shared by all engines, so an idle server takes 5 MB more memory. It starts in 120 ms instead of 108. Other calls are as fast as before.
+
+These still differ from onebase:
+
+- **The Chinese calendar.** ICU computes the new moons, and Bun corrects some of them. Without that, 12 of 2,487 months from 1900 to 2100 begin a day off or have another number. The New Years of 2027 and 2030 are among them.
+- **Years before a calendar's first,** in the Islamic and Coptic ones: `669 Before Hijra` in onebase is the year -668 here.
+- **Ranges of dates that run backwards** to before 1582. Bun writes the end in the Julian calendar, this server doesn't.
+- **Time zones long ago.** Where clocks weren't a whole number of minutes from UTC, as in Riyadh before 1947, `toString()` of a `Date` is up to a minute off. `Intl` has it right.
+
 ## What's missing
 
-- **Languages and regions.** QuickJS has no `Intl`, so using it fails. Worse, `toLocaleString()` and the like ignore what they're asked for and don't say so: for 1234567.891 in US dollars, onebase says `$1,234,567.89` and this server `1234567.891`. Dates have no names of months and take no time zone. `localeCompare()` compares the letters' numbers, so `Zoo` comes before `apple`, and `Äpfel` after `zebra`.
+- **`Temporal`,** which Bun has. For languages and regions [little is missing](#languages-and-regions).
 - **The dashboard** doesn't say when a newer onebase is out. Queries appear in its logs up to a quarter of a second late, and when there are very many, only the first 250 of each quarter of a second from each engine. The counts have them all.
 - **Live queries** run again a little more often than in onebase. Clients don't notice: an answer that didn't change isn't sent.
 - MySQL and libSQL.
@@ -490,6 +514,7 @@ Each of these makes the same calls to onebase and to this server and compares ev
 - [`compare/doors.ts`](compare/doors.ts), 59 answers: calls over the limit on every route, addresses made up by the client, live queries that have to wait, and the dashboard's files.
 - [`compare/streams.ts`](compare/streams.ts), 13 checks: parts that arrive as they're made, answers that break off, clients that leave or don't read, 200 MB, and the dashboard's live events.
 - [`compare/deploy.ts`](compare/deploy.ts), 185 answers: pushes by onebase's CLI, 20 that are refused, rollbacks, restarts, variables, and a database passed on to the other server and back. Then 30 deploys while 30 clients read, write and watch, about 900,000 calls each time. No answer came from old code after a deploy was confirmed, and no confirmed write or index entry was lost. After 110 deploys memory was where it was after 10. And 17 deploys while 120 mutations at a time wait (`waiting`): none ran old code after a deploy, and none was missing from a new search index. And 9 deploys that add and drop an index while its documents change (`editing`).
+- [`compare/intl.ts`](compare/intl.ts), 32,441 answers: numbers, prices, units, dates in 13 time zones and 11 calendars, ranges, lists, plurals, durations, sorting and names in 73 languages, with options drawn at random, and what's said about wrong ones. All were the same. Another 74,000 were compared with Bun directly: besides [what's known to differ](#languages-and-regions), two ranges in Turkish lira did, and the wording of one error. Of test262's 1,509 tests for languages, 1,386 pass, one more than in Bun, and 90 don't apply. With the compiler's checks for wrong use of memory nothing was found.
 - [`compare/cache.ts`](compare/cache.ts): results older than a confirmed write, shared random numbers, somebody else's answer, and memory. None were found, and memory stayed level for 600,000 calls.
 - [`compare/postgres.ts`](compare/postgres.ts), 62 checks: 40 clients writing one document, made-up documents that have to come back as the same text, endless queries next to other calls, how many connections there are, two servers on one database, where each write has to see what the other server has just confirmed, 400 writes at once of which some fail, `kill -9` during writes, and a database that restarts or freezes. No answered write was lost. The first three comparisons were also run on Postgres, with the same result; of `writes.ts` that's 1,051 answers. Besides, connections were cut in the middle of an answer and right before or after a `COMMIT`, and the database was killed seven times: every confirmed write was there once, and none that was said to have failed.
 - [`compare/sessions.ts`](compare/sessions.ts), 83 checks on Postgres: every kind of request with a good and a wrong token, endless queries, several over one connection in one go or in pieces, sessions that are over, about to be, long unused or gone, a user who is removed or changed, and 50 sessions that end at another server while they're used here. None was still good after that, nor any of 1,000 more under load.
@@ -530,9 +555,14 @@ cp ~/.cargo/registry/src/*/libsqlite3-sys-0.38.2/sqlite3/sqlite3.{c,h} vendor/
 curl -fsSLO https://github.com/quickjs-ng/quickjs/releases/download/v0.19.0/quickjs-amalgam.zip
 echo "755a7a2f1c432402e31d7b7e903be09ce30d73a3be6ed4c9f219e1c0621946c7  quickjs-amalgam.zip" | sha256sum -c
 unzip quickjs-amalgam.zip -d vendor && rm quickjs-amalgam.zip
+curl -fsSLO https://github.com/unicode-org/icu/releases/download/release-79.1/icu4c-79.1-sources.tgz
+echo "06fa63ecb521048f8082f12ad988f6b678d90cbd88aafce24cbc94902b191d99  icu4c-79.1-sources.tgz" | sha256sum -c
+tar xzf icu4c-79.1-sources.tgz -C vendor icu/LICENSE icu/source/common icu/source/i18n icu/source/data/in && rm icu4c-79.1-sources.tgz
 ```
 
-Then compile the JavaScript engine. This takes about a minute and also needs `llvm-profdata`, which comes with Clang, and `patch`:
+ICU's license asks that its notice, `vendor/icu/LICENSE`, goes along with the program when you pass it on.
+
+Then compile ICU and the JavaScript engine. This takes about a minute with 20 cores and also needs `llvm-profdata`, which comes with Clang, and `patch`. ICU is compiled only the first time:
 
 ```sh
 sh engines/build.sh
@@ -556,6 +586,7 @@ bun js/build.ts compare/features features.js && BLOOD_APP=$PWD/features.js bun c
 for a in platform platform-next platform-wrong; do bun js/build.ts compare/$a $a.js; done
 bun js/build.ts compare/deploy/one deploy.js && BLOOD_APP=$PWD/deploy.js bun compare/deploy.ts
 BLOOD_APP=$PWD/platform.js BLOOD_APP_NEXT=$PWD/platform-next.js BLOOD_APP_WRONG=$PWD/platform-wrong.js bun compare/platform.ts
+bun js/build.ts compare/intl intl.js && BLOOD_APP=$PWD/intl.js bun compare/intl.ts
 SECONDS=1.2 SERVER_CPUS=5-9 LOAD_CPUS=15-19 bun compare/bench.ts
 bun js/build.ts compare/kinds kinds.js && export BLOOD_APP=$PWD/kinds.js
 bun compare/undo.ts

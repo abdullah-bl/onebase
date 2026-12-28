@@ -1,5 +1,57 @@
+/** What a formatter has written: the text and, for each part of it, ICU's category and field and where it begins and ends. */
+type Written = [text: string, ...fields: number[]];
+/** What engines/intl.c asks ICU. The names are explained there. What it opens closes when nobody has it any more. */
+export type Icu = {
+  number(locale: string, skeleton: string): object;
+  formatNumber(number: object, value: number | string, parts: boolean): string | Written;
+  numbers(locale: string, skeleton: string): object;
+  formatNumbers(numbers: object, from: number | string, to: number | string, parts: true): Written;
+  digits(currency: string): number;
+  plurals(locale: string, ordinal: boolean): object;
+  plural(plurals: object, number: object, value: number | string, to?: number | string): string;
+  patterns(locale: string): object;
+  pattern(patterns: object, skeleton: string): string;
+  skeleton(pattern: string): string;
+  stylePattern(locale: string, date: number, time: number): string;
+  date(locale: string, pattern: string, zone: string): object;
+  formatDate(date: object, ms: number, parts: true): Written;
+  formatDate(date: object, ms: number, parts: false): string;
+  dates(locale: string, skeleton: string, zone: string): object;
+  formatDates(dates: object, from: number, to: number, locale: string, zone: string): Written;
+  zone(name?: string): string | undefined;
+  summer(zone: string, ms: number): boolean;
+  zoneName(locale: string, zone: string, summer: boolean): string;
+  separator(locale: string, numbering: string): string;
+  collator(locale: string, strength: number, level: number, numeric: number, punctuation: number, first: number): object;
+  shifted(collator: object): boolean;
+  comparer(collator: object): (a: unknown, b: unknown) => number;
+  comparing(collators: (locales: any, options: any) => object): (that: string) => number;
+  list(locale: string, type: number, width: number): object;
+  formatList(list: object, texts: string[], parts: boolean): string | Written;
+  relative(locale: string, style: number): object;
+  formatRelative(relative: object, value: number, unit: number, always: boolean, parts: boolean): string | Written;
+  names(locale: string, dialects: boolean, short: boolean): object;
+  name(names: object, what: number, code: string): string | undefined;
+  currency(locale: string, code: string, style: number): string | undefined;
+  fieldName(patterns: object, field: number, width: number): string;
+  locale(what: 0 | 1 | 2 | 3, tag: string): string | undefined;
+  keyword(key: string, value: string, legacy: boolean): string | undefined;
+  tags(sorts: boolean): string[];
+  values(what: number, of: string | object): string[];
+  numbering(of: string, byName: boolean): [name: string, digits: string, simple: boolean] | undefined;
+  week(locale: string): number[];
+  backwards(locale: string): boolean;
+  cased(text: string, locale: string, large: boolean): string;
+  breaks(locale: string, by: number, text: string): object;
+  breakAt(breaks: object, place: number): number[];
+  formatter(formatter: object, otherwise: (value: any) => string): (value: any) => string;
+  key(options: unknown): string | undefined;
+  version(): string;
+};
+
 /** What engines/quickjs.c does for the script. The names are explained there. */
 export type Native = {
+  icu: Icu;
   /** `kind`: 0 changes something, 1 gets a row, 2 all of them. With 4 added, it reads what has been committed. */
   sql(kind: number, statement: number, sql: string | null, params: unknown[]): any;
   /** The `doc` in each row. */

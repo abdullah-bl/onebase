@@ -88,6 +88,11 @@ typedef struct {
     sqlite3 *db, *reader; /* the second sees only what has been committed */
     Statement statements[MAX_STATEMENTS], own[14]; /* `own`: see own_sql */
     JSClassID document;
+    /* For intl.c: a formatter's class, how texts are compared if nobody says how, this machine's calendar, who finds another way to
+       compare, and the language it was last found for. */
+    JSClassID icu;
+    void *ordinary, *here;
+    JSValue collators, language, collator;
     JSShape *document_shape;
 
     Text spare;
@@ -2457,6 +2462,7 @@ NATIVE(hurry) {
 #include "hot.c"
 #include "call.c"
 #include "web.c"
+#include "intl.c"
 
 /* ---------- The calls engine.blood makes ---------- */
 
@@ -2528,6 +2534,7 @@ ObEngine *ob_js_new(sqlite3 *db, sqlite3 *reader, uint64_t memory) {
     for (size_t i = 0; i < countof(calls); i++) JS_SetPropertyStr(ctx, native, calls[i].name, JS_NewCFunction(ctx, calls[i].call, calls[i].name, calls[i].args));
     hot_start(e);
     calls_start(e);
+    icu_start(e, native);
     JS_SetPropertyStr(ctx, global, "onebaseNative", native);
     JS_SetPropertyStr(ctx, json, "stringify", JS_NewCFunction(ctx, native_stringify, "stringify", 3));
     JS_SetPropertyStr(ctx, json, "parse", JS_NewCFunction(ctx, native_parse, "parse", 2));
@@ -2549,6 +2556,7 @@ void ob_js_free(ObEngine *e) {
     for (int i = 0; i < MAX_STATEMENTS; i++) statement_end(e, &e->statements[i]);
     for (int i = 0; i < countof(e->own); i++) statement_end(e, &e->own[i]);
     calls_end(e);
+    icu_end(e);
     hot_end(e);
     for (int i = 0; i < TEMPLATES; i++) js_free_shape_null(e->rt, e->templates[i].shape);
     for (int i = 0; i < KEYS; i++) JS_FreeAtom(e->ctx, e->keys[i].atom);

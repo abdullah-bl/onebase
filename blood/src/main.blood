@@ -1,6 +1,8 @@
 namespace onebase
 
-const USAGE: str = "Usage: onebase_blood <app bundle> [port] [database file] [address] [folder of files to serve]
+const USAGE: str = "Usage: onebase_blood [app bundle] [port] [database file] [address] [folder of files to serve]
+App bundle: made by js/build.ts. A program with an app inside runs that one if none is given. In what's offered for download it's an
+empty one, for `onebase deploy` to push an app to.
 Database: a SQLite file, or a postgres:// URL. Without one, ONEBASE_DB says which; with Postgres, files are kept in ONEBASE_DATA.
 Address: 127.0.0.1 (the default), 0.0.0.0 for every one of this machine, or :: for every one with IPv6 too. The app sees this program's environment variables;
 ONEBASE_SITE_URL is where people reach it, and ONEBASE_ADMIN_KEY the key for the dashboard at /_admin.
@@ -40,9 +42,21 @@ priv fn most_memory() -> u64 needs { onebase.engine.Js } { onebase.engine.Js.mem
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
-        let port = std.num.parse_u64(args.get(1) ?? "8090") ?? 0
-        let path = args.get(2) ?? (try std.os.env("ONEBASE_DB")).ok() ?? "onebase.sqlite"
-        if args.is_empty() || port == 0 || port > 65_535 {
+        // Without an app as the first argument, it's the one inside this program.
+        let bundle: Option<str> = .None
+        let first = args.get(0) ?? ""
+        if first.starts_with("-") {
+            std.sys.Stdio.eprintln(USAGE)
+            return 2
+        }
+        let number: Option<u64> = try std.num.parse_u64(first)
+        if !first.is_empty() && number is .None {
+            bundle = .Some(first.clone())
+            let _ = args.remove(0) ?? ""
+        }
+        let port = std.num.parse_u64(args.get(0) ?? "8090") ?? 0
+        let path = args.get(1) ?? (try std.os.env("ONEBASE_DB")).ok() ?? "onebase.sqlite"
+        if port == 0 || port > 65_535 {
             std.sys.Stdio.eprintln(USAGE)
             return 2
         }
@@ -60,7 +74,7 @@ pub fn main() -> u8 {
             return 2
         }
         let doors = onebase.server.Doors { rate, hops, fly: !env("FLY_APP_NAME").is_empty() }
-        let host = args.get(3) ?? "127.0.0.1"
+        let host = args.get(2) ?? "127.0.0.1"
         let address = match (try std.sys.SocketAddr.parse_ip(if host == "localhost" { "127.0.0.1" } else { host }, port.to_u16())) {
             .Ok(a) => a
             .Err(_) => {
@@ -70,6 +84,11 @@ pub fn main() -> u8 {
         }
         let site = (try std.os.env("ONEBASE_SITE_URL")).ok() ?? (if host == "127.0.0.1" { "http://127.0.0.1:$port" } else { "http://localhost:$port" })
         provide { onebase.engine.Js, onebase.sqlite.C, std.tasks.PoolTasks } {
+            let own: Option<str> = if bundle is .None { onebase.engine.own_app() } else { .None }
+            if bundle is .None && own is .None {
+                std.sys.Stdio.eprintln(USAGE)
+                return 2
+            }
             let database: Option<onebase.target.Target> = .None
             if onebase.store.is_postgres(path) {
                 match (try onebase.target.read(path)) {
@@ -88,9 +107,10 @@ pub fn main() -> u8 {
                 // There are two at least, so that an endless query doesn't hold up all others.
                 let readers = if remote { std.num.min(std.num.max(2, std.num.min(cores(), READERS)), std.num.max(2, most_memory() / ROOMY) - 1) } else { 0 }
                 let limits = limits(cores(), readers)
+                let script = if own is .Some(text) { text } else { std.sys.Fs.read_text(bundle ?? "")? }
                 let plan = onebase.app.Plan {
-                    script: std.sys.Fs.read_text(args[0])?, limits, quick: std.num.min(QUICK_MEMORY, limits.memory),
-                    boot: boot_message(path, site, args.get(4) ?? "", hops, false, limits), boot_reader: boot_message(path, site, "", hops, true, limits),
+                    script, limits, quick: std.num.min(QUICK_MEMORY, limits.memory),
+                    boot: boot_message(path, site, args.get(3) ?? "", hops, false, limits), boot_reader: boot_message(path, site, "", hops, true, limits),
                 }
                 let megabytes = std.num.parse_u64((try std.os.env("ONEBASE_QUERY_CACHE_MB")).ok() ?? "") ?? CACHE_MB
                 let cache = std.num.min(megabytes << 20, onebase.engine.Js.memory_limit() / CACHE_SHARE)

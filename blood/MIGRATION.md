@@ -31,7 +31,8 @@ Steps 1 to 5 work: a real onebase app runs on [the new server](README.md). What 
    - Several servers can share one Postgres: whatever one has confirmed, [a write at another sees](README.md#postgres).
    - Files [pass through in pieces](README.md#files), however large they are, and so do large bodies for an app's own HTTP routes.
 6. **Move over.** SQLite files already work in both directions, so an app can switch, and switch back.
-   - [CI](../.github/workflows/ci.yml) builds the server from source on Intel and on ARM and [compares it with onebase](README.md#run-it), on SQLite and on Postgres.
-   - *Open:* programs to download, and `onebase` starting this server.
+   - [CI](../.github/workflows/blood.yml) builds the server from source on Intel and on ARM and [compares it with onebase](README.md#run-it), on SQLite and on Postgres.
+   - [Programs to download](README.md#download-it), for Intel and ARM, come with onebase's releases from the next one on. They start empty and take an app from `onebase deploy`.
+   - *Open:* `onebase` starting this server, and ending calls that still run before it stops. Now it stops at once.
 
 Pin Blood to one version and upgrade on purpose: it calls itself early pre-alpha and changes without staying compatible. Its cryptography is unaudited, so HTTPS is left to a proxy in front, and passwords and signatures to libraries people trust.

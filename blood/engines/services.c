@@ -12,6 +12,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <sched.h>
+#include <signal.h>
 #include <stdatomic.h>
 #include <sqlite3.h>
 #include <stdio.h>
@@ -23,6 +24,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/eventfd.h>
+#include <sys/mman.h>
 #include <sys/uio.h>
 #include <sys/random.h>
 #include <sys/sendfile.h>
@@ -214,6 +216,38 @@ uint64_t ob_peer(int fd) {
 uint64_t ob_cores(void) {
     cpu_set_t cores;
     return sched_getaffinity(0, sizeof cores, &cores) ? 1 : (uint64_t)CPU_COUNT(&cores);
+}
+
+/* The last 16 bytes of the program are then the app's length and a mark. It's read from the file, as the program itself is. */
+const char *ob_own_app(uint64_t *len) {
+    struct stat about;
+    unsigned char tail[16];
+    const char *app = NULL;
+    int file = open("/proc/self/exe", O_RDONLY | O_CLOEXEC);
+    if (file < 0) return NULL;
+    if (!fstat(file, &about) && about.st_size > 16 && pread(file, tail, 16, about.st_size - 16) == 16 && !memcmp(tail + 8, "OB-APP-1", 8)) {
+        uint64_t size, room = (uint64_t)about.st_size - 16;
+        memcpy(&size, tail, 8);
+        size = le64toh(size);
+        if (size && size <= room) {
+            uint64_t from = room - size, page = from % (uint64_t)sysconf(_SC_PAGESIZE);
+            char *all = mmap(NULL, size + page, PROT_READ, MAP_PRIVATE, file, (off_t)(from - page));
+            if (all != MAP_FAILED) {
+                app = all + page;
+                *len = size;
+            }
+        }
+    }
+    close(file);
+    return app;
+}
+
+/* A container's first process only ends on a signal that it handles. Without this, stopping the container would take 10 seconds. */
+static void end_now(int signal) { _exit(128 + signal); }
+__attribute__((constructor)) static void end_in_containers(void) {
+    if (getpid() != 1) return;
+    signal(SIGTERM, end_now);
+    signal(SIGINT, end_now);
 }
 
 /* Some tasks mostly wait: the first engine's, the background's, the one for pushed code and the two for slow queries, and those for actions. With

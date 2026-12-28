@@ -1,12 +1,14 @@
 // "Deploys" an app for the Blood server: turns its TypeScript, onebase's own and what's in this folder into
-// one JavaScript file. bun js/build.ts <functions folder> <output file>
+// one JavaScript file. bun js/build.ts <functions folder> <output file> [program]
+// With a program, a built onebase_blood, the output is that program with the app inside: one file that runs by itself.
 
+import { chmodSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { projectEntry, SERVER_MODULES } from "../../src/project";
 
-const [dir, out] = process.argv.slice(2);
+const [dir, out, program] = process.argv.slice(2);
 if (!dir || !out) {
-  console.error("Usage: bun js/build.ts <functions folder> <output file>");
+  console.error("Usage: bun js/build.ts <functions folder> <output file> [program]");
   process.exit(2);
 }
 const src = resolve(import.meta.dir, "../../src");
@@ -252,5 +254,19 @@ const result = await Bun.build({
 });
 // The app's files are modules, which are always strict. A plain script isn't.
 const script = `"use strict";${await result.outputs[0]!.text()}`;
-await Bun.write(out, script);
+if (program) {
+  // After the program: the app, its length in 8 bytes, and 8 letters that say so. See ob_own_app() in engines/services.c.
+  const MARK = "OB-APP-1";
+  let bare = new Uint8Array(await Bun.file(program).arrayBuffer());
+  const end = Buffer.from(bare.buffer, bare.length - 16);
+  if (end.toString("latin1", 8) === MARK) bare = bare.subarray(0, bare.length - 16 - Number(end.readBigUInt64LE(0))); // it has one already
+  const app = Buffer.from(script);
+  const tail = Buffer.alloc(16, MARK, "latin1");
+  tail.writeBigUInt64LE(BigInt(app.length));
+  tail.write(MARK, 8, "latin1");
+  await Bun.write(out, Buffer.concat([bare, app, tail]));
+  chmodSync(out, 0o755);
+} else {
+  await Bun.write(out, script);
+}
 console.log(`${out}: ${(script.length / 1024).toFixed(0)} KB`);

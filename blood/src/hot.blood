@@ -378,14 +378,10 @@ pub fn write_keys(e: Engine, words: [u32], text: [u8], table: u32, id: [u8], doc
     1
 }
 
-/// What one call may write, and has written: see CallBudget in limits.ts. 0: no limit.
-@repr(C)
-@derive(Copy)
-pub struct Budget { document_bytes: f64, most_writes: f64, most_bytes: f64, writes: f64, bytes: f64 }
-
-/// Whether another document of this size is within the limits.
+/// Whether another document of this size is within the limits of what one call may write: see CallBudget in limits.ts. 0: no
+/// limit. Numbers and no struct: C would hand one over as a copy, where Blood expects an address. On ARM that's the same.
 @export("ob_blood_may_write")
-pub fn may_write(b: Budget, size: f64) -> i32 {
-    let fits = (b.document_bytes == 0.0 || size <= b.document_bytes) && (b.most_writes == 0.0 || b.writes + 1.0 <= b.most_writes) && (b.most_bytes == 0.0 || b.bytes + size <= b.most_bytes)
+pub fn may_write(document_bytes: f64, most_writes: f64, most_bytes: f64, writes: f64, bytes: f64, size: f64) -> i32 {
+    let fits = (document_bytes == 0.0 || size <= document_bytes) && (most_writes == 0.0 || writes + 1.0 <= most_writes) && (most_bytes == 0.0 || bytes + size <= most_bytes)
     if fits { 1 } else { 0 }
 }

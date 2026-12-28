@@ -59,9 +59,9 @@ enum { KIND, OPTIONAL, TABLE, ELEMENT, FIELDS, VALUES, MEMBERS, VALUE, NAMES };
 enum { WHOLE, READY, SLOW, WELL_FORMED, NOT_UNIQUE, HOSTS };
 enum { BUDGET, READS, EXCEEDED, READ, READ_SET, READ_KEYS, ID, CREATION, ATOMS };
 #define PLANS 128
-/* What one call may write, and has written. */
+/* What one call may write. */
 typedef struct {
-    double document_bytes, most_writes, most_bytes, writes, bytes;
+    double document_bytes, most_writes, most_bytes;
 } Spent;
 
 /* A promise that failed while nobody waited for it. */

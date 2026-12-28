@@ -29,6 +29,8 @@ jobs:
       BLOOD_TOOLCHAIN: local
       # For every processor of its kind, also older ones. It's as fast.
       BLOOD_CPU: generic
+      # And for glibc before 2.36: see blood/pack.ts.
+      BLOOD_NO_RELR: 1
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0

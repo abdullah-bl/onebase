@@ -1,4 +1,5 @@
-// Makes the file that's offered for download: bun pack.ts <output folder>, after `BLOOD_CPU=generic blood build -o onebase_blood`.
+// Makes the file that's offered for download: bun pack.ts <output folder>, after
+// `BLOOD_CPU=generic BLOOD_NO_RELR=1 blood build -o onebase_blood`.
 // In it are the program, with an empty app inside so that it starts without another file, and the licences of what it's made of.
 
 import { $ } from "bun";
@@ -19,12 +20,16 @@ if (!out) {
 const program = join(here, "onebase_blood");
 const read = (file: string) => readFileSync(file, "utf8").trim();
 
-// compat.c has the functions that would ask for a newer one.
-const newer = (await $`objdump -T ${program}`.text()).split("\n").filter((line) => {
-  const version = /GLIBC_([\d.]+)/.exec(line)?.[1];
-  return version && Bun.semver.order(`${version}.0`.split(".").slice(0, 3).join("."), `${GLIBC}.0`) > 0;
+// All that it asks of glibc, which are versions, and names like GLIBC_ABI_DT_RELR for what else a program may need of a newer one.
+const asked = [...new Set((await $`readelf -VW ${program}`.text()).match(/\bGLIBC_\w+(\.\d+)*/g))];
+const newer = asked.filter((name) => {
+  const version = /^GLIBC_(\d+\.\d+(?:\.\d+)?)$/.exec(name)?.[1];
+  return !version || Bun.semver.order(version.split(".").length === 2 ? `${version}.0` : version, `${GLIBC}.0`) > 0;
 });
-if (newer.length) throw new Error(`The program needs a glibc newer than ${GLIBC}, for these functions. engines/compat.c should have them:\n${newer.join("\n")}`);
+if (!asked.includes(`GLIBC_${GLIBC}`) || newer.length) {
+  throw new Error(`The program should need glibc ${GLIBC}, but asks for ${(newer.length ? newer : asked).join(", ")}. For GLIBC_ABI_DT_RELR, build it with BLOOD_NO_RELR=1.
+For functions, which \`objdump -T\` lists with their versions, engines/compat.c should have others.`);
+}
 
 const blood = dirname(realpathSync(Bun.which("blood")!));
 const npm = (name: string) => {

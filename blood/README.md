@@ -577,7 +577,7 @@ The version ported by hand is compared with onebase and Rust in the [Rust experi
 ONEBASE_DEPLOY_KEY=<key> onebase deploy --url http://127.0.0.1:8090
 ```
 
-- **Linux with glibc 2.34 or newer:** Debian 12, Ubuntu 22.04, RHEL 9, Amazon Linux 2023, and later ones. Alpine doesn't have glibc. The program is built on a newer Linux than those, and `engines/compat.c` has the few functions that would keep it from starting there.
+- **Linux with glibc 2.34 or newer:** Debian 12, Ubuntu 22.04, RHEL 9, Amazon Linux 2023, and later ones. Alpine doesn't have glibc. The program is built on a newer Linux than those. `engines/compat.c` has the few functions that would keep it from starting there, and `BLOOD_NO_RELR=1` leaves out a way to write down addresses that only glibc 2.36 reads.
 - **Any 64-bit processor.** It's built with `BLOOD_CPU=generic`, which was as fast as the usual build on the ARM machine where both were measured.
 - **For `fetch`, passwords and signed tokens** it uses the system's libraries: `apt install ca-certificates libcurl4 libargon2-1 libssl3`.
 - `NOTICES` has the licences of everything that's in it.
@@ -620,7 +620,7 @@ bun js/build.ts compare/onebase app onebase_blood
 This makes the file to download and tries it on other systems, which takes Docker and `../dist/onebase`:
 
 ```sh
-BLOOD_CPU=generic blood build -o onebase_blood
+BLOOD_CPU=generic BLOOD_NO_RELR=1 blood build -o onebase_blood
 bun pack.ts download
 bun compare/download.ts download/*.tar.gz debian:bookworm-slim ubuntu:22.04
 ```

@@ -118,6 +118,7 @@ jobs:
           bun blood/compare/all.ts
         env:
           COMPARE_PG: postgres://postgres:onebase@127.0.0.1:5432
+          BLOOD_BACKTRACE: 1
       - name: Where a server crashed
         if: failure()
         run: |

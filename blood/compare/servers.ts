@@ -19,6 +19,14 @@ export const SERVERS = (["onebase", "blood", "rust"] as const).filter(binaryOf);
 /** `COMPARE_DB`: where the servers find an empty Postgres database each, as a URL with WHICH in place of the server's name. */
 const databaseOf = (which: Which, url = process.env.COMPARE_DB) => url?.replace("WHICH", which);
 
+/** The end of what a server says, which QUIET shows only if it's its last word. */
+async function lastOf(stream: ReadableStream<Uint8Array>): Promise<string> {
+  const decoder = new TextDecoder();
+  let end = "";
+  for await (const part of stream) end = (end + decoder.decode(part, { stream: true })).slice(-4000);
+  return end;
+}
+
 /** Pass `data` to start on a crashed server's folder. `app`: which app onebase runs; Blood runs `bundle`. */
 export async function start(which: Which, port: number, data = mkdtempSync(join(tmpdir(), `compare-${which}-`)), app = "onebase", bundle = APP, env: Record<string, string> = {}): Promise<Server> {
   const binary = binaryOf(which);
@@ -33,10 +41,11 @@ export async function start(which: Which, port: number, data = mkdtempSync(join(
   if (await fetch(url).then(() => true, () => false)) throw new Error(`Something already listens on port ${port}.`);
   // From the start: how many processors there are decides how many threads and engines a server has.
   const pin = process.env.SERVER_CPUS ? ["taskset", "-c", process.env.SERVER_CPUS] : [];
-  const proc = Bun.spawn([...pin, binary, ...args], { cwd: import.meta.dir, env: { ...process.env, ...env, ONEBASE_DATA: data }, stdout: "ignore", stderr: process.env.QUIET ? "ignore" : "inherit" });
+  const proc = Bun.spawn([...pin, binary, ...args], { cwd: import.meta.dir, env: { ...process.env, ...env, ONEBASE_DATA: data }, stdout: "ignore", stderr: process.env.QUIET ? "pipe" : "inherit" });
+  const said = proc.stderr ? lastOf(proc.stderr) : undefined;
   process.once("exit", () => proc.kill());
   let ends = false; // because it's told to
-  void proc.exited.then(() => ends || console.error(`${which} on port ${port} ended by itself: ${proc.signalCode ?? `exit code ${proc.exitCode}`}`));
+  void proc.exited.then(async () => ends || console.error(`${which} on port ${port} ended by itself: ${proc.signalCode ?? `exit code ${proc.exitCode}`}\n${(await said) ?? ""}`));
   const until = Date.now() + 10_000;
   while (!(await fetch(`${url}/api/health`).then((r) => r.ok, () => false))) {
     if (Date.now() > until || proc.exitCode !== null) throw new Error(`${which} didn't start`);

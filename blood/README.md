@@ -538,7 +538,29 @@ The first found nothing. The second found nothing that the patch had broken, but
 
 The server ends a call moments after its memory has run out, so there's little time for any of this. An attempt to cause the first one with an app's own functions, on the server without these fixes, failed.
 
-It's as fast as before. What isn't tested is what only happens in QuickJS after a long time or with much more memory. SQLite's test suite hasn't been run on `engines/sqlite.patch`.
+It's as fast as before. What isn't tested is what only happens in QuickJS after a long time or with much more memory.
+
+### Is the patched SQLite sound?
+
+`engines/sqlite.patch` changes how the server finds and writes everybody's data. [`compare/sqlite.ts`](compare/sqlite.ts) builds SQLite's own test program with the patch and without it, runs SQLite's tests on both, and compares how each file of tests ends:
+
+| | Tests | Fail with the patch | Fail without it |
+|---|---|---|---|
+| All of SQLite's tests in Tcl ("full") | 1,709,638 | 0 | 0 |
+| The quick ones, with a memory-mapped file as in the server | 396,632 | 19 | the same 19 |
+| The quick ones, with the server's options for the compiler | 378,524 | 156 | the same 156 |
+| Nearly all, with a memory-mapped file and a log in every test | 839,019 | 2,633 | 2,629 |
+
+The last one was also run with the compiler's checks for wrong use of memory, which found nothing that the patch had caused. The script runs the second one and most of the last.
+
+- With a log in every test, a few thousand tests fail, with the patch and without it: they were written for a database without one. It's still worth it, because the server always has a log, most of SQLite's tests don't, and the faster way to a page is only taken with one. The tests took it 34 million times.
+- 17 files in the last row don't run the same number of tests. Sixteen of them let each step fail in turn, and with the patch there are more or fewer steps, mostly fewer. The other searches for random words. In one of the sixteen, `walfault.test`, up to five tests more fail on one side or the other: all of its tests of one kind fail with a log, and how many there are depends on what ran before, without the patch too.
+- In the first row, five files have another number of tests too. They also let steps fail, or draw random numbers.
+- Three files are left out of the last row. They wait without end for something that doesn't happen with a log.
+
+SQLite's tests don't know of the UPDATE that leaves indexes alone, so [`compare/sqlite.c`](compare/sqlite.c) makes the same random changes with it and with an ordinary one, and checks that both databases are the same and that every index fits its table. This found a mistake: if a database had a trigger that changes an indexed field, the index wasn't changed with it. onebase makes no triggers, so no app was affected. It's fixed.
+
+SQLite's authors have more tests that aren't public.
 
 ## Older results
 
@@ -594,6 +616,7 @@ SERVER_CPUS=5-6 LOAD_CPUS=15-19 bun compare/kinds.ts     # kinds of reads and wr
 bun js/build.ts compare/postgres postgres.js && BLOOD_APP=$PWD/postgres.js bun compare/tls.ts     # needs Docker and openssl
 bun compare/memory.ts     # QuickJS alone, when memory runs out; a minute
 bun compare/test262.ts quickjs     # QuickJS alone; the file says what to download
+bun compare/sqlite.ts sqlite-src   # SQLite alone; the same
 ```
 
 Choose CPU numbers that suit your machine, or leave them out.

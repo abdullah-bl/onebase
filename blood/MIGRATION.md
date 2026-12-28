@@ -9,7 +9,7 @@ Steps 1 to 5 work: a real onebase app runs on [the new server](README.md). What 
    - What an ordinary call needs is [written twice](README.md#whats-written-twice), in onebase and in the engine, and no longer a third time in `js/fast.ts`. The build stops if one of the 116 repeated functions and constants changes.
    - `js/acts.ts` and `js/remote.ts` also repeat onebase's way around actions, routes and queries on Postgres. That stays: [actions would be less than half as fast without it](README.md#whats-written-twice).
    - `engines/quickjs.patch` [passes QuickJS's own tests and test262](README.md#is-the-patched-quickjs-sound). It also fixes what went wrong in QuickJS after a function ran out of memory: crashes, and built-ins that were gone for good.
-   - *Open:* `engines/sqlite.patch` needs SQLite's own test suite run on it. Its source and Tcl have to be downloaded for that. The fixes in both patches could be offered to the projects.
+   - `engines/sqlite.patch` [passes what SQLite passes of its own tests](README.md#is-the-patched-sqlite-sound). *Open:* the fixes in both patches could be offered to the projects.
    - Actions and HTTP routes are [2.2 to 4.2 times as fast](README.md#how-actions-and-routes-got-faster) as in onebase on two cores and 1.9 to 3.2 times on one.
    - Mutations that actions call are [saved together](README.md#mutations-that-actions-call). Four at the same time are 2.2 times as fast as in onebase on one core and 2.5 times on two, up from 1.4.
    - Numbers, money, dates and sorting [follow the language](README.md#languages-and-regions), with the library that Bun uses. The program grew from 5 to 34 MB for it. *Open:* `Temporal` is missing.

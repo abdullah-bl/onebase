@@ -43,12 +43,13 @@ What onebase changes in SQLite 3.53.2 to run faster. engines/build.sh applies it
           && cnt++ < SQLITE_MAX_SCHEMA_RETRY ){
      int savedPc = v->pc;
      rc = sqlite3Reprepare(v);
-@@ -160171,6 +160186,11 @@
+@@ -160171,6 +160186,12 @@
      }else{
        reg = 0;
        for(i=0; i<pIdx->nKeyCol; i++){
 +        if( pIdx->aiColumn[i]==XN_EXPR
 +         && (pParse->prepFlags & SQLITE_PREPARE_SAME_KEYS)!=0
++         && pParse->pToplevel==0 /* What a trigger changes, nobody knows */
 +        ){
 +          continue;
 +        }

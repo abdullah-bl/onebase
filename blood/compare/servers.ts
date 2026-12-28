@@ -45,7 +45,9 @@ export async function start(which: Which, port: number, data = mkdtempSync(join(
   const said = proc.stderr ? lastOf(proc.stderr) : undefined;
   process.once("exit", () => proc.kill());
   let ends = false; // because it's told to
-  void proc.exited.then(async () => ends || console.error(`${which} on port ${port} ended by itself: ${proc.signalCode ?? `exit code ${proc.exitCode}`}\n${(await said) ?? ""}`));
+  /** Its connections are closed a moment before its end is known, so stop() asks too. */
+  const lastWords = async () => console.error(`${which} on port ${port} ended by itself: ${proc.signalCode ?? `exit code ${proc.exitCode}`}\n${(await said) ?? ""}`);
+  void proc.exited.then(() => ends || lastWords());
   const until = Date.now() + 10_000;
   while (!(await fetch(`${url}/api/health`).then((r) => r.ok, () => false))) {
     if (Date.now() > until || proc.exitCode !== null) throw new Error(`${which} didn't start`);
@@ -62,9 +64,13 @@ export async function start(which: Which, port: number, data = mkdtempSync(join(
       await proc.exited;
     },
     async stop() {
+      // One that no longer answers may be about to say why.
+      if (proc.exitCode === null && !(await fetch(`${url}/api/health`).then((r) => r.ok, () => false))) await Promise.race([proc.exited, Bun.sleep(5000)]);
+      const already = proc.exitCode !== null || proc.signalCode !== null;
       ends = true;
-      proc.kill();
+      if (!already) proc.kill();
       await proc.exited;
+      if (already) await said;
       const wrong = existsSync(join(data, "db.sqlite")) ? integrity(join(data, "db.sqlite")) : [];
       if (wrong.length) throw new Error(`${which}'s database is broken, see ${data}: ${wrong.slice(0, 5).join("; ")}`);
       rmSync(data, { recursive: true, force: true });

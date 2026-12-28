@@ -67,7 +67,7 @@ async function run(c: (typeof chosen)[number]) {
   const fine = proc.exitCode === 0, lines = out.trim().split("\n");
   if (!fine) failed.push(c.title);
   console.log(`${fine ? "ok " : "BAD"} ${c.title} (${Math.round((Date.now() - from) / 1000)} s): ${late ? "not done after five minutes" : lines.at(-1)!.trim().slice(0, 200)}`);
-  if (!fine) console.log([...lines.slice(-80), ...err.trim().split("\n").slice(-40)].map((l) => `      ${l.slice(0, 600)}`).join("\n"));
+  if (!fine) console.log([...lines.slice(-80), ...err.trim().split("\n").slice(-150)].map((l) => `      ${l.slice(0, 600)}`).join("\n"));
 }
 
 try {

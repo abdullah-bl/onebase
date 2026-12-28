@@ -104,12 +104,25 @@ jobs:
         working-directory: blood
       - run: blood build -o onebase_blood
         working-directory: blood
+        env:
+          BLOOD_KEEP_SYMS: 1 # for the last step
       - name: Build onebase to compare it with
         run: bun run build:binary
       - name: Compare the answers of both
         run: |
           docker run -d --name postgres -e POSTGRES_PASSWORD=onebase -p 127.0.0.1:5432:5432 pgvector/pgvector:pg17 -c max_connections=300
+          sudo sysctl -q -w kernel.core_pattern="$RUNNER_TEMP/core.%e.%p"
+          ulimit -c unlimited
           for i in $(seq 60); do docker exec postgres pg_isready -h 127.0.0.1 -U postgres && break; sleep 1; done
           bun blood/compare/all.ts
         env:
           COMPARE_PG: postgres://postgres:onebase@127.0.0.1:5432
+      - name: Where a server crashed
+        if: failure()
+        run: |
+          cores=$(ls -S "$RUNNER_TEMP"/core.onebase_blood.* 2> /dev/null | head -3)
+          [ -n "$cores" ] || exit 0
+          command -v gdb > /dev/null || sudo apt-get install -y -qq --no-install-recommends gdb > /dev/null
+          for core in $cores; do
+            sudo gdb -batch -ex bt -ex 'info registers' -ex 'x/6i $pc' blood/onebase_blood "$core" 2>&1 | tail -150
+          done

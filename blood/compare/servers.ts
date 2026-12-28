@@ -35,6 +35,8 @@ export async function start(which: Which, port: number, data = mkdtempSync(join(
   const pin = process.env.SERVER_CPUS ? ["taskset", "-c", process.env.SERVER_CPUS] : [];
   const proc = Bun.spawn([...pin, binary, ...args], { cwd: import.meta.dir, env: { ...process.env, ...env, ONEBASE_DATA: data }, stdout: "ignore", stderr: process.env.QUIET ? "ignore" : "inherit" });
   process.once("exit", () => proc.kill());
+  let ends = false; // because it's told to
+  void proc.exited.then(() => ends || console.error(`${which} on port ${port} ended by itself: ${proc.signalCode ?? `exit code ${proc.exitCode}`}`));
   const until = Date.now() + 10_000;
   while (!(await fetch(`${url}/api/health`).then((r) => r.ok, () => false))) {
     if (Date.now() > until || proc.exitCode !== null) throw new Error(`${which} didn't start`);
@@ -46,10 +48,12 @@ export async function start(which: Which, port: number, data = mkdtempSync(join(
     pid: proc.pid,
     data,
     async crash() {
+      ends = true;
       proc.kill("SIGKILL");
       await proc.exited;
     },
     async stop() {
+      ends = true;
       proc.kill();
       await proc.exited;
       const wrong = existsSync(join(data, "db.sqlite")) ? integrity(join(data, "db.sqlite")) : [];

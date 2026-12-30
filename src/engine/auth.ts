@@ -209,10 +209,13 @@ export class AuthService {
 
   /** The identity for a session token; throws if it's expired, signed out or its user is gone. */
   async identifySession(token: string): Promise<UserIdentity> {
-    const row = await this.runtime.withReader((tx) => tx.get("SELECT id, user_id, expires, last_used FROM _auth_sessions WHERE token_hash = ?", [sha256(token)]));
+    // After a restart thousands of clients come back at once, each with its session.
+    const { row, user } = await this.runtime.adminReadShared("auth sessions", async (db, tx) => {
+      const row = await tx.get("SELECT id, user_id, expires, last_used FROM _auth_sessions WHERE token_hash = ?", [sha256(token)]);
+      return { row, user: row && Number(row.expires) >= Date.now() ? await db.get(row.user_id) : null };
+    });
     const now = Date.now();
     if (!row || Number(row.expires) < now) throw new AuthError("Your session has expired or you were signed out. Sign in again.", 401);
-    const user = await this.runtime.adminRead((db) => db.get(row.user_id));
     if (!user) {
       await this.runtime.withWriter((tx) => tx.run("DELETE FROM _auth_sessions WHERE user_id = ?", [row.user_id]));
       throw new AuthError("This account no longer exists.", 401);

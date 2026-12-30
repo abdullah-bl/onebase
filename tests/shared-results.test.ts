@@ -73,9 +73,9 @@ const texts = () => (subs as any).texts.texts as Map<string, { text: string; hol
 /** Subscribes a user and keeps the newest update, as a client would. */
 const watch = async (i: number) => {
   const seen: { update: QueryUpdate | null; json?: string; count: number; stop: () => void } = { update: null, count: 0, stop: () => {} };
-  seen.stop = subs.subscribe("app:feed", {}, who(i), (update, json) => {
+  seen.stop = subs.subscribe("app:feed", {}, who(i), (update, result) => {
     seen.update = update;
-    seen.json = json;
+    seen.json = result?.json;
     seen.count++;
   });
   while (!seen.update) await Bun.sleep(1);

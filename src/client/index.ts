@@ -43,6 +43,11 @@ type Sub = {
   server: QueryResult | null;
   /** What callers see: the server result with pending optimistic updates applied. */
   last: QueryResult | null;
+  /**
+   * The server's last result as JSON, which the next delta edits, the tag that names it, and what
+   * callers got for it. The delta needs the text, because an app may have changed the value in place.
+   */
+  base?: { tag: string; text: string; result: QueryResult } | null;
   /** Offline cache for this query, held until the server confirms who is asking. */
   pendingHydration?: { value: unknown; subject: string | null };
 };
@@ -185,6 +190,72 @@ const sameItems = (a: unknown[], b: unknown[]) => a.length === b.length && a.eve
 
 const subKey = (path: string, args: unknown) => `${path}|${stableStringify(args ?? {})}`;
 
+/** The server's checksum() in src/engine/delta.ts. */
+function checksum(text: string): number {
+  let h = text.length;
+  for (let i = 0; i < text.length; i++) h = Math.imul(h ^ text.charCodeAt(i), 0x01000193);
+  return h >>> 0;
+}
+
+/** The text a delta makes of the last one: two numbers copy the characters between them, a string is added. */
+function edited(text: string, delta: unknown[]): string {
+  let out = "";
+  for (let i = 0; i < delta.length; i++) {
+    const part = delta[i];
+    out += typeof part === "string" ? part : text.slice(part as number, delta[++i] as number);
+  }
+  return out;
+}
+
+/**
+ * `next`, just parsed, with the parts that are exactly the same in `prev` taken from there, so that a
+ * document nobody changed stays the same object from one result to the next (React.memo and the like
+ * go by that). Documents in a list are found by their _id. No part of `prev` is used twice.
+ */
+function reuse(prev: any, next: any): any {
+  if (typeof prev !== "object" || typeof next !== "object" || !prev || !next) return Object.is(prev, next) ? prev : next;
+  // Not the same kind of thing: a list and an object, or something the app put there.
+  if (Object.getPrototypeOf(prev) !== Object.getPrototypeOf(next)) return next;
+  let same: boolean;
+  if (Array.isArray(next)) {
+    same = prev.length === next.length;
+    // From the first document that isn't where it was: all documents from there on, until each is used.
+    let moved: Map<unknown, unknown> | undefined;
+    for (let i = 0; i < next.length; i++) {
+      const id = next[i]?._id;
+      let old = prev[i];
+      if (moved || old?._id !== id) {
+        moved ??= new Map(prev.slice(i).map((d: any) => [d?._id, d]));
+        if (id !== undefined) {
+          old = moved.get(id);
+          moved.delete(id);
+        } else if (old?._id !== undefined) old = undefined;
+      }
+      next[i] = reuse(old, next[i]);
+      if (!Object.is(next[i], prev[i])) same = false;
+    }
+  } else {
+    const keys = Object.keys(next);
+    const before = Object.keys(prev);
+    same = keys.length === before.length;
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i]!;
+      if (Object.prototype.hasOwnProperty.call(prev, k)) next[k] = reuse(prev[k], next[k]);
+      if (k !== before[i] || !Object.is(next[k], prev[k])) same = false;
+    }
+  }
+  return same ? prev : next;
+}
+
+/** Whether a value is exactly what this JSON says. What can't be written as JSON isn't: an app changed it. */
+function isStill(value: unknown, json: string): boolean {
+  try {
+    return JSON.stringify(value) === json;
+  } catch {
+    return false;
+  }
+}
+
 const isRecord = (value: unknown): value is Record<string, any> => typeof value === "object" && value !== null && !Array.isArray(value);
 
 function toError(msg: { error: string; data?: unknown }): Error {
@@ -271,6 +342,8 @@ export class OnebaseClient {
    * nothing reaches the server ahead of the auth message and runs as a signed-out user.
    */
   private ready = false;
+  /** A delta didn't fit, which should never happen: this client gets whole results from now on, as if there were no deltas. */
+  private whole = false;
   /** The current connection has an auth token set on the server. */
   private authSent = false;
   private authRun = 0;
@@ -388,6 +461,12 @@ export class OnebaseClient {
     };
   }
 
+  /** Asks for deltas, and names the result it still has, so that the server sends only what is different. */
+  private sendSub(sub: Sub) {
+    this.raw({ type: "sub", id: sub.id, path: sub.path, args: sub.args, ...(this.whole ? {} : { delta: true, have: sub.base?.tag }) });
+    sub.sent = true;
+  }
+
   /** The network is back: no need to wait out the backoff, up to 10 seconds after a longer outage. */
   private readonly onOnline = () => {
     const ws = this.ws;
@@ -458,8 +537,7 @@ export class OnebaseClient {
     else if (!this._authState.isAuthenticated) this.updateAuth({ isLoading: true });
     for (const sub of this.subs.values()) {
       if (!sub.sent) {
-        this.raw({ type: "sub", id: sub.id, path: sub.path, args: sub.args });
-        sub.sent = true;
+        this.sendSub(sub);
       }
     }
     for (const p of this.pending.values()) {
@@ -487,14 +565,14 @@ export class OnebaseClient {
     }
     if (!isRecord(msg)) return console.warn("onebase: ignored a message from the server that isn't an object.");
     try {
-      this.handle(msg);
+      this.handle(msg, String(data));
     } catch (err) {
       console.error(`onebase: handling a "${String(msg.type)}" message from the server failed.`, err);
     }
   }
 
-  private handle(msg: Record<string, any>) {
-    if (msg.type === "update") this.apply([msg], []);
+  private handle(msg: Record<string, any>, text: string) {
+    if (msg.type === "update") this.apply([msg], [], text);
     else if (msg.type === "result") this.apply([], [msg]);
     else if (msg.type === "transition") {
       if (!Array.isArray(msg.updates) || !Array.isArray(msg.results)) {
@@ -899,9 +977,9 @@ export class OnebaseClient {
   /**
    * Applies query updates and call results in one step. The server sends a mutation's result
    * together with the updates that reflect it, so its optimistic update is dropped exactly when
-   * the real data arrives.
+   * the real data arrives. `text` is the message, when it is one update.
    */
-  private apply(updates: unknown[], results: unknown[]) {
+  private apply(updates: unknown[], results: unknown[], text?: string) {
     const settled: [Pending, any][] = [];
     for (const r of results) {
       if (!isRecord(r)) continue;
@@ -920,8 +998,12 @@ export class OnebaseClient {
         if (!isRecord(u)) continue;
         const sub = this.subsById.get(u.id as number);
         if (!sub) continue;
-        sub.server = u.ok ? { ok: true, value: u.value } : { ok: false, error: toError(u as any) };
-        if (u.ok) this.cacheResult(sub.key, u.value);
+        const result = this.serverResult(sub, u, text);
+        if (!result) continue;
+        if (result.ok) this.cacheResult(sub.key, result.value);
+        this.earlier.delete(result); // the same as before, and now this user's for sure
+        if (result === sub.server) continue;
+        sub.server = result;
         changed.add(sub);
       }
       if (this.layers.length || finished.length) {
@@ -942,6 +1024,54 @@ export class OnebaseClient {
         }
       }
     }
+  }
+
+  /**
+   * A query's result after an update, which has all of it or, since this client asks for that, only
+   * what changed: `sub.server` itself if nothing did. Null when the update starts from a result this
+   * client doesn't have: it goes on showing the one it has, and asks for whole results, for every query.
+   */
+  private serverResult(sub: Sub, u: Record<string, any>, message?: string): QueryResult | null {
+    if (!u.ok) {
+      sub.base = null;
+      return { ok: false, error: toError(u as any) };
+    }
+    const last = sub.base;
+    let value = u.value;
+    let text: string | null = null;
+    if (u.same !== undefined || u.delta !== undefined) {
+      text = this.newText(last, u);
+      if (text === null) {
+        sub.base = null;
+        if (this.whole) return null; // asked already
+        console.warn(`onebase: an update of ${sub.path} didn't fit the result this client has; asking for whole results from now on.`);
+        this.whole = true;
+        for (const s of this.subs.values()) if (s.sent) this.sendSub(s);
+        return null;
+      }
+      value = JSON.parse(text);
+    } else if (typeof u.tag === "string" && !this.whole) {
+      // In a message of its own, the value's text is all that follows its name.
+      text = message ? message.slice(message.indexOf('"value":') + 8, -1) : JSON.stringify(value);
+    }
+    let result: QueryResult = { ok: true, value };
+    // Parts are taken from the last result only if it still is what the server sent. If the app
+    // changed it in place, even to what the server says now, everything is new, so everything updates.
+    if (text !== null && last?.result.ok && last.result === sub.server && isStill(last.result.value, last.text)) {
+      const kept = reuse(last.result.value, value);
+      result = Object.is(kept, last.result.value) ? last.result : { ok: true, value: kept };
+    }
+    sub.base = text === null ? null : { tag: u.tag ?? u.same, text, result };
+    return result;
+  }
+
+  /** The JSON of the result a delta (or "same") leads to; null if it isn't about the result this client has. */
+  private newText(base: Sub["base"], u: Record<string, any>): string | null {
+    if (!base || base.tag !== (u.same ?? u.from)) return null;
+    if (u.same !== undefined) return base.text;
+    if (!Array.isArray(u.delta)) return null;
+    const text = edited(base.text, u.delta);
+    return checksum(text) === u.check ? text : null;
   }
 
   /** Sets a token (or a function returning one) sent with every request; re-runs subscriptions as that user. */
@@ -1048,8 +1178,7 @@ export class OnebaseClient {
         }
       }
       if (this.ready) {
-        this.raw({ type: "sub", id: sub.id, path, args: sub.args });
-        sub.sent = true;
+        this.sendSub(sub);
       }
     }
     sub.listeners.add(listener);

@@ -422,6 +422,22 @@ describe("who may see it", () => {
     expect([kept(), local()]).toEqual([0, null]);
   });
 
+  test("the same user after a reconnect: what the server says is unchanged is kept again", async () => {
+    tokens.set("zoe-1", "zoe");
+    await add("zoe", "x".repeat(5000)); // long enough for the server to name the result instead of sending it again
+    await signedIn("zoe-1");
+    const r = await visit(mine);
+    const before = client.localQueryResult("notes:mine", {});
+    sockets.at(-1)!.close();
+    await until(() => client.connectionState !== "open");
+    await until(() => client.connectionState === "open");
+    await settled();
+    expect(client.localQueryResult("notes:mine", {})).toBe(before);
+    stay();
+    r.unmount();
+    expect(kept()).toBe(1);
+  });
+
   test("a token that takes its time", async () => {
     await leftAs("ann-1");
     client.setAuth(async () => {

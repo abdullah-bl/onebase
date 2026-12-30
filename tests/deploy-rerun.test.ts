@@ -130,7 +130,7 @@ for (const D of DRIVERS) {
       runs.peak = 0;
       const { finish } = await deploying("v2");
       await finish();
-      expect(runs.peak).toBeLessThanOrEqual(driver.shared ? 32 : 8);
+      expect(runs.peak).toBeLessThanOrEqual(runtime.readGroups ? 64 : driver.shared ? 32 : 8);
       for (const got of all) expect([...got]).toEqual([{ v: "v1", texts: [] }, { v: "v2", texts: [] }]);
       expect(subs.waiting).toBe(0);
     });

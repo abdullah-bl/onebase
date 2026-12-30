@@ -77,6 +77,10 @@ type Entry = {
   keys: string[];
   /** What this entry counts for in the cache. */
   bytes: number;
+  /** Whether it is in the cache, and its neighbours there (see RecentEntries). */
+  cached: boolean;
+  older: Entry | null;
+  newer: Entry | null;
 };
 
 /** Hash key for an equality value, matching database.ts sameValue(): null and undefined are equal, objects compare as JSON. */
@@ -168,6 +172,45 @@ export function stableStringify(value: unknown, depth = 0): string {
 }
 
 /**
+ * The cached entries in order of use, as a linked list, so that using one or dropping the oldest
+ * takes the same time however many there are. A Map keeps a hole for each key it deletes until it
+ * next rebuilds itself: a key deleted and set again on every read has to get past all of its own.
+ */
+class RecentEntries {
+  size = 0;
+  /** The least recently used one. */
+  oldest: Entry | null = null;
+  private newest: Entry | null = null;
+
+  add(entry: Entry) {
+    if (entry.cached) return;
+    entry.cached = true;
+    entry.older = this.newest;
+    if (this.newest) this.newest.newer = entry;
+    else this.oldest = entry;
+    this.newest = entry;
+    this.size++;
+  }
+
+  delete(entry: Entry): boolean {
+    if (!entry.cached) return false;
+    entry.cached = false;
+    if (entry.older) entry.older.newer = entry.newer;
+    else this.oldest = entry.newer;
+    if (entry.newer) entry.newer.older = entry.older;
+    else this.newest = entry.older;
+    entry.older = entry.newer = null;
+    this.size--;
+    return true;
+  }
+
+  /** Makes a cached entry the most recently used one. */
+  touch(entry: Entry) {
+    if (entry !== this.newest && this.delete(entry)) this.add(entry);
+  }
+}
+
+/**
  * Shared, reactive query results. Identical subscriptions (same function, args and user)
  * share one execution; after each commit only queries whose reads overlap the writes re-run.
  * A function that never looks at who is asking is shared between users too.
@@ -182,8 +225,7 @@ export function stableStringify(value: unknown, depth = 0): string {
 export class SubscriptionManager {
   private entries = new Map<string, Entry>();
   private index = new SubscriptionIndex();
-  /** Cached entries, least recently used first. */
-  private cache = new Map<string, Entry>();
+  private cache = new RecentEntries();
   private cacheUsed = 0;
   private readonly cacheBytes: number;
   /** Entries executing right now, which see every commit whatever their index keys say. */
@@ -232,6 +274,7 @@ export class SubscriptionManager {
 
   private create(key: string, name: string, args: unknown, identity: UserIdentity | null, source: CallSource) {
     const entry: Entry = {
+      cached: false, older: null, newer: null,
       key, name, args, identity, shared: this.anonymous.has(name), source, listeners: new Map(), owners: new Map(), stale: false,
       readSet: null, last: null, lastJson: null, ok: false, running: null, dirty: false, urgent: false, execution: null, pending: [], keys: [], bytes: 0,
     };
@@ -320,7 +363,7 @@ export class SubscriptionManager {
       return shared.json;
     }
     if (!entry.ok || entry.stale) return run();
-    if (this.cache.delete(key)) this.cache.set(key, entry);
+    this.cache.touch(entry);
     this.runtime.calls.record(name, "query", source);
     return entry.lastJson!;
   }
@@ -335,16 +378,13 @@ export class SubscriptionManager {
     if (!entry.ok || entry.dirty || entry.stale || this.impure.has(entry.name) || bytes > this.cacheBytes / 4) return this.discard(entry);
     entry.last = null;
     entry.bytes = bytes;
-    this.cache.set(entry.key, entry);
+    this.cache.add(entry);
     this.cacheUsed += bytes;
-    for (const oldest of this.cache.values()) {
-      if (this.cacheUsed <= this.cacheBytes) break;
-      this.discard(oldest);
-    }
+    while (this.cacheUsed > this.cacheBytes && this.cache.oldest) this.discard(this.cache.oldest);
   }
 
   private uncache(entry: Entry) {
-    if (this.cache.delete(entry.key)) this.cacheUsed -= entry.bytes;
+    if (this.cache.delete(entry)) this.cacheUsed -= entry.bytes;
   }
 
   private discard(entry: Entry) {

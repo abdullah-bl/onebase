@@ -36,6 +36,8 @@ type Sub = {
   args: unknown;
   /** Sent on the current connection. */
   sent: boolean;
+  /** When it was opened. */
+  since: number;
   listeners: Set<Watcher>;
   /** What the server last sent. */
   server: QueryResult | null;
@@ -112,6 +114,12 @@ export type ClientOptions = {
    * to keep it in memory only, or any object with getItem / setItem / removeItem.
    */
   authStorage?: AuthStorage | null;
+  /**
+   * How long a query stays live after the last component that used it with useQuery or
+   * usePaginatedQuery is gone, so that going back to a screen shows it at once (default 10,000 ms).
+   * 0 ends it right away.
+   */
+  keepQueriesMs?: number;
   /**
    * Offline support (default off): the newest query results are cached and served stale while
    * disconnected (and after a reload), and mutations made while disconnected are queued and sent
@@ -290,6 +298,32 @@ const ONLINE_SPREAD_MS = 250;
  */
 const ONLINE_SILENCE_MS = 60_000;
 
+/**
+ * What the React hooks may keep live (see keep()). Each kept query costs the server re-runs, the
+ * network new results and the page memory, for something that may never be shown again.
+ */
+const KEEP = {
+  /** This many at most, and results of this size (see roughSize) together. The oldest go first. */
+  count: 20,
+  size: 1_000_000,
+  /** One that was open for less than this isn't kept: search as you type, or rows scrolling past. */
+  openedMs: 500,
+  /** One that changes more often than this while nobody sees it isn't kept any longer. */
+  changes: 2,
+};
+
+/** About how many bytes a result takes, counting only until it's more than `limit`. */
+function roughSize(value: unknown, limit: number): number {
+  const todo = [value];
+  let size = 0;
+  while (todo.length && size <= limit) {
+    const v = todo.pop();
+    size += typeof v === "string" ? v.length : 8;
+    if (v && typeof v === "object") for (const inner of Object.values(v)) todo.push(inner);
+  }
+  return size;
+}
+
 export class OnebaseClient {
   private ws: WebSocket | null = null;
   private subs = new Map<string, Sub>();
@@ -338,6 +372,11 @@ export class OnebaseClient {
   private cacheTimer: ReturnType<typeof setTimeout> | null = null;
   private stateListeners = new Set<(s: ConnectionState) => void>();
   private _state: ConnectionState = "connecting";
+  private readonly keepMs: number;
+  /** Queries kept live for a moment though no component uses them, by key, oldest first. */
+  private readonly kept = new Map<string, { size: number; end: () => void }>();
+  /** Results from before the server's last word on who is asking: perhaps another user's, so never kept. */
+  private readonly earlier = new WeakSet<QueryResult>();
   private readonly url: string;
   private readonly WS: typeof WebSocket;
 
@@ -345,6 +384,7 @@ export class OnebaseClient {
     this.url = syncUrl(address);
     this.httpUrl = httpUrl(address);
     this.WS = opts.webSocketConstructor ?? WebSocket;
+    this.keepMs = opts.keepQueriesMs ?? 10_000;
     this.storage = opts.authStorage !== undefined ? opts.authStorage : defaultStorage();
     this.storageKey = `onebase:auth:${this.httpUrl}`;
     if (opts.offline) {
@@ -399,6 +439,7 @@ export class OnebaseClient {
       this.ws = null;
       this.ready = false;
       this.authConfirmed = false;
+      this.endKept(); // no longer live
       // A call that was sent but not answered may or may not have run; don't silently retry it.
       const lost: Pending[] = [];
       for (const [requestId, p] of this.pending) {
@@ -471,6 +512,7 @@ export class OnebaseClient {
    */
   private async authenticate() {
     const run = ++this.authRun;
+    this.endKept();
     this.ready = false;
     this.authConfirmed = false;
     let token: string | null = null;
@@ -543,6 +585,8 @@ export class OnebaseClient {
   private onAuthAnswer(msg: { ok: boolean; ended?: boolean; identity?: unknown; error?: string }) {
     if (this.authAcks > 0) this.authAcks--;
     if (this.authAcks > 0) return; // a newer token is on the way
+    this.endKept();
+    for (const sub of this.subs.values()) if (sub.server) this.earlier.add(sub.server);
     if (msg.ok) {
       const subject = ((msg.identity as { subject?: string } | null)?.subject as string | null) ?? null;
       this.authAnswered(subject);
@@ -957,6 +1001,7 @@ export class OnebaseClient {
         const result = this.serverResult(sub, u, text);
         if (!result) continue;
         if (result.ok) this.cacheResult(sub.key, result.value);
+        this.earlier.delete(result); // the same as before, and now this user's for sure
         if (result === sub.server) continue;
         sub.server = result;
         changed.add(sub);
@@ -1031,6 +1076,7 @@ export class OnebaseClient {
 
   /** Sets a token (or a function returning one) sent with every request; re-runs subscriptions as that user. */
   setAuth(token: string | TokenFetcher | null) {
+    this.endKept();
     this.fetchToken = token === null ? null : typeof token === "function" ? token : () => token;
     this.authSubject = undefined; // unknown until the server answers for this token
     // Not connected yet: the next connection authenticates first anyway.
@@ -1117,7 +1163,7 @@ export class OnebaseClient {
     const key = subKey(path, args);
     let sub = this.subs.get(key);
     if (!sub) {
-      sub = { id: this.nextId++, key, path, args: args ?? {}, sent: false, listeners: new Set(), server: null, last: null };
+      sub = { id: this.nextId++, key, path, args: args ?? {}, sent: false, since: Date.now(), listeners: new Set(), server: null, last: null };
       this.subs.set(key, sub);
       this.subsById.set(sub.id, sub);
       // Offline: the newest cached result shows immediately, then the server's answer replaces it.
@@ -1139,6 +1185,7 @@ export class OnebaseClient {
     const s = sub;
     // Deliver a cached result asynchronously so callers can hold the unsubscribe function first.
     if (s.last) queueMicrotask(() => s.listeners.has(listener) && s.last && listener(s.last));
+    this.kept.get(key)?.end(); // in use again
     return () => {
       s.listeners.delete(listener);
       if (s.listeners.size === 0) {
@@ -1147,6 +1194,48 @@ export class OnebaseClient {
         if (s.sent) this.raw({ type: "unsub", id: s.id });
       }
     };
+  }
+
+  /**
+   * For the React hooks, just before a component stops using a query: keeps it live a little longer
+   * (`keepQueriesMs`), by watching it in the component's place. Returns a function that ends this
+   * early; so does anything that uses the query again. Does nothing for a query that is loading or
+   * failed, or while the connection or who is asking is in doubt: those end with the component.
+   */
+  keep(query: FunctionLike, args: unknown): () => void {
+    const key = subKey(getFunctionName(query), args);
+    const sub = this.subs.get(key);
+    const no = () => {};
+    if (!(this.keepMs > 0) || !this.ready || this.ws?.readyState !== 1 || this.authAcks > 0) return no;
+    if (!sub?.server?.ok || this.earlier.has(sub.server) || Date.now() - sub.since < KEEP.openedMs) return no;
+    if (sub.listeners.size > 1) return no; // the last one to leave keeps it
+    const size = roughSize(sub.server.value, KEEP.size);
+    if (size > KEEP.size) return no;
+    let told = 0; // the result it has now comes first
+    const stop = this.watch(query, args, (r) => {
+      if ((r && !r.ok) || ++told > KEEP.changes + 1) end();
+    });
+    const end = () => {
+      if (this.kept.get(key) !== entry) return; // ended, and perhaps kept again since
+      this.kept.delete(key);
+      clearTimeout(timer);
+      stop();
+    };
+    const timer = setTimeout(end, this.keepMs);
+    const entry = { size, end };
+    this.kept.set(key, entry);
+    let total = 0;
+    for (const k of this.kept.values()) total += k.size;
+    for (const k of this.kept.values()) {
+      if (this.kept.size <= KEEP.count && total <= KEEP.size) break;
+      total -= k.size;
+      k.end();
+    }
+    return end;
+  }
+
+  private endKept() {
+    for (const { end } of this.kept.values()) end();
   }
 
   /** Latest known result for a subscribed query, if any. */
@@ -1199,6 +1288,7 @@ export class OnebaseClient {
 
   close() {
     this.closed = true;
+    this.endKept();
     clearTimeout(this.silenceTimer);
     browserEvents.removeEventListener?.("online", this.onOnline);
     browserEvents.document?.removeEventListener?.("visibilitychange", this.onVisible);

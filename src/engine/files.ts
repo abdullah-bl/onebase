@@ -466,6 +466,8 @@ export class FileStore {
 
   /** Deleted files whose bytes may still be there, by id. */
   async deletedFiles(tx: Exec, after: string, limit = 500): Promise<string[]> {
+    // Usually there are none. That's faster to see without the order of the ids, when there are many reservations.
+    if (!after && !(await tx.get(`SELECT 1 AS ok FROM _upload_reservations WHERE size = ${DELETED} LIMIT 1`))) return [];
     const rows = await tx.all(`SELECT id FROM _upload_reservations WHERE size = ${DELETED} AND id > ? ORDER BY id LIMIT ${limit}`, [after]);
     return rows.map((r) => r.id as string);
   }

@@ -124,6 +124,58 @@ for (const reopened of [false, true]) {
       expect([...first.value.page, ...next.value.page].map((d: any) => d.rank)).toEqual(expected.slice(0, 20));
     });
 
+    /** Every way to page on from the middle of an index, and what narrows it. */
+    const later: Record<string, (db: any) => any> = {
+      "no range": (db) => db.query("notes").withIndex("by_rank"),
+      "gte and lte": (db) => db.query("notes").withIndex("by_rank", (q: any) => q.gte("rank", 100).lte("rank", 90_000)),
+      "two fields": (db) => db.query("notes").withIndex("by_owner_rank"),
+      "q.eq()": (db) => db.query("notes").withIndex("by_owner_rank", (q: any) => q.eq("owner", "u3")),
+      "q.eq() and gt": (db) => db.query("notes").withIndex("by_owner_rank", (q: any) => q.eq("owner", "u3").gt("rank", 100)),
+      "a filter": (db) => db.query("notes").withIndex("by_rank").filter((f: any) => f.eq(f.field("tag"), "t1")),
+    };
+    for (const [name, q] of Object.entries(later)) {
+      test.each(["asc", "desc"] as const)(`later pages start at their cursor: ${name}, %s`, async (dir) => {
+        const all = (await run((db) => q(db).order(dir).collect())).value.map((d: any) => d._id);
+        const size = Math.ceil(all.length / 6);
+        const seen: string[] = [];
+        for (let cursor: string | null = null, isDone = false; !isDone; ) {
+          const from: string | null = cursor;
+          const next = await run((db) => q(db).order(dir).paginate({ numItems: size, cursor: from }));
+          const again = await run((db) => q(db).order(dir).paginate({ numItems: size, cursor: from, endCursor: next.value.continueCursor }));
+          expect(again.value.page).toEqual(next.value.page);
+          for (const { plan } of from ? [next, again] : [again]) {
+            const reads = plan.split(" | ").filter((line) => line.includes(" documents "));
+            expect(reads.length).toBeGreaterThan(0);
+            // SCAN would read the index from its start; a SEARCH with no more than the q.eq(), its whole group.
+            for (const line of reads) expect(line).toMatch(name.startsWith("q.eq()") ? /^SEARCH .*__by_owner_rank \(<expr>=\? AND / : /^SEARCH .*__by_(owner_)?rank \(/);
+            expect(plan).not.toContain("TEMP B-TREE");
+          }
+          seen.push(...next.value.page.map((d: any) => d._id));
+          ({ continueCursor: cursor, isDone } = next.value);
+        }
+        expect(seen).toEqual(all);
+      });
+    }
+
+    test("a bound the cursor has passed isn't where a page starts", async () => {
+      const q = (db: any) => db.query("notes").withIndex("by_rank", (r: any) => r.gt("rank", 0)).order("asc");
+      const first = await run((db) => q(db).paginate({ numItems: 2000, cursor: null }));
+      const { plan } = await run((db) => q(db).paginate({ numItems: 10, cursor: first.value.continueCursor }));
+      expect(plan).toContain("(<expr>=? AND (ct,id)>(?,?))");
+      expect(plan).toContain("(<expr>>?)");
+      const { sql } = await run((db) => q(db).paginate({ numItems: 10, cursor: first.value.continueCursor }));
+      expect(sql).toContain("+json_extract(doc, '$.rank') > ?");
+      expect(sql).toEndWith("LIMIT 11");
+    });
+
+    test("an end cursor before the start gives an empty page", async () => {
+      const q = (db: any) => db.query("notes").withIndex("by_rank");
+      const a = (await run((db) => q(db).paginate({ numItems: 1500, cursor: null }))).value.continueCursor;
+      const b = (await run((db) => q(db).paginate({ numItems: 50, cursor: a }))).value.continueCursor;
+      expect((await run((db) => q(db).paginate({ numItems: 50, cursor: a, endCursor: b }))).value.page).toHaveLength(50);
+      expect((await run((db) => q(db).paginate({ numItems: 50, cursor: b, endCursor: a }))).value.page).toEqual([]);
+    });
+
     test("an index that names _creationTime itself is read in order", async () => {
       const { plan } = await run((db) => db.query("notes").withIndex("by_rank_time").take(10));
       expect(plan).toContain("USING INDEX cl_notes__by_rank_time");

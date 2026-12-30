@@ -130,10 +130,14 @@ describe("auth messages on one connection", () => {
   });
 });
 
-/** A client on a plain socket, which can stop reading. Messages come out as the server framed them. */
-async function rawClient() {
+/**
+ * A client on a plain socket, which can stop reading. Messages come out as the server framed them.
+ * It answers pings like any WebSocket client, unless `answers` is off: then they are kept in `pings`.
+ */
+async function rawClient(answers = true) {
   const socket = net.connect(port, "127.0.0.1");
-  const state = { got: [] as any[], closed: false };
+  const state = { got: [] as any[], closed: false, pings: [] as Buffer[] };
+  const frame = (op: number, p: Buffer) => socket.write(Buffer.concat([Buffer.from([0x80 | op, 0x80 | p.length, 0, 0, 0, 0]), p])); // under 126 bytes; masked with zeros
   let buffer = Buffer.alloc(0);
   let open = false;
   socket.on("error", () => {});
@@ -152,7 +156,9 @@ async function rawClient() {
       if (buffer.length < header) return;
       const size = short === 126 ? buffer.readUInt16BE(2) : short === 127 ? Number(buffer.readBigUInt64BE(2)) : short;
       if (buffer.length < header + size) return;
-      if ((buffer[0]! & 15) === 1) state.got.push(JSON.parse(buffer.subarray(header, header + size).toString()));
+      const payload = buffer.subarray(header, header + size);
+      if ((buffer[0]! & 15) === 1) state.got.push(JSON.parse(payload.toString()));
+      if ((buffer[0]! & 15) === 9) answers ? frame(10, payload) : state.pings.push(Buffer.from(payload));
       buffer = buffer.subarray(header + size);
     }
   });
@@ -160,14 +166,13 @@ async function rawClient() {
   await until(() => open);
   return Object.assign(state, {
     socket,
-    send: (o: unknown) => {
-      const p = Buffer.from(JSON.stringify(o)); // under 126 bytes; masked with zeros
-      socket.write(Buffer.concat([Buffer.from([0x81, 0x80 | p.length, 0, 0, 0, 0]), p]));
-    },
+    send: (o: unknown) => void frame(1, Buffer.from(JSON.stringify(o))),
+    /** Answers the newest ping, which says that everything before it was read. */
+    answer: () => void frame(10, state.pings.splice(0).at(-1)!),
   });
 }
 
-const write = (version: number) => app.runtime.runMutation("t:write", { version, size: 2 * 2 ** 20 });
+const write = (version: number, size = 2 * 2 ** 20) => app.runtime.runMutation("t:write", { version, size });
 
 test("a client that falls behind skips to the newest results, in order with its calls", async () => {
   await write(0);
@@ -238,4 +243,86 @@ test("a client that doesn't read its answers is disconnected, not left with some
   expect(await until(() => app.runtime.stats.connections === 0)).toBe(true);
   slow.socket.resume();
   expect(await until(() => slow.closed)).toBe(true);
+}, 20_000);
+
+test("a client that stops reading isn't sent results it doesn't read", async () => {
+  await write(0, 200_000);
+  const slow = await rawClient();
+  slow.send({ type: "sub", id: 1, path: "t:blob", args: {} });
+  await until(() => slow.got.length === 1);
+  slow.socket.pause();
+  for (let i = 1; i <= 60; i++) {
+    await write(i, 200_000);
+    await Bun.sleep(5);
+  }
+  slow.socket.resume();
+  expect(await until(() => slow.got.at(-1)?.value?.version === 60)).toBe(true);
+  // 12 MB of results: at most the first 1 MB was on its way, wherever the system kept it. Without
+  // a limit it's what fits in the system's buffers, 20 or more.
+  expect(slow.got.length).toBeLessThan(12);
+  slow.socket.destroy();
+}, 20_000);
+
+test("new results wait until the client says it has read the last ones, but not a new query's first", async () => {
+  await write(0);
+  const slow = await rawClient(false);
+  const versions = (id: number) => slow.got.filter((m) => m.id === id).map((m) => m.value.version ?? m.value);
+  slow.send({ type: "sub", id: 1, path: "t:blob", args: {} });
+  await until(() => slow.pings.length === 1);
+  await write(1);
+  await write(2);
+  slow.send({ type: "sub", id: 2, path: "t:version", args: {} });
+  expect(await until(() => versions(2).length === 1)).toBe(true);
+  await write(3);
+  await Bun.sleep(100);
+  expect(versions(1)).toEqual([0]);
+  expect(versions(2)).toEqual([2]);
+  slow.answer();
+  expect(await until(() => versions(1).length === 2)).toBe(true);
+  await until(() => slow.pings.length > 0);
+  slow.answer();
+  expect(await until(() => versions(2).length === 2)).toBe(true);
+  expect(versions(1)).toEqual([0, 3]);
+  expect(versions(2)).toEqual([2, 3]);
+  slow.socket.destroy();
+}, 20_000);
+
+test("a client that can't answer pings still gets its results", async () => {
+  await write(0);
+  const slow = await rawClient(false);
+  slow.send({ type: "sub", id: 1, path: "t:blob", args: {} });
+  await until(() => slow.got.length === 1);
+  for (let i = 1; i <= 3; i++) await write(i);
+  expect(await until(() => slow.got.at(-1)?.value?.version === 3, 8000)).toBe(true); // after 5 s without an answer
+  for (let i = 4; i <= 8; i++) {
+    await write(i);
+    expect(await until(() => slow.got.at(-1)?.value?.version === i, 1000)).toBe(true); // and from then on at once
+  }
+  slow.socket.destroy();
+}, 20_000);
+
+test("clients that stop and go on at random never go back, and all end on the newest results", async () => {
+  await write(0, 1000);
+  const clients = await Promise.all(Array.from({ length: 12 }, () => rawClient()));
+  for (const c of clients) for (const [id, path] of [[1, "t:blob"], [2, "t:version"]] as const) c.send({ type: "sub", id, path, args: {} });
+  await until(() => clients.every((c) => c.got.length === 2));
+  for (let i = 1; i <= 150; i++) {
+    for (const c of clients) {
+      if (Math.random() < 0.1) c.socket.isPaused() ? c.socket.resume() : c.socket.pause();
+      if (Math.random() < 0.02) c.send({ type: "sub", id: 1, path: "t:blob", args: {} }); // starts over
+    }
+    await write(i, Math.floor(Math.random() * 400_000));
+    if (i % 3 === 0) await Bun.sleep(5);
+  }
+  for (const c of clients) c.socket.resume();
+  const seen = (c: (typeof clients)[number], id: number) => c.got.filter((m) => m.id === id).map((m) => m.value.version ?? m.value);
+  expect(await until(() => clients.every((c) => [1, 2].every((id) => seen(c, id).at(-1) === 150)))).toBe(true);
+  await Bun.sleep(100);
+  for (const c of clients) {
+    for (const id of [1, 2]) {
+      expect(seen(c, id)).toEqual([...seen(c, id)].sort((a, b) => a - b));
+      expect(seen(c, id).at(-1)).toBe(150);
+    }
+    c.socket.destroy();
+  }
 }, 20_000);

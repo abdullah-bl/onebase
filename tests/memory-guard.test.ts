@@ -20,7 +20,8 @@ const schema = defineSchema({ blobs: defineTable({ version: v.number(), pad: v.s
 const modules = {
   t: {
     blob: query({ args: {}, handler: (ctx) => ctx.db.query("blobs").order("desc").first() }),
-    write: mutation({ args: { version: v.number() }, handler: (ctx, { version }) => ctx.db.insert("blobs", { version, pad: "x".repeat(2 * MB) }) }),
+    big: query({ args: { size: v.number() }, handler: async (_ctx, { size }) => "x".repeat(size) }),
+    write: mutation({ args: { version: v.number(), size: v.optional(v.number()) }, handler: (ctx, { version, size }) => ctx.db.insert("blobs", { version, pad: "x".repeat(size ?? 2 * MB) }) }),
   },
 };
 
@@ -97,10 +98,12 @@ test("clients that aren't reading are let go when memory is short; the others st
   slow.on("data", (d) => (bytes += d.length));
   slow.write("GET /api/sync HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n");
   await until(() => bytes > 0);
-  const sub = Buffer.from('{"type":"sub","id":1,"path":"t:blob","args":{}}');
-  slow.write(Buffer.concat([Buffer.from([0x81, 0x80 | sub.length, 0, 0, 0, 0]), sub]));
+  const send = (text: string) => slow.write(Buffer.concat([Buffer.from([0x81, 0x80 | text.length, 0, 0, 0, 0]), Buffer.from(text)]));
+  send('{"type":"sub","id":1,"path":"t:blob","args":{}}');
   await until(() => bytes > 2 * MB);
   slow.pause();
+  // Answers to calls are never left out, so these wait in the server.
+  for (let i = 0; i < 5; i++) send(`{"type":"call","requestId":${i},"kind":"query","path":"t:big","args":{"size":${2 * MB}}}`);
   for (let i = 1; i <= 15; i++) {
     await app.runtime.runMutation("t:write", { version: i });
     await Bun.sleep(5);
@@ -117,6 +120,31 @@ test("clients that aren't reading are let go when memory is short; the others st
   slow.destroy();
   healthy.ws.close();
 }, 20_000);
+
+test("with much unread by all clients together, the next result waits until a client has read the last one", async () => {
+  await app.runtime.runMutation("t:write", { version: 0, size: 100_000 });
+  const socket = net.connect(app.server.port!, "127.0.0.1");
+  let got = "";
+  const versions = () => [...got.matchAll(/"version":(\d+)/g)].map((m) => Number(m[1]));
+  socket.on("data", (d) => (got += d.toString("latin1")));
+  socket.write("GET /api/sync HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n");
+  await until(() => got.length > 0);
+  const frame = (op: number, p: Buffer) => socket.write(Buffer.concat([Buffer.from([0x80 | op, 0x80 | p.length, 0, 0, 0, 0]), p]));
+  use.limit = 300_000; // a quarter of it is less than one result
+  await Bun.sleep(250);
+  frame(1, Buffer.from('{"type":"sub","id":1,"path":"t:blob","args":{}}'));
+  await until(() => versions().length === 1);
+  await app.runtime.runMutation("t:write", { version: 1, size: 100_000 });
+  await app.runtime.runMutation("t:write", { version: 2, size: 100_000 });
+  await Bun.sleep(100);
+  expect(versions()).toEqual([0]);
+  const ping = /\x89[\x01-\x7d](\d+)/.exec(got)![1]!;
+  frame(10, Buffer.from(ping));
+  expect(await until(() => versions().length === 2)).toBe(true);
+  expect(versions()).toEqual([0, 2]);
+  use.limit = 1000 * MB;
+  socket.destroy();
+});
 
 test("the gauge reads the nearest cgroup limit, without the file cache", () => {
   const cgroup = join(root, "cgroup");

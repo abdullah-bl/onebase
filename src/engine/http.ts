@@ -218,6 +218,19 @@ type SocketData = {
   held: { updates: unknown[]; results: Map<number, unknown> };
 };
 
+/** What a connection was sent and is known to have read, both in bytes since it opened. */
+type Unread = {
+  sent: number;
+  read: number;
+  /** The pings it hasn't answered yet, oldest first: how much had been sent by then, and when that was. */
+  asked: { sent: number; at: number }[];
+  /** `sent` at the last ping. */
+  lastAsked: number;
+  /** Whether it answers pings; null until that is known. Nothing is counted for one that doesn't. */
+  answers: boolean | null;
+  timer?: ReturnType<typeof setTimeout>;
+};
+
 /** Live queries one connection may hold. Each one costs memory and a re-run when its data changes. */
 const MAX_SUBS_PER_SOCKET = 1000;
 /**
@@ -225,6 +238,22 @@ const MAX_SUBS_PER_SOCKET = 1000;
  * after that can't be queued, so the connection is closed.
  */
 const MAX_UNREAD_BYTES = 16 * 2 ** 20;
+/**
+ * Before any of that counts, the system itself takes up to 4 MB per connection, and doesn't give
+ * them back at once when the connection is closed: a few hundred phones with a dark screen can fill
+ * a small server. So a client is asked how far it has read, with a ping after this many bytes.
+ * Browsers and WebSocket libraries answer those by themselves, in order with the messages.
+ */
+const ASK_EVERY = 64 * 2 ** 10;
+/** New results of live queries wait while a client has this much unread. */
+const MAX_UNREAD = 2 ** 20;
+/** Or this much, when it hasn't answered for a while: it's on a slow network, or gone. */
+const SLOW_UNREAD = 128 * 2 ** 10;
+const SLOW_MS = 500;
+/** Or anything it was asked about, once all clients together have this share of the memory limit unread. */
+const UNREAD_SHARE = 0.25;
+/** A client that has answered no ping at all after this long is taken for one that can't, and not waited for. */
+const ANSWER_MS = 5_000;
 /** How often memory is looked at while clients are connected. */
 const MEMORY_CHECK_MS = 100;
 /**
@@ -365,15 +394,20 @@ export function serve(opts: ServeOptions): Server<SocketData> {
 
   // ---- Clients that can't keep up, and running short of memory ----
 
-  type QueryUpdate = { update: object; json?: string };
-  /** Connections with messages still waiting to be sent, the one behind the longest first. */
+  type QueryUpdate = { update: object; json?: string; first?: boolean };
+  /** Connections with messages still waiting to be sent or read, the one behind the longest first. */
   const behind = new Set<ServerWebSocket<SocketData>>();
   /** For those, the newest result of each query that changed since, sent once they've caught up. */
   const newest = new Map<ServerWebSocket<SocketData>, Map<number, QueryUpdate>>();
+  /** How far each connection has read, from the first message on. */
+  const reading = new Map<ServerWebSocket<SocketData>, Unread>();
 
   const memoryUse = opts.memoryUse === undefined ? (/^(0|off|false|no)$/i.test(process.env.ONEBASE_MEMORY_GUARD ?? "") ? null : memoryGauge()) : opts.memoryUse;
   let memoryTimer: ReturnType<typeof setInterval> | null = null;
   let refusing = false;
+  /** What all clients together haven't read yet, in bytes, and the memory limit it's held against. */
+  let unread = 0;
+  let memoryLimit = Infinity;
   let memoryLogged = -Infinity;
   const warnMemory = ({ used, limit }: MemoryUse, doing: string) => {
     if (performance.now() - memoryLogged < 60_000) return;
@@ -383,12 +417,14 @@ export function serve(opts: ServeOptions): Server<SocketData> {
   const checkMemory = () => {
     const use = memoryUse?.();
     refusing = Boolean(use && use.used + sockets.size * CLOSING_BYTES > use.limit * REFUSE_ABOVE);
+    memoryLimit = use?.limit ?? Infinity;
     if (!use || !behind.size || use.used <= use.limit * DROP_SLOW_ABOVE) return;
+    // Closing frees only what the server itself holds for them, not what the system does.
+    const stuck = [...behind].filter((ws) => ws.getBufferedAmount() > 0);
+    if (!stuck.length) return;
     warnMemory(use, "disconnecting clients that aren't reading what they're sent");
     // A few at a time, in case that is enough. They reconnect and get current results.
-    let drop = Math.ceil(behind.size / 4);
-    for (const ws of behind) {
-      if (drop-- === 0) break;
+    for (const ws of stuck.slice(0, Math.ceil(stuck.length / 4))) {
       behind.delete(ws);
       runtime.stats.droppedSlow++;
       ws.terminate(); // not close(): that waits for the client to read everything first
@@ -410,7 +446,51 @@ export function serve(opts: ServeOptions): Server<SocketData> {
    * reconnects and gets current results.
    */
   const sendNow = (ws: ServerWebSocket<SocketData>, text: string) => {
-    if (ws.readyState === 1 && ws.send(text) === -1) behind.add(ws); // -1: queued, not sent yet
+    if (ws.readyState !== 1) return;
+    const bytes = ws.send(text);
+    if (bytes === 0) return; // too much was queued already: the connection is closed
+    if (bytes === -1) behind.add(ws); // -1: queued, not sent yet
+    let u = reading.get(ws);
+    if (!u) reading.set(ws, (u = { sent: 0, read: 0, asked: [], lastAsked: 0, answers: null }));
+    if (u.answers === false) return;
+    const size = bytes > 0 ? bytes : text.length;
+    u.sent += size;
+    unread += size;
+    if (u.sent - u.lastAsked < ASK_EVERY) return;
+    u.lastAsked = u.sent;
+    u.asked.push({ sent: u.sent, at: performance.now() });
+    ws.ping(String(u.sent));
+    if (u.answers === null) u.timer ??= setTimeout(cannotAnswer, ANSWER_MS, ws, u);
+  };
+  /** The answer to a ping: the client has read everything sent before it. */
+  const answered = (ws: ServerWebSocket<SocketData>, sent: number) => {
+    const u = reading.get(ws);
+    if (!u || !sent) return; // Bun's own pings are empty
+    clearTimeout(u.timer);
+    u.answers = true;
+    const index = u.asked.findIndex((a) => a.sent === sent);
+    if (index < 0) return;
+    u.asked.splice(0, index + 1);
+    unread -= sent - u.read;
+    u.read = sent;
+    if (behind.has(ws)) caughtUp(ws);
+  };
+  const cannotAnswer = (ws: ServerWebSocket<SocketData>, u: Unread) => {
+    u.answers = false;
+    forgetUnread(u);
+    caughtUp(ws);
+  };
+  const forgetUnread = (u: Unread) => {
+    clearTimeout(u.timer);
+    unread -= u.sent - u.read;
+    u.read = u.lastAsked = u.sent;
+    u.asked = [];
+  };
+  const tooMuchUnread = (ws: ServerWebSocket<SocketData>) => {
+    const u = reading.get(ws);
+    const mine = u ? u.sent - u.read : 0;
+    if (!u || mine < ASK_EVERY) return false; // it may not have been asked about this yet
+    return mine >= MAX_UNREAD || unread > memoryLimit * UNREAD_SHARE || (mine >= SLOW_UNREAD && performance.now() - u.asked[0]!.at > SLOW_MS);
   };
   /** Anything but a query update. Results that were waiting go first, so the client sees things in order. */
   const sendText = (ws: ServerWebSocket<SocketData>, text: string) => {
@@ -444,12 +524,16 @@ export function serve(opts: ServeOptions): Server<SocketData> {
     behind.delete(ws);
     const waiting = newest.get(ws);
     if (!waiting) return;
-    for (const [id, { update, json }] of waiting) {
-      if (behind.has(ws)) return;
+    for (const [id, { update, json, first }] of waiting) {
+      if (ws.getBufferedAmount() > 0) return void behind.add(ws);
+      if (!first && tooMuchUnread(ws)) {
+        behind.add(ws);
+        continue;
+      }
       waiting.delete(id);
       sendNow(ws, updateText(id, update, json));
     }
-    newest.delete(ws);
+    if (!waiting.size) newest.delete(ws);
   };
 
   /**
@@ -459,14 +543,19 @@ export function serve(opts: ServeOptions): Server<SocketData> {
    *
    * A client that is behind gets only the newest result of each query, once it has caught up:
    * queueing every one in between would cost memory for data that is already out of date.
+   *
+   * `first`: the result a new subscription waits for. It is sent whatever else is still unread, so
+   * that a page with a lot of data loads as fast as the network can.
    */
-  const pushUpdate = (ws: ServerWebSocket<SocketData>, id: number, update: object, json?: string) => {
+  const pushUpdate = (ws: ServerWebSocket<SocketData>, id: number, update: object, json?: string, first = false) => {
     if (ws.data.committed.size) return void ws.data.held.updates.push({ type: "update", id, ...update });
-    if (!behind.has(ws)) return sendNow(ws, updateText(id, update, json));
+    if (first ? ws.getBufferedAmount() === 0 : !behind.has(ws) && !tooMuchUnread(ws)) return sendNow(ws, updateText(id, update, json));
+    behind.add(ws);
     let waiting = newest.get(ws);
     if (!waiting) newest.set(ws, (waiting = new Map()));
+    first ||= waiting.get(id)?.first ?? false;
     waiting.delete(id); // so that it goes to the end
-    waiting.set(id, { update, json });
+    waiting.set(id, { update, json, first });
   };
 
   const reply = (ws: ServerWebSocket<SocketData>, msg: { requestId: number }) => {
@@ -499,7 +588,12 @@ export function serve(opts: ServeOptions): Server<SocketData> {
     }
     try {
       const { name } = runtime.resolve(path, "query", false);
-      const unsubscribe = subscriptions.subscribe(name, args, ws.data.identity, (update, json) => pushUpdate(ws, id, update, json), ws);
+      let first = counted; // not when the server itself starts it again
+      const push = (update: object, json?: string) => {
+        pushUpdate(ws, id, update, json, first);
+        first = false;
+      };
+      const unsubscribe = subscriptions.subscribe(name, args, ws.data.identity, push, ws);
       ws.data.subs.set(id, { path, args, unsubscribe });
     } catch (err) {
       const e = runtime.toClientError(err);
@@ -826,7 +920,11 @@ export function serve(opts: ServeOptions): Server<SocketData> {
         handleMessage(ws, msg).catch((err) => runtime.log.error(`sync: ${err instanceof Error ? err.message : String(err)}`));
       },
       drain: caughtUp,
+      pong: (ws, data) => answered(ws, Number(data.toString())),
       close(ws) {
+        const u = reading.get(ws);
+        if (u) forgetUnread(u);
+        reading.delete(ws);
         sockets.delete(ws);
         behind.delete(ws);
         newest.delete(ws);

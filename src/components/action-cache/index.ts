@@ -95,6 +95,29 @@ const release = mutation({
   },
 });
 
+/** The keys starting with `prefix`, as bounds in code point order: from the prefix up to the first text after all of them. */
+export function prefixBounds(prefix: string): { from: string; before: string | null } {
+  // Half a surrogate pair isn't text a database can hold, so the range is that of what comes before it.
+  const half = prefix.search(/\p{Surrogate}/u);
+  const from = half < 0 ? prefix : prefix.slice(0, half);
+  const rest = from.replace(/\u{10ffff}+$/u, ""); // nothing sorts after the highest character
+  const last = Array.from(rest.slice(-2)).at(-1);
+  if (last === undefined) return { from, before: null };
+  const next = last === "\ud7ff" ? 0xe000 : last.codePointAt(0)! + 1; // past the surrogates
+  return { from, before: rest.slice(0, -last.length) + String.fromCodePoint(next) };
+}
+
+/** Every entry that may start with `prefix`: some don't, so check. */
+async function withPrefix(ctx: { db: any; component: { codePointOrder?: boolean } }, prefix: string) {
+  // Postgres orders text by its collation, where keys with one prefix needn't be next to each other.
+  if (!ctx.component.codePointOrder) return ctx.db.query("entries").collect();
+  const { from, before } = prefixBounds(prefix);
+  return ctx.db
+    .query("entries")
+    .withIndex("by_key", (q: any) => (before === null ? q.gte("key", from) : q.gte("key", from).lt("key", before)))
+    .collect();
+}
+
 /** Forgets one key (or every key with a prefix, when `prefix` is passed). */
 const invalidate = mutation({
   args: { key: v.optional(v.string()), prefix: v.optional(v.string()) },
@@ -102,7 +125,7 @@ const invalidate = mutation({
     if (key === undefined && prefix === undefined) throw new Error("invalidate: pass key or prefix.");
     const rows = key !== undefined
       ? [await ctx.db.query("entries").withIndex("by_key", (q: any) => q.eq("key", key)).first()]
-      : await ctx.db.query("entries").collect();
+      : await withPrefix(ctx, prefix!);
     let n = 0;
     for (const row of rows) {
       if (row && (prefix === undefined || row.key.startsWith(prefix))) {

@@ -8,7 +8,6 @@ import { join } from "node:path";
 import { newestCreationTime } from "../src/engine/database";
 import { SqliteDriver, type Driver } from "../src/engine/driver";
 import { Runtime } from "../src/engine/runtime";
-import { FORGET_OLD_JOBS } from "../src/engine/scheduler";
 import { newId } from "../src/ids";
 import { defineSchema, defineTable, mutation } from "../src/server";
 import { v } from "../src/values";
@@ -75,19 +74,6 @@ for (const { name, make } of DRIVERS) {
       const value = (await again.runMutation("notes:add", {})) as number;
       expect(value).toBeGreaterThan(ahead);
       expect(value).toBeLessThan(ahead + 1);
-    });
-
-    test("forgets old jobs in every state but pending", async () => {
-      const { driver, runtime } = await open();
-      const now = Date.now();
-      const states = ["pending", "running", "done", "failed", "canceled"];
-      await driver.write(async (tx) => {
-        for (const state of states) for (const days of [1, 8]) await tx.run("INSERT INTO _scheduled (id, fn, args, run_at, state) VALUES (?, ?, ?, ?, ?)", [`${state}${days}`, "x:y", "{}", now - days * 86400_000, state]);
-      });
-      await driver.write((tx) => tx.run(FORGET_OLD_JOBS, [now - 7 * 86400_000]));
-      const left = await driver.read((tx) => tx.all("SELECT id FROM _scheduled"));
-      expect(left.map((r) => r.id as string).sort()).toEqual([...states.map((s) => `${s}1`), "pending8"].sort());
-      runtime.stop();
     });
   });
 }

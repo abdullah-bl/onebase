@@ -36,6 +36,12 @@ const modules = {
           .withIndex("by_channel", (q) => q.eq("channel", channel))
           .collect(),
     }),
+    inChannelBy: query({
+      args: { channel: v.string(), author: v.string() },
+      handler: (ctx, { channel, author }) =>
+        ctx.db.query("messages").withIndex("by_channel_author", (q) => q.eq("channel", channel as any).eq("author", author)).collect(),
+    }),
+    reassign: mutation({ args: { id: v.id("messages"), author: v.string() }, handler: (ctx, { id, author }) => ctx.db.patch(id, { author }) }),
     all: query({ args: {}, handler: (ctx) => ctx.db.query("messages").collect() }),
     byAuthor: query({
       args: { author: v.string() },
@@ -330,7 +336,34 @@ for (const D of DRIVERS) describe(D.name, () => {
       // Unsubscribing removes entries from the index.
       stops.forEach((stop) => stop());
       expect((subs as any).index.always.size + [...(subs as any).index.byKey.values()].reduce((n: number, s: Set<unknown>) => n + s.size, 0)).toBe(1);
-      expect([...(subs as any).index.paths.get("messages")]).toEqual([["channel", 1]]);
+      expect([...(subs as any).index.paths.get("messages")]).toEqual([["channel", { paths: ["channel"], uses: 1 }]]);
+    });
+
+    test("a commit only checks subscriptions whose every equality field fits, not all that share the first", async () => {
+      const subs = new SubscriptionManager(runtime, { cacheBytes: 0 });
+      let checks = 0;
+      const affected = (subs as any).affected.bind(subs);
+      (subs as any).affected = (...a: unknown[]) => (checks++, affected(...a));
+      const latest: Record<string, number> = {};
+      const stops: (() => void)[] = [];
+      await Promise.all(
+        Array.from({ length: 300 }, (_, i) =>
+          new Promise<void>((resolve) =>
+            stops.push(subs.subscribe("messages:inChannelBy", { channel: "c", author: `a${i}` }, null, (u) => (resolve(), (latest[`a${i}`] = u.ok ? (u.value as any[]).length : -1)))),
+          )),
+      );
+      checks = 0;
+      await m("messages:send", { channel: "c", author: "nobody", body: "1" });
+      expect(checks).toBe(0); // not 300
+      const id = await m("messages:send", { channel: "c", author: "a7", body: "1" });
+      expect(checks).toBe(1);
+      expect([latest.a7, latest.a8]).toEqual([1, 0]);
+      checks = 0;
+      await m("messages:reassign", { id, author: "a8" }); // leaves one range, enters another
+      expect(checks).toBe(2);
+      expect([latest.a7, latest.a8]).toEqual([0, 1]);
+      stops.forEach((stop) => stop());
+      expect([(subs as any).index.byKey.size, (subs as any).index.paths.get("messages").size]).toEqual([0, 0]);
     });
 
     test("identical subscriptions share one execution", async () => {

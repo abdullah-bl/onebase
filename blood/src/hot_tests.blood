@@ -1,0 +1,102 @@
+namespace onebase.hot
+
+/// The table `jobs` as `tables` keeps it, with an index for each of these lists of fields. Its names in SQLite are cl_0, cl_1, ...
+priv fn jobs(indexes: [[str]]) -> (Vec<u32>, std.bytes.Bytes) {
+    let words: Vec<u32> = [1, 0]
+    let text = std.bytes.Bytes.new()
+    let begins: Vec<u32> = []
+    for i in 0..indexes.len() {
+        let fields: Vec<u32> = []
+        for path in indexes[i] {
+            fields.push(words.len().to_u32())
+            put_text(mut words, mut text, path)
+            words.push(0) // only writes ask for a field's parts
+        }
+        begins.push(words.len().to_u32())
+        put_text(mut words, mut text, "by_$i")
+        put_text(mut words, mut text, "cl_$i")
+        words.push(fields.len().to_u32())
+        for f in fields { words.push(f) }
+    }
+    words[1] = words.len().to_u32()
+    put_text(mut words, mut text, "jobs")
+    words.push(1)
+    words.push(begins.len().to_u32())
+    for b in begins { words.push(b) }
+    (move words, move text)
+}
+
+/// A plan's number: see `bits` in hot.blood. `lower` and `upper` as there, `limit` below 0 for none.
+priv fn numbered(index: u32, eq: u64, nulls: u64, lower: u64, upper: u64, descending: bool, limit: i64) -> u64 {
+    let p = (index.to_u64() << 12) | (eq << 20) | (nulls << 24) | (lower << 32) | (upper << 34) | (if descending { 1u64 << 36 } else { 0 })
+    p | (if limit >= 0 { (1u64 << 37) | (limit.to_u64() << 38) } else { 0 })
+}
+
+/// How SQLite says it runs this.
+priv fn explained(db: onebase.sqlite.Db, sql: std.bytes.Bytes) -> str needs { onebase.sqlite.C } fails { onebase.sqlite.Failed } {
+    let text = std.bytes.to_str(sql.view_of()[0..sql.len() - 1]) ?? ""
+    let s = db.prepare("EXPLAIN QUERY PLAN $text")?
+    let out = std.bytes.Bytes.new()
+    while s.next(db)? {
+        s.push_column(3, mut out)
+        out.push_byte(';')
+    }
+    s.finish()
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// 3,000 jobs that are done, and the tables of a grown app next to them.
+priv fn grown() -> onebase.sqlite.Db needs { onebase.sqlite.C } fails { onebase.sqlite.Failed } {
+    let db = onebase.sqlite.open(":memory:")?
+    db.exec("CREATE TABLE documents (id TEXT PRIMARY KEY, tbl TEXT NOT NULL, ct REAL NOT NULL, doc TEXT NOT NULL);
+CREATE INDEX documents_by_creation_time ON documents(tbl, ct, id);
+WITH n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 3000)
+INSERT INTO documents SELECT 'j' || i, 'jobs', i, json_object('status', 'done', 'kind', 'k' || (i % 2), 'n', i, 'meta', json_object('lang', 'en')) FROM n;
+WITH n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 20) INSERT INTO documents SELECT 'a' || i, 'accounts', i, '{}' FROM n;
+CREATE INDEX cl_0 ON documents(json_extract(doc, '$$.status'), ct, id) WHERE tbl = 'jobs';
+CREATE INDEX cl_1 ON documents(json_extract(doc, '$$.kind'), json_extract(doc, '$$.n'), ct, id) WHERE tbl = 'jobs';
+CREATE INDEX cl_2 ON documents(json_extract(doc, '$$.meta.lang'), ct, id) WHERE tbl = 'jobs';")?
+    db
+}
+
+test "a range is looked up in the index it names, whatever the statistics say" {
+    provide { onebase.sqlite.C } {
+        let status: [str; 1] = ["status"]
+        let kind: [str; 2] = ["kind", "n"]
+        let lang: [str; 1] = ["meta.lang"]
+        let (words, text) = jobs([status[..], kind[..], lang[..]])
+        let db = grown()?
+        // None yet, all of them, and those from a part of each index, which is what onebase makes.
+        for (statistics, trap) in [("SELECT 1", false), ("ANALYZE", true), ("PRAGMA analysis_limit = 1000; ANALYZE", true)] {
+            db.exec(statistics)?
+            for (index, eq, nulls, lower, upper, look_up) in [
+                (0u32, 1u64, 0u64, 0u64, 0u64, "<expr>=?"), (0, 1, 1, 0, 0, "<expr>=?"), (0, 1, 0, 1, 2, "<expr>=? AND ct>? AND ct<?"), (0, 0, 0, 2, 0, "<expr>>?"),
+                (1, 1, 0, 0, 0, "<expr>=?"), (1, 1, 0, 1, 2, "<expr>=? AND <expr>>? AND <expr><?"), (1, 2, 0, 0, 0, "<expr>=? AND <expr>=?"), (2, 1, 0, 0, 0, "<expr>=?"),
+            ] {
+                for (descending, limit) in [(false, -1i64), (true, -1), (false, 1), (true, 50)] {
+                    let how = explained(db, sql_of(words.view_of(), text.view_of(), numbered(index, eq, nulls, lower, upper, descending, limit), true))?
+                    assert how == "SEARCH documents USING INDEX cl_$index ($look_up);" // and nothing to sort
+                }
+            }
+            // Without the name, SQLite falls for the statistics.
+            let how = explained(db, sql_of(words.view_of(), text.view_of(), numbered(0, 1, 0, 0, 0, false, 1), false))?
+            assert how.contains("documents_by_creation_time") == trap
+        }
+        db.close()
+    }
+}
+
+test "an index that a deploy has dropped isn't needed" {
+    provide { onebase.sqlite.C } {
+        let status: [str; 1] = ["status"]
+        let (words, text) = jobs([status[..]])
+        let db = grown()?
+        let plan = numbered(0, 1, 0, 0, 0, false, -1)
+        db.exec("DROP INDEX cl_0")?
+        let named = db.prepare_raw(sql_of(words.view_of(), text.view_of(), plan, true).view_of())
+        assert named is .None
+        let found = prepare(words.view_of(), text.view_of(), db, plan)
+        assert found != 0
+        db.close()
+    }
+}

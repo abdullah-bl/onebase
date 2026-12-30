@@ -202,15 +202,16 @@ export class Scheduler {
     // One claim at a time, each ending with a poke: two at once would both take the same free slots.
     if (this.claiming || this.draining) return;
     // Room for this many jobs whatever their kind. When a slot is taken or comes free, a new poke follows.
-    const limit = only ? this.room(only.kind) : Math.min(this.room("mutation"), this.room("other"));
-    if (limit <= 0) return;
+    const limit = () => (only ? this.room(only.kind) : Math.min(this.room("mutation"), this.room("other")));
+    if (limit() <= 0) return;
     this.claiming = true;
     const shared = this.runtime.driver.shared;
     // Claim each job with a conditional update so that no two runs (or instances) take the same one.
     const due = await this.runtime
       .withWriter(async (tx) => {
         const claimed = [];
-        for (const job of await this.due(tx, limit, only)) {
+        // Counted again here: more slots may have come free while this waited its turn to write.
+        for (const job of await this.due(tx, limit(), only)) {
           // run_at becomes the claim time (recoverInterrupted); on a shared database the claim is also a lease (renewLeases).
           const now = Date.now();
           const { changes } = await tx.run("UPDATE _scheduled SET state = 'running', run_at = ?, error = ? WHERE id = ? AND state = 'pending'", [now, shared ? leaseMark(now) : null, job.id]);

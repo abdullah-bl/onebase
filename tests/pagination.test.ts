@@ -192,7 +192,7 @@ describe("query plans", () => {
           fn({
             ...tx,
             all: async (sql: string, params: unknown[]) => {
-              if (/ORDER BY json_extract/.test(sql)) plans.push((await driver.explain!(tx, sql, params)).join("\n"));
+              if (/FROM documents .*ORDER BY/.test(sql)) plans.push((await driver.explain!(tx, sql, params)).join("\n"));
               return tx.all(sql, params);
             },
           }),

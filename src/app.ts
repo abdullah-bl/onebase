@@ -149,6 +149,9 @@ export function embeddedAssets(files: Record<string, string>): AssetResolver {
   };
 }
 
+/** How long `onebase dev` lets running actions and queries go on when it restarts; mutations get the usual time. */
+const DEV_GRACE_MS = 250;
+
 export async function startApp(opts: AppOptions) {
   // ONEBASE_LOG_FORMAT=json: one JSON object per line instead of coloured text.
   const log = process.env.ONEBASE_LOG_FORMAT?.trim().toLowerCase() === "json" ? jsonLogger : consoleLogger;
@@ -272,14 +275,15 @@ async function start(opts: AppOptions, log: Logger, closed: () => void) {
 
   /**
    * Stops taking new connections, gives the calls and jobs already running up to `graceMs` to
-   * finish, then closes everything. Whatever is still running after that is cut off.
+   * finish (all but mutations: `othersMs`), then closes everything. Whatever is still running
+   * after that is cut off.
    */
-  const close = async (graceMs = 10_000) => {
+  const close = async (graceMs = 10_000, othersMs = graceMs) => {
     backups?.stop();
     updates?.stop();
     void server.stop();
-    if (!(await runtime.drain(graceMs))) {
-      runtime.log.warn(`Shutting down with ${runtime.calls.active} call(s) still running after ${formatMs(graceMs)}.`);
+    if (!(await runtime.drain(graceMs, othersMs))) {
+      runtime.log.warn(`Shutting down with ${runtime.calls.active} call(s) still running after ${formatMs(runtime.calls.mutating ? graceMs : othersMs)}.`);
     }
     runtime.stop();
     watchdog?.stop();
@@ -288,7 +292,8 @@ async function start(opts: AppOptions, log: Logger, closed: () => void) {
     closed();
   };
   if (!opts.quiet) {
-    const shutdown = () => void close().finally(() => process.exit(0));
+    // In dev this is mostly a saved file: the new code doesn't wait for an AI call to end.
+    const shutdown = () => void close(undefined, opts.dev ? DEV_GRACE_MS : undefined).finally(() => process.exit(0));
     process.once("SIGINT", shutdown);
     process.once("SIGTERM", shutdown);
   }

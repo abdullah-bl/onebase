@@ -16,12 +16,22 @@ const read = (path: string) => {
   }
 };
 
+/** The path of this process's group under cgroup v2, or null without one. */
+const ownGroup = (self: string) => /^0::(\/.*)$/m.exec(read(self) ?? "")?.[1] ?? null;
+
+/** The file with what this process's group has in memory (Linux cgroup v2), or null without one. */
+export function memoryStatFile(root = "/sys/fs/cgroup", self = "/proc/self/cgroup"): string | null {
+  const group = ownGroup(self);
+  const path = group && join(root, group, "memory.stat");
+  return path && read(path) !== null ? path : null;
+}
+
 /**
  * Reads this process's use against the nearest limit set on it (Linux cgroup v2: Docker,
  * Kubernetes, systemd). Null when there is no limit to read.
  */
 export function memoryGauge(root = "/sys/fs/cgroup", self = "/proc/self/cgroup"): (() => MemoryUse | null) | null {
-  const group = /^0::(\/.*)$/m.exec(read(self) ?? "")?.[1];
+  const group = ownGroup(self);
   if (!group) return null;
   for (let path = group; ; path = dirname(path)) {
     const dir = join(root, path);

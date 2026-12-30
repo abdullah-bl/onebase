@@ -3,6 +3,7 @@ import type { UserIdentity } from "../server";
 import { isPlainObject } from "../values";
 import { AuthError } from "./auth";
 import { TokenRejected } from "./jwt";
+import { type LiveResult, Sent } from "./delta";
 import type { Anonymous } from "./mcp";
 import { memoryGauge, type MemoryUse } from "./memory";
 import type { Runtime } from "./runtime";
@@ -200,7 +201,7 @@ export class RateLimiter {
 
 type ClientMessage =
   | { type: "auth"; token: string | null }
-  | { type: "sub"; id: number; path: string; args?: unknown }
+  | { type: "sub"; id: number; path: string; args?: unknown; delta?: boolean; have?: string }
   | { type: "unsub"; id: number }
   | { type: "call"; requestId: number; kind: "query" | "mutation" | "action"; path: string; args?: unknown };
 
@@ -212,14 +213,20 @@ type SocketData = {
   /** Settles once every auth message so far has taken effect, in the order they came. Later messages wait for it. */
   ready: Promise<void>;
   /** `failed`: the query couldn't start (unknown function, rate limit), so a deploy retries it. */
-  subs: Map<number, { path: string; args: unknown; unsubscribe: () => void; failed?: boolean }>;
+  subs: Map<number, { path: string; args: unknown; unsubscribe: () => void; failed?: boolean; sent: Sent | null }>;
   /** This client's mutations that have committed but haven't been answered yet. */
   committed: Set<number>;
   /** Its slow query on a query worker. What it calls next waits for that, so that answers keep the order of the calls. */
   slow: Promise<void> | null;
   /** Query updates and results held back meanwhile, then sent together as one transition. */
-  held: { updates: unknown[]; results: Map<number, unknown> };
+  held: { updates: QueryUpdate[]; results: Map<number, unknown> };
 };
+
+/**
+ * A live query's new result, on its way to one client. It becomes a message only when it's sent:
+ * a delta starts from whatever was sent before it. `sent` is null for a client that didn't ask for deltas.
+ */
+type QueryUpdate = { id: number; update: object; result?: LiveResult; sent: Sent | null; by: object };
 
 /** Live queries one connection may hold. Each one costs memory and a re-run when its data changes. */
 const MAX_SUBS_PER_SOCKET = 1000;
@@ -281,6 +288,8 @@ export function serve(opts: ServeOptions): Server<SocketData> {
   ) as Record<Anonymous, { each: RateLimiter; total: RateLimiter }>;
   const adminHost = opts.adminHost?.replace(/^https?:\/\//i, "").replace(/\/.*$/, "").toLowerCase() || null;
   const maxBody = opts.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
+  /** Whether clients that ask for it get what changed in a live query instead of all of it. */
+  const deltas = !/^(0|off|false|no)$/i.test(process.env.ONEBASE_LIVE_DELTAS ?? "");
 
   const originAllowed = (req: Request) => {
     const origin = req.headers.get("Origin");
@@ -368,7 +377,6 @@ export function serve(opts: ServeOptions): Server<SocketData> {
 
   // ---- Clients that can't keep up, and running short of memory ----
 
-  type QueryUpdate = { update: object; json?: string };
   /** Connections with messages still waiting to be sent, the one behind the longest first. */
   const behind = new Set<ServerWebSocket<SocketData>>();
   /** For those, the newest result of each query that changed since, sent once they've caught up. */
@@ -417,10 +425,13 @@ export function serve(opts: ServeOptions): Server<SocketData> {
   };
   /** Anything but a query update. Results that were waiting go first, so the client sees things in order. */
   const sendText = (ws: ServerWebSocket<SocketData>, text: string) => {
+    flushNewest(ws);
+    sendNow(ws, text);
+  };
+  const flushNewest = (ws: ServerWebSocket<SocketData>) => {
     const waiting = newest.get(ws);
     newest.delete(ws);
-    if (waiting) for (const [id, { update, json }] of waiting) sendNow(ws, updateText(id, update, json));
-    sendNow(ws, text);
+    if (waiting) for (const update of waiting.values()) sendNow(ws, updateText(update));
   };
   const send = (ws: ServerWebSocket<SocketData>, msg: unknown) => sendText(ws, JSON.stringify(msg));
 
@@ -438,8 +449,11 @@ export function serve(opts: ServeOptions): Server<SocketData> {
   };
 
   /** A live query's new result. A query many clients watch is turned into JSON once, not once per client. */
-  const updateText = (id: number, update: object, json?: string) =>
-    json === undefined ? JSON.stringify({ type: "update", id, ...update }) : `{"type":"update","id":${JSON.stringify(id ?? null)},"ok":true,"value":${json}}`;
+  const updateText = ({ id, update, result, sent, by }: QueryUpdate) => {
+    if (result) return sent ? sent.message(id, result, by) : `{"type":"update","id":${JSON.stringify(id ?? null)},"ok":true,"value":${result.json}}`;
+    sent?.clear();
+    return JSON.stringify({ type: "update", id, ...update });
+  };
 
   /** The client has caught up: send what changed meanwhile, for as long as it keeps up. */
   const caughtUp = (ws: ServerWebSocket<SocketData>) => {
@@ -447,10 +461,10 @@ export function serve(opts: ServeOptions): Server<SocketData> {
     behind.delete(ws);
     const waiting = newest.get(ws);
     if (!waiting) return;
-    for (const [id, { update, json }] of waiting) {
+    for (const [id, update] of waiting) {
       if (behind.has(ws)) return;
       waiting.delete(id);
-      sendNow(ws, updateText(id, update, json));
+      sendNow(ws, updateText(update));
     }
     newest.delete(ws);
   };
@@ -463,13 +477,13 @@ export function serve(opts: ServeOptions): Server<SocketData> {
    * A client that is behind gets only the newest result of each query, once it has caught up:
    * queueing every one in between would cost memory for data that is already out of date.
    */
-  const pushUpdate = (ws: ServerWebSocket<SocketData>, id: number, update: object, json?: string) => {
-    if (ws.data.committed.size) return void ws.data.held.updates.push({ type: "update", id, ...update });
-    if (!behind.has(ws)) return sendNow(ws, updateText(id, update, json));
+  const pushUpdate = (ws: ServerWebSocket<SocketData>, update: QueryUpdate) => {
+    if (ws.data.committed.size) return void ws.data.held.updates.push(update);
+    if (!behind.has(ws)) return sendNow(ws, updateText(update));
     let waiting = newest.get(ws);
     if (!waiting) newest.set(ws, (waiting = new Map()));
-    waiting.delete(id); // so that it goes to the end
-    waiting.set(id, json === undefined ? { update } : { update: {}, json }); // the JSON is enough: the value would take several times its memory
+    waiting.delete(update.id); // so that it goes to the end
+    waiting.set(update.id, update.result ? { ...update, update: {} } : update); // the JSON is enough: the value would take several times its memory
   };
 
   const reply = (ws: ServerWebSocket<SocketData>, msg: { requestId: number }) => {
@@ -477,37 +491,41 @@ export function serve(opts: ServeOptions): Server<SocketData> {
     if (!d.committed.has(msg.requestId)) return send(ws, msg);
     d.held.results.set(msg.requestId, msg);
     if (d.held.results.size < d.committed.size) return; // another mutation of theirs committed and is still finishing
-    send(ws, { type: "transition", updates: d.held.updates, results: [...d.held.results.values()] });
+    flushNewest(ws); // first, as the deltas in this message start from what those say
+    sendNow(ws, `{"type":"transition","updates":[${d.held.updates.map(updateText).join(",")}],"results":${JSON.stringify([...d.held.results.values()])}}`);
     d.committed.clear();
     d.held = { updates: [], results: new Map() };
   };
 
-  const subscribe = (ws: ServerWebSocket<SocketData>, id: number, path: string, args: unknown, counted = true) => {
+  /** `sent` is for a subscription the client (re)starts; one the server restarts goes on from what that client has. */
+  const subscribe = (ws: ServerWebSocket<SocketData>, id: number, path: string, args: unknown, counted = true, sent = ws.data.subs.get(id)?.sent ?? null) => {
     if (ws.readyState !== 1) return; // closed while this waited: nothing would ever unsubscribe it
+    const by = {};
+    const push = (update: object, result?: LiveResult) => pushUpdate(ws, { id, update, result, sent, by });
     ws.data.subs.get(id)?.unsubscribe();
     newest.get(ws)?.delete(id);
     if (!ws.data.subs.has(id) && ws.data.subs.size >= MAX_SUBS_PER_SOCKET) {
-      return pushUpdate(ws, id, { ok: false, error: `Too many live queries on one connection (limit: ${MAX_SUBS_PER_SOCKET}). Unsubscribe from some first.` });
+      return push({ ok: false, error: `Too many live queries on one connection (limit: ${MAX_SUBS_PER_SOCKET}). Unsubscribe from some first.` });
     }
     const limit = counted ? limited(ws.data.ip) : null;
     if (limit) {
       // Try again once a token is free, so the query starts on its own (the client keeps showing
       // the error until then). Unsubscribing, a new sub with this id, or closing cancels the retry.
-      const entry = { path, args, unsubscribe: () => clearTimeout(retry), failed: true };
+      const entry = { path, args, unsubscribe: () => clearTimeout(retry), failed: true, sent };
       const retry = setTimeout(() => {
         if (ws.readyState === 1 && ws.data.subs.get(id) === entry) subscribe(ws, id, path, args);
       }, limit.retryMs);
       ws.data.subs.set(id, entry);
-      return pushUpdate(ws, id, { ok: false, error: limit.message });
+      return push({ ok: false, error: limit.message });
     }
     try {
       const { name } = runtime.resolve(path, "query", false);
-      const unsubscribe = subscriptions.subscribe(name, args, ws.data.identity, (update, json) => pushUpdate(ws, id, update, json), ws);
-      ws.data.subs.set(id, { path, args, unsubscribe });
+      const unsubscribe = subscriptions.subscribe(name, args, ws.data.identity, push, ws);
+      ws.data.subs.set(id, { path, args, unsubscribe, sent });
     } catch (err) {
       const e = runtime.toClientError(err);
-      ws.data.subs.set(id, { path, args, unsubscribe: () => {}, failed: true });
-      pushUpdate(ws, id, { ok: false, error: e.message, data: e.data });
+      ws.data.subs.set(id, { path, args, unsubscribe: () => {}, failed: true, sent });
+      push({ ok: false, error: e.message, data: e.data });
     }
   };
 
@@ -616,7 +634,10 @@ export function serve(opts: ServeOptions): Server<SocketData> {
       const error = `A "${msg.type}" message needs a "path" like "messages:list".`;
       return send(ws, msg.type === "sub" ? { type: "update", id: msg.id, ok: false, error } : { type: "result", requestId: msg.requestId, ok: false, error });
     }
-    if (msg.type === "sub") return subscribe(ws, msg.id, msg.path, msg.args);
+    if (msg.type === "sub") {
+      const sent = deltas && msg.delta === true ? new Sent(typeof msg.have === "string" ? msg.have : null) : null;
+      return subscribe(ws, msg.id, msg.path, msg.args, true, sent);
+    }
     if (msg.type === "unsub") {
       ws.data.subs.get(msg.id)?.unsubscribe();
       ws.data.subs.delete(msg.id);

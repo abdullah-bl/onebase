@@ -108,6 +108,10 @@ class Followed {
   close() {
     for (const ws of this.sockets) ws.close();
   }
+  /** Without a word to the server. */
+  cut() {
+    for (const ws of this.sockets) (ws as any).terminate();
+  }
   count = () => [...this.queries.values()].reduce((n, q) => n + q.runs, 0);
   /** Until nothing has come for a while. */
   async quiet(ms = 150) {
@@ -275,11 +279,53 @@ async function counts(s: Server) {
   f.close();
 }
 
+// ---------- Many come and go ----------
+
+/** 100 clients come at once while others write. About half are cut off, before they have their answers or after. What the rest have
+ *  is compared with what the documents say, worked out here. */
+async function crowds(s: Server) {
+  let wrong = 0, checked = 0, cut = 0, writes = 0;
+  const number = (n: number) => Math.floor(random() * n);
+  for (let round = 0; round < 3; round++) {
+    let on = true;
+    const ids: string[] = await call(s.url, "docs:ids", { table: "plain" });
+    // Also for a while after they have come.
+    const writers = times(4, async () => {
+      for (let i = 0; on || i < 100; i++, writes++) await call(s.url, "docs:write", { steps: [pick([["insert", "plain", { a: "one", b: number(400) }], ["patch", pick(ids), { b: number(400) }], ["delete", pick(ids)]])] });
+    });
+    const came = await Promise.all(times(100, async () => {
+      const f = new Followed(s), fate = random();
+      await f.open(1);
+      for (let i = 0; i < 10; i++) {
+        const from = number(400);
+        f.add("docs:between", { a: "one", from, to: from + 10 });
+      }
+      if (fate < 0.2) await Bun.sleep(number(5));
+      else for (const end = Date.now() + 10_000; [...f.queries.values()].some((q) => !q.runs) && Date.now() < end; ) await Bun.sleep(5);
+      if (fate >= 0.5) return [f];
+      f.cut();
+      cut++;
+      return [];
+    }));
+    on = false;
+    await Promise.all(writers);
+    const docs = (await call(s.url, "docs:read", { plan: { table: "plain", end: "collect" }, nonce: ++nonce })).filter((d: any) => d.a === "one").toSorted((x: any, y: any) => x.b - y.b || x._creationTime - y._creationTime);
+    const right = (q: Query) => text(q.got) === text(docs.filter((d: any) => d.b >= q.plan.from && d.b < q.plan.to));
+    const queries = came.flat().flatMap((f) => [...f.queries.values()]);
+    for (const end = Date.now() + 4000; !queries.every(right) && Date.now() < end; ) await Bun.sleep(20);
+    checked += queries.length;
+    wrong += queries.filter((q) => !right(q)).length;
+    for (const f of came.flat()) f.close();
+  }
+  say(!wrong && writes > 0, `${s.name}: 3 times 100 clients with 10 live queries each, ${cut} of them cut off, next to ${writes} writes: ${wrong} of ${checked} have an old answer`);
+}
+
 const codes = process.env.DEPLOYS ? await variants() : [];
 for (const [i, which] of SERVERS.entries()) {
   const port = PORT + i;
   let s = await start(which, port, undefined, "ranges");
   await counts(s);
+  await crowds(s);
   await call(s.url, "docs:write", { steps: times(30, () => [["insert", "plain", doc()], ["insert", "searched", doc()]]).flat() });
   s = await sameTimes(s, port);
   const other = process.env.COMPARE_DB ? await start(which, port + 5, undefined, "ranges") : undefined;

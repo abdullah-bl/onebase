@@ -398,6 +398,7 @@ describe("sqlite free space", () => {
       const driver = new SqliteDriver(path);
       await driver.write((tx) => tx.run("CREATE TABLE pad (n INTEGER, x TEXT)"));
       await churn(driver, 70, 10);
+      while ((driver as any).checkpointing) await Bun.sleep(1); // what was written gets to the file on another thread
       expect(driver.space()).toMatchObject({ autoVacuum: "incremental" });
       expect(statSync(path).size).toBeGreaterThan(70e6);
       expect(freeSpaceWarnings(path)).toHaveLength(1);

@@ -27,4 +27,8 @@ export function statSync(path: string) {
   if (size < 0) throw failed(path, "ENOENT");
   return { size, isFile: () => true, isDirectory: () => false };
 }
-export default { existsSync, mkdirSync, rmSync, unlinkSync, chmodSync, readFileSync, writeFileSync, mkdtempSync, statfsSync, statSync };
+/** For the server's SQLite driver, which isn't used here. */
+export function openSync(path: string): number {
+  throw failed(path, "ENOSYS");
+}
+export default { existsSync, mkdirSync, rmSync, unlinkSync, chmodSync, readFileSync, writeFileSync, mkdtempSync, statfsSync, statSync, openSync };

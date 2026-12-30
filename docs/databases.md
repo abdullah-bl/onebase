@@ -18,7 +18,7 @@ Postgres and MySQL support are built into Bun, and the libSQL client is pure Jav
 
 ## SQLite
 
-The default needs no setup. onebase uses WAL mode with a separate reader connection, so queries never wait for writes. Back it up to S3 with `--backup` (see [Backups](./backups.md)).
+The default needs no setup. onebase uses WAL mode with a separate reader connection, so queries never wait for writes. What was written is moved from the write-ahead log (`db.sqlite-wal`) into the database file on a thread of its own, so requests don't wait for the disk either. Back it up to S3 with `--backup` (see [Backups](./backups.md)).
 
 The server gives space left by deleted documents back to the filesystem by itself; a database made by an older version needs one [`onebase vacuum`](./cli.md#vacuum) first.
 

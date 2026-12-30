@@ -287,6 +287,7 @@ export class SqliteDriver implements Driver {
   private copying = 0;
   /** Ends the watch on the log that those backups share. */
   private stopPacing: (() => void) | null = null;
+  private closed = false;
 
   constructor(readonly path: string) {
     const vectorMb = envNumber("ONEBASE_VECTOR_MEMORY_MB") ?? VECTOR_MEMORY_MB;
@@ -647,7 +648,7 @@ export class SqliteDriver implements Driver {
       copied = true;
       if (--this.copying > 0) return;
       this.stopPacing?.();
-      this.writer.run(`PRAGMA wal_autocheckpoint = ${CHECKPOINT_PAGES}`);
+      if (!this.closed) this.writer.run(`PRAGMA wal_autocheckpoint = ${CHECKPOINT_PAGES}`);
     };
     if (this.copying++ === 0) {
       this.writer.run("PRAGMA wal_autocheckpoint = 0");
@@ -660,15 +661,18 @@ export class SqliteDriver implements Driver {
     }
   }
 
+  private logBytes(): number {
+    return statSync(`${this.path}-wal`, { throwIfNoEntry: false })?.size ?? 0;
+  }
+
   /** Holds writes back when they make the log grow too fast for a backup, until the returned function is called. */
   private paceLog(): () => void {
-    const size = () => statSync(`${this.path}-wal`, { throwIfNoEntry: false })?.size ?? 0;
-    const budget = new LogBudget(size(), performance.now());
+    const budget = new LogBudget(this.logBytes(), performance.now());
     let stop!: () => void;
     const stopped = new Promise<void>((resolve) => (stop = resolve));
     let pausing = false;
     const timer = setInterval(() => {
-      const wait = budget.wait(size(), performance.now());
+      const wait = budget.wait(this.logBytes(), performance.now());
       if (!wait || pausing) return;
       pausing = true;
       // One pause at a time, in the writes' own queue: those already waiting go first.
@@ -700,11 +704,13 @@ export class SqliteDriver implements Driver {
   async close() {
     if (this.optimizeTimer) clearInterval(this.optimizeTimer);
     if (this.maintainTimer) clearInterval(this.maintainTimer);
+    this.stopPacing?.(); // a copy still being made has a connection of its own, and can finish
     try {
       await this.optimize();
     } catch {}
     await this.vectors?.close();
     if (this.reader !== this.writer) this.reader.close();
+    this.closed = true;
     this.writer.close();
   }
 }

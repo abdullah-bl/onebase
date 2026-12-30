@@ -16,8 +16,10 @@ const root = mkdtempSync(join(tmpdir(), "onebase-backup-thread-"));
 const s3 = fakeS3();
 const drivers: SqliteDriver[] = [];
 const RealWorker = globalThis.Worker;
+const sleep = Bun.sleep;
 afterEach(async () => {
   globalThis.Worker = RealWorker;
+  Bun.sleep = sleep;
   for (const driver of drivers.splice(0)) await driver.close();
 });
 afterAll(() => {
@@ -174,51 +176,84 @@ test("only a log that grows a lot, and fast, holds writes back", () => {
   expect(huge.wait(656 * MB, 40_000)).toBe(0);
 });
 
+/** Notes how long Bun.sleep is asked for, and does `instead` (by default nothing); afterEach puts it back. */
+function noteSleeps(instead: () => Promise<void> = () => sleep(0)): number[] {
+  const waits: number[] = [];
+  Bun.sleep = ((ms: number) => (waits.push(ms), instead())) as typeof Bun.sleep;
+  return waits;
+}
+
 test("a log that was big before the backup holds nothing back", async () => {
   const { dir, driver } = open();
-  const write = (bytes: number) => driver.write((tx) => tx.run("INSERT INTO documents (id, tbl, ct, doc) VALUES (?, 'big', 0, ?)", [newId("big"), JSON.stringify("x".repeat(bytes))]));
-  await write(300 * 2 ** 20);
-  expect(statSync(`${driver.path}-wal`).size).toBeGreaterThan(300 * 2 ** 20);
-  const waits: number[] = [];
-  const sleep = Bun.sleep;
-  Bun.sleep = ((ms: number) => (waits.push(ms), sleep(0))) as typeof Bun.sleep;
+  const small = () => driver.write((tx) => tx.run("UPDATE counter SET n = n + 1"));
+  await small();
+  // The size is made up: writing that much takes some machines long.
+  let looks = 0;
+  expect((driver as any).logBytes()).toBe(statSync(`${driver.path}-wal`).size);
+  (driver as any).logBytes = () => (looks++, 4000 * 2 ** 20);
+  const waits = noteSleeps();
+  const stop = (driver as any).paceLog() as () => void;
   try {
-    const copied = driver.snapshot(join(dir, "copy.sqlite"));
-    await sleep(60); // the log is looked at a few times before anything is written
-    await write(10);
-    await copied;
+    while (looks < 4) await sleep(1);
+    await small();
+    await driver.snapshot(join(dir, "copy.sqlite"));
     expect(waits).toEqual([]);
   } finally {
-    Bun.sleep = sleep;
+    stop();
   }
 });
 
 test("writes held back go on in turns, and at once when the last backup has its copy", async () => {
   const { driver } = open();
-  const write = (bytes: number) => driver.write((tx) => tx.run("INSERT INTO documents (id, tbl, ct, doc) VALUES (?, 'big', 0, ?)", [newId("big"), JSON.stringify("x".repeat(bytes))]));
-  driver.writer.run("PRAGMA wal_autocheckpoint = 0");
-  const waits: number[] = [];
-  const sleep = Bun.sleep;
+  const small = () => driver.write((tx) => tx.run("UPDATE counter SET n = n + 1"));
+  let size = 0;
+  (driver as any).logBytes = () => size;
   let endless = false;
-  let paused!: () => void;
-  const pause = new Promise<void>((resolve) => (paused = resolve));
-  Bun.sleep = ((ms: number) => (waits.push(ms), endless ? (paused(), new Promise(() => {})) : sleep(0))) as typeof Bun.sleep;
+  const waits = noteSleeps(() => (endless ? new Promise(() => {}) : sleep(0)));
   const stop = (driver as any).paceLog() as () => void;
   try {
-    await write(300 * 2 ** 20);
+    size = 40_000 * 2 ** 20;
     while (waits.length < 3) await sleep(1);
-    await write(10);
+    await small();
     expect(Math.max(...waits)).toBeLessThanOrEqual(250);
     // A pause that wouldn't end by itself.
     endless = true;
-    await pause;
-    const held = write(10);
+    const before = waits.length;
+    while (waits.length === before) await sleep(1);
+    const held = small();
     stop();
     await held;
   } finally {
     stop();
-    Bun.sleep = sleep;
   }
+});
+
+test("a driver closed in the middle of a copy closes at once, and the copy is finished", async () => {
+  const { dir, driver } = open(20_000);
+  const rows = dump(driver.writer);
+  const waits = noteSleeps(() => new Promise(() => {})); // writes held back for good
+  let size = 0;
+  (driver as any).logBytes = () => size;
+  const to = join(dir, "copy.sqlite");
+  const start = globalThis.Worker;
+  // The thread gets its order only once the driver is closed: a copy that takes long.
+  let begin!: () => void;
+  const closed = new Promise<void>((resolve) => (begin = resolve));
+  globalThis.Worker = class extends start {
+    override postMessage(message: any) {
+      void closed.then(() => super.postMessage(message));
+    }
+  } as typeof Worker;
+  const copied = driver.snapshot(to);
+  size = 40_000 * 2 ** 20;
+  while (!waits.length) await sleep(1);
+  drivers.splice(drivers.indexOf(driver), 1);
+  await driver.close();
+  begin();
+  await copied;
+  const copy = new Database(to, { readonly: true });
+  expect(dump(copy)).toEqual(rows);
+  copy.close();
 });
 
 test("backups at the same time share the watch on the log, and the last one ends it", async () => {

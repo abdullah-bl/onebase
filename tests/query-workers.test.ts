@@ -299,6 +299,46 @@ test("a query that uses a function handle runs on the main thread from then on",
   expect(last(got).value.where).toBe("main");
 });
 
+test("a worker looks for a shorter way than the planner's too", async () => {
+  process.env.ONEBASE_INDEX_CHOICE_MS = "0"; // read when the worker starts: every statement counts as slow
+  try {
+    const { runtime, subs } = await start("several-indexes", {
+      "schema.ts": `
+        import { defineSchema, defineTable } from "onebase/server";
+        import { v } from "onebase/values";
+        export default defineSchema({ jobs: defineTable({ status: v.string(), queue: v.string() }).index("by_status", ["status"]).index("by_queue", ["queue"]) });
+      `,
+      "jobs.ts": `
+        import { Database } from "bun:sqlite";
+        import { mutation, query } from "onebase/server";
+        const sent: string[] = [];
+        if (!Bun.isMainThread) {
+          const { query: prepare } = Database.prototype;
+          Database.prototype.query = function (this: Database, sql: string) { sent.push(sql); return prepare.call(this, sql); } as any;
+        }
+        export const add = mutation({ args: {}, handler: async (ctx) => { for (let i = 0; i < 300; i++) await ctx.db.insert("jobs", { status: i % 100 ? "done" : "failed", queue: "q" + (i % 2) }); } });
+        export const failed = query({
+          args: {},
+          handler: async (ctx) => {
+            sent.length = 0;
+            const found = await ctx.db.query("jobs").withIndex("by_queue", (q) => q.eq("queue", "q0")).filter({ status: "failed" }).collect();
+            return { found: found.length, worker: !Bun.isMainThread, read: sent.filter((sql) => sql.startsWith("SELECT 1 FROM documents INDEXED BY")).at(0) ?? null };
+          },
+        });
+      `,
+    });
+    const got: any[] = [];
+    subs.subscribe("jobs:failed", {}, null, (u) => got.push(u));
+    await until(() => got.length === 1, "the first result");
+    await runtime.runMutation("jobs:add", {}, { settle: "none" });
+    await until(() => got.length > 1, "the re-run");
+    expect(got.at(-1)).toMatchObject({ ok: true, value: { found: 3, worker: true } });
+    expect(got.at(-1).value.read).not.toBeNull(); // looked at the indexes; which one is in index-plans.test.ts
+  } finally {
+    delete process.env.ONEBASE_INDEX_CHOICE_MS;
+  }
+});
+
 test("nested ctx.runQuery runs on the worker too", async () => {
   const got = watch("notes:nested");
   await until(() => got.length > 0, "the first result");

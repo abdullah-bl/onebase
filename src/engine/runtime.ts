@@ -1994,7 +1994,7 @@ export class Runtime {
     const id = this.identityFor(mount, identity);
     const { tx } = state;
     const reads: Exec = {
-      all: (sql, params) => turns.read(() => tx.all(sql, params)),
+      all: (sql, params, choose) => turns.read(() => tx.all(sql, params, choose)),
       get: (sql, params) => turns.read(() => tx.get(sql, params)),
       run: (sql, params) => turns.write(() => tx.run(sql, params)),
     };

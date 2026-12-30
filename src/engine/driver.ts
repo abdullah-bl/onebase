@@ -1123,7 +1123,7 @@ export class MysqlDriver implements Driver, GroupDatabase {
     const allowPublicKeyRetrieval = u.searchParams.get("allowPublicKeyRetrieval") === "true";
     u.searchParams.delete("allowPublicKeyRetrieval");
     const connect = (max: number) => new Bun.SQL(u.toString(), { adapter: "mysql", max, foundRows: true, allowPublicKeyRetrieval } as any);
-    this.sql = connect(9);
+    this.sql = connect(10);
     this.writer = connect(1);
   }
 

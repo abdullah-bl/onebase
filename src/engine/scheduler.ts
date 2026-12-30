@@ -12,6 +12,12 @@ const KEEP_FINISHED_MS = 7 * 86400_000;
 /** A running job's lease, as text that sorts by time (13 digits until the year 2286). */
 export const leaseMark = (at: number) => `lease:${String(Math.floor(at)).padStart(13, "0")}`;
 
+/** Jobs older than KEEP_FINISHED_MS are deleted this many at a time. More at once isn't faster, and everything else waits longer. */
+const FORGET_JOBS = 100;
+/** One state at a time, oldest first, reads only those jobs in the (state, run_at) index. MySQL takes a LIMIT only one level further in. */
+export const FORGET_SQL =
+  "DELETE FROM _scheduled WHERE id IN (SELECT id FROM (SELECT id FROM _scheduled WHERE state = ? AND run_at < ? ORDER BY run_at LIMIT ?) AS old)";
+
 type Job = { id: string; fn: string; args: string };
 
 export class Scheduler {
@@ -33,12 +39,11 @@ export class Scheduler {
   }
 
   /**
-   * Tidies old jobs, takes back interrupted ones and arms the timer. With a shared database it
-   * also checks every `heartbeatMs` for work other instances left; `onHeartbeat` runs then too.
+   * Takes back interrupted jobs and arms the timer. With a shared database it also checks every
+   * `heartbeatMs` for work other instances left; `onHeartbeat` runs then too.
    */
   async start(onHeartbeat?: () => void) {
     const { runtime } = this;
-    await runtime.withWriter((tx) => tx.run("DELETE FROM _scheduled WHERE state <> 'pending' AND run_at < ?", [Date.now() - KEEP_FINISHED_MS]));
     await this.recoverInterrupted();
     this.poke();
     // With a shared database, pick up jobs left by instances that went away.
@@ -79,6 +84,39 @@ export class Scheduler {
     this.stopped = true;
     if (this.timer) clearTimeout(this.timer);
     if (this.heartbeat) clearInterval(this.heartbeat);
+  }
+
+  private forgetting = false;
+
+  /**
+   * Deletes old jobs that finished, failed or were canceled: a few at a time with pauses in between,
+   * so that nothing waits for all of them, however many there are. Resolves to how many it deleted.
+   * Instances that share a database may all do this at once: each job goes once.
+   */
+  async forgetOld(now = Date.now()): Promise<number> {
+    if (this.forgetting) return 0;
+    this.forgetting = true;
+    let forgotten = 0;
+    try {
+      for (const state of ["done", "failed", "canceled"]) {
+        while (!this.stopped && !this.draining) {
+          let started = 0;
+          const { changes } = await this.runtime.withWriter((tx) => {
+            started = performance.now();
+            return tx.run(FORGET_SQL, [state, now - KEEP_FINISHED_MS, FORGET_JOBS]);
+          });
+          forgotten += changes;
+          if (changes < FORGET_JOBS) break;
+          await Bun.sleep(Math.max(5, performance.now() - started)); // everything else gets at least half the time
+        }
+      }
+    } catch (err) {
+      // On a shared database mostly because another instance is deleting the same ones.
+      if (!this.stopped) this.runtime.log.warn(`Scheduler: couldn't delete old jobs, will try again later: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      this.forgetting = false;
+    }
+    return forgotten;
   }
 
   private logError(err: unknown) {
@@ -195,6 +233,7 @@ export class Scheduler {
         await runtime.withWriter((tx) => setState(tx, "done"));
       }
     } catch (err) {
+      if (this.stopped) return; // cut off by the shutdown: it stays `running`, so it runs again (recoverInterrupted)
       const message = err instanceof Error ? err.message : String(err);
       runtime.logFailure(`Scheduled ${job.fn} failed`, err);
       await runtime.withWriter((tx) => setState(tx, "failed", message)).catch(() => {});

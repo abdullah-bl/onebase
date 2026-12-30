@@ -18,7 +18,7 @@ import { Scheduler } from "./scheduler";
 import type { Watchdog } from "./watchdog";
 import { BACKFILL_BATCH, backfilled, coalesce, hookState, readProgress, writeProgress, type HookProgress, type ResolvedHook } from "./hooks";
 import { StorageFullError } from "./disk";
-import { applySchema, DatabaseImpl, OnebaseError, readerView, writerView, type ReadSet, type VectorSearchQuery, type Write } from "./database";
+import { applySchema, DatabaseImpl, newestCreationTime, OnebaseError, readerView, writerView, type ReadSet, type VectorSearchQuery, type Write } from "./database";
 import { besideCreation, isIdForTable, newId } from "./dialect";
 import { Turns } from "./turns";
 import { envNumber, savepoint, Semaphore, SerialQueue, SqliteDriver, type Driver, type Exec, type Row } from "./driver";
@@ -528,8 +528,8 @@ export class Runtime {
       applied = await this.applyStartupSchema(stored?.id ?? null);
     }
     for (const w of applied.warnings) this.log.warn(w);
-    const row = await this.driver.read((tx) => tx.get("SELECT MAX(ct) AS ct FROM documents"));
-    this.lastCreationTime = Math.max(this.lastCreationTime, Number(row?.ct ?? 0));
+    const newest = await this.driver.read((tx) => newestCreationTime(tx, this.driver.dialect));
+    this.lastCreationTime = Math.max(this.lastCreationTime, newest);
     if (this.driver.shared && this.driver.subscribe) {
       await this.driver.subscribe((message) => void this.onRemoteCommit(message));
       // A deploy that committed before we were listening was never announced to us.

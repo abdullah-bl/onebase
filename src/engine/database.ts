@@ -1382,6 +1382,25 @@ export function writerView(reads: DatabaseImpl, db: DatabaseImpl, turn: <T>(writ
   };
 }
 
+/**
+ * The newest creation time of any document, 0 when there is none. The creation-time index starts
+ * with the table's name, so MAX(ct) alone reads all of it: from a cold disk, seconds for a million
+ * documents. This looks up each table's newest instead. Which tables there are comes from the same
+ * index, not from the schema: documents of a table that's no longer in the schema count too.
+ */
+export async function newestCreationTime(tx: Exec, dialect: Dialect): Promise<number> {
+  const row = await tx.get(dialect.name === "mysql" ? NEWEST_PER_GROUP : NEWEST_PER_TABLE);
+  return Number(row?.ct ?? 0);
+}
+
+/** Goes from each table's name to the next one, which SQLite and Postgres don't do for GROUP BY. */
+const NEWEST_PER_TABLE =
+  "WITH RECURSIVE t(tbl) AS (SELECT MIN(tbl) FROM documents " +
+  "UNION ALL SELECT (SELECT MIN(d.tbl) FROM documents d WHERE d.tbl > t.tbl) FROM t WHERE t.tbl IS NOT NULL) " +
+  "SELECT MAX((SELECT MAX(d.ct) FROM documents d WHERE d.tbl = t.tbl)) AS ct FROM t";
+/** MySQL does ("Using index for group-by"), and doesn't look up the query above in the index. */
+const NEWEST_PER_GROUP = "SELECT MAX(newest.ct) AS ct FROM (SELECT MAX(ct) AS ct FROM documents GROUP BY tbl) newest";
+
 /** Creates the indexes (and search and vector indexes) declared in the schema and drops the ones that were removed. */
 export async function applySchema(
   tx: Exec,

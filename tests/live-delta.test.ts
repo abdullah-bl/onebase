@@ -3,12 +3,13 @@
 // file checks, on random changes, drops, sign-ins and results of every shape.
 
 import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startApp } from "../src/app";
 import { OnebaseClient } from "../src/client";
+import { bundleProject } from "../src/deploy";
 import { checksum, editsBetween, LiveResult, MIN_CHARS, Sent } from "../src/engine/delta";
 import { defineSchema, defineTable, mutation, query } from "../src/server";
 import { v } from "../src/values";
@@ -293,6 +294,46 @@ describe("the messages", () => {
     await c.next();
     expect((await c.json()).same).toBeString();
     c.close();
+  });
+
+  test("after a deploy a client gets the difference to what the old code gave it, and nobody the old code's result", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "onebase-delta-deploy-"));
+    const own = await startApp({ schema: defineSchema({}), modules: {}, dataDir: dir, port: 0, hostname: "127.0.0.1", dev: false, quiet: true });
+    const code = async (version: string) => {
+      const at = join(dir, version, "onebase");
+      mkdirSync(at, { recursive: true });
+      writeFileSync(join(at, "schema.ts"), `import { defineSchema } from "onebase/server"; export default defineSchema({});`);
+      writeFileSync(join(at, "q.ts"), `import { query } from "onebase/server"; const rows = Array.from({ length: 100 }, (_, i) => ({ i, text: "a row of some length, as rows are" }));
+        export const changed = query({ args: {}, handler: async () => ({ version: "${version}", rows }) }); export const steady = query({ args: {}, handler: async () => ({ rows }) });`);
+      return (await bundleProject(at)).code;
+    };
+    const open = async (have: Record<string, string> = {}) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${own.server.port}/api/sync`);
+      const got: any[] = [];
+      ws.onmessage = (e) => void got.push(JSON.parse(String(e.data)));
+      await new Promise((r) => (ws.onopen = r));
+      for (const path of ["q:changed", "q:steady"]) ws.send(JSON.stringify({ type: "sub", id: path, path, args: {}, delta: true, have: have[path] }));
+      return { got, ws };
+    };
+    try {
+      await own.runtime.deploy({ code: await code("one") });
+      const a = await open();
+      await until(() => a.got.length === 2);
+      const tags = Object.fromEntries(a.got.map((m) => [m.id, m.tag]));
+      await own.runtime.deploy({ code: await code("two") });
+      await until(() => a.got.length === 3);
+      expect(a.got[2]).toMatchObject({ id: "q:changed", from: tags["q:changed"] });
+      expect(JSON.stringify(a.got[2].delta)).toContain("tw");
+      const b = await open(tags); // back after the deploy, with the old code's results
+      await until(() => b.got.length === 2);
+      expect(b.got.find((m) => m.id === "q:changed").value.version).toBe("two");
+      expect(b.got.find((m) => m.id === "q:steady").same).toBe(tags["q:steady"]);
+      a.ws.close();
+      b.ws.close();
+    } finally {
+      await own.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   test("ONEBASE_LIVE_DELTAS=off sends whole results to everyone", async () => {

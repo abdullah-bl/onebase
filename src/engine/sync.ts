@@ -466,6 +466,7 @@ export class SubscriptionManager {
   /** Makes this the entry's latest result. One no longer in use holds none. */
   private keep(entry: Entry, json: string | null) {
     const before = entry.lastJson;
+    entry.result = null; // it was made of the text before
     entry.lastJson = json !== null && this.entries.get(entry.key) === entry ? this.texts.take(json) : null;
     this.texts.drop(before);
   }

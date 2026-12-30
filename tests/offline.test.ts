@@ -318,6 +318,14 @@ describe("offline cache in storage that lists its keys, like localStorage", () =
         return { version, rows: Array.from({ length: 20 }, () => `${by}/${n}/${version}`) };
       },
     }),
+    // Large enough that a change comes as a delta, and the same for everyone.
+    long: query({
+      args: { n: v.number() },
+      handler: async (ctx: any, { n }) => {
+        const version = (await ctx.db.query("bumps").withIndex("by_n", (q: any) => q.eq("n", n)).collect()).length;
+        return [{ version }, ...Array.from({ length: 500 }, (_, row) => ({ row, n }))];
+      },
+    }),
     bump: mutation({ args: { n: v.number() }, handler: (ctx: any, { n }) => ctx.db.insert("bumps", { n }) }),
   };
   const schema = defineSchema({ bumps: defineTable({ n: v.number() }).index("by_n", ["n"]) });
@@ -459,6 +467,94 @@ describe("offline cache in storage that lists its keys, like localStorage", () =
     expect(cachedKeys(storage).length).toBeGreaterThan(0);
     expect(cachedKeys(storage).length).toBeLessThan(kept);
     page.client.clearQueuedMutations();
+    page.client.close();
+  });
+
+  test("keeps results that came as what changed, or as the same as before, also for the next user", async () => {
+    const storage = pageStorage();
+    const got: string[] = [];
+    const Spy = class extends WebSocket {
+      override set onmessage(handler: any) {
+        super.onmessage = (event: any) => {
+          got.push(event.data);
+          handler(event);
+        };
+      }
+    };
+    const client = new OnebaseClient(url, { offline: { storage }, authStorage: null, webSocketConstructor: Spy as any });
+    client.setAuth(() => "alice");
+    let seen: any;
+    client.onUpdate("app:long", { n: 200 }, (value) => (seen = value));
+    const cached = () => JSON.parse(storage.data.get(`${main} app:long|{"n":200}`) ?? "null");
+    await until(() => cached()?.value[0].version === 0);
+    await bump(200);
+    await until(() => cached()?.value[0].version === 1);
+    expect(got.some((text) => text.includes('"delta":'))).toBe(true);
+    expect(cached()).toMatchObject({ subject: "alice", value: seen });
+
+    client.setAuth(() => "bob");
+    await until(() => got.some((text) => text.includes('"same":')) && cached()?.subject === "bob");
+    expect(cached().value).toEqual(seen);
+    client.close();
+  });
+
+  test("results that came while it wasn't clear whose they are aren't cached", async () => {
+    let socket: any;
+    const Scripted = class {
+      readyState = 1;
+      onmessage: any;
+      constructor() {
+        socket = this;
+      }
+      send() {}
+      close() {}
+    } as any;
+    const say = (msg: object) => socket.onmessage({ data: JSON.stringify(msg) });
+    const answer = (subject: string | null) => say({ type: "auth", ok: true, identity: subject ? { subject } : null });
+    const storage = pageStorage();
+    const client = new OnebaseClient(url, { offline: { storage }, authStorage: null, webSocketConstructor: Scripted });
+    client.setAuth(() => "alice");
+    client.onUpdate("app:list", { n: 0 }, () => {});
+    const id = (client as any).subs.values().next().value.id;
+    socket.onopen();
+    await Bun.sleep(1);
+    answer("alice");
+    say({ type: "update", id, ok: true, value: "of alice" });
+
+    // Someone else for a moment: the server answers for both, and sends what each of them sees.
+    client.setAuth(() => "bob");
+    await Bun.sleep(1);
+    client.setAuth(() => "alice");
+    await Bun.sleep(1);
+    answer("bob");
+    say({ type: "update", id, ok: true, value: "of bob" });
+    answer("alice");
+    client.close();
+    expect(stored(storage, 0)).toMatchObject({ subject: "alice", value: "of alice" });
+
+    // The session ends: what is sent from then on is what a signed-out user sees.
+    const last = new OnebaseClient(url, { offline: { storage }, authStorage: null, webSocketConstructor: Scripted });
+    last.setAuth(() => "alice");
+    last.onUpdate("app:list", { n: 0 }, () => {});
+    socket.onopen();
+    await Bun.sleep(1);
+    answer("alice");
+    say({ type: "auth", ok: false, ended: true, error: "You were signed out." });
+    say({ type: "update", id: (last as any).subs.values().next().value.id, ok: true, value: "of nobody" });
+    last.close();
+    expect(stored(storage, 0)).toMatchObject({ subject: "alice", value: "of alice" });
+  });
+
+  test("storage that refuses everything stops neither the queries nor the mutations", async () => {
+    const no = () => {
+      throw new Error("SecurityError");
+    };
+    const storage = { getItem: no, setItem: no, removeItem: no, key: no, length: 0 };
+    const page = open(storage, 2);
+    await until(() => page.seen.size === 2);
+    await page.client.mutation("app:bump", { n: 60 } as any);
+    page.client.setAuth(() => "alice");
+    await until(() => page.seen.get(1).rows[0].startsWith("alice/"));
     page.client.close();
   });
 

@@ -369,6 +369,11 @@ export class OnebaseClient {
   private cache = new Map<string, { value: unknown; at: number }>();
   /** Queries whose newest result isn't in storage yet. */
   private cacheChanged = new Set<string>();
+  /**
+   * The server has said whose results it sends. False from a new token until the answer to the last
+   * one, and after a refused one: what comes meanwhile may be anyone's, and is sent again afterwards.
+   */
+  private ownerKnown = false;
   private cacheSubject: string | null | undefined = undefined;
   private authSubject: string | null | undefined = undefined;
   /** The server has answered the current connection's auth message: queued mutations may be sent. */
@@ -520,6 +525,7 @@ export class OnebaseClient {
     this.endKept();
     this.ready = false;
     this.authConfirmed = false;
+    this.ownerKnown = false;
     let token: string | null = null;
     if (this.fetchToken) {
       try {
@@ -599,6 +605,7 @@ export class OnebaseClient {
       this.releaseOutbox(subject);
       return this.updateAuth({ isLoading: !this.fetchToken && this.exchanging, isAuthenticated: Boolean(msg.identity), error: null });
     }
+    this.ownerKnown = false;
     this.dropHydrations();
     if (this.fetchToken === this.sessionFetcher && !msg.ended) {
       // The server couldn't check the session (say, its database was busy): keep it and try again.
@@ -916,7 +923,7 @@ export class OnebaseClient {
 
   /** The newest results are cached (debounced) so a later session can show them while offline. */
   private cacheResult(key: string, value: unknown) {
-    if (!this.offline) return;
+    if (!this.offline || !this.ownerKnown) return;
     this.cache.set(key, { value, at: Date.now() });
     this.cacheChanged.add(key);
     if (this.cacheTimer) return;
@@ -967,6 +974,7 @@ export class OnebaseClient {
   private authAnswered(subject: string | null) {
     this.authSubject = subject;
     this.authConfirmed = true;
+    this.ownerKnown = true;
     if (!this.offline) return;
     if (this.cacheSubject === undefined) this.cacheSubject = subject;
     else if (this.cacheSubject !== subject) {

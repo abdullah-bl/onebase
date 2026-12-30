@@ -130,9 +130,8 @@ for (const reopened of [false, true]) {
       expect(plan).not.toContain("TEMP B-TREE FOR ORDER BY"); // at most the ids of documents created in the same instant
     });
 
-    test("q.eq() and creation order leave the plan to SQLite", async () => {
+    test("q.eq() reads the named index in order, and creation order leaves the plan to SQLite", async () => {
       const eq = await run((db) => db.query("notes").withIndex("by_owner_rank", (q: any) => q.eq("owner", "u3").gt("rank", 5)).take(10));
-      expect(eq.sql).not.toContain("INDEXED BY");
       expect(eq.plan).toContain("USING INDEX cl_notes__by_owner_rank (<expr>=?");
       expect(eq.plan).not.toContain("TEMP B-TREE");
       for (const index of ["by_creation_time", "by_time"]) {
@@ -172,6 +171,155 @@ for (const reopened of [false, true]) {
     });
   });
 }
+
+// SQLite's statistics come from about 1,000 entries of each index. With a small table before a big one that's 501 documents per
+// table, and with a queue whose jobs are all done 1,001 per status: by that, the whole table is less to read than one status.
+describe("sqlite plans where many documents share a value", () => {
+  const JOBS = 3000;
+  const jobs = defineSchema({
+    accounts: defineTable({ name: v.string() }),
+    jobs: defineTable({ status: v.string(), worker: v.optional(v.string()), kind: v.string(), n: v.number() })
+      .index("by_status", ["status"])
+      .index("by_status_time", ["status", "_creationTime"] as any)
+      .index("by_worker", ["worker"])
+      .index("by_kind_status", ["kind", "status"]),
+  });
+  const dir = mkdtempSync(join(tmpdir(), "onebase-plans-"));
+  const warnings: string[] = [];
+  let driver: SqliteDriver;
+  let runtime: Runtime;
+  const sent: { sql: string; params: unknown[] }[] = [];
+
+  beforeAll(async () => {
+    const seed = mutation({
+      handler: async (ctx) => {
+        for (let i = 0; i < 20; i++) await ctx.db.insert("accounts", { name: `a${i}` });
+        for (let i = 0; i < JOBS; i++) {
+          await ctx.db.insert("jobs", { status: "done", ...(i % 1000 === 3 ? {} : { worker: `w${i % 2}` }), kind: `k${i % 2}`, n: i });
+        }
+      },
+    });
+    const fail = mutation({
+      handler: async (ctx) => {
+        for (const n of [7, 1507]) await ctx.db.patch((await ctx.db.query("jobs").filter({ n }).first())!._id, { status: "failed" });
+      },
+    });
+    const log = { info() {}, warn: (m: string) => void warnings.push(m), error() {} };
+    const run = query({ handler: async (ctx) => await build(ctx.db) });
+    const change = mutation({ handler: async (ctx) => await build(ctx.db) });
+    ({ driver, runtime } = (await openRuntime(() => new SqliteDriver(join(dir, "db.sqlite")), { schema: jobs, modules: { jobs: { seed, fail, run, change } }, log, dev: true } as any)) as any);
+    await runtime.runMutation("jobs:seed", {});
+    await driver.optimize();
+    await runtime.runMutation("jobs:fail", {});
+    for (const side of ["read", "write"] as const) {
+      const through = (driver[side] as any).bind(driver);
+      (driver as any)[side] = (fn: any, ...rest: any[]) =>
+        through((tx: any) => fn({ ...tx, all: (sql: string, params: unknown[] = []) => (sql.includes("ORDER BY") && sent.push({ sql, params }), tx.all(sql, params)) }), ...rest);
+    }
+  });
+
+  afterAll(async () => {
+    runtime.stop();
+    await driver.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  async function run(q: typeof build, fn: "run" | "change" = "run") {
+    build = q;
+    sent.length = 0;
+    const { value } = (await (fn === "run" ? runtime.runQuery("jobs:run", {}) : runtime.runMutation("jobs:change", {}))) as any;
+    const { sql, params } = sent.at(-1)!;
+    const explain = async (sql: string) => (await driver.explain({} as any, sql, params)).join(" | ");
+    return { value: fn === "run" ? value : undefined, tries: sent.length, plan: await explain(sql), unnamed: await explain(sql.replace(/ INDEXED BY "\w+"/, "")) };
+  }
+
+  const failed = (q: any) => q.eq("status", "failed");
+  const lookups: Record<string, [(db: any) => Promise<any>, number, string]> = {
+    "withIndex, collect()": [(db) => db.query("jobs").withIndex("by_status", failed).collect(), 2, "by_status"],
+    "withIndex, first() of none": [async (db) => [await db.query("jobs").withIndex("by_status", (q: any) => q.eq("status", "none")).first()].filter(Boolean), 0, "by_status"],
+    "withIndex, a missing field": [(db) => db.query("jobs").withIndex("by_worker", (q: any) => q.eq("worker", undefined)).order("desc").take(10), 3, "by_worker"],
+    "withIndex, and a filter no index can look up": [(db) => db.query("jobs").withIndex("by_status", failed).filter((f: any) => f.neq(f.field("worker"), "x")).collect(), 2, "by_status"],
+    "withIndex, and a creation time": [(db) => db.query("jobs").withIndex("by_status", (q: any) => failed(q).gt("_creationTime", 0)).collect(), 2, "by_status"],
+    "withIndex, the first field of two": [(db) => db.query("jobs").withIndex("by_kind_status", (q: any) => q.eq("kind", "none")).collect(), 0, "by_kind_status"],
+    "filter": [(db) => db.query("jobs").filter((f: any) => f.eq(f.field("status"), "failed")).collect(), 2, "by_status"],
+    "filter({ })": [(db) => db.query("jobs").filter({ status: "failed" }).order("desc").take(10), 2, "by_status"],
+    "filter, a missing field": [(db) => db.query("jobs").filter((f: any) => f.eq(f.field("worker"), undefined)).collect(), 3, "by_worker"],
+    "filter on both fields of an index": [(db) => db.query("jobs").filter({ kind: "k1", status: "failed" }).collect(), 2, "by_kind_status"],
+    "withIndex, and a filter on the other field of a longer index": [(db) => db.query("jobs").withIndex("by_status", failed).filter({ kind: "k1" }).collect(), 2, "by_kind_status"],
+  };
+  for (const [name, [q, found, index]] of Object.entries(lookups)) {
+    test.each(["run", "change"] as const)(`${name}: looks the documents up (%s)`, async (fn) => {
+      const { value, tries, plan } = await run(q, fn);
+      if (fn === "run") expect(value).toHaveLength(found);
+      expect(tries).toBe(1);
+      expect(plan).toMatch(new RegExp(`^SEARCH documents USING INDEX cl_jobs__${index}(_time)? \\(<expr>=\\?[^|]*$`)); // and nothing to sort
+    });
+  }
+
+  test("left alone, SQLite would read the whole table for these", async () => {
+    const { unnamed } = await run(lookups["withIndex, collect()"]![0]);
+    expect(unnamed).toContain("documents_by_creation_time (tbl=?)");
+  });
+
+  test("the plan is left to SQLite where the conditions don't settle it", async () => {
+    const left = async (q: typeof build) => {
+      await run(q);
+      expect(sent.at(-1)!.sql).not.toContain("INDEXED BY");
+    };
+    await left((db) => db.query("jobs").collect());
+    await left((db) => db.query("jobs").filter({ n: 5 }).collect()); // no index
+    await left((db) => db.query("jobs").filter({ kind: "k1" }).first()); // the index has them by status
+    await left((db) => db.query("jobs").withIndex("by_status", failed).filter({ worker: "w1" }).collect()); // two indexes, each for one field
+    await left((db) => db.query("jobs").filter((f: any) => f.or(f.eq(f.field("status"), "failed"), f.eq(f.field("worker"), "w9"))).collect());
+    const { _id } = (await run((db) => db.query("jobs").first())).value;
+    await left((db) => db.query("jobs").withIndex("by_status", (q: any) => q.eq("status", "done")).filter({ _id }).collect());
+  });
+
+  test("only a filter that no index looks up is warned about", async () => {
+    warnings.length = 0;
+    await run((db) => db.query("jobs").withIndex("by_status", failed).filter({ n: 8 }).collect());
+    await run((db) => db.query("jobs").filter({ status: "failed", n: 9 }).collect());
+    expect(warnings).toEqual([]);
+    await run((db) => db.query("jobs").filter({ n: 10 }).take(3));
+    expect(warnings.join()).toContain('Query on "jobs" reads every document');
+  });
+
+  test("naming an index changes no answer, on random queries", async () => {
+    let s = 7;
+    const r = (n: number) => (s = (s * 48271) % 2147483647) % n;
+    const values: Record<string, () => unknown> = { status: () => ["done", "failed", "none"][r(3)], worker: () => ["w0", "w1", undefined, null][r(4)], kind: () => ["k0", "k1"][r(2)], n: () => r(JOBS) };
+    const indexes: [string, string[]][] = [["by_status", ["status"]], ["by_status_time", ["status"]], ["by_worker", ["worker"]], ["by_kind_status", ["kind", "status"]]];
+    let named = 0;
+    for (let i = 0; i < 300; i++) {
+      const index = r(3) ? indexes[r(indexes.length)]! : null;
+      const eqs = index ? index[1].slice(0, r(index[1].length + 1)).map((f) => [f, values[f]!()] as const) : [];
+      const filters = Array.from({ length: r(3) }, () => { const f = Object.keys(values)[r(4)]!; return [["eq", "eq", "neq", "lt"][r(4)]!, f, values[f]!()] as const; });
+      const [way, end] = [r(2) ? "asc" : "desc", r(3)] as const;
+      build = async (db) => {
+        let q = db.query("jobs");
+        if (index) q = q.withIndex(index[0], (b: any) => eqs.reduce((b, [f, x]) => b.eq(f, x), b));
+        q = q.order(way);
+        for (const [op, f, x] of filters) q = q.filter((b: any) => b[op](b.field(f), x));
+        if (end === 0) return q.collect();
+        if (end === 1) return q.take(7);
+        const page1 = await q.paginate({ numItems: 5, cursor: null });
+        return [page1, page1.isDone ? null : await q.paginate({ numItems: 5, cursor: page1.continueCursor })];
+      };
+      sent.length = 0;
+      const { value } = (await runtime.runQuery("jobs:run", {})) as any;
+      if (sent.some((x) => x.sql.includes("INDEXED BY"))) named++;
+      const dialect = driver.dialect as any;
+      const { indexedBy } = dialect;
+      dialect.indexedBy = undefined;
+      try {
+        expect(value).toEqual(((await runtime.runQuery("jobs:run", {})) as any).value);
+      } finally {
+        dialect.indexedBy = indexedBy;
+      }
+    }
+    expect(named).toBeGreaterThan(100);
+  });
+});
 
 test("only SQLite's SQL names an index", () => {
   expect(postgresDialect.indexedBy).toBeUndefined();

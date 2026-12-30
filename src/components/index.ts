@@ -147,7 +147,11 @@ type ComponentBase<Config> = {
   /** The configuration the app mounted this instance with. */
   config: Config;
   /** Which mount this call runs in (the name in components.ts). */
-  component: { mount: string };
+  component: {
+    mount: string;
+    /** In queries and mutations: true when the database orders text by code point. Postgres goes by its collation. */
+    codePointOrder?: boolean;
+  };
   /** The caller's identity if the app mounted the component with `auth: true`; otherwise always null. */
   auth: Auth;
   /** Where the component's table hooks stand. */

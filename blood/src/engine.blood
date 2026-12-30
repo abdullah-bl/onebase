@@ -45,6 +45,7 @@ pub shareable extern service Js {
     fn memory_used(trim_above: i32) -> i32 = "ob_memory_used";
     fn resident_mb() -> u64 = "ob_resident_mb";
     fn cores() -> u64 = "ob_cores";
+    fn own_app(mut len: u64) -> Option<Text> = "ob_own_app";
     fn peer(fd: i32) -> u64 = "ob_peer";
     fn peer_low() -> u64 = "ob_peer_low";
     /// Readable when `wake_loop` has been called, until `woken` is.
@@ -136,6 +137,15 @@ pub fn self_of(what: i32) -> str needs { Js } {
     let len: u64 = 0
     let text = Js.postgres_self(what, mut len)
     std.bytes.Bytes.into_str_lossy(read(text, len))
+}
+
+/// The app that's inside this program, if there's one: see js/build.ts.
+pub fn own_app() -> Option<str> needs { Js } {
+    let len: u64 = 0
+    match (Js.own_app(mut len)) {
+        .Some(text) => .Some(std.bytes.Bytes.into_str_lossy(read(text, len)))
+        .None => .None
+    }
 }
 
 pub fn read(t: Text, len: u64) -> std.bytes.Bytes needs { Js } {

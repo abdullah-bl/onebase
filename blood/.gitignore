@@ -7,6 +7,7 @@
 *.o
 *.obj
 /onebase_blood
+/download/
 *.sqlite*
 /vendor/
 /*.js

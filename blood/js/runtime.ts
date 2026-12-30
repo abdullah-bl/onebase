@@ -634,6 +634,9 @@ async function boot(deployment: string | null, pushed?: Uint8Array) {
   });
   if (postgres) setInterval(losePatience, PATIENCE_CHECK_MS);
   await runtime.startScheduler();
+  if (admin && !runtime.functions.size && !runtime.deployment && !off(startupEnv.ONEBASE_DEPLOY)) {
+    native.log(`There's no app here yet. Push one from its folder: ONEBASE_DEPLOY_KEY=<key> onebase deploy --url ${options.site}\nThe key: ${admin.source}`, false);
+  }
 }
 
 const off = (value = "") => ["0", "false", "no", "off"].includes(value.toLowerCase());

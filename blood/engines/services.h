@@ -19,6 +19,9 @@ uint64_t ob_memory_limit(void);
 
 uint64_t ob_cores(void);
 
+/* The app that's inside this program: js/build.ts puts it after the program itself. NULL if there's none. */
+const char *ob_own_app(uint64_t *len);
+
 int ob_loop_fd(void);
 void ob_loop_wake(void);
 void ob_loop_woken(void);

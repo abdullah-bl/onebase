@@ -1,6 +1,6 @@
 # onebase in Blood
 
-onebase's next server, in [Blood](https://github.com/anomalyco/blood). It isn't released: what people install is still the server in [`src/`](../src), and nothing there uses this one. [MIGRATION.md](MIGRATION.md) has what's done and what's left before it can take over.
+onebase's next server, in [Blood](https://github.com/anomalyco/blood). It's a preview: what people install is still the server in [`src/`](../src), and nothing there uses this one. From the release after 0.3.1 on, there are [programs to download](#download-it). [MIGRATION.md](MIGRATION.md) has what's done and what's left before it can take over.
 
 | | |
 |---|---|
@@ -9,6 +9,7 @@ onebase's next server, in [Blood](https://github.com/anomalyco/blood). It isn't 
 | [`js/`](js) | What runs in the JavaScript engine, around onebase's own code from [`../src`](../src) |
 | [`compare/`](compare) | Tests that make the same calls to this server and to onebase, and the apps they use |
 | [`limits/`](limits) | What happens on a small server under too much load |
+| [`pack.ts`](pack.ts) | Makes the files to download |
 
 `vendor/` isn't in the repository: see [Run it](#run-it). Files named here without a folder are in `src/`.
 
@@ -404,7 +405,7 @@ What differs from onebase:
 - **The app given at the start** can't use `await` at its top level. Pushed code can.
 - When code can't be read at all, the error is QuickJS's and worded differently.
 
-To start with nothing and push the app later, make the bundle from an empty folder.
+To start with nothing and push the app later, make the bundle from an empty folder. The [programs to download](#download-it) have such a bundle inside.
 
 ## Files
 
@@ -566,6 +567,23 @@ SQLite's authors have more tests that aren't public.
 
 The version ported by hand is compared with onebase and Rust in the [Rust experiment](../experiments/rust/README.md#results). [`limits/`](limits/README.md) has what happens on a small server.
 
+## Download it
+
+[Releases](https://github.com/abdullah-bl/onebase/releases) after 0.3.1 have `onebase_blood-linux-x64.tar.gz` for Intel and AMD, and `onebase_blood-linux-arm64.tar.gz` for ARM: 14 MB, 37 unpacked. The program starts empty, and [`onebase deploy`](#deploys) pushes an app to it:
+
+```sh
+./onebase_blood                 # or with a port, a database and an address: ./onebase_blood 8090 app.sqlite 0.0.0.0
+# in the app's folder, with the key that the server put in admin.key:
+ONEBASE_DEPLOY_KEY=<key> onebase deploy --url http://127.0.0.1:8090
+```
+
+- **Linux with glibc 2.34 or newer:** Debian 12, Ubuntu 22.04, RHEL 9, Amazon Linux 2023, and later ones. Alpine doesn't have glibc. The program is built on a newer Linux than those. `engines/compat.c` has the few functions that would keep it from starting there, and `BLOOD_NO_RELR=1` leaves out a way to write down addresses that only glibc 2.36 reads.
+- **Any 64-bit processor.** It's built with `BLOOD_CPU=generic`, which was as fast as the usual build on the ARM machine where both were measured.
+- **For `fetch`, passwords and signed tokens** it uses the system's libraries: `apt install ca-certificates libcurl4 libargon2-1 libssl3`.
+- `NOTICES` has the licences of everything that's in it.
+
+`SHA256SUMS-blood` has the checksums, and `gh attestation verify <file> --repo abdullah-bl/onebase` says whether GitHub built a file from this repository. [`blood.yml`](../.github/workflows/blood.yml) builds them. It does the same for every change, with all the tests, and keeps those files for a week.
+
 ## Run it
 
 The server is a native program with no Bun in it. To build it you need Blood 0.0.23, Clang 16 or newer, and Bun, which turns the TypeScript that its JavaScript engine runs into one file. The C sources aren't kept here. From this folder, this downloads SQLite 3.53.2, QuickJS 0.19.0 and ICU 79.1 (34 MB), checks that they're the right ones and puts them in `vendor/`:
@@ -592,7 +610,22 @@ bun js/build.ts compare/onebase app.js     # turns the app into one file; needs 
 ./onebase_blood app.js 8090 app.sqlite
 ```
 
-To compare it with onebase, run `bun install && bun run build:binary` at the top of the repository, then the following here. [`compare/all.ts`](compare/all.ts) runs most comparisons, and [CI](../.github/workflows/ci.yml) does that for every change, on Intel and on ARM.
+With a built program as a third argument, `js/build.ts` puts the app inside it. Then it's one file that needs no other:
+
+```sh
+bun js/build.ts compare/onebase app onebase_blood
+./app 8090 app.sqlite
+```
+
+This makes the file to download and tries it on other systems, which takes Docker and `../dist/onebase`:
+
+```sh
+BLOOD_CPU=generic BLOOD_NO_RELR=1 blood build -o onebase_blood
+bun pack.ts download
+bun compare/download.ts download/*.tar.gz debian:bookworm-slim ubuntu:22.04
+```
+
+To compare it with onebase, run `bun install && bun run build:binary` at the top of the repository, then the following here. [`compare/all.ts`](compare/all.ts) runs most comparisons, and [CI](../.github/workflows/blood.yml) does that for every change, on Intel and on ARM.
 
 ```sh
 export BLOOD_SERVER=$PWD/onebase_blood BLOOD_APP=$PWD/app.js ONEBASE_SERVER=$PWD/../dist/onebase

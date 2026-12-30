@@ -34,6 +34,10 @@ function fakeDriver(failures: Error[] = []) {
           if (failure) throw failure;
           return { columns: ["x"], rows: [[1]], rowsAffected: 0 };
         },
+        async batch(stmts: unknown[]) {
+          const result = await this.execute();
+          return stmts.map(() => result);
+        },
         commit: async () => {},
         rollback: async () => {},
         close: () => void stats.open--,

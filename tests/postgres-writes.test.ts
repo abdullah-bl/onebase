@@ -304,6 +304,57 @@ describe.skipIf(!URL_)("postgres: writes share transactions", () => {
     }, 60_000);
   }
 
+  test("servers whose transactions change the same few documents don't stop each other", async () => {
+    const { driver: first } = await start(() => createDriver(URL_!));
+    const second = createDriver(URL_!);
+    cleanup.push(() => second.close());
+    const insert = (tx: Exec, id: string, tbl: string) => tx.run("INSERT INTO documents (id, tbl, ct, doc) VALUES (?, ?, ?, ?::text::jsonb)", [id, tbl, 1, JSON.stringify({ n: 0 })]);
+    const hot = Array.from({ length: 5 }, () => crypto.randomUUID());
+    await first.write(async (tx) => { for (const id of hot) await insert(tx, id, "hot"); });
+    const deadlocks = async () => (await first.read((tx) => tx.get("SELECT deadlocks::int AS n FROM pg_stat_database WHERE datname = current_database()")))!.n as number;
+    const before = await deadlocks();
+    const servers = [first, second];
+    let changes = 0;
+    await Promise.all(
+      Array.from({ length: 60 }, async (_, who) => {
+        for (let i = 0; i < 25; i++) {
+          const id = hot[(who * 7 + i) % hot.length]!;
+          await servers[who % 2]!.write(async (tx) => {
+            await insert(tx, crypto.randomUUID(), "cold");
+            if (i % 3) return;
+            // As a mutation does: it reads the document, and doesn't wait for the change.
+            const { n } = (await tx.get("SELECT (doc->>'n')::int AS n FROM documents WHERE id = ?", [id]))!;
+            await tx.run("UPDATE documents SET doc = ?::text::jsonb WHERE id = ?", [JSON.stringify({ n: (n as number) + 1 }), id]);
+          });
+          if (i % 3 === 0) changes++;
+        }
+      }),
+    );
+    const { n } = (await first.read((tx) => tx.get("SELECT sum((doc->>'n')::int)::int AS n FROM documents WHERE tbl = 'hot'")))!;
+    expect(n).toBe(changes);
+    // Each would have stopped both for a second. The database writes this down with a delay.
+    await Bun.sleep(1200);
+    expect(await deadlocks()).toBe(before);
+  }, 60_000);
+
+  test("a write waits for a long one elsewhere for as long as it takes, and doesn't fail", async () => {
+    const { driver: first } = await start(() => createDriver(URL_!));
+    const second = createDriver(URL_!);
+    cleanup.push(() => second.close());
+    const id = crypto.randomUUID();
+    await first.write((tx) => tx.run("INSERT INTO documents (id, tbl, ct, doc) VALUES (?, ?, ?, ?::text::jsonb)", [id, "hot", 1, JSON.stringify({ n: 0 })]));
+    const add = (driver: Driver, ms: number) =>
+      driver.write(async (tx) => {
+        const { n } = (await tx.get("SELECT (doc->>'n')::int AS n FROM documents WHERE id = ?", [id]))!;
+        await tx.run("UPDATE documents SET doc = ?::text::jsonb WHERE id = ?", [JSON.stringify({ n: (n as number) + 1 }), id]);
+        if (ms) await tx.get(`SELECT pg_sleep(${ms / 1000}), ?::text`, ["x"]);
+      });
+    const long = add(first, 1500);
+    await Bun.sleep(200);
+    await Promise.all([long, ...Array.from({ length: 30 }, () => add(second, 0))]);
+    expect((await first.read((tx) => tx.get("SELECT (doc->>'n')::int AS n FROM documents WHERE id = ?", [id])))!.n).toBe(31);
+  }, 30_000);
+
   test("other servers hear of what was saved, and only of that", async () => {
     const { driver } = await start(() => createDriver(URL_!));
     const other = createDriver(URL_!);

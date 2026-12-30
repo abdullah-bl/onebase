@@ -581,7 +581,7 @@ class Mutation implements Write {
     if (this.scheduled) runtime.pokeScheduler();
     const told = this.writes.length ? runtime.notifyCommit({ writes: this.writes, settle: undefined }) : null;
     if (this.later?.length) void runtime.finish(this.later);
-    await told;
+    if (told) await told;
   }
 
   private answer() {

@@ -141,7 +141,7 @@ Set `--url https://api.example.com` so these URLs use your public address.
 
 A `delete` inside a mutation is transactional: the bytes are removed only if the mutation commits. From then on the file is gone for your app. `getUrl` and `get` answer `null`, and its URL answers 404.
 
-With S3 the mutation doesn't wait for the bytes. They're deleted in the background, 16 files at a time, so they can still be in the bucket for a moment after the mutation has answered. If S3 can't be reached or the server stops first, the files that are left are deleted when the server starts, or within 10 minutes. Links to the bucket that were handed out before (`getUrl` redirects to one, valid for an hour) work until then.
+With S3 the mutation doesn't wait for the bytes. They're deleted in the background, 64 files at a time, so they can still be in the bucket for a moment after the mutation has answered. If S3 can't be reached or the server stops first, the files that are left are deleted when the server starts, or within 10 minutes. Links to the bucket that were handed out before (`getUrl` redirects to one, valid for an hour) work until then.
 
 Actions can save generated content:
 

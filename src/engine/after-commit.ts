@@ -1,9 +1,11 @@
 // What a write leaves to do once it's committed and everyone has heard of it: deleting files' bytes.
-// With S3 that's slow and may fail, so nobody waits for it and nobody gets its errors. Only for work
-// that Runtime's sweep does too, since anything here may be dropped.
+// With S3 that's slow and may fail, so nobody waits for it and nobody gets its errors. What isn't done
+// here, or is dropped, is the sweep's: see Runtime.finish().
 
-/** S3 deletes that run at the same time, so many files take a while, not every connection. */
-const AT_ONCE = 16;
+/** S3 deletes that run at the same time: enough to keep up with an app that deletes files all day, and a quarter of the connections Bun opens at most. */
+const AT_ONCE = 64;
+/** After this many failures in a row it's down, and the rest needn't try. */
+const DOWN_AFTER = 16;
 /** Beyond this (S3 hangs, say) nothing more is kept in memory. */
 const MAX_WAITING = 50_000;
 /** Work that doesn't wait for anything (files on disk) lets others go first after this long. */
@@ -12,21 +14,21 @@ const TURN_MS = 5;
 export type AfterCommitWork = () => Promise<void> | void;
 
 /** How many weren't done: they failed (`error` is the last one's), or were dropped. */
-export type Leftover = { left: number; error?: unknown };
+export type Result = { left: number; error?: unknown };
 
-type Batch = Leftover & { works: AfterCommitWork[]; next: number; open: number; over: () => void };
+type Batch = Result & { works: AfterCommitWork[]; next: number; open: number; over: () => void };
 
 export class AfterCommit {
   /** Those with work that hasn't started. */
   private batches: Batch[] = [];
   private waiting = 0;
   private running = 0;
-  /** Failures since the last success. A whole round of them means it's down: the rest needn't try. */
+  /** Since the last success. */
   private failures = 0;
   private stopped = false;
 
   /** Starts `works` in the background. Resolves when each has been done, has failed or was dropped; never rejects. */
-  run(works: AfterCommitWork[]): Promise<Leftover> {
+  run(works: AfterCommitWork[]): Promise<Result> {
     return new Promise((resolve) => {
       const kept = this.stopped ? [] : works.slice(0, Math.max(0, MAX_WAITING - this.waiting));
       const batch: Batch = { works: kept, next: 0, open: kept.length, left: works.length - kept.length, over: () => resolve({ left: batch.left, error: batch.error }) };
@@ -71,7 +73,7 @@ export class AfterCommit {
       } catch (error) {
         batch.error = error;
         batch.left++;
-        if (++this.failures >= AT_ONCE) this.drop();
+        if (++this.failures >= DOWN_AFTER) this.drop();
       }
       this.ended(batch, 1);
       if (performance.now() - turn > TURN_MS) {

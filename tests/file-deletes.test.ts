@@ -73,7 +73,7 @@ for (const D of DRIVERS) describe(D.name, () => {
   });
 
   test("everyone hears of the commit before S3 has answered, and few deletes run at once", async () => {
-    const { id, files } = await post(40);
+    const { id, files } = await post(100);
     const sync = new SubscriptionManager(runtime);
     const seen: unknown[] = [];
     sync.subscribe("posts:count", {}, null, (u: any) => void seen.push(u.value));
@@ -91,14 +91,14 @@ for (const D of DRIVERS) describe(D.name, () => {
     expect(await runtime.serveFile(files[0]!, new Request("http://x"))).toBeNull();
     await expect(run("drop", { id: files[0]! })).rejects.toThrow("doesn't exist");
 
-    await until(() => deletes.length === 16);
+    await until(() => deletes.length === 64);
     await Bun.sleep(30);
-    expect(deletes.length).toBe(16);
-    expect(s3.objects.size).toBe(40);
-    expect((await notes()).length).toBe(40);
+    expect(deletes.length).toBe(64);
+    expect(s3.objects.size).toBe(100);
+    expect((await notes()).length).toBe(100);
     answer.resolve();
     await until(async () => s3.objects.size === 0 && (await notes()).length === 0);
-    expect(deletes.length).toBe(40);
+    expect(deletes.length).toBe(100);
   });
 
   test("an S3 error is nobody's error, and the next sweep deletes the file", async () => {
@@ -127,30 +127,34 @@ for (const D of DRIVERS) describe(D.name, () => {
   });
 
   test("while S3 is down it isn't asked for every file; once it's back they all go", async () => {
-    const { id } = await post(100);
+    const { id } = await post(300);
     onDelete = down;
     await run("remove", { id });
     await until(() => warnings.length === 1);
-    expect(warnings[0]).toContain("100 deleted file(s)");
-    expect(deletes.length).toBeLessThanOrEqual(32);
+    expect(warnings[0]).toContain("300 deleted file(s)");
+    expect(deletes.length).toBeLessThanOrEqual(80);
     await runtime.sweepDeleted();
-    expect(deletes.length).toBeLessThanOrEqual(64);
+    expect(deletes.length).toBeLessThanOrEqual(160);
+    // Every mutation that deletes a file still tries, and one line a minute says that it's down.
+    for (let i = 0; i < 20; i++) await run("remove", { id: (await post(1)).id });
+    await until(() => deletes.length >= 20);
+    expect(warnings.length).toBe(1);
     onDelete = () => {};
     await runtime.sweepDeleted();
     expect(s3.objects.size).toBe(0);
     expect(await notes()).toEqual([]);
-  });
+  }, 30_000); // hundreds of statements, on a database elsewhere
 
   test("what a server didn't get to, the next one deletes when it starts", async () => {
-    const { id } = await post(30);
+    const { id } = await post(80);
     onDelete = () => new Promise(() => {}); // S3 hangs
     await run("remove", { id });
-    await until(() => deletes.length === 16);
+    await until(() => deletes.length === 64);
     const stopping = Date.now();
     await runtime.drain(300);
     runtime.stop();
     expect(Date.now() - stopping).toBeLessThan(2_000);
-    expect(s3.objects.size).toBe(30);
+    expect(s3.objects.size).toBe(80);
 
     onDelete = () => {};
     runtime = new Runtime({ driver, schema, modules, blobs: new S3Blobs(parseS3Url(s3.url("files"))), log });
@@ -199,6 +203,53 @@ for (const D of DRIVERS) describe(D.name, () => {
     expect(await runtime.sweepUploads(u.expiresAt + 2 * RESERVATION_GRACE_MS + 1)).toBe(1);
     expect(s3.objects.size).toBe(0);
     expect(await notes()).toEqual([]);
+  });
+
+  test("a file that exists is never deleted, whatever a note says", async () => {
+    const { files } = await post(2);
+    await runtime.withWriter((tx) => runtime.files.noteDeleted(tx, files[0]!));
+    await runtime.sweepDeleted();
+    expect(deletes).toEqual([]);
+    expect(await notes()).toEqual([]);
+
+    // The commit of a delete that was lost afterwards: the row is there again when S3's turn comes.
+    const existing = runtime.files.existing.bind(runtime.files);
+    runtime.files.existing = async (tx, ids) => (await existing(tx, []), new Set(ids));
+    await run("drop", { id: files[1]! });
+    await Bun.sleep(30);
+    expect(deletes).toEqual([]);
+    // It was only out of date: the sweep deletes the file after all.
+    runtime.files.existing = existing;
+    await runtime.sweepDeleted();
+    expect([...s3.objects.keys()]).toEqual([`files/${files[0]}`]);
+    expect(await notes()).toEqual([]);
+  });
+
+  test("without an answer from the database nothing is deleted yet", async () => {
+    const { id } = await post(2);
+    const existing = runtime.files.existing;
+    runtime.files.existing = () => Promise.reject(new Error("the database is away"));
+    await run("remove", { id });
+    await until(() => warnings.length === 1);
+    expect(deletes).toEqual([]);
+    runtime.files.existing = existing;
+    await runtime.sweepDeleted();
+    expect(s3.objects.size).toBe(0);
+  });
+
+  test("a commit that deletes no file does nothing for files", async () => {
+    const seen: string[] = [];
+    const write = driver.write.bind(driver);
+    driver.write = ((fn: any, ...rest: any[]) =>
+      (write as any)((tx: any) => fn({ ...tx, run: (sql: string, p: any) => (seen.push(sql), tx.run(sql, p)), all: (sql: string, p: any) => (seen.push(sql), tx.all(sql, p)), get: (sql: string, p: any) => (seen.push(sql), tx.get(sql, p)) }), ...rest)) as any;
+    let finished = 0;
+    const finish = (runtime as any).finish.bind(runtime);
+    (runtime as any).finish = (...args: unknown[]) => (finished++, finish(...args));
+    const id = await run("add", { files: [] });
+    expect(seen.some((sql) => sql.includes("documents"))).toBe(true);
+    await run("remove", { id });
+    expect(seen.filter((sql) => /_storage|_upload_reservations/.test(sql))).toEqual([]);
+    expect(finished).toBe(0);
   });
 
   test("on a full disk files can be deleted without a note", async () => {
@@ -274,21 +325,21 @@ describe("AfterCommit", () => {
     const gate = Promise.withResolvers<void>();
     let started = 0;
     const wait = () => (started++, gate.promise);
-    const all = work.run(Array.from({ length: 20 }, () => wait));
+    const all = work.run(Array.from({ length: 70 }, () => wait));
     const next = work.run([wait]);
     work.stop();
     expect(await next).toEqual({ left: 1, error: undefined });
     expect(await work.run([wait])).toEqual({ left: 1, error: undefined });
     gate.resolve();
-    expect(await all).toEqual({ left: 4, error: undefined });
-    expect(started).toBe(16);
+    expect(await all).toEqual({ left: 6, error: undefined });
+    expect(started).toBe(64);
   });
 
   test("while everything hangs, no more than so much is kept", async () => {
     const work = new AfterCommit();
-    const hangs = Array.from({ length: 50_016 }, () => () => new Promise<void>(() => {}));
-    void work.run(hangs); // 16 of the 50,000 it keeps have started
-    void work.run(hangs.slice(0, 16));
+    const hangs = Array.from({ length: 50_064 }, () => () => new Promise<void>(() => {}));
+    void work.run(hangs); // 64 of the 50,000 it keeps have started
+    void work.run(hangs.slice(0, 64));
     expect(await work.run([() => {}])).toEqual({ left: 1, error: undefined });
   });
 });

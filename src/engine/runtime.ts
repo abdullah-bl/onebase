@@ -8,7 +8,7 @@ import { parseCron } from "../cron";
 import type { SchemaDefinition } from "../schema";
 import { isRegisteredFunction, type CronJob, type HttpAction, type HttpRouter, type RegisteredFunction, type UserIdentity } from "../server";
 import { OneBaseError, describeValue, isPlainObject, validate, type AnyValidator } from "../values";
-import { AfterCommit, type AfterCommitWork } from "./after-commit";
+import { AfterCommit } from "./after-commit";
 import { ActionPool, defaultActionWorkers, defaultWorkerEntry } from "./action-pool";
 import { defaultQueryWorkers, QUERY_WORKERS_AFTER_MS, QueryPool } from "./query-pool";
 import type { CodeSource } from "./action-wire";
@@ -35,6 +35,7 @@ import {
   type BlobBackend,
   type BlobStat,
   type FileMetadata,
+  type Leftover,
 } from "./files";
 import { DEFAULT_MAX_BODY_BYTES } from "./http";
 import { addLine, CallLog, callLines, type CallSource } from "./calllog";
@@ -213,8 +214,10 @@ export type ConfirmUploadOptions = {
 };
 
 const SWEEP_INTERVAL_MS = 10 * 60_000;
-/** Deleted files whose bytes are gone, noted down together. */
-const REMOVED_PER_WRITE = 500;
+/** Deleted files looked up and noted down together. */
+const FILES_AT_ONCE = 500;
+/** How long a deleted file's note may outlast its bytes. */
+const FORGET_AFTER_MS = 500;
 /** A shutdown waits this long at most for the bytes of deleted files. The next start deletes the rest. */
 const FINISH_MS = 2_000;
 
@@ -340,8 +343,8 @@ type TxState = {
   lost?: { error: unknown };
   writes: Write[];
   scheduled: boolean;
-  /** What's left to do after the commit, in the background: see AfterCommit. */
-  afterCommit: AfterCommitWork[];
+  /** The bytes to delete after the commit, in the background: see finish(). */
+  afterCommit: Leftover[];
   /** Auth sessions ended in this transaction; connections using them are signed out after commit. */
   revoked: string[];
   /** Per table hook: how many of `writes` it has been given. */
@@ -433,6 +436,8 @@ export class Runtime {
   private sweeping = false;
   /** Deleted files whose bytes are gone, which the database doesn't know yet. */
   private removed: string[] = [];
+  private forgetTimer: ReturnType<typeof setTimeout> | null = null;
+  private leftoverLogged = -Infinity;
   readonly maxUploadBytes: number;
   private lastCreationTime = 0;
   private readonly warnedQueries = new Set<string>();
@@ -1503,46 +1508,90 @@ export class Runtime {
     await this.files.deleteMetadata(state.tx, id);
     if (noted) await this.files.noteDeleted(state.tx, id);
     state.writes.push({ table: "_storage", id, before: null, after: null });
-    state.afterCommit.push(() => this.removeBytes(id, noted));
+    state.afterCommit.push({ id, noted });
   }
 
-  private async removeBytes(id: string, noted = true) {
+  /**
+   * Deletes the bytes that committed writes left behind, in the background: nobody waits for it or gets its errors.
+   * Resolves to how many it's done with; the sweep does the others. `sweeping`: these are the sweep's.
+   */
+  private async finish(files: Leftover[], sweeping = false): Promise<number> {
+    this.finishing++;
+    const left: Leftover[] = [];
+    let error: unknown;
     try {
-      await this.files.backend.remove(id);
+      for (let i = 0, down = false; i < files.length; i += FILES_AT_ONCE) {
+        const some = files.slice(i, i + FILES_AT_ONCE);
+        const result: { left: Leftover[]; error?: unknown } = down ? { left: some } : await this.deleteBytes(some, sweeping);
+        left.push(...result.left);
+        error ??= result.error;
+        down = result.left.length === some.length; // the rest needn't try
+      }
+      const unnoted = left.filter((f) => f.noted === false);
+      if (unnoted.length && !this.stopped) {
+        await this.withWriter(async (tx) => {
+          for (const { id } of unnoted) await this.files.noteDeleted(tx, id);
+        });
+      }
     } catch (err) {
-      if (!noted && !this.stopped) await this.withWriter((tx) => this.files.noteDeleted(tx, id)).catch(() => {});
-      throw err;
+      error ??= err;
+    } finally {
+      this.finishing--;
     }
-    if (!noted) return;
-    this.removed.push(id);
-    if (this.removed.length >= REMOVED_PER_WRITE) await this.forgetRemoved();
+    // While S3 is down that's true of every mutation that deletes a file: one line a minute says it.
+    if (left.length && error && performance.now() - this.leftoverLogged > 60_000) {
+      this.leftoverLogged = performance.now();
+      this.log.warn(
+        `Files: couldn't delete the bytes of ${left.length} deleted file(s) from ${this.files.backend.description} (${error instanceof Error ? error.message : String(error)}). ` +
+          `Trying again within ${SWEEP_INTERVAL_MS / 60_000} minutes.`,
+      );
+    }
+    return files.length - left.length;
   }
 
-  /** If this fails, the sweep deletes the same bytes again, which does no harm. */
+  private async deleteBytes(files: Leftover[], sweeping: boolean): Promise<{ left: Leftover[]; error?: unknown }> {
+    const { backend } = this.files;
+    let live = new Set<string>();
+    const ids = files.filter((f) => !f.staged).map((f) => f.id);
+    if (backend.remote && ids.length) {
+      // The last look before something that can't be undone. A file is there again if the database lost the commit, say to a failover.
+      try {
+        live = await this.withReader((tx) => this.files.existing(tx, ids));
+      } catch (error) {
+        return { left: files, error };
+      }
+    }
+    const done = new Set<Leftover>();
+    const { error } = await this.afterCommit.run(
+      files
+        .filter((f) => f.staged || !live.has(f.id))
+        .map((file) => async () => {
+          if (file.staged) await backend.direct?.remove(file.id);
+          else await backend.remove(file.id);
+          done.add(file);
+          if (file.noted) this.forgetSoon(file.id);
+        }),
+    );
+    // A note about a file that exists is wrong. Only the sweep says so: until then, that read may have been behind the commit.
+    if (sweeping) for (const f of files) if (live.has(f.id)) (done.add(f), this.forgetSoon(f.id));
+    return { left: files.filter((f) => !done.has(f) && !f.staged), error };
+  }
+
+  /** Many together, since each write costs the same. After a crash meanwhile, the sweep deletes the same bytes again, which does no harm. */
+  private forgetSoon(id: string) {
+    this.removed.push(id);
+    if (this.removed.length >= FILES_AT_ONCE) void this.forgetRemoved();
+    else this.forgetTimer ??= setTimeout(() => void this.forgetRemoved(), FORGET_AFTER_MS);
+  }
+
   private async forgetRemoved() {
+    if (this.forgetTimer) clearTimeout(this.forgetTimer);
+    this.forgetTimer = null;
     const ids = this.removed.splice(0);
     if (!ids.length || this.stopped) return;
     try {
       await this.withWriter((tx) => this.files.forgetDeleted(tx, ids));
     } catch {}
-  }
-
-  /** Does what committed writes left to do, in the background, and resolves to how much of it was done. */
-  private async finish(works: AfterCommitWork[]): Promise<number> {
-    this.finishing++;
-    try {
-      const { left, error } = await this.afterCommit.run(works);
-      await this.forgetRemoved();
-      if (error) {
-        this.log.warn(
-          `Files: couldn't delete the bytes of ${left} deleted file(s) from ${this.files.backend.description} (${error instanceof Error ? error.message : String(error)}). ` +
-            `Trying again within ${SWEEP_INTERVAL_MS / 60_000} minutes.`,
-        );
-      }
-      return works.length - left;
-    } finally {
-      this.finishing--;
-    }
   }
 
   /** generateUploadUrl(): the Convex-style POST URL; with { direct: true }, a DirectUploadUrl. */
@@ -1656,7 +1705,7 @@ export class Runtime {
       // The staging URL can't be revoked; the reservation stays (marked) so the sweep deletes
       // whatever is PUT there later. The file itself is only ever read from its own key.
       await this.files.markConfirmed(state.tx, id);
-      state.afterCommit.push(() => direct.remove(id).catch(() => {}));
+      state.afterCommit.push({ id, staged: true });
     } else {
       await this.files.dropReservation(state.tx, id);
     }
@@ -1699,10 +1748,11 @@ export class Runtime {
       for (let after = ""; !this.stopped && !this.draining; ) {
         const ids = await this.withReader((tx) => this.files.deletedFiles(tx, after));
         // One that can't be deleted doesn't keep the others; when none can, it's S3.
-        if (!ids.length || !(await this.finish(ids.map((id) => () => this.removeBytes(id))))) return;
+        if (!ids.length || !(await this.finish(ids.map((id) => ({ id, noted: true })), true))) return;
         after = ids[ids.length - 1]!;
       }
     } finally {
+      await this.forgetRemoved();
       this.sweeping = false;
     }
   }
@@ -2228,7 +2278,7 @@ export class Runtime {
     const told = writes.length ? this.notifyCommit({ writes, settle: opts.settle }) : null;
     // Everyone has heard of it, whatever happens now.
     if (afterCommit.length) void this.finish(afterCommit);
-    await told;
+    if (told) await told;
     return value;
   }
 
@@ -2404,8 +2454,9 @@ export class Runtime {
       if (Date.now() - from >= (this.calls.mutating > 0 ? ms : othersMs)) return false;
       await new Promise((r) => setTimeout(r, 20));
     }
-    const finishUntil = Math.min(until, Date.now() + FINISH_MS);
-    while (this.finishing > 0 && Date.now() < finishUntil) await new Promise((r) => setTimeout(r, 20));
+    const until = Math.min(from + othersMs, Date.now() + FINISH_MS);
+    while (this.finishing > 0 && Date.now() < until) await new Promise((r) => setTimeout(r, 20));
+    if (this.removed.length) await Promise.race([this.forgetRemoved(), new Promise((r) => setTimeout(r, Math.max(0, until - Date.now())))]);
     return true;
   }
 
@@ -2422,6 +2473,7 @@ export class Runtime {
   stop() {
     this.stopped = true;
     this.afterCommit.stop();
+    if (this.forgetTimer) clearTimeout(this.forgetTimer);
     this.actionPool?.stop();
     this.queryPool?.stop();
     this.cronRunner?.stop();

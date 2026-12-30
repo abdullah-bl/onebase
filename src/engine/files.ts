@@ -318,6 +318,14 @@ export const CONFIRMED = -2;
  */
 export const DELETED = -3;
 
+/** Bytes that a committed write left to delete: a file's, or (`staged`) those of the staging object of an upload it confirmed. */
+export type Leftover = {
+  id: string;
+  staged?: true;
+  /** Whether noteDeleted() has it, so the sweep finds it if it can't be deleted now. A staging object's reservation does that. */
+  noted?: boolean;
+};
+
 export class FileStore {
   constructor(
     readonly backend: BlobBackend,
@@ -462,6 +470,13 @@ export class FileStore {
   async noteDeleted(tx: Exec, id: string) {
     // A confirmed direct upload has a row already, which keeps its expiry: see markConfirmed().
     await tx.run(`INSERT INTO _upload_reservations (id, token, expires, size) VALUES (?, '', 0, ${DELETED}) ON CONFLICT(id) DO UPDATE SET size = excluded.size`, [id]);
+  }
+
+  /** Which of these files exist. */
+  async existing(tx: Exec, ids: string[]): Promise<Set<string>> {
+    if (!ids.length) return new Set();
+    const rows = await tx.all(`SELECT id FROM _storage WHERE id IN (${ids.map(() => "?").join(", ")})`, ids);
+    return new Set(rows.map((r) => r.id as string));
   }
 
   /** Deleted files whose bytes may still be there, by id. */

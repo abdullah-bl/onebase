@@ -34,7 +34,7 @@ export function emptyLog(db: Database) {
 /**
  * What's wrong with the SQLite file at `path`, or null. quick_check skips the slow index comparison,
  * which a copy can't get wrong. `mapped`: read the file through memory-mapping, all of it (SQLite
- * stops at 2 GB). For a file bigger than the memory there was, that took an eighth of the time.
+ * stops at 2 GB). With a file bigger than the memory there was, mapping only 256 MB took 8 times as long.
  */
 export function findDamage(Sqlite: typeof Database, path: string, mapped = false): string | null {
   let result: string;

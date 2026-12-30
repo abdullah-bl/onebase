@@ -212,7 +212,9 @@ priv fn push_column(mut out: std.bytes.Bytes, path: [u8]) {
 }
 
 /// The SQL that QueryImpl.run() makes, but for the columns it orders by: nobody asks for them here.
-/// `by_name`: names the index if onebase would, see shouldNameIndex().
+/// `by_name`: names the index that .withIndex() asked for. SQLite's statistics can make the whole table seem less to read than the
+/// documents with one value, and it then reads all of it, even for one document. With nothing to go by but this range, no other
+/// index leaves less to read or has it in this order.
 priv fn sql_of(words: [u32], text: [u8], p: u64, by_name: bool) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.with_capacity(400)
     let index = index_of(p)
@@ -221,7 +223,7 @@ priv fn sql_of(words: [u32], text: [u8], p: u64, by_name: bool) -> std.bytes.Byt
     let declared: u64 = if named { words[at + 4].to_u64() } else { 0 }
     let eq = eq_of(p)
     out.push_str("SELECT id, ct, doc FROM documents")
-    if by_name && named && eq == 0 {
+    if by_name && named {
         out.push_str(" INDEXED BY \"")
         out.push_bytes(text_at(words, text, at + 2))
         out.push_byte('"')

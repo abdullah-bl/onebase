@@ -7,6 +7,7 @@
 // leave it to the next commit, on the server's thread. So this thread does it, before the check.
 
 import type { Database } from "bun:sqlite";
+import { memoryStatFile } from "./memory";
 
 /** `mmapBytes`: how much of the database to read through memory-mapping, as the server's own connections do. */
 type Order = { from: string; to: string; mmapBytes: number };
@@ -119,6 +120,46 @@ function snapshotMain(copy: typeof copyDatabase, empty: typeof emptyLog, damage:
   scope.postMessage({ ready: true } satisfies Answer);
 }
 
+/** How often the kernel is made to count again while the database is copied (see keepCounting). */
+const RECOUNT_MS = 50;
+
+/**
+ * Keeps short what the server's commits wait for the disk while the database is copied, until the
+ * returned function is called.
+ *
+ * In a container with a memory limit, Linux makes whoever writes to a file wait while too much of
+ * what the container wrote isn't on the disk yet, and the copy is written faster than most disks
+ * take it. But the kernel goes by a count that it brings up to date only every 2 seconds, so a commit
+ * on the server's thread could wait for that long, or a few times that, after there was room again.
+ * Reading memory.stat has it count at once. On a thread of its own, since a commit that waits holds
+ * up the server's, and the copy the snapshot's.
+ */
+export function keepCounting(file = memoryStatFile()): () => void {
+  if (!file) return () => {};
+  const url = URL.createObjectURL(new Blob([`(${recountMain})(${JSON.stringify(file)}, ${RECOUNT_MS})`], { type: "text/javascript" }));
+  try {
+    const worker = new Worker(url);
+    worker.onerror = () => {}; // then commits may wait longer
+    return () => {
+      worker.terminate();
+      URL.revokeObjectURL(url);
+    };
+  } catch {
+    URL.revokeObjectURL(url);
+    return () => {};
+  }
+}
+
+/** That thread's program, run from its text as well. */
+function recountMain(file: string, everyMs: number) {
+  const { readFileSync } = (globalThis as any).process.getBuiltinModule("node:fs");
+  setInterval(() => {
+    try {
+      readFileSync(file);
+    } catch {}
+  }, everyMs);
+}
+
 /**
  * Copies the database at `from` to `to`, and checks the copy. Resolves with null, or with why there
  * is no thread to do it on; rejects when the copy fails, or once `signal` aborts. `onCopied` is called
@@ -128,6 +169,7 @@ export function snapshotOnThread({ signal, onCopied, ...order }: Order & { signa
   const url = URL.createObjectURL(new Blob([`(${snapshotMain})(${copyDatabase}, ${emptyLog}, ${findDamage})`], { type: "text/javascript" }));
   let worker: Worker | undefined;
   let abort: (() => void) | undefined;
+  let stopCounting: (() => void) | undefined;
   return new Promise<string | null>((resolve, reject) => {
     signal?.throwIfAborted();
     let ready = false;
@@ -143,13 +185,18 @@ export function snapshotOnThread({ signal, onCopied, ...order }: Order & { signa
     worker.addEventListener("close", () => lost("it ended early"));
     worker.onmessage = ({ data }: MessageEvent<Answer>) => {
       if ("error" in data) return reject(new Error(data.error));
-      if ("copied" in data) return onCopied?.();
+      if ("copied" in data) {
+        stopCounting?.();
+        return onCopied?.();
+      }
       if ("done" in data) return resolve(null);
       ready = true;
+      stopCounting = keepCounting();
       worker!.postMessage(order satisfies Order);
     };
   }).finally(() => {
     if (abort) signal?.removeEventListener("abort", abort);
+    stopCounting?.();
     worker?.terminate(); // in the middle of the copy, it ends when SQLite is done with it
     URL.revokeObjectURL(url);
   });

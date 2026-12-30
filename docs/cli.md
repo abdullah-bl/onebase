@@ -12,7 +12,7 @@ onebase <command> [flags]
 | Command | |
 |---|---|
 | `serve` | Run the server |
-| `dev` | Run the server, regenerate `_generated/` and restart when files change; full error messages and index warnings |
+| `dev` | Run the server, regenerate `_generated/` and restart when files change; full error messages and index warnings. A restart lets running mutations finish, but gives actions only 250 ms: the client gets an error, and a scheduled one runs again |
 | `codegen` | Write `onebase/_generated/` (`api.ts`, `server.ts`, `dataModel.ts`) |
 | `doctor` | Check the schema, functions, crons and imports for common mistakes; exits 1 on errors |
 | `deploy` | Push functions (and `public/`) to a running server with no restart; `--dry-run` checks only, `--rollback` goes back one (see [Deployment](./deployment.md#onebase-deploy)) |
@@ -78,7 +78,7 @@ Each flag can also be set with an environment variable, which can come from a [.
 | `ONEBASE_SQLITE_MMAP_MB` | How much of the SQLite file each connection reads through memory-mapping (default `256`; `0` to turn it off). Mapped pages live in the OS file cache, so they survive commits that empty SQLite's own small page cache. A disk I/O error under a mapping stops the process instead of failing one call: set `0` for a database on a network filesystem. |
 | `ONEBASE_DISK_RESERVE_MB` | On SQLite and local file storage, how much of the disk is kept free (default: `64`, or a tenth of a disk smaller than 640 MB; `0` to use all of it). See [Small servers](./deployment.md#small-servers). |
 | `ONEBASE_MEMORY_GUARD` | `off` to accept connections and keep slow clients however little memory is left (default: on wherever a container or service has a memory limit). See [Small servers](./deployment.md#small-servers). |
-| `ONEBASE_VECTOR_MEMORY_MB` | Memory for SQLite's vector indexes (default `2048`; `0` to search them in SQL). See [Vector search](./vector-search.md#memory-and-threads-on-sqlite). |
+| `ONEBASE_VECTOR_MEMORY_MB` | Memory for SQLite's vector indexes (default `2048`, less on a server with under about 2 GB; `0` to search them in the file). See [Vector search](./vector-search.md#memory-and-threads-on-sqlite). |
 | `ONEBASE_ACTION_WORKERS` | Worker threads for actions (default: one per CPU core, up to 8; `0` runs actions on the main thread). See [Worker threads](./functions.md#worker-threads). |
 | `ONEBASE_QUERY_WORKERS` | Worker threads that re-run live queries after a write, on SQLite, once a write affects enough of them to keep the main thread busy (default: up to `2`, by the machine's cores; `0` keeps every query on the main thread). See [Live queries on worker threads](./functions.md#live-queries-on-worker-threads). |
 | `ONEBASE_VECTOR_WORKERS` | Threads for searching SQLite's vector indexes (default: up to 8, one less than the CPU cores; `0` for the main thread only) |

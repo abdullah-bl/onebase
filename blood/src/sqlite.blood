@@ -16,7 +16,7 @@ pub shareable extern service C {
     fn close(db: Db) -> i32 = "sqlite3_close_v2";
     fn busy_timeout(db: Db, ms: i32) -> i32 = "sqlite3_busy_timeout";
     fn exec(db: Db, @ptr sql: [u8], callback: u64, arg: u64, message: u64) -> i32 = "sqlite3_exec";
-    fn prepare(db: Db, @ptr sql: [u8], bytes: i32, flags: u32, mut out: Stmt, tail: u64) -> i32 = "sqlite3_prepare_v3";
+    fn prepare(db: Db, @ptr sql: [u8], bytes: i32, flags: u32, mut out: Option<Stmt>, tail: u64) -> i32 = "sqlite3_prepare_v3";
     fn bind_text(s: Stmt, at: i32, @ptr text: [u8], bytes: i32, destructor: i64) -> i32 = "sqlite3_bind_text";
     fn bind_floats(s: Stmt, at: i32, @ptr floats: [f32], bytes: i32, destructor: i64) -> i32 = "sqlite3_bind_blob";
     fn bind_double(s: Stmt, at: i32, x: f64) -> i32 = "sqlite3_bind_double";
@@ -104,16 +104,19 @@ pub fn Db.exec(db: Db, sql: str) needs { C } fails { Failed } {
 }
 
 pub fn Db.prepare(db: Db, sql: str) -> Stmt needs { C } fails { Failed } {
-    let s = Stmt { raw: 0 }
+    let s: Option<Stmt> = .None
     if C.prepare(db, sql, sql.len().to_i32(), PERSISTENT, mut s, 0) != 0 { fail db.failed() }
-    s
+    let .Some(made) = s else { fail Failed { message: "there's no statement in it" } }
+    made
 }
 
-/// Prepares a statement for the engine, which keeps it as a number. `sql` ends with a zero.
+/// Prepares a statement for the engine, which keeps it as a number. `sql` ends with a zero. `s` is an Option because SQLite puts
+/// NULL there if it can't, and Blood ends the program if a handle that can't be NULL is.
 pub fn Db.prepare_raw(db: Db, sql: [u8]) -> Option<u64> needs { C } {
-    let s = Stmt { raw: 0 }
+    let s: Option<Stmt> = .None
     if C.prepare(db, sql, sql.len().to_i32(), PERSISTENT, mut s, 0) != 0 { return .None }
-    .Some(s.raw)
+    let .Some(made) = s else { return .None }
+    .Some(made.raw)
 }
 
 pub fn Db.watch_wal(db: Db) needs { C } { C.watch_wal(db) }

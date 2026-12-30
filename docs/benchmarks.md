@@ -165,7 +165,7 @@ These ran on onebase only, once each, with default settings.
 - **Scans slow down as the database grows, even with other tables.** One scan of a 2,000-document table took 0.49 ms alone and 18.6 ms after adding 20,000 documents of 4 KB to a different table, in a single in-process run. We haven't found out why. The scan numbers here come from small databases, so they may flatter a large one. Use an index, or let the [cache](./functions.md#repeated-reads) absorb repeats.
 - **The cache doesn't cover several instances.** Repeated reads are cached on SQLite only, so Postgres, MySQL and Turso run every read.
 - **Vector search checks every vector.** Time grows with the size of the index. We tested up to 10,000 vectors, where it took 3, 4 and 5 ms at 1,000, 5,000 and 10,000. Convex may win on latency at larger sizes.
-- **Vector search can drop off sharply.** An index over the memory budget (2,048 MB by default, or roughly 335,000 × 1536 vectors, untested) falls back to scanning in SQL. That managed about 6 searches/s at 10,000 vectors.
+- **Vector search can drop off sharply.** An index over the memory budget (2,048 MB by default, or roughly 348,000 × 1536 vectors, and less on a small server) is read from the database file for every search, one search at a time. In our tests that took 0.55 seconds for 100,000 vectors and 3 seconds for 500,000, with the file cached in memory, and far longer from disk.
 - **Vector search slows during writes.** In a run outside Docker, it managed 1,836 searches/s with 1 writer and 794 with 8. We don't have the same numbers for Convex.
 - **SQLite means one server.** Postgres, MySQL and Turso are available for several instances, but none of them were benchmarked.
 

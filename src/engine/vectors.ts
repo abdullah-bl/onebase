@@ -10,14 +10,22 @@
 
 import { availableParallelism } from "node:os";
 import type { VectorIndexDef } from "../schema";
-import { floats as blobFloats, sqliteDialect, type Dialect, type VectorHit, type VectorMatch } from "./dialect";
+import { floats as blobFloats, sqliteDialect, type Dialect, type RankedVectors, type VectorHit, type VectorMatch } from "./dialect";
 import type { Exec } from "./driver";
 
 const VECTOR_LOG_DDL = "CREATE TABLE IF NOT EXISTS _vector_log (seq INTEGER PRIMARY KEY, name TEXT NOT NULL, doc_id TEXT NOT NULL)";
-/** The log keeps this many changes; a search further behind than that reloads instead. */
-const LOG_KEEP = 1024;
-/** Rows read per query while loading, so a big index doesn't sit in memory twice. */
-const LOAD_PAGE = 4096;
+/** The log keeps this many changes, a few MB: as many as may be written while a big index loads. Further behind than that, an index is loaded again. */
+const LOG_KEEP = 50_000;
+/** How often the log is cut back to that, in changes. */
+const LOG_TRIM = 1024;
+/** Rows read in one go while loading. Everything else on this thread waits that long. */
+const LOAD_PAGE = 256;
+/** A search loads or catches up on this many rows itself. More than that happens apart, without holding up other reads. */
+export const AT_ONCE = 256;
+/** An index this many changes behind may be loaded again, if that's less work than catching up. */
+const MANY_CHANGES = 1024;
+/** How often an index loaded apart catches up with what was written meanwhile, before a search takes over. */
+const MAX_ROUNDS = 5;
 /** An index nobody searched for this long gives its memory back; the next search reloads it. */
 const IDLE_MS = 30 * 60 * 1000;
 const MIN_ROWS = 64;
@@ -204,6 +212,8 @@ export class VectorTable {
   readonly id = nextTableId++;
   readonly fields: string[];
   usedAt = 0;
+  /** The last log entry it reflects; -1 before it's loaded. */
+  seq = -1;
   /** Dropped from the cache; running searches can still finish. */
   dropped = false;
   /** What new searches see. Rows being written belong to the next one, so a batch of writes appears all at once. */
@@ -272,6 +282,11 @@ export class VectorTable {
   /** The memory workers can search, if any. */
   get shared() {
     return this.memory;
+  }
+
+  /** Whether it holds what `index` asks for: a deploy can change that without the side table's name changing. */
+  fits(index: VectorIndexDef) {
+    return this.fields.join() === index.filterFields.join() && this.dimensions === index.dimensions;
   }
 
   get size() {
@@ -531,16 +546,42 @@ class VectorWorkers {
   }
 }
 
-/** The in-memory indexes of one database. Everything but finishing a search runs on its read queue, one at a time. */
+const nextTurn = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+/** An index that's loading or catching up apart from the read queue. Until a search takes it over, nobody else uses its table. */
+type Filling = {
+  name: string;
+  table: VectorTable;
+  /** The schema it's for; when that changes it's given up. */
+  schema: number;
+  state: "running" | "ready" | "too big";
+  /** Settles when it's ready or given up; rejects if reading failed. */
+  done: Promise<void>;
+};
+
+/**
+ * The in-memory indexes of one database. Everything but finishing a search and filling an index
+ * runs on its read queue, one at a time.
+ */
 export class VectorCache {
+  /**
+   * Reads on a connection and a snapshot of its own, if the driver has that to offer. Big indexes
+   * then load without holding up the read queue. Searches for them wait outside it, then catch up
+   * from the log with what was written meanwhile, as after any write.
+   */
+  apart: (<T>(fn: (tx: Exec) => Promise<T>) => Promise<T>) | null = null;
   /** Smaller indexes aren't worth a worker. */
   minWorkerFloats = MIN_WORKER_FLOATS;
   private readonly tables = new Map<string, VectorTable>();
-  /** Indexes that don't fit in the budget: SQL ranks them until the schema changes or memory frees up. */
-  private readonly tooBig = new Set<string>();
+  /**
+   * Indexes that don't fit in the budget, with how many rows did: they're searched in the file until
+   * the schema changes, memory frees up or the index has become smaller than that.
+   */
+  private readonly tooBig = new Map<string, number>();
   private readonly budget: { left: number };
-  /** The last log entry the tables reflect. */
-  private seq = 0;
+  private readonly filling = new Map<string, Filling>();
+  /** Whole indexes load one after another, so that two don't each take the memory the other needs. */
+  private loads: Promise<unknown> = Promise.resolve();
   private schemaVersion = -1;
   /** Log entries written since the log was last cut back. */
   private logged = 0;
@@ -553,7 +594,7 @@ export class VectorCache {
   private readonly waiting: (() => void)[] = [];
 
   constructor(
-    private readonly maxBytes: number,
+    readonly maxBytes: number,
     workers = Math.min(MAX_DEFAULT_WORKERS, availableParallelism() - 1),
   ) {
     this.budget = { left: maxBytes };
@@ -569,79 +610,162 @@ export class VectorCache {
   async log(tx: Exec, docId: string, entries: { name: string }[]) {
     for (const e of entries) await tx.run("INSERT INTO _vector_log (name, doc_id) VALUES (?, ?)", [e.name, docId]);
     this.logged += entries.length;
-    if (this.logged >= LOG_KEEP) {
+    if (this.logged >= LOG_TRIM) {
       this.logged = 0;
       await tx.run("DELETE FROM _vector_log WHERE seq <= (SELECT MAX(seq) FROM _vector_log) - ?", [LOG_KEEP]);
     }
   }
 
+  /** Gives a table's memory back. */
+  private release(table: VectorTable) {
+    if (table.dropped) return;
+    this.budget.left += table.bytes;
+    table.dropped = true;
+    this.workers?.forget(table.id);
+  }
+
   private drop(name: string) {
     const table = this.tables.get(name);
     if (!table) return;
-    this.budget.left += table.bytes;
     this.tables.delete(name);
-    table.dropped = true;
-    this.workers?.forget(table.id);
+    this.release(table);
   }
 
   private dropAll() {
     for (const name of [...this.tables.keys()]) this.drop(name);
   }
 
-  /** Brings the tables up to this read's snapshot, or drops the ones that are quicker to reload. */
-  private async sync(tx: Exec) {
+  /** Whoever waits for it looks again, and starts over if need be. */
+  private giveUp(fill: Filling) {
+    if (this.filling.get(fill.name) === fill) this.filling.delete(fill.name);
+    this.release(fill.table);
+  }
+
+  /** Whether a table that ran out of memory might fit after all, once another that's filling is done or has failed. */
+  private mightFitLater(table: VectorTable) {
+    for (const other of this.filling.values()) if (other.table !== table && other.table.bytes) return true;
+    return false;
+  }
+
+  /** Brings the tables up to this read's snapshot, or drops the ones that are quicker to reload. With `now`, however far behind they are. */
+  private async sync(tx: Exec, now: boolean) {
     // Any index being created, dropped or rebuilt changes this; so does a VACUUM.
-    const version = Number((await tx.get("PRAGMA schema_version"))!.schema_version);
+    const version = await schemaVersion(tx);
     if (version !== this.schemaVersion) {
       this.schemaVersion = version;
       this.tooBig.clear();
       this.dropAll();
+      for (const fill of [...this.filling.values()]) this.giveUp(fill);
+    }
+    for (const fill of [...this.filling.values()]) {
+      if (fill.state === "running") continue;
+      this.filling.delete(fill.name);
+      if (fill.state === "ready") {
+        fill.table.usedAt = Date.now();
+        this.tables.set(fill.name, fill.table);
+      } else this.tooBig.set(fill.name, fill.table.size);
     }
     if (!this.tables.size) return;
-    const changes = await tx.all("SELECT seq, name, doc_id FROM _vector_log WHERE seq > ? ORDER BY seq LIMIT ?", [this.seq, LOG_KEEP + 1]);
-    if (!changes.length) return;
-    if (changes[0]!.seq !== this.seq + 1 || changes.length > LOG_KEEP) return this.dropAll();
-    this.seq = changes[changes.length - 1]!.seq;
-    const seen = new Set<string>();
-    const touched = new Set<VectorTable>();
-    for (const { name, doc_id } of changes) {
-      const table = this.tables.get(name);
-      const key = `${name} ${doc_id}`;
-      if (!table || seen.has(key)) continue;
-      seen.add(key);
-      touched.add(table);
-      const row = await tx.get(`${selectRows(name, table.fields)} WHERE v.doc_id = ?`, [doc_id]);
-      if (!row) table.remove(doc_id);
-      else if (!table.put(doc_id, row.vec, table.fields.map((_, i) => row[`f${i}`]))) {
+    const log = await logEnds(tx);
+    for (const [name, table] of [...this.tables]) {
+      if (table.seq === log.last) continue;
+      if (!reaches(log, table)) {
         this.drop(name);
-        this.tooBig.add(name);
+        continue;
+      }
+      const behind = await changesSince(tx, name, table);
+      if (behind > MANY_CHANGES && behind > table.size / 2) this.drop(name);
+      else if (behind > AT_ONCE && !now && this.apart) {
+        this.tables.delete(name);
+        this.fill(name, table);
+      } else if (!(await this.catchUp(tx, name, table, log.last))) {
+        this.drop(name);
+        if (!this.mightFitLater(table)) this.tooBig.set(name, table.size);
       }
     }
-    for (const table of touched) table.publish();
     for (const [name, table] of this.tables) if (table.wasteful) this.drop(name);
   }
 
-  private async load(tx: Exec, name: string, index: VectorIndexDef): Promise<VectorTable | null> {
-    if (!this.tables.size) this.seq = Number((await tx.get("SELECT MAX(seq) AS seq FROM _vector_log"))!.seq ?? 0);
-    const table = new VectorTable(index, this.budget, undefined, this.queryRows);
+  /** Applies what the log has for this table up to `last`, the end of it in `tx`'s snapshot. False when the budget ran out. */
+  private async catchUp(tx: Exec, name: string, table: VectorTable, last: number): Promise<boolean> {
+    const changed = await tx.all("SELECT DISTINCT doc_id FROM _vector_log WHERE seq > ? AND name = ?", [table.seq, name]);
+    const select = `${selectRows(name, table.fields)} WHERE v.doc_id = ?`;
+    for (let i = 0; i < changed.length; i++) {
+      if (i && i % LOAD_PAGE === 0) await nextTurn();
+      const id = changed[i]!.doc_id as string;
+      const row = await tx.get(select, [id]);
+      if (table.dropped) return true;
+      if (!row) table.remove(id);
+      else if (!table.put(id, row.vec, table.fields.map((_, i) => row[`f${i}`]))) return false;
+    }
+    if (changed.length) table.publish();
+    table.seq = last;
+    return true;
+  }
+
+  /** Reads the whole index into an empty table. False when the budget ran out. */
+  private async load(tx: Exec, name: string, table: VectorTable): Promise<boolean> {
+    const { last } = await logEnds(tx);
     const select = `${selectRows(name, table.fields)} WHERE v.doc_id > ? ORDER BY v.doc_id LIMIT ${LOAD_PAGE}`;
     let after = "";
     while (true) {
       const rows = await tx.all(select, [after]);
+      if (table.dropped) return true;
       for (const row of rows) {
-        if (!table.put(row.doc_id, row.vec, table.fields.map((_, i) => row[`f${i}`]))) {
-          this.budget.left += table.bytes;
-          this.tooBig.add(name);
-          return null;
-        }
+        if (!table.put(row.doc_id, row.vec, table.fields.map((_, i) => row[`f${i}`]))) return false;
       }
       if (rows.length < LOAD_PAGE) break;
       after = rows[rows.length - 1]!.doc_id;
-      await new Promise((resolve) => setImmediate(resolve)); // a big index mustn't hold up every request
+      await nextTurn(); // a big index mustn't hold up every request
     }
     table.publish();
-    this.tables.set(name, table);
-    return table;
+    table.seq = last;
+    return true;
+  }
+
+  /** Loads an empty table, or catches up one that fell behind, apart from the read queue. */
+  private fill(name: string, table: VectorTable): Filling {
+    const fill: Filling = { name, table, schema: this.schemaVersion, state: "running", done: Promise.resolve() };
+    const run = async () => {
+      try {
+        let more = !table.dropped;
+        for (let round = 0; more && round < MAX_ROUNDS; round++) more = await this.apart!((tx) => this.fillOnce(tx, fill));
+        if (!table.dropped && fill.state === "running") fill.state = "ready";
+      } catch (err) {
+        const givenUp = table.dropped;
+        this.giveUp(fill);
+        if (!givenUp) throw err;
+      }
+    };
+    fill.done = table.seq < 0 ? this.loads.then(run) : run();
+    fill.done.catch(() => {}); // for whoever waits, and that may be nobody
+    if (table.seq < 0) this.loads = fill.done.catch(() => {});
+    this.filling.set(name, fill);
+    return fill;
+  }
+
+  /** One snapshot's worth of filling. True if there may be much more to catch up on. */
+  private async fillOnce(tx: Exec, fill: Filling): Promise<boolean> {
+    const { name, table } = fill;
+    const log = await logEnds(tx); // the snapshot starts here
+    if ((await schemaVersion(tx)) !== fill.schema || (table.seq >= 0 && !reaches(log, table))) this.giveUp(fill);
+    if (table.dropped) return false;
+    if (table.seq >= 0 && (await changesSince(tx, name, table)) <= AT_ONCE) return false;
+    const fitted = table.seq < 0 ? await this.load(tx, name, table) : await this.catchUp(tx, name, table, log.last);
+    if (table.dropped) return false;
+    if (fitted) return true;
+    if (this.mightFitLater(table)) this.giveUp(fill);
+    else {
+      this.release(table);
+      fill.state = "too big";
+    }
+    return false;
+  }
+
+  /** An index was searched in the file and has this many rows: if it shrank enough to fit, the next search loads it. */
+  counted(name: string, rows: number) {
+    const fitted = this.tooBig.get(name);
+    if (fitted !== undefined && rows < fitted * 0.9) this.tooBig.delete(name);
   }
 
   /** Runs on a worker, outside the read queue, so that other searches and reads carry on meanwhile. */
@@ -662,18 +786,37 @@ export class VectorCache {
     }
   }
 
-  /** The nearest documents, or null to leave this search to SQL. `results` can finish after the read transaction. */
-  async rank(tx: Exec, name: string, index: VectorIndexDef, vector: number[], limit: number, filter: VectorMatch | null) {
-    await this.sync(tx);
+  /**
+   * The nearest documents, or null to leave this search to SQL. `results` can finish after the
+   * read transaction. `waiting` means that the index is being loaded: ask again after that, in
+   * another transaction. With `now` it's loaded within this one instead, however long that takes.
+   */
+  async rank(tx: Exec, name: string, index: VectorIndexDef, vector: number[], limit: number, filter: VectorMatch | null, now = false): Promise<RankedVectors | null> {
+    await this.sync(tx, now);
     if (this.tooBig.has(name) || (filter && !comparable(filter))) return null;
     let table = this.tables.get(name);
-    // Filter fields can change without the side table changing.
-    if (table && table.fields.join() !== index.filterFields.join()) {
+    if (table && !table.fits(index)) {
       this.drop(name);
       table = undefined;
     }
-    table ??= (await this.load(tx, name, index)) ?? undefined;
-    if (!table) return null;
+    if (!table) {
+      const fill = this.filling.get(name);
+      if (fill && !now && fill.table.fits(index)) return { waiting: fill.done };
+      if (fill) this.giveUp(fill);
+      table = new VectorTable(index, this.budget, undefined, this.queryRows);
+      if (this.apart && !now && (await tx.get(`SELECT 1 FROM "${name}" LIMIT 1 OFFSET ${AT_ONCE}`))) return { waiting: this.fill(name, table).done };
+      let fitted = false;
+      try {
+        fitted = await this.load(tx, name, table);
+      } finally {
+        if (!fitted) this.release(table);
+      }
+      if (!fitted) {
+        if (!this.mightFitLater(table)) this.tooBig.set(name, table.size);
+        return null;
+      }
+      this.tables.set(name, table);
+    }
     table.usedAt = Date.now();
     const onWorker = this.workerCount > 0 && table.shared !== null && table.searchFloats >= this.minWorkerFloats;
     return { results: onWorker ? this.searchOnWorker(table, vector, limit, filter) : Promise.resolve(table.search(table.current, vector, limit, filter)) };
@@ -695,9 +838,31 @@ export class VectorCache {
   }
 
   async close() {
+    this.apart = null;
+    const filling = [...this.filling.values()];
+    for (const fill of filling) this.giveUp(fill);
+    await Promise.allSettled(filling.map((fill) => fill.done));
     if (this.running) await new Promise<void>((resolve) => this.waiting.push(resolve));
     this.stopWorkers();
   }
+}
+
+/** Changes with every table or index created, dropped or rebuilt. */
+async function schemaVersion(tx: Exec) {
+  return Number((await tx.get("PRAGMA schema_version"))!.schema_version);
+}
+
+/** The oldest and newest entries the log still has; they're numbered without gaps. */
+async function logEnds(tx: Exec) {
+  const row = (await tx.get("SELECT (SELECT MIN(seq) FROM _vector_log) AS first, (SELECT MAX(seq) FROM _vector_log) AS last"))!;
+  return { first: Number(row.first ?? 0), last: Number(row.last ?? 0) };
+}
+
+/** Whether the log still has everything written since `table` was up to date. */
+const reaches = (log: { first: number; last: number }, table: VectorTable) => log.first <= table.seq + 1 && table.seq <= log.last;
+
+async function changesSince(tx: Exec, name: string, table: VectorTable) {
+  return Number((await tx.get("SELECT COUNT(*) AS n FROM _vector_log WHERE seq > ? AND name = ?", [table.seq, name]))!.n);
 }
 
 function selectRows(name: string, fields: string[]) {
@@ -715,6 +880,6 @@ export function withVectorCache(cache: VectorCache): Dialect {
       await sqliteDialect.syncVector!(tx, docId, entries);
       await cache.log(tx, docId, entries);
     },
-    rankVectors: (tx, name, index, vector, limit, filter) => cache.rank(tx, name, index, vector, limit, filter),
+    rankVectors: (tx, name, index, vector, limit, filter, now) => cache.rank(tx, name, index, vector, limit, filter, now),
   };
 }

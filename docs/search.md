@@ -20,7 +20,7 @@ messages: defineTable({
 }),
 ```
 
-The index is created at startup and filled from the documents already in the table. After that, every insert, patch, replace and delete keeps it up to date in the same transaction. Removing it from `schema.ts` drops it.
+The index is created at startup, or by [`onebase deploy`](./deployment.md#onebase-deploy), and filled from the documents already in the table. After that, every insert, patch, replace and delete keeps it up to date in the same transaction. Removing it from `schema.ts` drops it.
 
 ## Search
 
@@ -73,7 +73,7 @@ Words are split on anything that isn't a letter, digit or combining mark, so tex
 
 ## How it's stored
 
-- **SQLite / Turso:** one [FTS5](https://www.sqlite.org/fts5.html) table per search index, ranked with BM25. It lives in the same database file, so [backups](./backups.md) include it.
+- **SQLite / Turso:** one [FTS5](https://www.sqlite.org/fts5.html) table per search index, ranked with BM25. It lives in the same database file, so [backups](./backups.md) include it. If the table also has a [vector index](./vector-search.md), the values of `filterFields` get a small index of their own, so that `.eq()` doesn't have to read them out of documents with embeddings inside.
 - **Postgres:** a GIN index on `to_tsvector('simple', field)` over the documents table, ranked with `ts_rank`. Writes need no extra work.
 - **MySQL:** a side table per search index with a `FULLTEXT` index, searched in boolean mode.
 

@@ -3,12 +3,14 @@
 
 import { afterAll, afterEach, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { closeSync, constants, mkdirSync, mkdtempSync, openSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { open as openFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { backupNow, removeAbandonedCopies, restore, startBackups } from "../src/backup";
 import { SqliteDriver } from "../src/engine/driver";
-import { emptyLog, LogBudget } from "../src/engine/snapshot";
+import { memoryStatFile } from "../src/engine/memory";
+import { emptyLog, keepCounting, LogBudget } from "../src/engine/snapshot";
 import { newId } from "../src/ids";
 import { fakeS3 } from "./fake-s3";
 
@@ -269,6 +271,36 @@ test("backups at the same time share the watch on the log, and the last one ends
   await Promise.all([1, 2, 3].map((n) => driver.snapshot(join(dir, `copy${n}.sqlite`))));
   expect([watches, ended]).toEqual([1, 1]);
   expect(pragma(driver.writer, "wal_autocheckpoint")).toBe(1000);
+});
+
+test("another thread reads memory.stat over and over, only until the copy is made", async () => {
+  const ended: Promise<unknown>[] = [];
+  globalThis.Worker = class extends RealWorker {
+    constructor(url: string) {
+      super(url);
+      ended.push(new Promise((resolve) => this.addEventListener("close", resolve)));
+    }
+  } as typeof Worker;
+
+  // Opening a pipe to write waits until somebody opens it to read.
+  const pipe = join(root, "memory.stat");
+  expect(Bun.spawnSync(["mkfifo", pipe]).exitCode).toBe(0);
+  const stop = keepCounting(pipe);
+  for (let i = 0; i < 3; i++) await (await openFile(pipe, "w")).close();
+  stop();
+  // Lets go of a read that was still waiting for a writer.
+  const release = setInterval(() => closeSync(openSync(pipe, constants.O_RDWR)), 5);
+  await ended[0];
+  clearInterval(release);
+  expect(ended).toHaveLength(1);
+
+  const { dir, driver } = open();
+  await driver.snapshot(join(dir, "copy.sqlite"));
+  expect(ended).toHaveLength(memoryStatFile() ? 3 : 2);
+  await Promise.all(ended);
+
+  keepCounting(null)(); // no cgroup: nothing to read, no thread
+  expect(ended).toHaveLength(memoryStatFile() ? 3 : 2);
 });
 
 test("without a thread the backup is made on the main one, and says so", async () => {

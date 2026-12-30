@@ -41,7 +41,7 @@ onebase serve --db mysql://onebase:secret@db.internal:3306/app
 ```
 
 - **Tables:** `documents` (with a `JSON` column) plus the system tables, created on first start.
-- **Indexes:** MySQL can't index a JSON value, so schema indexes are recorded but not built. `withIndex` and `.filter()` give the same results as on the other databases, but each query reads the table's documents and sorts them. Fine for small and medium tables; use Postgres when tables get large. That makes MySQL a fit for small tables only; for anything larger use Postgres.
+- **Indexes:** MySQL can't index a JSON value, so schema indexes are recorded but not built. `withIndex` and `.filter()` give the same results as on the other databases, but each query reads the table's documents and sorts them. Fine for small and medium tables; use Postgres when tables get large. That makes MySQL a fit for small tables only; for anything larger use Postgres. Reading in creation order (without `withIndex`) is the exception: each page starts at its cursor, however large the table.
 - **Search:** each search index is a `FULLTEXT` side table. MySQL skips words shorter than 3 characters and [stopwords](https://dev.mysql.com/doc/refman/8.4/en/fulltext-stopwords.html) like "the".
 - **Isolation:** queries run in `REPEATABLE READ` read-only snapshots, mutations in `SERIALIZABLE`. Deadlocks are retried automatically.
 - **Live queries** across instances use a small commit log that each instance polls every 200 ms, as with Turso.

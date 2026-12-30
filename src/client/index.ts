@@ -146,6 +146,35 @@ function stableStringify(value: unknown): string {
   return JSON.stringify(value ?? null);
 }
 
+/**
+ * Whether stableStringify() gives the same text for both, without building it: stops at the first
+ * difference, and skips parts that are the same object in both.
+ */
+function sameJson(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (Array.isArray(a) && Array.isArray(b)) {
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) if (!sameJson(a[i], b[i])) return false;
+    return true;
+  }
+  if (isRecord(a) && isRecord(b)) {
+    const keys = Object.keys(a).filter((k) => a[k] !== undefined);
+    const others = Object.keys(b).filter((k) => b[k] !== undefined);
+    if (keys.length !== others.length) return false;
+    // Nearly always in the same order already.
+    if (keys.some((k, i) => k !== others[i])) {
+      keys.sort();
+      others.sort();
+      if (keys.some((k, i) => k !== others[i])) return false;
+    }
+    return keys.every((k) => sameJson(a[k], b[k]));
+  }
+  if ((a && typeof a === "object") || (b && typeof b === "object")) return false;
+  return JSON.stringify(a ?? null) === JSON.stringify(b ?? null); // e.g. NaN is null as JSON
+}
+
+const sameItems = (a: unknown[], b: unknown[]) => a.length === b.length && a.every((item, i) => item === b[i]);
+
 const subKey = (path: string, args: unknown) => `${path}|${stableStringify(args ?? {})}`;
 
 const isRecord = (value: unknown): value is Record<string, any> => typeof value === "object" && value !== null && !Array.isArray(value);
@@ -155,6 +184,8 @@ function toError(msg: { error: string; data?: unknown }): Error {
 }
 
 const browserLocation = (globalThis as { location?: { href: string; origin: string } }).location;
+/** What only a page has. Workers have no document, and Node and React Native no such events either. */
+const browserEvents = globalThis as Partial<EventTarget> & { document?: Partial<EventTarget> & { visibilityState?: string } };
 
 function httpUrl(address: string): string {
   const url = new URL(address, browserLocation?.href);
@@ -180,6 +211,14 @@ function syncUrl(address: string): string {
   return url.toString();
 }
 
+/** Clients behind one router all hear at the same moment that the network is back: they reconnect spread over this long. */
+const ONLINE_SPREAD_MS = 250;
+/**
+ * How long a connection from before an outage may stay silent when asked. Long, because the answer
+ * comes after whatever is already on its way: 5 MB take half a minute at 1.6 Mbit/s.
+ */
+const ONLINE_SILENCE_MS = 60_000;
+
 export class OnebaseClient {
   private ws: WebSocket | null = null;
   private subs = new Map<string, Sub>();
@@ -189,6 +228,8 @@ export class OnebaseClient {
   private layers: Layer[] = [];
   private nextId = 1;
   private retryMs = 100;
+  private retryTimer: ReturnType<typeof setTimeout> | undefined;
+  private silenceTimer: ReturnType<typeof setTimeout> | undefined;
   private closed = false;
   private fetchToken: TokenFetcher | null = null;
   /**
@@ -249,6 +290,8 @@ export class OnebaseClient {
     }
     void this.completeRedirect();
     this.connect();
+    browserEvents.addEventListener?.("online", this.onOnline);
+    browserEvents.document?.addEventListener?.("visibilitychange", this.onVisible);
   }
 
   get connectionState(): ConnectionState {
@@ -273,6 +316,7 @@ export class OnebaseClient {
     ws.onopen = () => {
       this.retryMs = 100;
       this.authSent = false;
+      this.authAcks = 0; // answers the last connection still owed never come
       for (const sub of this.subs.values()) sub.sent = false;
       void this.authenticate();
     };
@@ -298,9 +342,44 @@ export class OnebaseClient {
       for (const p of lost) p.reject(new Error("Connection lost before the server replied; the call may or may not have run."));
       if (this.closed) return this.setState("closed");
       this.setState("connecting");
-      setTimeout(() => this.connect(), this.retryMs);
+      this.retryTimer = setTimeout(() => this.connect(), this.retryMs);
       this.retryMs = Math.min(this.retryMs * 2, 10_000);
     };
+  }
+
+  /** The network is back: no need to wait out the backoff, up to 10 seconds after a longer outage. */
+  private readonly onOnline = () => {
+    const ws = this.ws;
+    this.wake(Math.random() * ONLINE_SPREAD_MS);
+    if (ws?.readyState !== 1) return;
+    // It looks open, but may have died with the old network without a word. Any message says it hasn't.
+    clearTimeout(this.silenceTimer);
+    this.silenceTimer = setTimeout(() => {
+      if (this.ws !== ws) return;
+      ws.onmessage = null;
+      (ws.onclose as () => void)();
+      ws.close();
+    }, ONLINE_SILENCE_MS);
+  };
+
+  /** Someone is looking at the page again, perhaps after the device slept. */
+  private readonly onVisible = () => {
+    if (browserEvents.document?.visibilityState === "visible") this.wake(0);
+  };
+
+  /**
+   * Between two attempts: makes the next one after `delay` instead. Connected: sends a query for
+   * nothing, which every server answers with an error that's ignored here. If the server let go of
+   * the connection meanwhile, sending is what makes the browser notice.
+   */
+  private wake(delay: number) {
+    // If the attempt under way or the next one fails (`online` can come a little early), another
+    // follows within a second. Not many at once: Chrome makes a page wait seconds for its next
+    // WebSocket once a dozen or so have failed.
+    this.retryMs = Math.min(this.retryMs, 1000);
+    if (this.ws) return this.raw({ type: "sub", id: 0, path: "" });
+    clearTimeout(this.retryTimer);
+    this.retryTimer = setTimeout(() => this.connect(), delay);
   }
 
   private raw(msg: unknown) {
@@ -357,6 +436,7 @@ export class OnebaseClient {
    * a warning instead of throwing out of the socket handler.
    */
   private receive(data: unknown) {
+    clearTimeout(this.silenceTimer);
     let msg: any;
     try {
       msg = JSON.parse(String(data));
@@ -832,9 +912,22 @@ export class OnebaseClient {
     this.setAuth(null);
   }
 
-  /** Recomputes what callers see: server results with every pending optimistic update applied, in order. */
+  /** What the last applyLayers() started from, and what came out. Null when no update is in flight. */
+  private applied: { subs: Sub[]; server: (QueryResult | null)[]; layers: Layer[]; overrides: Map<Sub, QueryResult | null> } | null = null;
+
+  /**
+   * Recomputes what callers see: server results with every pending optimistic update applied, in
+   * order. A new update goes on top of the ones before it. Those run again only when something
+   * they could have read has changed: the subscriptions, a server result, or an update before them.
+   */
   private applyLayers() {
-    const overrides = new Map<Sub, QueryResult | null>();
+    const subs = [...this.subs.values()];
+    const server = subs.map((sub) => sub.server);
+    const before = this.applied;
+    const done = before?.layers.length ?? 0;
+    const onTop = before !== null && sameItems(before.subs, subs) && sameItems(before.server, server) && sameItems(before.layers, this.layers.slice(0, done));
+    const overrides = new Map(onTop ? before.overrides : undefined);
+    this.applied = this.layers.length ? { subs, server, layers: [...this.layers], overrides } : null;
     const current = (sub: Sub | undefined) => (sub ? (overrides.has(sub) ? overrides.get(sub)! : sub.server) : null);
     const find = (query: FunctionLike, args: unknown) => this.subs.get(subKey(getFunctionName(query), args));
     const store: OptimisticLocalStore = {
@@ -856,7 +949,7 @@ export class OnebaseClient {
         if (sub) overrides.set(sub, value === undefined ? null : { ok: true, value });
       },
     };
-    for (const layer of this.layers) {
+    for (const layer of onTop ? this.layers.slice(done) : this.layers) {
       try {
         layer.update(store, layer.args);
       } catch (err) {
@@ -867,7 +960,7 @@ export class OnebaseClient {
       const next = current(sub);
       if (next === sub.last) continue;
       // An optimistic value the server has confirmed: keep the object, skip the re-render.
-      if (next?.ok && sub.last?.ok && stableStringify(next.value) === stableStringify(sub.last.value)) continue;
+      if (next?.ok && sub.last?.ok && sameJson(next.value, sub.last.value)) continue;
       sub.last = next;
       for (const l of sub.listeners) l(next);
     }
@@ -978,6 +1071,9 @@ export class OnebaseClient {
 
   close() {
     this.closed = true;
+    clearTimeout(this.silenceTimer);
+    browserEvents.removeEventListener?.("online", this.onOnline);
+    browserEvents.document?.removeEventListener?.("visibilitychange", this.onVisible);
     if (this.cacheTimer) {
       clearTimeout(this.cacheTimer);
       this.cacheTimer = null;

@@ -160,7 +160,7 @@ const REPEATED: Record<string, Record<string, string>> = {
     "QueryImpl.withIndex": "395201c6", "QueryImpl.checkRange": "55b85b57", "QueryImpl.order": "77ea0f8", "QueryImpl.keys": "8d97bea", "QueryImpl.condSql": "bbe65840", "QueryImpl.run": "bad1ec74", "QueryImpl.rows": "a8e7c02c", "QueryImpl.indexToRead": "1ca55f60", "QueryImpl.recordRead": "db4f7254", "QueryImpl.collect": "883fff82", "QueryImpl.take": "3b765817", "QueryImpl.first": "ef45d6d1", "QueryImpl.unique": "59f60ec3", condSql: "5e9e1679", checkPlan: "86cdbbed", indexFields: "af9c5d79", "DatabaseImpl.query": "bd513187", getPath: "99585240",
   },
   "engine/dialect.ts": {
-    sqliteEncode: "ba8a4296", tableLiteral: "16e2e97", sqliteDialect: "6a998c0f",
+    sqliteEncode: "ba8a4296", tableLiteral: "16e2e97", sqliteDialect: "ed21035f",
   },
   "engine/driver.ts": {
     retrying: "a48f4710", savepoint: "f1ba3605", whileOpen: "ad450fba", "PostgresDriver.read": "788c0e3", "PostgresDriver.write": "6132228e", "SqliteDriver.exec": "636d5be5", "SqliteDriver.write": "7c0e3e70",

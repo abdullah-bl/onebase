@@ -1,7 +1,7 @@
 import type { SchemaDefinition, SearchIndexDef, VectorIndexDef } from "../schema";
 import type { PaginationOptions, PaginationResult } from "../server";
 import { describeValue, isPlainObject, validate, type AnyValidator } from "../values";
-import { cosineDistance, FIELD_PATH, isIdForTable, newId, systemKind, tableLiteral, type Dialect, type ValueKind, type VectorHit } from "./dialect";
+import { besideCreation, cosineDistance, FIELD_PATH, isIdForTable, newId, systemKind, tableLiteral, type Dialect, type ValueKind, type VectorHit } from "./dialect";
 import type { Exec } from "./driver";
 import { indexIdent, TableScope, tableMount, validatesTable, type Catalog } from "./catalog";
 import type { CallBudget } from "./limits";
@@ -411,6 +411,25 @@ const allOf = (...parts: Part[]): Part => ({
   params: parts.flatMap((p) => p.params),
 });
 
+/** Postgres reads at most this many stretches of an index apart: each may read a whole page, and takes time to plan. */
+const MAX_APART = 16;
+
+/**
+ * q.eq(field, null) finds both a missing field and a stored null. For Postgres that's an OR, for which it reads every match and
+ * sorts them, but each of the two alone is in index order. So this returns every way to pick one of the two for each such
+ * field: maps from the condition for both to the one for the pick.
+ */
+function nullsApart(d: Dialect, conds: Cond[]): Map<string, string>[] {
+  let picks = [new Map<string, string>()];
+  for (const { field, op, value } of conds) {
+    if (op !== "eq" || (value !== null && value !== undefined) || systemKind(field)) continue;
+    const col = d.field(field);
+    const both = d.isNull(col, "json");
+    picks = picks.flatMap((pick) => [`${col} IS NULL`, `${col} = 'null'::jsonb`].map((one) => new Map(pick).set(both, one)));
+  }
+  return picks;
+}
+
 /**
  * Conditions for the rows on one side of `key` in index order; each row meets at most one of them.
  * Usually that's a single row comparison, which reads the index from that key. But comparing with
@@ -425,7 +444,9 @@ function rowsBeyond(d: Dialect, keys: Key[], key: unknown[], op: "<" | "<=" | ">
   for (let i = 0; i < keys.length; i++) {
     let end = i;
     while (end < keys.length && !isNull(end)) end++;
-    if (end > i) {
+    if (end > i && keys[i]!.kind === "ct") {
+      parts.push(allOf(same, besideCreation(d, op, value(i), value(i + 1))));
+    } else if (end > i) {
       const run = keys.slice(i, end);
       const sql = `(${run.map((k) => k.sql).join(", ")}) ${end === keys.length ? op : op[0]} (${run.map((k) => d.placeholder(k.kind)).join(", ")})`;
       parts.push(allOf(same, { sql, params: run.map((_, j) => value(i + j)) }));
@@ -671,6 +692,7 @@ class QueryImpl {
     // out lets the planner read the index in order (with it SQLite sorts the rows instead).
     const pinned = new Set(this.rangeConds.filter((c) => c.op === "eq").map((c) => c.field));
     const ordering = keys.filter((k) => !(k.field && pinned.has(k.field)));
+    const shared = [...params];
     /** A cursor's values for the fields in `ordering`. */
     const position = (cursor: string) => {
       const key = decodeCursor(cursor);
@@ -720,6 +742,18 @@ class QueryImpl {
     } else {
       sql = rows(ranges.length > 1 ? { sql: `(${ranges.map((r) => `(${r.sql})`).join(" OR ")})`, params: [] } : ranges[0]);
       params.push(...ranges.flatMap((r) => r.params));
+    }
+    // Only for a part of the matches: to read them all, one way is as good as the other.
+    const picks = d.name === "postgres" && opts.limit !== undefined ? nullsApart(d, this.rangeConds) : [];
+    const stretches = ranges.length ? ranges : [{ sql: "", params: [] }];
+    if (picks.length > 1 && picks.length * stretches.length <= MAX_APART) {
+      // Sorted by every key: Postgres knows that = leaves a field one value, but not that IS NULL does.
+      const inOrder = `ORDER BY ${keys.map((k) => `${k.sql} ${dir}`).join(", ")} LIMIT ${Math.floor(limit!)}`;
+      const apart = picks.flatMap((pick) =>
+        stretches.map((r) => `(SELECT id, ct, doc, ${select} FROM documents WHERE ${[...where.map((w) => pick.get(w) ?? w), r.sql].filter(Boolean).join(" AND ")} ${inOrder})`),
+      );
+      sql = `SELECT * FROM (${apart.join(" UNION ALL ")}) AS ranges${sorted("alias")}`;
+      params.splice(0, params.length, ...picks.flatMap(() => stretches.flatMap((r) => [...shared, ...r.params])));
     }
 
     const index = this.indexToRead(opts.limit !== undefined);
@@ -1406,6 +1440,25 @@ export function writerView(reads: DatabaseImpl, db: DatabaseImpl, turn: <T>(writ
     delete: (...args: unknown[]) => turn(() => db.delete(...args)),
   };
 }
+
+/**
+ * The newest creation time of any document, 0 when there is none. The creation-time index starts
+ * with the table's name, so MAX(ct) alone reads all of it: from a cold disk, seconds for a million
+ * documents. This looks up each table's newest instead. Which tables there are comes from the same
+ * index, not from the schema: documents of a table that's no longer in the schema count too.
+ */
+export async function newestCreationTime(tx: Exec, dialect: Dialect): Promise<number> {
+  const row = await tx.get(dialect.name === "mysql" ? NEWEST_PER_GROUP : NEWEST_PER_TABLE);
+  return Number(row?.ct ?? 0);
+}
+
+/** Goes from each table's name to the next one, which SQLite and Postgres don't do for GROUP BY. */
+const NEWEST_PER_TABLE =
+  "WITH RECURSIVE t(tbl) AS (SELECT MIN(tbl) FROM documents " +
+  "UNION ALL SELECT (SELECT MIN(d.tbl) FROM documents d WHERE d.tbl > t.tbl) FROM t WHERE t.tbl IS NOT NULL) " +
+  "SELECT MAX((SELECT MAX(d.ct) FROM documents d WHERE d.tbl = t.tbl)) AS ct FROM t";
+/** MySQL does ("Using index for group-by"), and doesn't look up the query above in the index. */
+const NEWEST_PER_GROUP = "SELECT MAX(newest.ct) AS ct FROM (SELECT MAX(ct) AS ct FROM documents GROUP BY tbl) newest";
 
 /** Creates the indexes (and search and vector indexes) declared in the schema and drops the ones that were removed. */
 export async function applySchema(

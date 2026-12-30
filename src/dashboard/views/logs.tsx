@@ -1,11 +1,20 @@
 /** @jsxImportSource preact */
+import { Fragment } from "preact";
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { call, on, type CallRecord } from "../api";
-import { Badge, Empty, Icon, clockTime, duration, errorText, rowLink } from "../ui";
+import { Badge, Empty, Icon, clockTime, duration, errorText, rowLink, throttle } from "../ui";
 
 const SOURCES = ["client", "http", "subscription", "scheduler", "cron", "function", "mcp", "dashboard", "auth"];
 /** Failures that aren't faults: shown quietly, so the real ones stand out. */
 const REASONS = { refused: "refused", arguments: "bad arguments" } as const;
+
+/** Names a call for good: ids alone start over when the server restarts. */
+const keyOf = (r: CallRecord) => `${r.at}-${r.id}`;
+/** The last 1,000 of both, without the calls that are in each. */
+function join(list: CallRecord[], more: CallRecord[]): CallRecord[] {
+  const known = new Set(list.map(keyOf));
+  return [...list, ...more.filter((r) => !known.has(keyOf(r)))].slice(-1000);
+}
 
 /** Routes: logs, logs/errors, logs/all/<function>, logs/errors/<function>. */
 export function LogsView({ scope, fn, go }: { scope?: string; fn?: string; go: (route: string) => void }) {
@@ -16,26 +25,33 @@ export function LogsView({ scope, fn, go }: { scope?: string; fn?: string; go: (
   const [type, setType] = useState("");
   const [source, setSource] = useState("");
   const [search, setSearch] = useState("");
-  const [open, setOpen] = useState<number | null>(null);
+  const [open, setOpen] = useState<CallRecord | null>(null);
   const [error, setError] = useState<string | null>(null);
   const buffer = useRef<CallRecord[]>([]);
   const pausedRef = useRef(paused);
   pausedRef.current = paused;
+  const flush = () => {
+    const calls = buffer.current;
+    buffer.current = [];
+    if (calls.length) setRecords((list) => join(list, calls));
+  };
 
   useEffect(() => {
-    call<CallRecord[]>("calls", { limit: 1000 }).then(setRecords).catch((e) => setError(errorText(e)));
-    return on("call", (r) => {
-      if (pausedRef.current) buffer.current.push(r);
-      else setRecords((list) => [...list.slice(-999), r]);
+    call<CallRecord[]>("calls", { limit: 1000 }).then((past) => setRecords((list) => join(past, list))).catch((e) => setError(errorText(e)));
+    // A busy server makes hundreds of calls a second: draw them a few times a second, not one by one.
+    const add = throttle(() => !pausedRef.current && flush(), 250);
+    const off = on("call", (r) => {
+      buffer.current.push(r);
+      add();
     });
+    return () => {
+      off();
+      add.cancel();
+    };
   }, []);
 
   useEffect(() => {
-    if (!paused && buffer.current.length) {
-      const pending = buffer.current;
-      buffer.current = [];
-      setRecords((list) => [...list, ...pending].slice(-1000));
-    }
+    if (!paused) flush();
   }, [paused]);
 
   const shown = useMemo(() => {
@@ -114,8 +130,8 @@ export function LogsView({ scope, fn, go }: { scope?: string; fn?: string; go: (
             </thead>
             <tbody>
               {shown.map((r) => (
-                <>
-                  <tr key={r.id} class={`clickable ${r.ok || r.reason ? "" : "row-err"}`} aria-expanded={open === r.id} {...rowLink(() => setOpen(open === r.id ? null : r.id))}>
+                <Fragment key={keyOf(r)}>
+                  <tr class={`clickable ${r.ok || r.reason ? "" : "row-err"}`} aria-expanded={open === r} {...rowLink(() => setOpen(open === r ? null : r))}>
                     <td class="mono nowrap muted">{clockTime(r.at)}</td>
                     <td><code>{r.name}</code>{r.lines.length > 0 && <span class="lines-count" title="console output">{r.lines.length}</span>}</td>
                     <td><Badge kind={r.type} /></td>
@@ -123,7 +139,7 @@ export function LogsView({ scope, fn, go }: { scope?: string; fn?: string; go: (
                     <td class={`num mono ${r.ms > 500 ? "slow" : ""}`}>{duration(r.ms)}</td>
                     <td class="ellipsis">{r.ok ? <span class="ok">ok</span> : r.reason ? <><Badge kind="muted">{REASONS[r.reason]}</Badge> {r.error}</> : <span class="err">{r.error}</span>}</td>
                   </tr>
-                  {open === r.id && (
+                  {open === r && (
                     <tr class="detail">
                       <td colSpan={6}>
                         {r.error && <pre class="json err">{r.error}</pre>}
@@ -143,7 +159,7 @@ export function LogsView({ scope, fn, go }: { scope?: string; fn?: string; go: (
                       </td>
                     </tr>
                   )}
-                </>
+                </Fragment>
               ))}
             </tbody>
           </table>

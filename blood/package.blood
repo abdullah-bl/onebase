@@ -2,16 +2,16 @@
 Package {
     name: "onebase_blood"
     version: "0.3.0"
-    toolchain: "0.0.23"
+    toolchain: "0.0.28"
     entry: "onebase.main"
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
     ]
     grants: [
-        Grant { via: ["http", "schedule"], caps: [.Clock] }
-        Grant { via: ["http", "tls"], caps: [.Fs] }
-        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { source: .Blood, via: ["http", "schedule"], caps: [.Clock] }
+        Grant { source: .Blood, via: ["http", "tls"], caps: [.Fs] }
+        Grant { source: .Blood, via: ["http", "tls.io"], caps: [.Fs, .Net] }
     ]
     // The real SQLite, compiled in, as the JavaScript engine and ICU are: engines/build.sh compiles them. Get vendor/ with the
     // command in README.md.

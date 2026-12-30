@@ -38,7 +38,8 @@ import {
 } from "./files";
 import { DEFAULT_MAX_BODY_BYTES } from "./http";
 import { addLine, CallLog, callLines, type CallSource } from "./calllog";
-import { CallBudget, DEFAULT_CALL_LIMITS, type CallLimits } from "./limits";
+import { CallBudget, DEFAULT_CALL_LIMITS, TimeLimitError, type CallLimits } from "./limits";
+import { MAX_READ_GROUP, ReadGroups } from "./read-groups";
 import { currentFunction, installGuards } from "./guard";
 import { AuthError, AuthService, SESSION_PREFIX } from "./auth";
 import { DeviceService } from "./device";
@@ -444,6 +445,8 @@ export class Runtime {
   private readonly indexBuilds: IndexBuilds | null;
   /** Builds the indexes a new schema adds before its transaction (Postgres only). */
   private readonly indexes: PostgresIndexes | null;
+  /** Runs queries that wait for a connection together (Postgres only). */
+  readonly readGroups: ReadGroups | null;
   /** Set by the server: told which function starts, to name it if the thread gets stuck (watchdog.ts). */
   watchdog: Watchdog | null = null;
   private draining = false;
@@ -465,6 +468,9 @@ export class Runtime {
     // mutations needn't queue behind each other there: $ONEBASE_WRITE_CONCURRENCY run at once.
     const writers = this.driver.kind === "postgres" ? Math.max(1, Math.floor(envNumber("ONEBASE_WRITE_CONCURRENCY") ?? 1)) : 1;
     this.mutations = writers > 1 ? new Semaphore(writers) : new SerialQueue();
+    // Without connect(), it's the Blood server's driver, which has the connections elsewhere.
+    const together = this.driver instanceof PostgresDriver && this.driver.connect ? Math.floor(envNumber("ONEBASE_READ_GROUP") ?? MAX_READ_GROUP) : 1;
+    this.readGroups = together > 1 ? new ReadGroups(this.driver, together) : null;
     this.customAuthenticate = opts.authenticate ?? null;
     this.dev = opts.dev ?? false;
     this.log = opts.log ?? consoleLogger;
@@ -1288,6 +1294,14 @@ export class Runtime {
     return this.driver.read(fn);
   }
 
+  /**
+   * withReader(), maybe in one transaction with other reads of the same `name` (see read-groups.ts).
+   * `fn` may run twice, and only its last run counts.
+   */
+  withSharedReader<T>(name: string, fn: (tx: Exec) => Promise<T>): Promise<T> {
+    return this.readGroups ? this.readGroups.run(name, fn) : this.driver.read(fn);
+  }
+
   /** Calls `listener` after every commit (local or from another instance); returns an unsubscribe function. */
   onCommit(listener: CommitListener): () => void {
     this.commitListeners.push(listener);
@@ -2079,7 +2093,7 @@ export class Runtime {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const expired = new Promise<never>((_, reject) => {
       timer = setTimeout(() => {
-        const error = new OnebaseError(`${name} didn't finish within the ${kind} time limit (${formatMs(ms)}).`);
+        const error = new TimeLimitError(`${name} didn't finish within the ${kind} time limit (${formatMs(ms)}).`);
         reject(error);
         deadline.expire(error);
       }, ms);
@@ -2128,9 +2142,12 @@ export class Runtime {
 
   /** runQuery() without the call record, on this thread's reader connection. */
   private queryHere(name: string, fn: RegisteredFunction, mount: MountRuntime | null, args: unknown, opts: CallOptions & { readSet?: ReadSet }) {
+    const lines = callLines();
+    const before = lines?.length;
     // The limit starts once the query has a snapshot: time spent waiting for one isn't its fault.
-    return this.driver.read((tx) =>
+    return this.withSharedReader(name, (tx) =>
       this.withinLimit("query", name, async (deadline) => {
+        if (lines) lines.length = before!; // a second run's lines replace the first's
         const readSet: ReadSet = opts.readSet ?? { ids: new Set(), ranges: [] };
         const budget = new CallBudget(name, "query", this.callLimits);
         const db = this.newDb(deadline.exec(tx), { readSet, budget });
@@ -2303,6 +2320,11 @@ export class Runtime {
   /** Dashboard reads: a snapshot `db` that can read any table, including ones no longer in schema.ts. */
   adminRead<T>(body: (db: DatabaseImpl, tx: Exec) => Promise<T>): Promise<T> {
     return this.driver.read((tx) => body(this.newDb(tx, {}, TableScope.admin), tx));
+  }
+
+  /** adminRead(), as withSharedReader(). */
+  adminReadShared<T>(name: string, body: (db: DatabaseImpl, tx: Exec) => Promise<T>): Promise<T> {
+    return this.withSharedReader(name, (tx) => body(this.newDb(tx, {}, TableScope.admin), tx));
   }
 
   private broadcastMessages(state: TxState): string[] {

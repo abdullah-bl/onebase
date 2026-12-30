@@ -849,11 +849,15 @@ export class PostgresDriver implements Driver {
     const conn: any = await this.sql.reserve();
     /** Statements that failed, or aren't answered yet. */
     let open = 1;
-    const begun = conn`BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY`.execute().then(() => open--);
+    /** The part of `open` that is BEGIN. */
+    let beginning = 1;
+    const begun = conn`BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY`.execute().then(() => (open--, (beginning = 0)));
     begun.catch(() => {});
     const unsafe = async (sql: string, params: unknown[]) => {
+      // Bun doesn't overlap a statement that has no parameters with others, unless it's prepared.
+      const beside = open > beginning && !params.length;
       open++;
-      const rows = await conn.unsafe(sql, params);
+      const rows = await (beside ? conn(Object.defineProperty([sql], "raw", { value: [sql] })) : conn.unsafe(sql, params));
       open--;
       return rows;
     };

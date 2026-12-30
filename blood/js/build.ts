@@ -144,7 +144,7 @@ const REPEATED: Record<string, Record<string, string>> = {
     tableTag: "ea8d9fda", newId: "9918b758", isIdForTable: "e5d7d01d", ID_ALPHABET: "f5277c3b", ID_PATTERN: "85cd053",
   },
   "engine/auth.ts": {
-    identifySession: "4cd3edc3", identityFor: "7306faa9",
+    identifySession: "123ef15d", identityFor: "7306faa9",
   },
   "engine/calllog.ts": {
     track: "6b72ffe4", "CallLog.add": "dc6585f4", "CallLog.measure": "7b559ef6", "TimeRing.add": "d7c24531", SLOW_MS: "4d759c4d",
@@ -163,13 +163,13 @@ const REPEATED: Record<string, Record<string, string>> = {
     sqliteEncode: "ba8a4296", tableLiteral: "16e2e97", sqliteDialect: "5f1ee6ac",
   },
   "engine/driver.ts": {
-    retrying: "a48f4710", savepoint: "f1ba3605", whileOpen: "ad450fba", "PostgresDriver.read": "f64615ff", "PostgresDriver.write": "6132228e", "SqliteDriver.exec": "636d5be5", "SqliteDriver.write": "7c0e3e70",
+    retrying: "a48f4710", savepoint: "f1ba3605", whileOpen: "ad450fba", "PostgresDriver.read": "affc02f4", "PostgresDriver.write": "6132228e", "SqliteDriver.exec": "636d5be5", "SqliteDriver.write": "7c0e3e70",
   },
   "engine/files.ts": {
     fileMetadata: "63f17386",
   },
   "engine/guard.ts": {
-    surviveStrayErrors: "240234a1", markImpure: "7fc89f79",
+    surviveStrayErrors: "7f3b05ec", markImpure: "7fc89f79",
   },
   "engine/http.ts": {
     identityFromRequest: "74259826", fetch: "988a59b3",
@@ -181,7 +181,7 @@ const REPEATED: Record<string, Record<string, string>> = {
     CallBudget: "ba730852",
   },
   "engine/runtime.ts": {
-    nextCreationTime: "a4728045", identify: "62c87c66", actionCtx: "23b07a2c", runHttpAction: "3fdd5170", runAction: "39303499", withWriter: "fbad4b09", notifyCommit: "9def0777", checkArgs: "e002cc24", checkReturn: "e1372692", newDb: "6673794a", queryCtx: "fb8420a0", mutationCtx: "9448da56", invoke: "a5ff0439", runQuery: "6e4e7f9", queryHere: "836bf0f4", runMutation: "b6a33fa2", transact: "cccda2b0", "Deadline.guard": "a4297755", "Deadline.exec": "fd3e8e48", withinLimit: "97acc54e", nestedMutation: "abe2c4b2", flushHooks: "5076a107", resolve: "5346546a", identityFor: "ad5cfafc", authFor: "a8fb4a03", schedulerFor: "4b65d0b5", pokeScheduler: "6dbee971", storageReader: "83d066e4", fileUrl: "cae79ba7",
+    nextCreationTime: "a4728045", identify: "62c87c66", actionCtx: "23b07a2c", runHttpAction: "3fdd5170", runAction: "39303499", withWriter: "fbad4b09", notifyCommit: "9def0777", checkArgs: "e002cc24", checkReturn: "e1372692", newDb: "6673794a", queryCtx: "fb8420a0", mutationCtx: "9448da56", invoke: "a5ff0439", runQuery: "6e4e7f9", queryHere: "7826f409", runMutation: "b6a33fa2", transact: "cccda2b0", "Deadline.guard": "a4297755", "Deadline.exec": "fd3e8e48", withinLimit: "7f557be9", nestedMutation: "abe2c4b2", flushHooks: "5076a107", resolve: "5346546a", identityFor: "ad5cfafc", authFor: "a8fb4a03", schedulerFor: "4b65d0b5", pokeScheduler: "6dbee971", storageReader: "83d066e4", fileUrl: "cae79ba7",
   },
   "engine/turns.ts": {
     Turns: "1ec76e4f",

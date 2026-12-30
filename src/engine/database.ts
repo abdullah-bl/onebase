@@ -1475,16 +1475,11 @@ const NEWEST_PER_TABLE =
 /** MySQL does ("Using index for group-by"), and doesn't look up the query above in the index. */
 const NEWEST_PER_GROUP = "SELECT MAX(newest.ct) AS ct FROM (SELECT MAX(ct) AS ct FROM documents GROUP BY tbl) newest";
 
-/**
- * Creates the indexes (and search and vector indexes) declared in the schema and drops the ones that
- * were removed. `built`: those that are complete already, under another name (see index-build.ts).
- */
-export async function applySchema(
-  tx: Exec,
-  dialect: Dialect,
-  schema: SchemaDefinition<any> | null,
-  built: readonly IndexBuild[] = [],
-): Promise<{ created: string[]; dropped: string[] }> {
+/** An index that's complete already, under the name `building`, to become `name`. */
+export type BuiltIndex = { name: string; def: string; building: string };
+
+/** The indexes (and search and vector indexes) declared in the schema: what creates them, by name. */
+export function wantedIndexes(dialect: Dialect, schema: SchemaDefinition<any> | null): Map<string, { def: string; create: string[] }> {
   const wanted = new Map<string, { def: string; create: string[] }>();
   for (const [table, def] of Object.entries(schema?.tables ?? {})) {
     for (const index of (def as any).indexes as { name: string; fields: string[] }[]) {
@@ -1510,6 +1505,20 @@ export async function applySchema(
       wanted.set(name, dialect.vectorIndex(name, table, index));
     }
   }
+  return wanted;
+}
+
+/**
+ * Creates the indexes declared in the schema and drops the ones that were removed. `built`: those
+ * that only need their name (see postgres-indexes.ts and index-build.ts).
+ */
+export async function applySchema(
+  tx: Exec,
+  dialect: Dialect,
+  schema: SchemaDefinition<any> | null,
+  built: readonly BuiltIndex[] = [],
+): Promise<{ created: string[]; dropped: string[] }> {
+  const wanted = wantedIndexes(dialect, schema);
   const existing = new Map((await tx.all("SELECT name, def FROM _indexes")).map((r) => [r.name as string, r.def as string]));
   const created: string[] = [];
   const dropped: string[] = [];
@@ -1523,8 +1532,8 @@ export async function applySchema(
   for (const [name, { def, create }] of wanted) {
     if (existing.get(name) === def) continue;
     await tx.run(dialect.dropIndex(name)); // left over from an older version
-    const ready = built.find((b) => b.name === name && b.def === def);
-    if (ready) await tx.run(`ALTER TABLE "${ready.building}" RENAME TO "${name}"`);
+    const ready = built.find((index) => index.name === name && index.def === def);
+    if (ready) await tx.run(`ALTER ${dialect.name === "postgres" ? "INDEX" : "TABLE"} "${ready.building}" RENAME TO "${name}"`);
     else for (const sql of create) await tx.run(sql);
     await tx.run("INSERT INTO _indexes (name, def) VALUES (?, ?)", [name, def]);
     created.push(name);

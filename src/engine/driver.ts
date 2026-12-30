@@ -363,6 +363,8 @@ export class SqliteDriver implements Driver {
   /** The SQLite synchronous mode the writer runs with (ONEBASE_SYNCHRONOUS). */
   readonly synchronous: string;
   reader: Database;
+  /** Told when the planner's statistics changed, for connections elsewhere (the query workers'). */
+  onStatistics: (() => void) | null = null;
   private readonly reads = new SerialQueue();
   private readonly writes = new SerialQueue();
   /** Writes queued but not started: while there are any, the open group keeps going. */
@@ -583,6 +585,7 @@ export class SqliteDriver implements Driver {
       this.reader.close();
       this.reader = this.openReader();
     });
+    this.onStatistics?.();
   }
 
   /** Page counts behind `onebase doctor`'s free-space warning and the vacuum below. */

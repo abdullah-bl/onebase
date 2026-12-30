@@ -215,6 +215,8 @@ type SocketData = {
   subs: Map<number, { path: string; args: unknown; unsubscribe: () => void; failed?: boolean }>;
   /** This client's mutations that have committed but haven't been answered yet. */
   committed: Set<number>;
+  /** Its slow query on a query worker. What it calls next waits for that, so that answers keep the order of the calls. */
+  slow: Promise<void> | null;
   /** Query updates and results held back meanwhile, then sent together as one transition. */
   held: { updates: unknown[]; results: Map<number, unknown> };
 };
@@ -624,23 +626,36 @@ export function serve(opts: ServeOptions): Server<SocketData> {
     if (msg.type === "call") {
       const limit = limited(ws.data.ip);
       if (limit) return send(ws, { type: "result", requestId: msg.requestId, ok: false, error: limit.message });
-      try {
-        const opts = { identity: ws.data.identity, source: "client" as const };
-        if (msg.kind === "query") {
-          const value = await subscriptions.query(msg.path, msg.args, opts.identity, opts.source);
-          sendText(ws, `{"type":"result","requestId":${JSON.stringify(msg.requestId)},"ok":true,"value":${value}}`);
-          return;
-        }
-        const value =
-          msg.kind === "mutation"
-            ? await runtime.runMutation(msg.path, msg.args, { ...opts, settle: ws, beforeCommit: () => ws.data.committed.add(msg.requestId) })
-            : await runtime.runAction(msg.path, msg.args, opts);
-        reply(ws, { type: "result", requestId: msg.requestId, ok: true, value } as any);
-      } catch (err) {
-        runtime.logFailure(msg.path, err);
-        const e = runtime.toClientError(err, msg.path);
-        reply(ws, { type: "result", requestId: msg.requestId, ok: false, error: e.message, data: e.data } as any);
+      const opts = { identity: ws.data.identity, source: "client" as const };
+      // On the main thread, queries and their answers come in the order they were asked for. A client may
+      // count on that: of two answers to a search, say, it shows the last. Other connections don't wait.
+      while (ws.data.slow) await ws.data.slow;
+      if (msg.kind !== "query" || !runtime.isSlow(msg.path)) return answer(ws, msg, opts);
+      const slow = answer(ws, msg, opts).finally(() => {
+        if (ws.data.slow === slow) ws.data.slow = null;
+      });
+      ws.data.slow = slow;
+      return slow;
+    }
+  };
+
+  /** Runs a call and sends its result, also when that is an error. */
+  const answer = async (ws: ServerWebSocket<SocketData>, msg: Extract<ClientMessage, { type: "call" }>, opts: { identity: UserIdentity | null; source: "client" }) => {
+    try {
+      if (msg.kind === "query") {
+        const value = await subscriptions.query(msg.path, msg.args, opts.identity, opts.source);
+        sendText(ws, `{"type":"result","requestId":${JSON.stringify(msg.requestId)},"ok":true,"value":${value}}`);
+        return;
       }
+      const value =
+        msg.kind === "mutation"
+          ? await runtime.runMutation(msg.path, msg.args, { ...opts, settle: ws, beforeCommit: () => ws.data.committed.add(msg.requestId) })
+          : await runtime.runAction(msg.path, msg.args, opts);
+      reply(ws, { type: "result", requestId: msg.requestId, ok: true, value } as any);
+    } catch (err) {
+      runtime.logFailure(msg.path, err);
+      const e = runtime.toClientError(err, msg.path);
+      reply(ws, { type: "result", requestId: msg.requestId, ok: false, error: e.message, data: e.data } as any);
     }
   };
 
@@ -710,6 +725,7 @@ export function serve(opts: ServeOptions): Server<SocketData> {
           ready: Promise.resolve(),
           subs: new Map(),
           committed: new Set(),
+          slow: null,
           held: { updates: [], results: new Map() },
         };
         if (server.upgrade(req, { data })) return undefined;

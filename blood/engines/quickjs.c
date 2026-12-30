@@ -13,6 +13,7 @@
 #include <fcntl.h>
 #include <malloc.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <sys/random.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
@@ -129,6 +130,7 @@ typedef struct {
     Spent limits;
     double bytes;       /* and how long its document is */
     Text made;          /* text that hot.blood puts together */
+    double last_ct;     /* when the last document of a query was created, or NAN: nobody has said */
     uint32_t *words, tables; /* the tables, as hot.blood has written them down, and how often they've changed */
     uint8_t *names_text;
     size_t words_len, names_len;
@@ -2523,7 +2525,7 @@ ObEngine *ob_js_new(sqlite3 *db, sqlite3 *reader, uint64_t memory) {
         {"id", native_id, 1}, {"fits", native_fits, 3}, {"copy", native_copy, 2}, {"soon", native_soon, 3}, {"strays", native_strays, 0},
         {"wait", native_wait, 2}, {"last", native_last, 1}, {"settled", native_settled, 3},
         {"module", native_module, 4}, {"moduleOver", native_module_over, 1}, {"patience", native_patience, 1}, {"hurry", native_hurry, 2},
-        {"query", native_query, 2}, {"tables", native_tables, 7}, {"settle", native_settle, 3},
+        {"query", native_query, 2}, {"order", native_order, 3}, {"token", native_token, 1}, {"asks", native_asks, 1}, {"tables", native_tables, 7}, {"settle", native_settle, 3},
 
         {"runs", native_runs, 1}, {"begin", native_begin, 1}, {"rests", native_rests, 0}, {"knows", native_knows, 9}, {"impure", native_impure, 0}, {"nested", native_nested, 1}, {"part", native_part, 1}, {"full", native_full, 1}, {"yields", native_yields, 0}, {"noted", native_noted, 0}, {"redo", native_redo, 2}, {"forget", native_forget, 0},
         {"cut", native_cut, 0}, {"answer", native_answer, 0}, {"kept", native_kept, 0}, {"counts", native_counts, 1},

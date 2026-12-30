@@ -16,8 +16,10 @@ uint64_t ob_blood_plan(const uint32_t *words, size_t n, const uint8_t *text, siz
 void ob_blood_sql(ObEngine *e, const uint32_t *words, size_t n, const uint8_t *text, size_t len, uint64_t plan, int32_t by_name);
 sqlite3_stmt *ob_blood_prepare(const uint32_t *words, size_t n, const uint8_t *text, size_t len, sqlite3 *db, uint64_t plan);
 int32_t ob_blood_read_key(ObEngine *e, const uint32_t *words, size_t n, const uint8_t *text, size_t len, uint64_t plan, const JSValue *values, size_t count);
+int32_t ob_blood_read_part(ObEngine *e, const uint32_t *words, size_t n, const uint8_t *text, size_t len, uint64_t plan, const JSValue *values, size_t count, int32_t lower, int32_t upper, int32_t full, double last_ct);
 int32_t ob_blood_rows(ObEngine *e, sqlite3_stmt *s, uint64_t most);
 int32_t ob_blood_write_keys(ObEngine *e, const uint32_t *words, size_t n, const uint8_t *text, size_t len, uint32_t table, const uint8_t *id, size_t id_len, const JSValue *docs, size_t count);
+int32_t ob_blood_places(ObEngine *e, const uint32_t *words, size_t n, const uint8_t *text, size_t len, uint32_t table, uint64_t asked, double ct, const JSValue *docs, size_t count);
 int32_t ob_blood_may_write(double document_bytes, double most_writes, double most_bytes, double writes, double bytes, double size);
 #define TABLES e->words, e->words_len, e->names_text, e->names_len
 
@@ -46,6 +48,13 @@ static int call_read(ObEngine *e, JSValueConst db, int n);    /* counts document
 static double call_reads_left(ObEngine *e, JSValueConst db);  /* or -1, for the same reason */
 static int is_query(ObEngine *e, JSValueConst db);            /* and no mutation */
 static int call_noted(ObEngine *e, JSValueConst db, const char *key, size_t n); /* notes what it has read, or 0: that's for fast.ts */
+
+/* Text that's one piece of one byte a character. */
+static JSString *plain_text(JSValueConst v) {
+    if (JS_VALUE_GET_TAG(v) != JS_TAG_STRING) return NULL;
+    JSString *s = JS_VALUE_GET_STRING(v);
+    return s->is_wide_char ? NULL : s;
+}
 
 /* ---------- For hot.blood ---------- */
 
@@ -87,6 +96,7 @@ void ob_hot_again(ObEngine *e, uint64_t from, uint64_t to) {
     text_room(&e->made, to - from);
     text_add(&e->made, e->made.at + from, to - from);
 }
+void ob_hot_cut(ObEngine *e, uint64_t to) { e->made.len = to; }
 void ob_hot_drop_same(ObEngine *e, uint64_t from, uint64_t middle) {
     Text *t = &e->made;
     if (middle - from == t->len - middle && !memcmp(t->at + from, t->at + middle, middle - from)) t->len = middle;
@@ -101,7 +111,123 @@ void ob_hot_part(ObEngine *e, JSValueConst v, uint32_t name, JSValue *out) {
 
 int32_t ob_hot_document(ObEngine *e, const uint8_t *id, int32_t id_len, double ct, const char *text, int32_t len) {
     JSValue v = text ? whole_document(e, id, id_len, ct, text, len) : JS_NULL;
+    e->last_ct = ct;
     return JS_IsException(v) ? 0 : push(e, v) >= 0;
+}
+
+/* ---------- Places in an index ----------
+
+   A live query that has read a part of an index needn't run again for what's written elsewhere in it. So a read says from where to where it
+   went, and a write where its document stood and stands now: see live.blood. A place is the values of the index's fields and the
+   creation time, one after another, as text that sorts as the database sorts them. All of it can be printed, as in every key:
+
+     1                      nothing. SQLite takes null and a missing field for the same
+     2 and 11 letters       a number, by its bits. SQLite takes true for 1
+     3, letters, a space    a text. Its characters up to !, those with a space among them, are ! and another letter
+
+   ~ sorts after all of that, so it's what a part up to the last one with some values ends in. Postgres has text before numbers and
+   true and false after them, and what comes first of two texts is up to its collation. */
+
+enum { EDGE = 1, NUMBER = 2, POSTGRES = 4 };
+
+/* 6 bits a letter, from 0 to o. The last one has 4. */
+static void order_bits(Text *t, uint64_t bits) {
+    char *to = text_room(t, 11);
+    for (int i = 0; i < 11; i++, bits <<= 6) *to++ = '0' + (bits >> 58);
+    t->len += 11;
+}
+/* `type`: its first letter. 0: its place can't be told. */
+static int order_number(Text *t, double d, char type, int how) {
+    /* From 2^53 on, a whole number is stored as JavaScript prints it, which isn't always the one it compares with. Among themselves they're in order. */
+    if (!isfinite(d) || ((how & EDGE) && fabs(d) >= 9007199254740992.0)) return 0;
+    uint64_t bits;
+    d += 0.0; /* 0 for -0 */
+    memcpy(&bits, &d, 8);
+    text_byte(t, type);
+    order_bits(t, bits >> 63 ? ~bits : bits | (uint64_t)1 << 63);
+    return 1;
+}
+/* Adds a value. 0: its place can't be told. `how`: with EDGE it's for where a part begins or ends, with NUMBER only a number will do. */
+static int order_value(ObEngine *e, Text *t, JSValueConst v, int how) {
+    int tag = JS_VALUE_GET_NORM_TAG(v), postgres = how & POSTGRES;
+    if (tag == JS_TAG_STRING || tag == JS_TAG_STRING_ROPE) {
+        if ((how & NUMBER) || (postgres && (how & EDGE))) return 0;
+        size_t n;
+        const uint8_t *s = (const uint8_t *)JS_ToCStringLen(e->ctx, &n, v);
+        if (!s) return JS_FreeValue(e->ctx, JS_GetException(e->ctx)), 0;
+        int fine = 1;
+        size_t start = t->len;
+        char *to = text_room(t, n * 2 + 2);
+        *to++ = postgres ? '2' : '3';
+        for (size_t i = 0; i < n; i++) {
+            if (s[i] <= '!') *to++ = '!', *to++ = '0' + s[i];
+            else *to++ = s[i];
+            if (s[i] == 0xed && s[i + 1] >= 0xa0) fine = 0; /* half a character: what's stored in its place is another */
+        }
+        *to++ = ' ';
+        JS_FreeCString(e->ctx, (const char *)s);
+        t->len = fine ? to - t->at : start;
+        return fine;
+    }
+    if (tag == JS_TAG_INT) return order_number(t, JS_VALUE_GET_INT(v), postgres ? '3' : '2', how);
+    if (tag == JS_TAG_FLOAT64) return order_number(t, JS_VALUE_GET_FLOAT64(v), postgres ? '3' : '2', how);
+    if (how & NUMBER) return 0;
+    if (tag == JS_TAG_BOOL) return order_number(t, JS_VALUE_GET_BOOL(v), postgres ? '4' : '2', how);
+    /* Postgres has a missing field after all others, and null before them. */
+    if ((tag != JS_TAG_NULL && tag != JS_TAG_UNDEFINED) || postgres) return 0;
+    text_byte(t, '1');
+    return 1;
+}
+int32_t ob_hot_order(ObEngine *e, JSValueConst v, int32_t how) { return order_value(e, &e->made, v, how); }
+int32_t ob_hot_order_ct(ObEngine *e, double ct) { return order_number(&e->made, ct, '2', 0); }
+
+/* An index's name in a key: 11 letters for its name in the database and its fields, so after a deploy that gives it other fields it's another. */
+uint64_t ob_hot_hash(const uint8_t *text, size_t n) {
+    uint64_t hash = 14695981039346656037u;
+    for (size_t i = 0; i < n; i++) hash = (hash ^ text[i]) * 1099511628211u;
+    hash = (hash ^ hash >> 32) * 0x9e3779b97f4a7c15u;
+    return hash ^ hash >> 29;
+}
+void ob_hot_token(ObEngine *e, uint64_t hash) { order_bits(&e->made, hash); }
+
+/* Which indexes a live query has read a part of, by the first letter of their names: a bit for each. Nobody asks where a document stands in
+   the others, so no write says so. What it doesn't say counts as everywhere, so it doesn't matter if this comes late. */
+static _Atomic uint64_t asked;
+void ob_js_asks(uint64_t indexes) {
+    if (atomic_load_explicit(&asked, memory_order_relaxed) != indexes) atomic_store_explicit(&asked, indexes, memory_order_relaxed);
+}
+
+/* order(values, edge, postgres): their place. undefined: it can't be told. For an edge it's as far as that can be. */
+NATIVE(order) {
+    ObEngine *e = engine_of(ctx);
+    int64_t n;
+    int how = (JS_ToBool(ctx, argv[1]) ? EDGE : 0) | (JS_ToBool(ctx, argv[2]) ? POSTGRES : 0), fine = 1;
+    if (JS_GetLength(ctx, argv[0], &n)) return JS_EXCEPTION;
+    text_clear(&e->made);
+    for (int64_t i = 0; i < n && fine; i++) {
+        JSValue v = JS_GetPropertyInt64(ctx, argv[0], i);
+        if (JS_IsException(v)) return v;
+        fine = order_value(e, &e->made, v, how);
+        JS_FreeValue(ctx, v);
+    }
+    return fine || (how & EDGE) ? text_string(ctx, &e->made) : JS_UNDEFINED;
+}
+/* token(name): see ob_hot_hash(). */
+NATIVE(token) {
+    ObEngine *e = engine_of(ctx);
+    size_t n;
+    const char *name = JS_ToCStringLen(ctx, &n, argv[0]);
+    if (!name) return JS_EXCEPTION;
+    text_clear(&e->made);
+    ob_hot_token(e, ob_hot_hash((const uint8_t *)name, n));
+    JS_FreeCString(ctx, name);
+    return text_string(ctx, &e->made);
+}
+/* asks(token): whether a live query has read a part of this index, or with undefined, of any. */
+NATIVE(asks) {
+    uint64_t all = atomic_load_explicit(&asked, memory_order_relaxed);
+    JSString *token = plain_text(argv[0]);
+    return js_bool(token && token->len ? all >> (str8(token)[0] - '0') & 1 : all != 0);
 }
 
 /* ---------- Queries ---------- */
@@ -218,13 +344,6 @@ static JSValue query_to_json(JSContext *ctx, JSValueConst this_val, int argc, JS
     return js_dup(q->whole);
 }
 
-/* Text that's one piece of one byte a character. */
-static JSString *plain_text(JSValueConst v) {
-    if (JS_VALUE_GET_TAG(v) != JS_TAG_STRING) return NULL;
-    JSString *s = JS_VALUE_GET_STRING(v);
-    return s->is_wide_char ? NULL : s;
-}
-
 /* q.eq(field, value) and the others, in the function given to withIndex(). */
 static JSValue range_add(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int op) {
     ObEngine *e = engine_of(ctx);
@@ -328,10 +447,10 @@ static int count_reads(ObEngine *e, Query *q, int n) {
     return bad ? -1 : 0;
 }
 
-/* What was read, for the call's list of that. */
-static int note_read(ObEngine *e, Query *q, uint64_t plan) {
+/* What was read, for the call's list of that. The last `n` values on the stack are what it found. */
+static int note_read(ObEngine *e, Query *q, uint64_t plan, int n) {
     JSContext *ctx = e->ctx;
-    JSValue values[MOST_BOUNDS], keys = JS_UNDEFINED, key = JS_UNDEFINED;
+    JSValue values[MOST_BOUNDS + 1], keys = JS_UNDEFINED, key = JS_UNDEFINED;
     int runs = call_runs(e, q->db);
     if (runs) {
         if (!is_query(e, q->db)) return 0; /* a mutation's aren't noted */
@@ -345,6 +464,18 @@ static int note_read(ObEngine *e, Query *q, uint64_t plan) {
     }
     for (int i = 0; i < q->n; i++) values[i] = q->bounds[i].value;
     text_clear(&e->made);
+    /* Which part of the index: between these two conditions, and if there may be more, only up to the last one it found. */
+    int lower = -1, upper = -1, full = n && (plan >> 37 & 1) && (uint64_t)n == plan >> 38;
+    for (int i = 0; i < q->n; i++) if (q->bounds[i].op) *(q->bounds[i].op < 3 ? &lower : &upper) = i;
+    if (full) {
+        values[q->n] = e->stack[e->used - 1];
+        if (isnan(e->last_ct)) {
+            JSValue ct;
+            ob_hot_part(e, values[q->n], e->atoms[CREATION], &ct);
+            JS_ToFloat64(ctx, &e->last_ct, ct);
+        }
+    }
+    if (lower >= 0 || upper >= 0 || full) ob_blood_read_part(e, TABLES, plan, values, q->n + full, lower, upper, full, e->last_ct);
     int bad = !ob_blood_read_key(e, TABLES, plan, values, q->n);
     if (bad) JS_ThrowInternalError(ctx, "a read that can't be noted"); /* never seen: what it compares with is plain */
     else if (runs && call_noted(e, q->db, e->made.at, e->made.len)) return 0;
@@ -364,7 +495,7 @@ static JSValue query_done(ObEngine *e, Query *q, JSValueConst promise, int kind,
     JSContext *ctx = e->ctx;
     int n = e->used - mark, failed = 0;
     JSValue value;
-    if (count_reads(e, q, n) || note_read(e, q, plan)) {
+    if (count_reads(e, q, n) || note_read(e, q, plan, n)) {
         if (JS_IsUncatchableError(ctx->rt->current_exception)) return pop_to(e, mark), JS_EXCEPTION;
         pop_to(e, mark);
         value = JS_GetException(ctx);
@@ -442,6 +573,7 @@ static JSValue query_rows(JSContext *ctx, JSValueConst this_val, int argc, JSVal
     JSValue docs = native_documents(ctx, JS_UNDEFINED, 1, argv);
     if (JS_IsException(docs)) return docs;
     int mark = e->used;
+    e->last_ct = NAN;
     JSObject *list = JS_VALUE_GET_OBJ(docs);
     for (uint32_t i = 0; i < list->u.array.count; i++) push(e, js_dup(list->u.array.u.values[i]));
     JS_FreeValue(ctx, docs);
@@ -577,9 +709,9 @@ static int is_nameless(ObEngine *e, JSValueConst v) {
 }
 
 /* What a write stores: 0, a new document; 1, `before` with the fields of `value`; 2, `value` in place of `before`; 3, nothing any
-   more. The text goes to `text`, and what changes by it to e->made, as keys. Returns 0 if onebase's own code has to do it, and -1
-   if something was thrown. */
-static int changed(ObEngine *e, int how, int table, JSValueConst id_, JSValueConst before, JSValueConst value, JSValueConst validator, JSValue *text) {
+   more. `ct`: when it was created. The text goes to `text`, and what changes by it to e->made, as keys. Returns 0 if onebase's own code has to
+   do it, and -1 if something was thrown. */
+static int changed(ObEngine *e, int how, int table, JSValueConst id_, JSValueConst before, JSValueConst value, JSValueConst validator, double ct, JSValue *text) {
     JSContext *ctx = e->ctx;
     JSString *id = plain_text(id_);
     JSValue next = JS_UNDEFINED, docs[2];
@@ -606,6 +738,9 @@ static int changed(ObEngine *e, int how, int table, JSValueConst id_, JSValueCon
     }
     text_clear(&e->made);
     if (!ob_blood_write_keys(e, TABLES, table, str8(id), id->len, docs, n)) goto no;
+    /* The second line is the table's, and says with T that where the document stands follows. */
+    uint64_t indexes = atomic_load_explicit(&asked, memory_order_relaxed);
+    if (indexes && ob_blood_places(e, TABLES, table, indexes, ct, docs, n)) e->made.at[id->len + 3] = 'T';
     e->bytes = t.len;
     if (how < 3) *text = text_string(ctx, &t);
     done = JS_IsException(*text) ? -1 : 1;

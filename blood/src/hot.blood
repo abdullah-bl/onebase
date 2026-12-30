@@ -28,6 +28,15 @@ pub shareable extern service Values {
     fn again(e: Engine, from: u64, to: u64) = "ob_hot_again";
     /// Takes the text from `middle` on away if it's the same as the text from `from` to `middle`.
     fn drop_same(e: Engine, from: u64, middle: u64) = "ob_hot_drop_same";
+    /// Takes everything after the first `to` bytes away.
+    fn cut(e: Engine, to: u64) = "ob_hot_cut";
+    /// Adds a value as text that sorts as SQLite sorts it, see order_value() in hot.c. 0: that can't be done, and nothing was added.
+    /// `how`: 1, for where a part of an index begins or ends; 2, only if it's a number.
+    fn order(e: Engine, move v: Value, how: i32) -> i32 = "ob_hot_order";
+    fn order_ct(e: Engine, ct: f64) -> i32 = "ob_hot_order_ct";
+    /// An index's name in the keys, for a text with all that makes it another one; and adds that name.
+    fn hash(text: [u8]) -> u64 = "ob_hot_hash";
+    fn token(e: Engine, hash: u64) = "ob_hot_token";
     /// Adds a document to the list that's being made: its id and its text are in SQLite's memory. 0: there's no memory for it.
     fn document(e: Engine, id: u64, id_len: i32, ct: f64, text: u64, len: i32) -> i32 = "ob_hot_document";
 }
@@ -36,8 +45,9 @@ pub shareable extern service Values {
 
 // Numbers and text, in memory the engine keeps:
 //   0       how many tables there are; then for each, where it begins
-//   table   name, length; 1 if its documents may be written here; how many indexes; then for each, where it begins
-//   index   name, length; its name in SQLite, length; how many fields; then for each, where it begins
+//   table   name, length; 1 if its documents may be written here; how many indexes; then for each, where it begins; the token of
+//           the index that every table has, in two halves
+//   index   name, length; its name in SQLite, length; how many fields; then for each, where it begins; its token
 //   field   path, length; how many parts it has; then the name of each, as the engine knows it
 const CREATION: str = "_creationTime"
 /// The index every table has.
@@ -53,6 +63,21 @@ priv fn text_at(words: [u32], text: [u8], at: u64) -> [u8] from { text } {
 priv fn table_at(words: [u32], table: u32) -> u64 { words[1 + table.to_u64()].to_u64() }
 priv fn index_at(words: [u32], table: u32, index: u32) -> u64 { words[table_at(words, table) + 4 + index.to_u64()].to_u64() }
 priv fn field_at(words: [u32], index: u64, field: u64) -> u64 { words[index + 5 + field].to_u64() }
+
+/// The token that begins there.
+priv fn token_at(words: [u32], at: u64) -> u64 { (words[at].to_u64() << 32) | words[at + 1].to_u64() }
+priv fn index_token(words: [u32], table: u32, index: u32) -> u64 {
+    let at = table_at(words, table)
+    if index >= BY_CREATION { return token_at(words, at + 4 + words[at + 3].to_u64()) }
+    let i = index_at(words, table, index)
+    token_at(words, i + 5 + words[i + 4].to_u64())
+}
+/// Of the text that `nameOf` in runtime.ts makes too.
+priv fn put_token(mut words: Vec<u32>, name: std.bytes.Bytes) needs { Values } {
+    let token = Values.hash(name.view_of())
+    words.push((token >> 32).to_u32())
+    words.push((token & 0xffff_ffff).to_u32())
+}
 
 priv fn put_text(mut words: Vec<u32>, mut text: std.bytes.Bytes, s: str) {
     words.push(text.len().to_u32())
@@ -103,9 +128,13 @@ pub fn tables(e: Engine, json: [u8]) -> i32 needs { Values } {
                 let .Some(paths_at) = index.next_elem()? else { return 0 }
                 let paths = paths_at
                 let fields: Vec<u32> = []
+                let whole = std.bytes.Bytes.new()
+                whole.push_str(in_sqlite)
                 while paths.next_elem()? is .Some(p) {
                     let path = p.as_str()?
                     if !is_path(path) { return 0 }
+                    whole.push_byte(',')
+                    whole.push_str(path)
                     fields.push(words.len().to_u32())
                     put_text(mut words, mut text, path)
                     let parts = path.split(".")
@@ -117,6 +146,7 @@ pub fn tables(e: Engine, json: [u8]) -> i32 needs { Values } {
                 put_text(mut words, mut text, in_sqlite)
                 words.push(fields.len().to_u32())
                 for f in fields { words.push(f) }
+                put_token(mut words, whole)
             }
             if !is_path(name) || indexes.len() >= BY_CREATION.to_u64() { return 0 }
             words[1 + n] = words.len().to_u32()
@@ -125,6 +155,10 @@ pub fn tables(e: Engine, json: [u8]) -> i32 needs { Values } {
             words.push(if writable { 1 } else { 0 })
             words.push(indexes.len().to_u32())
             for i in indexes { words.push(i) }
+            let own = std.bytes.Bytes.new()
+            own.push_byte('@')
+            own.push_str(name)
+            put_token(mut words, own)
         }
         true
     } catch { std.json.Bad { .. } => false }
@@ -299,6 +333,68 @@ pub fn read_key(e: Engine, words: [u32], text: [u8], plan: u64, values: [Value])
     1
 }
 
+/// Where a part of an index begins or ends.
+const EDGE: i32 = 1
+const NUMBER: i32 = 2
+
+/// Adds which part of the index the query reads, to go before its key if it isn't all with that key: `w|`, the index's token, `|`, where it
+/// begins and `!|`, where it ends and `!|`. See live.blood. `values`: those of the conditions, the eq() ones first; then the last document it
+/// found, if `full`: there may be more, so it has read up to there and no further. `lower`, `upper`: which value is for gt or gte, and which
+/// for lt or lte, or -1. If it can't tell a value's place, the part is larger, or it's all with that key.
+@export("ob_blood_read_part")
+pub fn read_part(e: Engine, words: [u32], text: [u8], plan: u64, values: [Value], lower: i32, upper: i32, full: i32, last_ct: f64) -> i32 needs { Values } {
+    let start = Values.made(e)
+    let table = table_of(plan)
+    let index = index_of(plan)
+    let at = if index < BY_CREATION { index_at(words, table, index) } else { 0 }
+    let declared: u64 = if at > 0 { words[at + 4].to_u64() } else { 0 }
+    let eq = eq_of(plan)
+    Values.add(e, "w|")
+    Values.token(e, index_token(words, table, index))
+    Values.add(e, "|")
+    // What every document in it begins with.
+    let from = Values.made(e)
+    for i in 0..eq {
+        // The one after the index's own fields is the creation time.
+        if Values.order(e, values[i], if i < declared { 0 } else { NUMBER }) == 0 {
+            Values.cut(e, start)
+            return 0
+        }
+    }
+    let begins = Values.made(e)
+    let how = if eq < declared { EDGE } else { EDGE | NUMBER }
+    let descending = bits(plan, 36, 1) == 1
+    let ends_at_last = full != 0 && eq <= declared
+    if ends_at_last && descending { order_last(e, words, at, eq, declared, values[values.len() - 1], last_ct) }
+    else if lower >= 0 {
+        if Values.order(e, values[lower.to_u64()], how) != 0 && bits(plan, 32, 2) == 1 { Values.add(e, "~") }
+    }
+    Values.add(e, "!|")
+    Values.again(e, from, begins)
+    let open = Values.made(e)
+    if ends_at_last && !descending {
+        order_last(e, words, at, eq, declared, values[values.len() - 1], last_ct)
+        Values.add(e, "~")
+    } else if upper >= 0 && Values.order(e, values[upper.to_u64()], how) != 0 {
+        if bits(plan, 34, 2) == 2 { Values.add(e, "~") }
+    } else { Values.add(e, "~") }
+    // Nothing narrower than the key says already.
+    if Values.made(e) == open + 1 && open == begins + 2 + begins - from {
+        Values.cut(e, start)
+        return 0
+    }
+    Values.add(e, "!|")
+    1
+}
+
+/// The place of a document from field `eq` on, as far as it can be told.
+priv fn order_last(e: Engine, words: [u32], at: u64, eq: u64, declared: u64, move doc: Value, ct: f64) needs { Values } {
+    for f in eq..declared {
+        if Values.order(e, value_at(e, words, field_at(words, at, f), doc), EDGE) == 0 { return }
+    }
+    let _ = Values.order_ct(e, ct)
+}
+
 const ROW: i32 = 100
 const DONE: i32 = 101
 
@@ -377,6 +473,42 @@ pub fn write_keys(e: Engine, words: [u32], text: [u8], table: u32, id: [u8], doc
     }
     1
 }
+
+/// Adds where the documents stand in each index that somebody has asked for by reading a part of it, each on a line: `p|`, the index's token,
+/// `|` and the place, or `*` for anywhere: it can't be told, or nobody has asked. `asked`: a bit for each index, by the first letter of its token.
+/// 0: nobody has asked for any of this table, and nothing was added.
+@export("ob_blood_places")
+pub fn places(e: Engine, words: [u32], text: [u8], table: u32, asked: u64, ct: f64, docs: [Value]) -> i32 needs { Values } {
+    let at = table_at(words, table)
+    let n = words[at + 3].to_u64()
+    let any = is_asked(asked, index_token(words, table, BY_CREATION))
+    for i in 0..n { any = any || is_asked(asked, index_token(words, table, i.to_u32())) }
+    if !any { return 0 }
+    for i in 0..n + 1 {
+        let index = if i < n { words[at + 4 + i].to_u64() } else { 0 }
+        let fields = if i < n { words[index + 4].to_u64() } else { 0 }
+        let token = index_token(words, table, if i < n { i.to_u32() } else { BY_CREATION })
+        let wanted = is_asked(asked, token)
+        let from = Values.made(e)
+        for d in 0..(if wanted { docs.len() } else { 1 }) {
+            let start = Values.made(e)
+            Values.add(e, "\np|")
+            Values.token(e, token)
+            Values.add(e, "|")
+            let place = Values.made(e)
+            let told = wanted
+            for f in 0..fields { told = told && Values.order(e, value_at(e, words, field_at(words, index, f), docs[d]), 0) != 0 }
+            if !told || Values.order_ct(e, ct) == 0 {
+                Values.cut(e, place)
+                Values.add(e, "*")
+            }
+            if d == 1 { Values.drop_same(e, from, start) }
+        }
+    }
+    1
+}
+
+priv fn is_asked(asked: u64, token: u64) -> bool { (asked >> (token >> 58)) & 1 == 1 }
 
 /// Whether another document of this size is within the limits of what one call may write: see CallBudget in limits.ts. 0: no
 /// limit. Numbers and no struct: C would hand one over as a copy, where Blood expects an address. On ARM that's the same.

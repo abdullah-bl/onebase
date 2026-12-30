@@ -205,6 +205,24 @@ for (const D of DRIVERS) describe(D.name, () => {
     expect(await notes()).toEqual([]);
   });
 
+  test("a staging object is swept even if S3 was down until long after its URL expired", async () => {
+    const u: DirectUploadUrl = await run("uploadUrl");
+    await fetch(u.url, { method: "PUT", body: "first" });
+    await run("confirm", { id: u.storageId });
+    await until(() => s3.objects.size === 1);
+    await fetch(u.url, { method: "PUT", body: "again" });
+    onDelete = down;
+    await run("drop", { id: u.storageId });
+    await until(() => warnings.length === 1);
+    await runtime.withWriter((tx) => tx.run("UPDATE _upload_reservations SET expires = ?", [Date.now() - 100 * RESERVATION_GRACE_MS]));
+    expect(await runtime.sweepUploads()).toBe(0);
+    onDelete = () => {};
+    await runtime.sweepDeleted();
+    expect(await runtime.sweepUploads()).toBe(1);
+    expect(s3.objects.size).toBe(0);
+    expect(await notes()).toEqual([]);
+  });
+
   test("a file that exists is never deleted, whatever a note says", async () => {
     const { files } = await post(2);
     await runtime.withWriter((tx) => runtime.files.noteDeleted(tx, files[0]!));

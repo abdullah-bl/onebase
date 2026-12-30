@@ -236,8 +236,11 @@ for (const [backend, filesUrl] of BACKENDS) describe(`direct uploads (${backend}
     // Bytes PUT after the confirm are swept once the URL is long expired.
     const staged = () => app.runtime.files.backend.direct!.stat(u.storageId);
     expect(await staged()).not.toBeNull();
-    expect(await app.runtime.sweepUploads(u.expiresAt + 2 * RESERVATION_GRACE_MS + 1)).toBeGreaterThanOrEqual(1);
-    expect(await staged()).toBeNull();
+    // Not before the file's own bytes are noted as gone, which takes a moment.
+    await until(async () => {
+      await app.runtime.sweepUploads(u.expiresAt + 2 * RESERVATION_GRACE_MS + 1);
+      return (await staged()) === null;
+    });
   });
 
   test("unconfirmed uploads are deleted once expired, confirmed ones never", async () => {

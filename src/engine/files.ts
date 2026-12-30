@@ -487,10 +487,13 @@ export class FileStore {
     return rows.map((r) => r.id as string);
   }
 
-  /** The bytes of these deleted files are gone. What's PUT to a staging object is still the sweep's: see markConfirmed(). */
-  async forgetDeleted(tx: Exec, ids: string[], now = Date.now()) {
+  /**
+   * The bytes of these deleted files are gone. A direct upload's row (it has an expiry) goes back to what it was, however
+   * old it is: the sweep deletes what was PUT to its staging object first, and then the row. See markConfirmed().
+   */
+  async forgetDeleted(tx: Exec, ids: string[]) {
     const these = `id IN (${ids.map(() => "?").join(", ")}) AND size = ${DELETED}`;
-    await tx.run(`UPDATE _upload_reservations SET size = ${CONFIRMED} WHERE ${these} AND expires >= ?`, [...ids, now - 2 * RESERVATION_GRACE_MS]);
+    await tx.run(`UPDATE _upload_reservations SET size = ${CONFIRMED} WHERE ${these} AND expires > 0`, ids);
     await tx.run(`DELETE FROM _upload_reservations WHERE ${these}`, ids);
   }
 }

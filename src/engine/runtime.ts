@@ -1715,7 +1715,7 @@ export class Runtime {
       const state = hookState(progress, hook.fingerprint);
       return { table: hook.table, state, ready: state === "ready" };
     };
-    return { auth: this.authFor(identity, reads), config: mount.config, component: { mount: mount.name }, hooks: { status } };
+    return { auth: this.authFor(identity, reads), config: mount.config, component: { mount: mount.name, codePointOrder: this.driver.dialect.name !== "postgres" }, hooks: { status } };
   }
 
   /**
@@ -2318,15 +2318,16 @@ export class Runtime {
 
   /**
    * Before a shutdown: starts no more scheduled jobs or crons, then waits for the calls and jobs
-   * already running, up to `ms`. Resolves to whether everything finished.
+   * already running, up to `ms`, or only up to `othersMs` while no mutation is among them.
+   * Resolves to whether everything finished.
    */
-  async drain(ms: number): Promise<boolean> {
+  async drain(ms: number, othersMs = ms): Promise<boolean> {
     this.draining = true;
     this.cronRunner?.stop();
     this.scheduler.drain();
-    const until = Date.now() + ms;
+    const from = Date.now();
     while (this.calls.active > 0 || this.scheduler.running > 0) {
-      if (Date.now() >= until) return false;
+      if (Date.now() - from >= (this.calls.mutating > 0 ? ms : othersMs)) return false;
       await new Promise((r) => setTimeout(r, 20));
     }
     return true;

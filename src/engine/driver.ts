@@ -798,7 +798,7 @@ const PG_ATTEMPTS = 20;
 /** After this many of them it waits a little before each. */
 const PG_AT_ONCE = 3;
 /** A write that takes longer than this doesn't keep the ones before it waiting: they are saved without it. */
-const PG_SLOW_MS = 100;
+const PG_SLOW_MS = 250;
 /** How long to go on asking whether a transaction was saved, when the connection was lost while saving it. */
 const PG_UNSURE_MS = 2000;
 /** Changes whose answer the engine doesn't look at, so nothing waits for it (see PgWrites). */

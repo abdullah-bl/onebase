@@ -389,7 +389,9 @@ describe("the messages", () => {
         const size = short === 127 ? Number(data.readBigUInt64BE(at + 2)) : short === 126 ? data.readUInt16BE(at + 2) : short;
         const start = at + (short === 127 ? 10 : short === 126 ? 4 : 2);
         if (start + size > data.length) break;
-        out.push(JSON.parse(data.toString("utf8", start, start + size)));
+        const payload = data.subarray(start, start + size);
+        if ((data[at]! & 15) === 9) tcp.write(Buffer.concat([Buffer.from([0x8a, 0x80 | size, 0, 0, 0, 0]), payload])); // answers a ping
+        else out.push(JSON.parse(payload.toString()));
         at = start + size;
       }
       return out;

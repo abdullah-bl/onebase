@@ -1983,8 +1983,11 @@ export class Runtime {
     const vectorSearch = deadline.guard(async (table: string, index: string, query: VectorSearchQuery) => {
       for (let turn = 1; ; turn++) {
         const found = await this.driver.read((tx) => this.newDb(tx, {}, mount?.scope).vectorSearch(table, index, query, turn > MAX_VECTOR_WAITS));
-        if ("results" in found) return found.results;
-        await found.waiting;
+        if ("waiting" in found) await found.waiting;
+        else {
+          const hits = await found.results;
+          if (hits) return hits;
+        }
       }
     });
     const ctx: Record<string, unknown> = mount

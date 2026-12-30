@@ -19,7 +19,7 @@ import type { Watchdog } from "./watchdog";
 import { BACKFILL_BATCH, backfilled, coalesce, hookState, readProgress, writeProgress, type HookProgress, type ResolvedHook } from "./hooks";
 import { StorageFullError } from "./disk";
 import { applySchema, DatabaseImpl, newestCreationTime, OnebaseError, readerView, writerView, type ReadSet, type VectorSearchQuery, type Write } from "./database";
-import { isIdForTable, newId } from "./dialect";
+import { besideCreation, isIdForTable, newId } from "./dialect";
 import { Turns } from "./turns";
 import { envNumber, PostgresDriver, savepoint, Semaphore, SerialQueue, SqliteDriver, type Driver, type Exec, type Row } from "./driver";
 import { PostgresIndexes } from "./postgres-indexes";
@@ -48,6 +48,7 @@ import { isMcpTool, type McpDefinition } from "../mcp";
 import { createAuthenticate, type AuthConfig, type AuthenticateCtx } from "./jwt";
 import { checkEnvVar, encryptStoredEnvVars, processEnvVars, readEnvVars, writeEnvVars, type EnvVars, type StoredEnvVar } from "./env-vars";
 import { secretKey } from "./secrets";
+import { totalsReader, type ItemChange } from "./totals";
 import {
   activeDeployment,
   activeDeploymentId,
@@ -608,10 +609,8 @@ export class Runtime {
     const d = this.driver.dialect;
     let after: [number, string] = [-1, ""];
     for (;;) {
-      const rows = await all(
-        `SELECT id, ct, doc FROM documents WHERE tbl = ? AND (ct, id) > (${d.placeholder("ct")}, ${d.placeholder("id")}) ORDER BY ct, id LIMIT 500`,
-        [table, ...after],
-      );
+      const next = besideCreation(d, ">", ...after);
+      const rows = await all(`SELECT id, ct, doc FROM documents WHERE tbl = ? AND ${next.sql} ORDER BY ct, id LIMIT 500`, [table, ...next.params]);
       this.checkRows(table, def, rows, found);
       if (rows.length < 500) break;
       after = [Number(rows[rows.length - 1]!.ct), rows[rows.length - 1]!.id as string];
@@ -1806,7 +1805,7 @@ export class Runtime {
       return this.invoke(name, fn, this.queryCtx(db, id, target, within), args, db.readSet);
     };
     const scoped = readerView(db.withScope(mount?.scope ?? TableScope.app));
-    if (mount) return { db: scoped, ...this.componentBase(mount, id, db.tx, db.readSet), runQuery };
+    if (mount) return { db: scoped, totals: totalsReader(db.withScope(mount.scope)), ...this.componentBase(mount, id, db.tx, db.readSet), runQuery };
     return { db: scoped, auth: this.authFor(id, db.readSet), storage: this.storageReader(db.tx, db.readSet), runQuery, components: this.componentsProxy("query", { runQuery }) };
   }
 
@@ -1836,7 +1835,10 @@ export class Runtime {
     const scope = mount?.scope ?? TableScope.app;
     const db = writerView(reader.withScope(scope), state.db.withScope(scope), (write) => turns.write(write));
     const scheduler = this.schedulerFor(within, mount);
-    if (mount) return { db, ...this.componentBase(mount, id, reads), scheduler, runQuery, runMutation };
+    if (mount) {
+      const totals = { patch: (id: string, value: unknown, items: ItemChange) => turns.write(() => state.db.withScope(scope).patchTotals(id, value, items)) };
+      return { db, totals, ...this.componentBase(mount, id, reads), scheduler, runQuery, runMutation };
+    }
     return {
       db,
       auth: { ...this.authFor(id), ...this.authInMutation(state, turns) },
@@ -2345,9 +2347,10 @@ export class Runtime {
       return false;
     }
     const d = this.driver.dialect;
+    const after = besideCreation(d, ">", ...(progress.cursor ?? ([-1, ""] as const)));
     const rows = await state.tx.all(
-      `SELECT id, ct, doc FROM documents WHERE tbl = ? AND (ct, id) > (${d.placeholder("ct")}, ${d.placeholder("id")}) ORDER BY ct, id LIMIT ${BACKFILL_BATCH}`,
-      [hook.table, ...(progress.cursor ?? [-1, ""])],
+      `SELECT id, ct, doc FROM documents WHERE tbl = ? AND ${after.sql} ORDER BY ct, id LIMIT ${BACKFILL_BATCH}`,
+      [hook.table, ...after.params],
     );
     const changes = rows.map((row) => ({
       op: "insert",

@@ -4,12 +4,14 @@
 
 import { Database } from "bun:sqlite";
 import { existsSync, mkdirSync, readdirSync, renameSync, rmSync, statSync } from "node:fs";
+import { rm, utimes } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { newId } from "./engine/dialect";
 import { SqliteDriver, type Driver } from "./engine/driver";
 import { LocalBlobs, parseS3Url, type BlobBackend, type S3Location } from "./engine/files";
 import type { Logger } from "./engine/runtime";
 import { decryptStream, encryptStream, SECRET_KEY_ENV, secretKey } from "./engine/secrets";
+import { findDamage } from "./engine/snapshot";
+import { ID_PATTERN, newId } from "./ids";
 
 export type BackupOptions = { url: string; everyMs: number; keep: number; keepDaily?: number };
 export const DEFAULT_KEEP_DAILY = 7;
@@ -41,20 +43,32 @@ export function snapshotsToDelete(keys: string[], keep: number, keepDaily: numbe
   return newestFirst.filter((key) => !kept.has(key));
 }
 
-/** Throws unless the SQLite file at `path` is sound. quick_check skips the slow index comparison, which a copy can't get wrong. */
-function checkDatabase(path: string, what: string) {
-  let result: string;
-  try {
-    const db = new Database(path, { readonly: true });
-    try {
-      result = String((db.query("PRAGMA quick_check").get() as Record<string, unknown> | null)?.quick_check ?? "no answer");
-    } finally {
-      db.close();
-    }
-  } catch (err) {
-    result = err instanceof Error ? err.message : String(err);
+/** The copy made next to the database while a backup runs, and the journal SQLite has while it writes it. */
+const copyName = (id: string) => `.onebase-snapshot-${id}.sqlite`;
+const COPY_NAME = /^\.onebase-snapshot-([0-9a-z]+)\.sqlite(-journal)?$/;
+/** A copy in use is marked as such (its modification time) this often… */
+const COPY_MARK_MS = 10_000;
+/** …and one that hasn't been for this long was left by a process that was killed. */
+const COPY_ABANDONED_MS = 60_000;
+
+const copyFiles = (path: string) => [path, `${path}-journal`];
+
+async function removeCopy(path: string) {
+  // Not on this thread: a big file takes a while to delete.
+  await Promise.all(copyFiles(path).map((file) => rm(file, { force: true })));
+}
+
+/** Deletes the copies in `dir` that a killed process left there: each is as big as the database. */
+export async function removeAbandonedCopies(dir: string) {
+  for (const name of readdirSync(dir)) {
+    const id = COPY_NAME.exec(name)?.[1];
+    if (!id || !ID_PATTERN.test(id)) continue;
+    // Both files as one: only the copy is marked, and SQLite needs the journal for as long as it writes.
+    const path = join(dir, copyName(id));
+    const files = copyFiles(path).flatMap((file) => statSync(file, { throwIfNoEntry: false }) ?? []);
+    if (!files.length || !files.every((stat) => stat.isFile() && Date.now() - stat.mtimeMs > COPY_ABANDONED_MS)) continue;
+    await removeCopy(path);
   }
-  if (result !== "ok") throw new Error(`${what} failed its integrity check (${result}).`);
 }
 
 async function listKeys(loc: S3Location, prefix: string): Promise<{ key: string; size: number }[]> {
@@ -68,19 +82,31 @@ async function listKeys(loc: S3Location, prefix: string): Promise<{ key: string;
   return out;
 }
 
-/** Takes one snapshot now. Only for the SQLite driver: Postgres and Turso have their own backups. */
-export async function backupNow(driver: Driver, url: string, keep: number, blobs?: BlobBackend, keepDaily = DEFAULT_KEEP_DAILY): Promise<BackupResult> {
+/**
+ * Takes one snapshot now. Only for the SQLite driver: Postgres and Turso have their own backups.
+ * Once `signal` aborts it gives up, leaving no copy behind.
+ */
+export async function backupNow(
+  driver: Driver,
+  url: string,
+  keep: number,
+  blobs?: BlobBackend,
+  keepDaily = DEFAULT_KEEP_DAILY,
+  { signal, log }: { signal?: AbortSignal; log?: Logger } = {},
+): Promise<BackupResult> {
   if (!(driver instanceof SqliteDriver) || driver.path === ":memory:") {
     throw new Error("S3 backups work with the SQLite driver. For Postgres or Turso, use your provider's backups.");
   }
   const loc = parseS3Url(url);
   const secret = secretKey();
   // Next to the database, not in /tmp: that is often memory, and a snapshot is as big as the database.
-  const tmp = join(dirname(driver.path), `.onebase-snapshot-${newId()}.sqlite`);
-  try {
-    await driver.snapshot(tmp);
-    // A snapshot that can't be restored is worse than none: it would push a good one out.
-    checkDatabase(tmp, "The snapshot");
+  const dir = dirname(driver.path);
+  await removeAbandonedCopies(dir).catch(() => {});
+  const tmp = join(dir, copyName(newId()));
+  const mark = setInterval(() => void utimes(tmp, new Date(), new Date()).catch(() => {}), COPY_MARK_MS);
+  const work = async () => {
+    // Checked too: a snapshot that can't be restored is worse than none, it would push a good one out.
+    await driver.snapshot(tmp, { signal, log });
     const key = `${loc.prefix}${SNAPSHOT_PREFIX}${stamp()}.sqlite.gz${secret ? ".enc" : ""}`;
     const gz = Bun.file(tmp).stream().pipeThrough(new CompressionStream("gzip"));
     await loc.client.write(key, new Response(secret ? gz.pipeThrough(encryptStream(secret)) : gz), { type: secret ? "application/octet-stream" : "application/gzip" });
@@ -107,9 +133,21 @@ export async function backupNow(driver: Driver, url: string, keep: number, blobs
       }
     }
     return { key, bytes, filesUploaded };
+  };
+  try {
+    return await (signal ? Promise.race([work(), aborted(signal)]) : work());
   } finally {
-    rmSync(tmp, { force: true });
+    clearInterval(mark);
+    await removeCopy(tmp);
   }
+}
+
+/** Rejects once `signal` aborts. */
+function aborted(signal: AbortSignal): Promise<never> {
+  return new Promise((_, reject) => {
+    if (signal.aborted) reject(signal.reason);
+    signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+  });
 }
 
 export function startBackups(driver: Driver, opts: BackupOptions, log: Logger, blobs?: BlobBackend) {
@@ -117,26 +155,41 @@ export function startBackups(driver: Driver, opts: BackupOptions, log: Logger, b
     throw new Error("--backup works with the SQLite driver. For Postgres or Turso, use your provider's backups.");
   }
   parseS3Url(opts.url); // validate early
-  let running = false;
-  const run = async () => {
-    if (running) return;
-    running = true;
+  let current: { cancel: AbortController; ended: Promise<void> } | null = null;
+  const backup = async (signal: AbortSignal) => {
     try {
-      const r = await backupNow(driver, opts.url, opts.keep, blobs, opts.keepDaily);
+      const r = await backupNow(driver, opts.url, opts.keep, blobs, opts.keepDaily, { signal, log });
       log.info(`backup: ${r.key} (${(r.bytes / 1024).toFixed(1)} KB${r.filesUploaded ? `, +${r.filesUploaded} files` : ""})`);
     } catch (err) {
-      log.error(`backup failed: ${err instanceof Error ? err.message : String(err)}`);
+      if (signal.aborted) log.warn("The server stopped in the middle of a backup. The next one starts a few seconds after it does.");
+      else log.error(`backup failed: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
-      running = false;
+      current = null;
     }
+  };
+  const run = async () => {
+    if (current) return;
+    const cancel = new AbortController();
+    current = { cancel, ended: backup(cancel.signal) };
+    await current.ended;
   };
   const first = setTimeout(run, 5_000);
   const timer = setInterval(run, opts.everyMs);
+  // What a process killed just before this one started left behind isn't old enough to tell yet.
+  const sweep = setTimeout(() => void removeAbandonedCopies(dirname(driver.path)).catch(() => {}), COPY_ABANDONED_MS + COPY_MARK_MS);
+  sweep.unref?.();
   return {
     run,
+    /** Starts no more backups. */
     stop() {
       clearTimeout(first);
+      clearTimeout(sweep);
       clearInterval(timer);
+    },
+    /** Gives up the backup in progress, if any, and deletes its copy. */
+    async cancel() {
+      current?.cancel.abort(new Error("The server is stopping."));
+      await current?.ended;
     },
   };
 }
@@ -170,7 +223,8 @@ export async function restore(url: string, dbPath: string, filesDir: string, opt
   try {
     await Bun.write(tmp, new Response(stored.pipeThrough(new DecompressionStream("gzip"))));
     // Checked before it replaces anything: a damaged download leaves the database that was there.
-    checkDatabase(tmp, `The backup ${chosen.key}`);
+    const damage = findDamage(Database, tmp);
+    if (damage) throw new Error(`The backup ${chosen.key} failed its integrity check (${damage}).`);
   } catch (err) {
     rmSync(tmp, { force: true });
     throw err;

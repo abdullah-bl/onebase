@@ -6,17 +6,20 @@ import { mkdirSync, statSync } from "node:fs";
 import { dirname } from "node:path";
 import { describeFullDisk, diskRoom, StorageFullError } from "./disk";
 import { MYSQL_ADDED_INDEXES, mysqlDialect, newId, postgresDialect, sqliteDialect, vector32, vectorDistanceCos, type Dialect } from "./dialect";
-import { alreadyFinished, unguardedFetch } from "./guard";
+import { alreadyFinished, unguardedFetch, unguardedNow } from "./guard";
 import { VectorCache, withVectorCache } from "./vectors";
 
 export type Row = Record<string, any>;
 
-/** Finds rows by running statements of its own, in one go. Null: run the one it came with. */
-export type Choose = (query: (sql: string, params: unknown[]) => Row[]) => Row[] | null;
+/** What a slow statement has taken, and the index SQLite's planner reads for it, if it's just one. */
+type Slow = { ms: number; index: string | null };
+
+/** Finds the rows of a statement that has been slow by running others, in one go. Null: run that one again. */
+export type Choose = (query: (sql: string, params: unknown[]) => Row[], slow: Slow) => Row[] | null;
 
 /** A connection inside a transaction. All SQL uses `?` placeholders. */
 export interface Exec {
-  /** `choose` may answer instead, where a statement takes no round trip (SQLite). Other databases ignore it. */
+  /** `choose` may answer for a statement that has been slow, where others take no round trip (SQLite). Other databases ignore it. */
   all(sql: string, params?: unknown[], choose?: Choose): Promise<Row[]>;
   get(sql: string, params?: unknown[]): Promise<Row | null>;
   run(sql: string, params?: unknown[]): Promise<{ changes: number }>;
@@ -109,10 +112,50 @@ export class Semaphore {
   }
 }
 
-/** Exec.all() of a SQLite connection. */
+const choiceSetting = process.env.ONEBASE_INDEX_CHOICE_MS?.trim() || "1";
+/** From how many milliseconds on a statement is slow, not counting 5 µs for each row it finds. 0: all are. */
+export const indexChoice = { fromMs: /^(off|false|no)$/i.test(choiceSetting) ? Infinity : Number(choiceSetting) >= 0 ? Number(choiceSetting) : 1 };
+
+/** The slow statements of each connection. Without STAT4, SQLite's plan for one doesn't depend on its parameters. */
+const slowOnes = new WeakMap<Database, Map<string, Slow>>();
+const MAX_SLOW = 1000;
+
+/**
+ * Exec.all() of a SQLite connection. A statement runs as it is until it has once been slow. From then on `choose` goes
+ * first, and may spend a part of the time it took on looking for a shorter way.
+ */
 export function allNow(db: Database, sql: string, params: unknown[], choose?: Choose): Row[] {
   const query = (sql: string, params: unknown[]) => db.query(sql).all(...(params as any[])) as Row[];
-  return choose?.(query) ?? query(sql, params);
+  const { fromMs } = indexChoice;
+  if (!choose || fromMs === Infinity) return query(sql, params);
+  let slow = slowOnes.get(db);
+  if (!slow) slowOnes.set(db, (slow = new Map()));
+  const note = (ms: number, index = plannedIndex(db, sql, params)) => {
+    if (slow.size >= MAX_SLOW) slow.clear();
+    const known = { ms, index };
+    slow.set(sql, known);
+    return known;
+  };
+  const known = slow.get(sql) ?? (fromMs === 0 ? note(Infinity) : undefined);
+  const rows = known && choose(query, known);
+  if (rows) return rows;
+  const started = unguardedNow();
+  const found = query(sql, params);
+  const took = unguardedNow() - started - found.length * 0.005;
+  // One that was slow for other values, or by chance, is forgotten little by little.
+  if (known) {
+    known.ms = Math.max(took, known.ms * 0.9);
+    if (known.ms < fromMs) slow.delete(sql);
+  } else if (took >= fromMs) note(took);
+  return found;
+}
+
+function plannedIndex(db: Database, sql: string, params: unknown[]): string | null {
+  // Finalized: Bun leaves it open after all(), and dropping an index fails while it is.
+  using explain = db.prepare(`EXPLAIN QUERY PLAN ${sql}`);
+  const plan = explain.all(...(params as any[])) as { detail: string }[];
+  const read = plan.flatMap(({ detail }) => /^(?:SEARCH|SCAN) documents(?: USING (?:COVERING )?INDEX (\S+))?/.exec(detail)?.slice(1) ?? []);
+  return read.length === 1 ? (read[0] ?? null) : null;
 }
 
 /**

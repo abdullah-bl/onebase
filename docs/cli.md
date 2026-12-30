@@ -81,6 +81,7 @@ Each flag can also be set with an environment variable, which can come from a [.
 | `ONEBASE_VECTOR_MEMORY_MB` | Memory for SQLite's vector indexes (default `2048`; `0` to search them in SQL). See [Vector search](./vector-search.md#memory-and-threads-on-sqlite). |
 | `ONEBASE_ACTION_WORKERS` | Worker threads for actions (default: one per CPU core, up to 8; `0` runs actions on the main thread). See [Worker threads](./functions.md#worker-threads). |
 | `ONEBASE_QUERY_WORKERS` | Worker threads that re-run live queries after a write, on SQLite, once a write affects enough of them to keep the main thread busy (default: up to `2`, by the machine's cores; `0` keeps every query on the main thread). See [Live queries on worker threads](./functions.md#live-queries-on-worker-threads). |
+| `ONEBASE_INDEX_CHOICE_MS` | On SQLite, how many milliseconds a query with several indexes to choose from may take before onebase looks for a shorter way than the one SQLite's planner took (default `1`; `off` never looks). See [How it works](./how-it-works.md#storage). |
 | `ONEBASE_VECTOR_WORKERS` | Threads for searching SQLite's vector indexes (default: up to 8, one less than the CPU cores; `0` for the main thread only) |
 
 ## env

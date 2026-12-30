@@ -157,13 +157,13 @@ const REPEATED: Record<string, Record<string, string>> = {
   },
   "engine/database.ts": {
     checkStorable: "fd1502dc", prepareValue: "eef4b286", loadRaw: "d1562f90", tableFirst: "bca44c5d", get: "b629fb2e", insert: "9cced50f", prepareInsert: "5cc8568a", store: "72e43a1b", withTx: "c1f96de9", existing: "c4997d67", patched: "149386b6", replaced: "aa922362", writeDoc: "c04456fb", patch: "e47b7b40", replace: "92fb57b2", delete: "ebcf1e1e", readerView: "81f6be83", writerView: "c5dae3f5", cleanDocument: "594edcb8", "DatabaseImpl.constructor": "db7c0ad4", withScope: "259db359", checkTable: "704f74aa", validateDoc: "dcab571e", requireId: "43f36800", syncSearch: "b9c3c2b1", syncVectors: "1cbdcad9",
-    "QueryImpl.withIndex": "395201c6", "QueryImpl.checkRange": "55b85b57", "QueryImpl.order": "77ea0f8", "QueryImpl.keys": "8d97bea", "QueryImpl.condSql": "bbe65840", "QueryImpl.run": "88698f68", "QueryImpl.rows": "aff67f73", "QueryImpl.indexToRead": "1ca55f60", "QueryImpl.recordRead": "db4f7254", "QueryImpl.collect": "883fff82", "QueryImpl.take": "3b765817", "QueryImpl.first": "ef45d6d1", "QueryImpl.unique": "59f60ec3", condSql: "5e9e1679", checkPlan: "86cdbbed", indexFields: "af9c5d79", "DatabaseImpl.query": "bd513187", getPath: "99585240",
+    "QueryImpl.withIndex": "395201c6", "QueryImpl.checkRange": "55b85b57", "QueryImpl.order": "77ea0f8", "QueryImpl.keys": "8d97bea", "QueryImpl.condSql": "bbe65840", "QueryImpl.run": "9ace9089", "QueryImpl.rows": "7b07817a", "QueryImpl.indexToRead": "1ca55f60", "QueryImpl.recordRead": "db4f7254", "QueryImpl.collect": "883fff82", "QueryImpl.take": "3b765817", "QueryImpl.first": "ef45d6d1", "QueryImpl.unique": "59f60ec3", condSql: "5e9e1679", checkPlan: "86cdbbed", indexFields: "af9c5d79", "DatabaseImpl.query": "bd513187", getPath: "99585240",
   },
   "engine/dialect.ts": {
     sqliteEncode: "ba8a4296", tableLiteral: "16e2e97", sqliteDialect: "5f1ee6ac",
   },
   "engine/driver.ts": {
-    retrying: "a48f4710", savepoint: "f1ba3605", whileOpen: "ad450fba", "PostgresDriver.read": "f64615ff", "PostgresDriver.write": "36b934c6", "SqliteDriver.exec": "636d5be5", "SqliteDriver.write": "7c0e3e70",
+    retrying: "a48f4710", savepoint: "f1ba3605", whileOpen: "a65e248e", "PostgresDriver.read": "f64615ff", "PostgresDriver.write": "36b934c6", "SqliteDriver.exec": "78b95d4f", "SqliteDriver.write": "7c0e3e70",
   },
   "engine/files.ts": {
     fileMetadata: "63f17386",
@@ -181,7 +181,7 @@ const REPEATED: Record<string, Record<string, string>> = {
     CallBudget: "ba730852",
   },
   "engine/runtime.ts": {
-    nextCreationTime: "a4728045", identify: "62c87c66", actionCtx: "23b07a2c", runHttpAction: "3fdd5170", runAction: "39303499", withWriter: "fbad4b09", notifyCommit: "9def0777", checkArgs: "e002cc24", checkReturn: "e1372692", newDb: "6673794a", queryCtx: "fb8420a0", mutationCtx: "9448da56", invoke: "a5ff0439", runQuery: "6e4e7f9", queryHere: "836bf0f4", runMutation: "b6a33fa2", transact: "cccda2b0", "Deadline.guard": "a4297755", "Deadline.exec": "fd3e8e48", withinLimit: "97acc54e", nestedMutation: "abe2c4b2", flushHooks: "5076a107", resolve: "5346546a", identityFor: "ad5cfafc", authFor: "a8fb4a03", schedulerFor: "4b65d0b5", pokeScheduler: "6dbee971", storageReader: "83d066e4", fileUrl: "cae79ba7",
+    nextCreationTime: "a4728045", identify: "62c87c66", actionCtx: "23b07a2c", runHttpAction: "3fdd5170", runAction: "39303499", withWriter: "fbad4b09", notifyCommit: "9def0777", checkArgs: "e002cc24", checkReturn: "e1372692", newDb: "6673794a", queryCtx: "fb8420a0", mutationCtx: "94666256", invoke: "a5ff0439", runQuery: "6e4e7f9", queryHere: "836bf0f4", runMutation: "b6a33fa2", transact: "4733a5c0", "Deadline.guard": "a4297755", "Deadline.exec": "fd3e8e48", withinLimit: "97acc54e", nestedMutation: "abe2c4b2", flushHooks: "5076a107", resolve: "5346546a", identityFor: "ad5cfafc", authFor: "a8fb4a03", schedulerFor: "4b65d0b5", pokeScheduler: "6dbee971", storageReader: "83d066e4", fileUrl: "cae79ba7",
   },
   "engine/turns.ts": {
     Turns: "1ec76e4f",

@@ -54,6 +54,11 @@ export interface Dialect {
   searchIndex(name: string, table: string, field: string): { def: string; create: string[] };
   /** SQL for a search query: what to select from, the match condition and the relevance order. */
   searchSql(name: string, field: string): { from: string; match: string; rank: string; rankTakesQuery: boolean };
+  /**
+   * An index of the values a search can be filtered by, for tables whose documents are slow to read them from
+   * (SQLite only). It's read when a query names it with indexedBy() and has `condition`, and never otherwise.
+   */
+  searchFilters?: { condition: string; index(name: string, table: string, fields: string[]): string };
   /** Search terms in the database's query syntax: any term matches, the last one also as a prefix. */
   searchQuery(terms: string[]): string;
   /** Updates search indexes after a document write (SQLite keeps them in separate FTS5 tables). */
@@ -241,6 +246,12 @@ export const sqliteDialect: Dialect = {
     rank: `"${name}".rank`, // bm25: lower is better
     rankTakesQuery: false,
   }),
+  searchFilters: {
+    // True of every document, and nothing .filter() can say, so the planner can't pick this index for other queries.
+    condition: "length(documents.id) > 0",
+    index: (name, table, fields) =>
+      `CREATE INDEX "${name}" ON documents(id, ${fields.map((f) => sqliteDialect.field(f)).join(", ")}, ct) WHERE tbl = ${tableLiteral(table)} AND length(id) > 0`,
+  },
   searchQuery: (terms) => terms.map((t, i) => `"${t}"${i === terms.length - 1 ? "*" : ""}`).join(" OR "),
   async syncSearch(tx, docId, entries) {
     // Taking a text out and putting it back splits both into words, which takes milliseconds for a long one, and most

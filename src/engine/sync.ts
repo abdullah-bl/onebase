@@ -18,6 +18,11 @@ type Sub = { identity: UserIdentity | null; owner: object | undefined; entry: En
  */
 const BACKGROUND_BATCH = 8;
 const BACKGROUND_SLICE_MS = 8;
+/**
+ * After a deploy, when every live query re-runs, on a database reached over the network: that is
+ * mostly waiting, so more of them overlap (as many as the most connections a driver opens by itself).
+ */
+const DEPLOY_BATCH_SHARED = 32;
 
 const QUERY_CACHE_MB = 64;
 /** Rough memory for a cached entry's bookkeeping (measured as process RSS), and each read it files, on top of its key and result. */
@@ -288,6 +293,9 @@ export class SubscriptionManager {
   /** Entries waiting for a background re-run. */
   private backlog = new Set<Entry>();
   private pumping = false;
+  /** Entries whose result is still the replaced code's, until they have run on the new code. */
+  private outdated = new Set<Entry>();
+  private onceUpToDate: (() => void)[] = [];
   /** The round of background re-runs in progress has run long enough to use the query workers. */
   private offloadingRound = false;
   /** Counters for /api/metrics. */
@@ -354,6 +362,12 @@ export class SubscriptionManager {
     } else {
       this.uncache(entry);
       entry.source = "subscription";
+      if (this.outdated.has(entry)) {
+        // Someone new never gets the replaced code's result. The query runs now, and everyone here is sent what it returns.
+        this.keep(entry, null);
+        entry.ok = false;
+        if (!entry.running) void this.refresh(entry);
+      }
       const json = entry.lastJson;
       if (json !== null) entry.ok ? listener(jsonUpdate(json), (entry.result ??= new LiveResult(json))) : listener(JSON.parse(json));
     }
@@ -441,6 +455,12 @@ export class SubscriptionManager {
     if (this.entries.get(entry.key) === entry) this.entries.delete(entry.key);
     this.index.remove(entry);
     this.keep(entry, null);
+    this.upToDate(entry);
+  }
+
+  /** An entry has run on the new code after a deploy, or is gone: rerunAll() needn't wait for it any more. */
+  private upToDate(entry: Entry) {
+    if (this.outdated.delete(entry) && !this.outdated.size) for (const done of this.onceUpToDate.splice(0)) done();
   }
 
   /** Makes this the entry's latest result. One no longer in use holds none. */
@@ -554,6 +574,7 @@ export class SubscriptionManager {
     entry.pending = [];
     const same = json === entry.lastJson && update.ok === entry.ok;
     entry.ok = update.ok;
+    this.upToDate(entry);
     if (this.entries.get(entry.key) === entry) this.index.add(entry);
     if (same) return;
     this.keep(entry, json);
@@ -573,14 +594,21 @@ export class SubscriptionManager {
     return event.writes.some((w) => rs.ids.has(w.id) || rs.ranges.some((r) => writeAffects(r, w, dialect)));
   }
 
-  /** Re-runs every query (after a deploy replaced the code); resolves once results are delivered. */
+  /**
+   * Re-runs every query (after a deploy replaced the code); resolves once results are delivered. In
+   * the background, like a large commit's: started all at once, they would hold up everything else
+   * until the last one is done.
+   */
   async rerunAll(): Promise<void> {
     this.impure.clear();
     this.anonymous.clear();
     this.personal.clear();
     const all = [...this.entries.values()];
     for (const e of all) if (e.listeners.size === 0) this.discard(e);
-    await Promise.all(all.filter((e) => e.listeners.size > 0).map((e) => this.refresh(e)));
+    const live = all.filter((e) => e.listeners.size > 0);
+    for (const e of live) this.outdated.add(e);
+    for (const e of live) this.later(e);
+    if (this.outdated.size) await new Promise<void>((resolve) => this.onceUpToDate.push(resolve));
   }
 
   /** Nobody has asked for a query, so no commit concerns this. */
@@ -618,6 +646,9 @@ export class SubscriptionManager {
       if (settle === "all" || (settle && target.owners.has(settle))) waiting.push(started ?? this.refresh(target));
       else if (!started) this.later(target);
     }
+    // What the old code read doesn't tell what the new code reads: a caller waits for all of its
+    // queries that haven't run on the new code yet, whatever it wrote.
+    if (settle) for (const e of this.outdated) if (settle === "all" || e.owners.has(settle)) waiting.push(e.running ?? this.refresh(e));
     await Promise.all(waiting);
   }
 
@@ -643,7 +674,8 @@ export class SubscriptionManager {
         // A round that is still going after a few milliseconds is a large fan-out: the rest of it
         // goes to the query workers. A small one is done before that, with no thread in between.
         if (!this.offloadingRound && this.backlog.size && performance.now() - started >= this.runtime.queryWorkersAfterMs) this.offloadingRound = true;
-        const limit = (this.offloading && this.runtime.queryWorkerSlots) || BACKGROUND_BATCH;
+        const batch = this.outdated.size && this.runtime.driver.shared ? DEPLOY_BATCH_SHARED : BACKGROUND_BATCH;
+        const limit = (this.offloading && this.runtime.queryWorkerSlots) || batch;
         for (const e of this.backlog) {
           if (inFlight.size >= limit) break;
           this.backlog.delete(e);

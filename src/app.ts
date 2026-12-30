@@ -287,6 +287,7 @@ async function start(opts: AppOptions, log: Logger, closed: () => void) {
     }
     runtime.stop();
     watchdog?.stop();
+    await backups?.cancel();
     await server.stop(true);
     await driver.close();
     closed();

@@ -13,6 +13,7 @@ import { join } from "node:path";
 import { startApp } from "../src/app";
 import { DIRECT_UPLOAD_DEFAULT_SECONDS, RESERVATION_GRACE_MS, typeAllowed } from "../src/engine/files";
 import { action, mutation, query, type DirectUploadUrl } from "../src/server";
+import { until } from "./helpers";
 import { v } from "../src/values";
 
 const MAX = 4096;
@@ -228,15 +229,18 @@ for (const [backend, filesUrl] of BACKENDS) describe(`direct uploads (${backend}
     // Deleted, it stays deleted.
     await call("mutation", "files:remove", { id: u.storageId });
     expect((await send(u, "again")).status).toBe(200);
-    expect(await stat(u.storageId)).toBeNull();
+    await until(async () => !(await stat(u.storageId))); // S3 is asked once the mutation has answered
     expect(await call("query", "files:meta", { id: u.storageId })).toBeNull();
     await expect(call("mutation", "files:confirm", { id: u.storageId })).rejects.toThrow("no upload");
 
     // Bytes PUT after the confirm are swept once the URL is long expired.
     const staged = () => app.runtime.files.backend.direct!.stat(u.storageId);
     expect(await staged()).not.toBeNull();
-    expect(await app.runtime.sweepUploads(u.expiresAt + 2 * RESERVATION_GRACE_MS + 1)).toBeGreaterThanOrEqual(1);
-    expect(await staged()).toBeNull();
+    // Not before the file's own bytes are noted as gone, which takes a moment.
+    await until(async () => {
+      await app.runtime.sweepUploads(u.expiresAt + 2 * RESERVATION_GRACE_MS + 1);
+      return (await staged()) === null;
+    });
   });
 
   test("unconfirmed uploads are deleted once expired, confirmed ones never", async () => {

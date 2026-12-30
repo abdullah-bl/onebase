@@ -15,6 +15,8 @@ export type BlobStat = { size: number; contentType: string | null };
 
 export interface BlobBackend {
   readonly description: string;
+  /** Its files are on another machine: deleting one takes a while, and may fail. */
+  readonly remote?: boolean;
   put(id: string, body: ReadableStream<Uint8Array>, contentType: string | null): Promise<void>;
   /**
    * The file as a Blob of its size and `contentType`. It has to survive postMessage: actions run on
@@ -219,6 +221,7 @@ export function parseS3Url(url: string): S3Location {
  * the server. Only plain S3 calls are used: PUT, GET, HEAD and DELETE of single objects.
  */
 export class S3Blobs implements BlobBackend {
+  readonly remote = true;
   constructor(
     private readonly loc: S3Location,
     private readonly stallMs = S3_STALL_MS,
@@ -309,6 +312,19 @@ const UPLOADING = -1;
  * grace period) is past, so the sweep can delete anything PUT to the staging object after the confirm.
  */
 export const CONFIRMED = -2;
+/**
+ * size once the file was deleted, until its bytes are gone too. Any id can have such a row, not only a direct
+ * upload's. An older onebase's sweep takes it for an unconfirmed upload, and deletes the bytes as well.
+ */
+export const DELETED = -3;
+
+/** Bytes that a committed write left to delete: a file's, or (`staged`) those of the staging object of an upload it confirmed. */
+export type Leftover = {
+  id: string;
+  staged?: true;
+  /** Whether noteDeleted() has it, so the sweep finds it if it can't be deleted now. A staging object's reservation does that. */
+  noted?: boolean;
+};
 
 export class FileStore {
   constructor(
@@ -432,7 +448,10 @@ export class FileStore {
 
   /** Reservations whose time (plus twice the grace period) is up: their uploaded bytes can go. */
   async expiredReservations(tx: Exec, now = Date.now(), limit = 500): Promise<{ id: string; confirmed: boolean }[]> {
-    const rows = await tx.all(`SELECT id, size FROM _upload_reservations WHERE expires < ? ORDER BY expires LIMIT ${limit}`, [now - 2 * RESERVATION_GRACE_MS]);
+    const rows = await tx.all(
+      `SELECT id, size FROM _upload_reservations WHERE expires < ? AND (size IS NULL OR size <> ${DELETED}) ORDER BY expires LIMIT ${limit}`,
+      [now - 2 * RESERVATION_GRACE_MS],
+    );
     return rows.map((r) => ({ id: r.id as string, confirmed: Number(r.size) === CONFIRMED }));
   }
 
@@ -442,8 +461,40 @@ export class FileStore {
 
   /** Removes the metadata row; the caller deletes the bytes once the transaction commits. */
   async deleteMetadata(tx: Exec, id: unknown) {
-    if (!(await this.metadata(tx, id))) throw new OnebaseError(`storage.delete(): file "${String(id)}" doesn't exist.`);
-    await tx.run("DELETE FROM _storage WHERE id = ?", [id as string]);
+    if (typeof id !== "string") throw new OnebaseError(`Expected a storage id (string), got ${typeof id}.`);
+    const { changes } = await tx.run("DELETE FROM _storage WHERE id = ?", [id]);
+    if (!changes) throw new OnebaseError(`storage.delete(): file "${id}" doesn't exist.`);
+  }
+
+  /** Until forgetDeleted(), the database says that this file's bytes have to go. */
+  async noteDeleted(tx: Exec, id: string) {
+    // A confirmed direct upload has a row already, which keeps its expiry: see markConfirmed().
+    await tx.run(`INSERT INTO _upload_reservations (id, token, expires, size) VALUES (?, '', 0, ${DELETED}) ON CONFLICT(id) DO UPDATE SET size = excluded.size`, [id]);
+  }
+
+  /** Which of these files exist. */
+  async existing(tx: Exec, ids: string[]): Promise<Set<string>> {
+    if (!ids.length) return new Set();
+    const rows = await tx.all(`SELECT id FROM _storage WHERE id IN (${ids.map(() => "?").join(", ")})`, ids);
+    return new Set(rows.map((r) => r.id as string));
+  }
+
+  /** Deleted files whose bytes may still be there, by id. */
+  async deletedFiles(tx: Exec, after: string, limit = 500): Promise<string[]> {
+    // Usually there are none. That's faster to see without the order of the ids, when there are many reservations.
+    if (!after && !(await tx.get(`SELECT 1 AS ok FROM _upload_reservations WHERE size = ${DELETED} LIMIT 1`))) return [];
+    const rows = await tx.all(`SELECT id FROM _upload_reservations WHERE size = ${DELETED} AND id > ? ORDER BY id LIMIT ${limit}`, [after]);
+    return rows.map((r) => r.id as string);
+  }
+
+  /**
+   * The bytes of these deleted files are gone. A direct upload's row (it has an expiry) goes back to what it was, however
+   * old it is: the sweep deletes what was PUT to its staging object first, and then the row. See markConfirmed().
+   */
+  async forgetDeleted(tx: Exec, ids: string[]) {
+    const these = `id IN (${ids.map(() => "?").join(", ")}) AND size = ${DELETED}`;
+    await tx.run(`UPDATE _upload_reservations SET size = ${CONFIRMED} WHERE ${these} AND expires > 0`, ids);
+    await tx.run(`DELETE FROM _upload_reservations WHERE ${these}`, ids);
   }
 }
 

@@ -50,7 +50,7 @@ for (const D of DRIVERS) describe(`${D.name}: presence`, () => {
   };
 
   /** Runs one of the component's own functions, as the scheduler would. */
-  const own = (fn: string, args: Record<string, unknown> = {}) => runtime.runMutation(`components/here:${fn}`, args, { allowInternal: true, source: "dashboard" });
+  const own = (fn: string, args: Record<string, unknown> = {}) => runtime.call(`components/here:${fn}`, args, { allowInternal: true, source: "dashboard" });
   const stored = (table: "presence" | "beats", sessionId: string) =>
     runtime.adminRead((db) => db.query(`here.${table}`).filter((q: any) => q.eq(q.field("sessionId"), sessionId)).unique()) as Promise<any>;
   const change = (table: "presence" | "beats", sessionId: string, fields: Record<string, unknown>) =>
@@ -168,18 +168,53 @@ for (const D of DRIVERS) describe(`${D.name}: presence`, () => {
     unsubscribe();
   });
 
+  test("a heartbeat reads its beat by id, so on Postgres it doesn't conflict with those of sessions that joined just before or after", async () => {
+    const beat = () => runtime.runMutation("admin:heartbeat", { room: "lobby", user: "ada", sessionId: "s1" });
+    await beat();
+    const read: string[] = [];
+    const write = driver.write.bind(driver);
+    driver.write = (fn, ...rest) =>
+      write((tx) => fn({ ...tx, all: (sql, params, choose) => (read.push(sql), tx.all(sql, params, choose)), get: (sql, params) => (read.push(sql), tx.get(sql, params)) }), ...rest);
+    await beat();
+    expect(read.length).toBeGreaterThan(0);
+    expect(read.filter((sql) => /\bct *(>|<)/.test(sql))).toEqual([]);
+
+    // The id it knows is of a beat that's gone, or that isn't the row's: there's a new one then, with a check.
+    await runtime.adminWrite(async (db) => db.delete((await db.query("here.beats").first())!._id));
+    await beat();
+    expect((await stored("presence", "s1")).checkAt).toBe(Math.floor((await stored("beats", "s1"))._creationTime));
+    expect(await pendingChecks()).toHaveLength(2); // the first one's does nothing
+  });
+
   test("a refresh reaches every session, however many there are", async () => {
     const behind = Date.now() - 50_000;
     await runtime.adminWrite(async (db) => {
-      for (let i = 0; i < 250; i++) {
+      for (let i = 0; i < 620; i++) {
         const session = { sessionId: `s${i}`, room: `r${i % 7}`, interval: 300_000 };
         const beat = await db.get(await db.insert("here.beats", { ...session, at: behind + 40_000, checkDue: Date.now() + 300_000 }));
         await db.insert("here.presence", { ...session, user: `u${i}`, online: true, lastActive: behind, checkAt: Math.floor(beat!._creationTime) });
       }
     });
     await own("refresh");
-    await until(async () => (await Promise.all([0, 1, 2, 3, 4, 5, 6].map((r) => list(`r${r}`)))).flat().filter((e) => e.lastActive === behind + 40_000).length === 250, 20_000);
+    await until(async () => (await Promise.all([0, 1, 2, 3, 4, 5, 6].map((r) => list(`r${r}`)))).flat().filter((e) => e.lastActive === behind + 40_000).length === 620, 20_000);
   }, 40_000);
+
+  test("a refresh that can't write a page tries it in halves", async () => {
+    for (let i = 0; i < 5; i++) await runtime.runMutation("admin:heartbeat", { room: "lobby", user: `u${i}`, sessionId: `s${i}` });
+    await Bun.sleep(5);
+    for (let i = 0; i < 5; i++) await runtime.runMutation("admin:heartbeat", { room: "lobby", user: `u${i}`, sessionId: `s${i}` });
+    const write = driver.write.bind(driver);
+    driver.write = (fn, ...rest) =>
+      write((tx) => {
+        let updates = 0;
+        return fn({ ...tx, run: async (sql, params) => {
+          if (sql.startsWith("UPDATE documents") && ++updates > 1) throw new Error("conflict");
+          return tx.run(sql, params);
+        } });
+      }, ...rest);
+    await own("refresh");
+    for (const e of await list("lobby")) expect(e.lastActive).toBe((await stored("beats", `s${e.user.slice(1)}`)).at);
+  });
 
   test("disconnect keeps the last heartbeat's time, and coming back keeps the one check", async () => {
     for (let i = 0; i < 4; i++) {
@@ -324,4 +359,22 @@ test("without auth, heartbeat needs the user from the app", async () => {
     await driver.close();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("with exactLastActive, every heartbeat updates the list", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "onebase-presence-"));
+  const exact = defineComponents({ here: presence({ exactLastActive: true }) });
+  const { driver, runtime } = await openRuntime(() => DRIVERS[0]!.make(dir), { schema, modules, components: exact as any });
+  const beat = () => runtime.runMutation("admin:heartbeat", { room: "lobby", user: "ada", sessionId: "s1" });
+  const seen = async () => ((await runtime.runQuery("admin:list", { room: "lobby" })).value as any[])[0]!.lastActive as number;
+  await beat();
+  for (let last = await seen(), i = 0; i < 3; i++) {
+    await Bun.sleep(5);
+    await beat();
+    expect(await seen()).toBeGreaterThan(last);
+    last = await seen();
+  }
+  runtime.stop();
+  await driver.close();
+  rmSync(dir, { recursive: true, force: true });
 });

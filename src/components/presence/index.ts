@@ -20,6 +20,11 @@ type Config = {
   heartbeatTimer?: number;
   /** How long an offline session stays in `list` before it's forgotten (default 1 hour). */
   offlineRetentionMs?: number;
+  /**
+   * Brings the listed `lastActive` of a session up to date with every heartbeat, not once a minute
+   * (default false). Each heartbeat then sends the room's list to everyone watching it.
+   */
+  exactLastActive?: boolean;
 };
 
 /** Set from the mount's `auth: true`: heartbeats then need a signed-in caller, who is the user. */
@@ -59,7 +64,7 @@ const schema = defineSchema({
   }).index("by_room", ["room"]),
 });
 
-const { query, mutation, internalMutation } = componentServer<DataModelFromSchema<typeof schema>, InternalConfig>();
+const { query, mutation, internalQuery, internalMutation, internalAction } = componentServer<DataModelFromSchema<typeof schema>, InternalConfig>();
 
 /** The longest `interval` a heartbeat may ask for, so a client can't stay online long after it's gone. */
 const MAX_SESSION_INTERVAL = 5 * 60_000;
@@ -68,26 +73,42 @@ const intervalFor = (config: Config, override?: number) =>
   Math.max(1_000, override === undefined ? (config.heartbeatInterval ?? 10_000) : Math.min(override, MAX_SESSION_INTERVAL));
 const staleAfter = (config: Config, interval: number) => interval + (config.heartbeatTimer ?? 5_000);
 
-/** Online sessions whose `lastActive` one `refresh` transaction brings up to date. Few, so that on a shared database it seldom meets their heartbeats. */
-const REFRESH_BATCH = 50;
-/** The pause between two of them, so that not every room's list is sent at the same moment. */
+/** Online sessions whose `lastActive` one transaction of `refresh` brings up to date. Each sends the room again, so most rooms should fit in one; other writes wait for it (up to 40 ms on SQLite). */
+const REFRESH_BATCH = 500;
+/** The pause between two of them, so that other writes get their turn. */
 const REFRESH_PAUSE_MS = 100;
 
 const rowOf = (db: any, sessionId: string) => db.query("presence").withIndex("by_session", (q: any) => q.eq("sessionId", sessionId)).unique();
 
+/** Ids of beats this server has read lately, by what beatOf looks for. Only a shortcut: what's found by one is checked. */
+const beatIds = new Map<string, string>();
+const MAX_BEAT_IDS = 50_000;
+const beatKey = (sessionId: string, checkAt: number) => `${checkAt} ${sessionId}`;
+const rememberBeat = (beat: any) => {
+  if (beatIds.size >= MAX_BEAT_IDS) beatIds.clear();
+  beatIds.set(beatKey(beat.sessionId, checkOf(beat)), beat._id);
+};
+
 /**
- * The session's beat, by the `checkAt` its row has. By creation time because every database looks
- * that up directly: Postgres reads all of a table that's too new to have statistics rather than use
- * an index of its own, and then the heartbeats of several instances conflict.
+ * The session's beat, by the `checkAt` its row has. By its id if this server knows that: ids are random,
+ * while beats made one after another are neighbours in an index by time, where on Postgres the heartbeats
+ * of several instances would conflict. Otherwise by creation time, because every database looks that up
+ * directly: Postgres reads all of a table that's too new to have statistics rather than use an index of its own.
  */
-const beatOf = async (db: any, sessionId: string, checkAt: number | undefined) =>
-  checkAt === undefined
-    ? null
-    : db
-        .query("beats")
-        .withIndex("by_creation_time", (q: any) => q.gte("_creationTime", checkAt).lt("_creationTime", checkAt + 1))
-        .filter((q: any) => q.eq(q.field("sessionId"), sessionId))
-        .first();
+const beatOf = async (db: any, sessionId: string, checkAt: number | undefined) => {
+  if (checkAt === undefined) return null;
+  const known = beatIds.get(beatKey(sessionId, checkAt));
+  let beat = known ? await db.get(known) : null;
+  if (beat?.sessionId !== sessionId || checkOf(beat) !== checkAt)
+    beat = await db
+      .query("beats")
+      .withIndex("by_creation_time", (q: any) => q.gte("_creationTime", checkAt).lt("_creationTime", checkAt + 1))
+      .filter((q: any) => q.eq(q.field("sessionId"), sessionId))
+      .first();
+  if (!beat) beatIds.delete(beatKey(sessionId, checkAt));
+  else if (beat._id !== known) rememberBeat(beat);
+  return beat;
+};
 /** The `checkAt` that finds this beat. In whole milliseconds: MySQL rounds a stored number's last digits. */
 const checkOf = (beat: any) => Math.floor(beat._creationTime);
 
@@ -123,12 +144,13 @@ const heartbeat = mutation({
     else {
       if (beat) await ctx.db.delete(beat._id);
       beat = await ctx.db.get(await ctx.db.insert("beats", { sessionId: args.sessionId, at: now, checkDue: now + window, room: args.room, interval }));
+      rememberBeat(beat);
       await ctx.scheduler.runAfter(window, checkSession, { sessionId: args.sessionId, at: checkOf(beat) });
     }
     const session = { room: args.room, user: args.user, online: true, lastActive: now, interval, checkAt: checkOf(beat) };
     if (!row) await ctx.db.insert("presence", { ...session, sessionId: args.sessionId });
     // Written only if it changes, because everyone watching the room is sent the change.
-    else if (!covered || !row.online || row.room !== args.room || row.user !== args.user || row.interval !== interval)
+    else if (ctx.config.exactLastActive || !covered || !row.online || row.room !== args.room || row.user !== args.user || row.interval !== interval)
       await ctx.db.patch(row._id, { ...session, disconnectedAt: undefined });
     return null;
   },
@@ -169,24 +191,72 @@ const checkSession = internalMutation({
 /** What going offline changes in a session's row: its last heartbeat, exactly, and when it was given up on. */
 const offline = (row: any, beat: any, now: number) => ({ online: false, lastActive: Math.max(row.lastActive, beat?.at ?? 0), disconnectedAt: now });
 
-/**
- * Every minute: brings the listed `lastActive` of online sessions up to their last heartbeat, a
- * room at a time, so a live list hears of all of its sessions' heartbeats once a minute.
- */
-const refresh = internalMutation({
+/** A listed row to bring up to `at`, or, without that, a beat to forget. */
+const late = v.object({ id: v.string(), at: v.optional(v.number()), checkAt: v.optional(v.number()) });
+type Late = { id: string; at?: number; checkAt?: number };
+
+/** One page of `refresh`: the rows of online sessions with an older `lastActive` than their beat, and beats no row has. */
+const behind = internalQuery({
   args: { cursor: v.optional(v.string()) },
   handler: async (ctx, { cursor }) => {
     const now = Date.now();
     const { page, isDone, continueCursor } = await ctx.db.query("beats").withIndex("by_room").paginate({ cursor: cursor ?? null, numItems: REFRESH_BATCH });
+    const found: Late[] = [];
     await Promise.all(
       page.map(async (beat: any) => {
         const row = await rowOf(ctx.db, beat.sessionId);
         if (row?.online && row.checkAt === checkOf(beat)) {
-          if (beat.at > row.lastActive) await ctx.db.patch(row._id, { lastActive: beat.at });
-        } else if (beat.checkDue < now) await ctx.db.delete(beat._id); // no check did: an older onebase ran in between
+          if (beat.at > row.lastActive) found.push({ id: row._id, at: beat.at, checkAt: row.checkAt });
+        } else if (beat.checkDue < now) found.push({ id: beat._id }); // no check did: an older onebase ran in between
       }),
     );
-    if (!isDone) await ctx.scheduler.runAfter(REFRESH_PAUSE_MS, refresh, { cursor: continueCursor });
+    return { found, cursor: isDone ? undefined : continueCursor };
+  },
+});
+
+/** Writes what `behind` found, where it still holds. */
+const catchUp = internalMutation({
+  args: { found: v.array(late) },
+  handler: async (ctx, { found }) => {
+    const now = Date.now();
+    await Promise.all(
+      found.map(async ({ id, at, checkAt }) => {
+        const doc: any = await ctx.db.get(id as any);
+        if (at === undefined) {
+          if (doc && doc.checkDue < now) await ctx.db.delete(doc._id);
+        } else if (doc?.online && doc.checkAt === checkAt && at > doc.lastActive) await ctx.db.patch(doc._id, { lastActive: at });
+      }),
+    );
+    return null;
+  },
+});
+
+/**
+ * Every minute: brings the listed `lastActive` of online sessions up to their last heartbeat, a
+ * room at a time, so a live list hears of all of its sessions' heartbeats once a minute. The beats
+ * are read in a query: a mutation that reads what every heartbeat writes would, on a shared
+ * database, conflict with them until it gives up.
+ */
+const refresh = internalAction({
+  args: {},
+  handler: async (ctx) => {
+    const write = async (found: Late[]): Promise<void> => {
+      try {
+        if (found.length) await ctx.runMutation(catchUp as any, { found });
+      } catch (err) {
+        // Too many conflicts even so. Half as many documents have fewer than half of them.
+        if (found.length < 2) throw err;
+        await write(found.slice(0, found.length >> 1));
+        await write(found.slice(found.length >> 1));
+      }
+    };
+    let cursor: string | undefined;
+    do {
+      const page: { found: Late[]; cursor?: string } = await ctx.runQuery(behind as any, { cursor });
+      await write(page.found);
+      cursor = page.cursor;
+      if (cursor) await new Promise((done) => setTimeout(done, REFRESH_PAUSE_MS));
+    } while (cursor);
     return null;
   },
 });
@@ -228,7 +298,7 @@ const prune = internalMutation({
 export const definition = defineComponent({
   name: "presence",
   schema,
-  functions: { heartbeat, list, disconnect, checkSession, refresh, prune },
+  functions: { heartbeat, list, disconnect, checkSession, behind, catchUp, refresh, prune },
   crons: () => [
     { name: "refresh", schedule: { minutes: 1 }, fn: refresh },
     { name: "prune", schedule: { minutes: 1 }, fn: prune },

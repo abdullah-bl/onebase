@@ -2370,11 +2370,13 @@ export class Runtime {
     // On each heartbeat (shared databases), also catch up on a deploy whose broadcast was missed (say, while reconnecting).
     await this.scheduler.start(() => void this.syncDeployment());
     this.schedulerStarted = true;
-    // Unconfirmed direct uploads: at startup, then every 10 minutes. Never fails startup.
-    const sweep = () =>
+    // Old jobs and unconfirmed direct uploads: at startup, then every 10 minutes. Never fails startup.
+    const sweep = () => {
+      void this.scheduler.forgetOld();
       void this.sweepUploads()
         .then((n) => n && this.log.info(`Uploads: deleted ${n} unconfirmed upload(s).`))
         .catch((err) => this.log.error(`Uploads: ${err instanceof Error ? err.message : String(err)}`));
+    };
     const sweepDeleted = () => void this.sweepDeleted().catch((err) => this.log.error(`Files: ${err instanceof Error ? err.message : String(err)}`));
     sweep();
     sweepDeleted();

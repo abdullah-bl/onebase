@@ -4,7 +4,11 @@
 import type { Exec } from "./driver";
 import type { Runtime } from "./runtime";
 
-/** Scheduled jobs one instance runs at the same time. */
+/**
+ * Scheduled mutations one instance runs at the same time, and as many of everything else: mostly
+ * actions, which may wait on another service for minutes. Each kind has its own slots, so that
+ * those never hold up a mutation.
+ */
 const MAX_RUNNING_JOBS = 20;
 /** Finished, failed and canceled jobs are kept this long. */
 const KEEP_FINISHED_MS = 7 * 86400_000;
@@ -13,6 +17,9 @@ const KEEP_FINISHED_MS = 7 * 86400_000;
 export const leaseMark = (at: number) => `lease:${String(Math.floor(at)).padStart(13, "0")}`;
 
 type Job = { id: string; fn: string; args: string };
+type Kind = "mutation" | "other";
+/** When the next job is due. `only`: the functions to take it from, while the other kind's slots are taken. */
+type Next = { at: number; only?: { kind: Kind; fns: { fn: string; at: number }[] } };
 
 export class Scheduler {
   /** How often a shared database is checked for missed work, and how long a job's claim lasts without being renewed. */
@@ -21,7 +28,11 @@ export class Scheduler {
 
   private timer: ReturnType<typeof setTimeout> | null = null;
   private heartbeat: ReturnType<typeof setInterval> | null = null;
-  private readonly runningIds = new Set<string>();
+  private readonly runningJobs = new Map<string, Kind>();
+  private claiming = false;
+  /** Pokes so far, and the latest one whose answer set the timer: an older answer that arrives later is out of date. */
+  private pokes = 0;
+  private answered = 0;
   private stopped = false;
   private draining = false;
 
@@ -29,7 +40,18 @@ export class Scheduler {
 
   /** Jobs this instance is running right now. */
   get running() {
-    return this.runningIds.size;
+    return this.runningJobs.size;
+  }
+
+  private kindOf(fn: string): Kind {
+    return this.runtime.functions.get(fn)?.type === "mutation" ? "mutation" : "other";
+  }
+
+  /** Free slots for jobs of this kind. */
+  private room(kind: Kind) {
+    let n = MAX_RUNNING_JOBS;
+    for (const k of this.runningJobs.values()) if (k === kind) n--;
+    return n;
   }
 
   /**
@@ -53,20 +75,37 @@ export class Scheduler {
     }
   }
 
-  /** Sets the timer for the next pending job. Call it whenever a job may have been added or changed. */
+  /** Sets the timer for the next pending job there is a slot for. Call it whenever a job may have been added or changed. */
   poke() {
     if (this.stopped || this.draining) return;
+    // Every slot is taken: a finishing job pokes the scheduler again.
+    if (!this.room("mutation") && !this.room("other")) return;
+    const poke = ++this.pokes;
     void this.runtime
-      .withReader((tx) => tx.get("SELECT MIN(run_at) AS at FROM _scheduled WHERE state = 'pending'"))
+      .withReader((tx) => this.next(tx))
       .then((next) => {
-        if (this.stopped) return;
+        if (this.stopped || poke < this.answered) return;
+        this.answered = poke;
         if (this.timer) clearTimeout(this.timer);
         this.timer = null;
-        if (next?.at === null || next?.at === undefined) return;
-        const delay = Math.min(Math.max(0, Number(next.at) - Date.now()), 2 ** 31 - 1);
-        this.timer = setTimeout(() => void this.runDue(), delay);
+        if (!next) return;
+        const delay = Math.min(Math.max(0, next.at - Date.now()), 2 ** 31 - 1);
+        this.timer = setTimeout(() => void this.runDue(next.only), delay);
       })
       .catch((err) => this.logError(err));
+  }
+
+  private async next(tx: Exec): Promise<Next | null> {
+    const kinds = (["mutation", "other"] as const).filter((kind) => this.room(kind) > 0);
+    if (kinds.length !== 1) {
+      const next = await tx.get("SELECT MIN(run_at) AS at FROM _scheduled WHERE state = 'pending'");
+      return next?.at === null || next?.at === undefined ? null : { at: Number(next.at) };
+    }
+    // The other kind's jobs have to wait, and there may be any number of them due before the next one of this kind.
+    const kind = kinds[0]!;
+    const fns = (await tx.all(this.runtime.driver.dialect.pendingFunctions)).map((r) => ({ fn: r.fn as string, at: Number(r.at) })).filter((f) => this.kindOf(f.fn) === kind);
+    fns.sort((a, b) => a.at - b.at);
+    return fns.length ? { at: fns[0]!.at, only: { kind, fns } } : null;
   }
 
   /** Before a shutdown: starts no more jobs. The ones already running finish on their own (see `running`). */
@@ -99,7 +138,7 @@ export class Scheduler {
     const now = Date.now();
     try {
       const reclaimed = await this.runtime.withWriter(async (tx) => {
-        for (const id of this.runningIds) await tx.run("UPDATE _scheduled SET error = ? WHERE id = ? AND state = 'running'", [leaseMark(now), id]);
+        for (const id of this.runningJobs.keys()) await tx.run("UPDATE _scheduled SET error = ? WHERE id = ? AND state = 'running'", [leaseMark(now), id]);
         const { changes } = await tx.run(
           "UPDATE _scheduled SET state = 'pending', error = NULL WHERE state = 'running' AND error LIKE 'lease:%' AND error < ?",
           [leaseMark(now - Scheduler.jobLeaseMs)],
@@ -148,17 +187,30 @@ export class Scheduler {
     }
   }
 
-  private async runDue() {
-    // Every slot is taken: a finishing job pokes the scheduler again.
-    const free = MAX_RUNNING_JOBS - this.runningIds.size;
-    if (free <= 0 || this.draining) return;
+  /** The jobs due first, at most `limit`. */
+  private async due(tx: Exec, limit: number, only: Next["only"]): Promise<Job[]> {
+    const now = Date.now();
+    if (!only) return (await tx.all("SELECT id, fn, args FROM _scheduled WHERE state = 'pending' AND run_at <= ? ORDER BY run_at LIMIT ?", [now, limit])) as Job[];
+    // The first `limit` jobs are jobs of the `limit` functions whose first job is due earliest.
+    const fns = only.fns.filter((f) => f.at <= now).slice(0, limit);
+    if (!fns.length) return [];
+    const ofOne = "SELECT * FROM (SELECT id, fn, args, run_at FROM _scheduled WHERE state = 'pending' AND fn = ? AND run_at <= ? ORDER BY run_at LIMIT ?) AS j";
+    return (await tx.all(`${fns.map(() => ofOne).join(" UNION ALL ")} ORDER BY run_at LIMIT ?`, [...fns.flatMap((f) => [f.fn, now, limit]), limit])) as Job[];
+  }
+
+  private async runDue(only: Next["only"]) {
+    // One claim at a time, each ending with a poke: two at once would both take the same free slots.
+    if (this.claiming || this.draining) return;
+    // Room for this many jobs whatever their kind. When a slot is taken or comes free, a new poke follows.
+    const limit = only ? this.room(only.kind) : Math.min(this.room("mutation"), this.room("other"));
+    if (limit <= 0) return;
+    this.claiming = true;
     const shared = this.runtime.driver.shared;
     // Claim each job with a conditional update so that no two runs (or instances) take the same one.
     const due = await this.runtime
       .withWriter(async (tx) => {
-        const jobs = (await tx.all("SELECT id, fn, args FROM _scheduled WHERE state = 'pending' AND run_at <= ? ORDER BY run_at LIMIT ?", [Date.now(), free])) as Job[];
         const claimed = [];
-        for (const job of jobs) {
+        for (const job of await this.due(tx, limit, only)) {
           // run_at becomes the claim time (recoverInterrupted); on a shared database the claim is also a lease (renewLeases).
           const now = Date.now();
           const { changes } = await tx.run("UPDATE _scheduled SET state = 'running', run_at = ?, error = ? WHERE id = ? AND state = 'pending'", [now, shared ? leaseMark(now) : null, job.id]);
@@ -170,11 +222,12 @@ export class Scheduler {
         this.logError(err);
         return [] as Job[];
       });
+    this.claiming = false;
     // Jobs run on their own, so a slow or stuck one never holds up the jobs due after it.
     for (const job of due) {
-      this.runningIds.add(job.id);
+      this.runningJobs.set(job.id, this.kindOf(job.fn));
       void this.runJob(job).finally(() => {
-        this.runningIds.delete(job.id);
+        this.runningJobs.delete(job.id);
         this.poke();
       });
     }

@@ -37,7 +37,7 @@ export const requestSummary = mutation({
 });
 ```
 
-Scheduled functions all start when they're due and aren't retried. For many jobs at once, a limit on how many run together, retries or a callback when each finishes, use the [work queue](./work-queue.md).
+Scheduled mutations start when they're due, however many actions are running or waiting. Each instance runs up to 20 scheduled actions at once, and the others wait their turn in the order they were due. Failed jobs aren't retried. For many jobs at once, a limit on how many run together, retries or a callback when each finishes, use the [work queue](./work-queue.md).
 
 ## Cron jobs
 

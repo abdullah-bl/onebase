@@ -42,6 +42,8 @@ export interface Dialect {
   docPlaceholder: string;
   /** Schema for system tables. */
   ddl: string[];
+  /** Selects each function (`fn`) with pending scheduled jobs and when its first one is due (`at`), without reading all of the jobs. */
+  pendingFunctions: string;
   createIndex(name: string, table: string, columns: string[]): string;
   /**
    * Follows a table's name in FROM to make the planner read the index `name` (SQLite only, whose
@@ -104,6 +106,12 @@ function sqliteEncode(value: unknown): unknown {
   if (typeof value === "object" && value !== null) return JSON.stringify(value);
   return value;
 }
+
+/** Goes from one function's name to the next in the index _scheduled_by_fn: a GROUP BY would read every pending job. */
+const PENDING_FUNCTIONS =
+  "WITH RECURSIVE f(fn) AS (SELECT MIN(fn) FROM _scheduled WHERE state = 'pending' " +
+  "UNION ALL SELECT (SELECT MIN(s.fn) FROM _scheduled s WHERE s.state = 'pending' AND s.fn > f.fn) FROM f WHERE f.fn IS NOT NULL) " +
+  "SELECT fn, (SELECT MIN(s.run_at) FROM _scheduled s WHERE s.state = 'pending' AND s.fn = f.fn) AS at FROM f WHERE fn IS NOT NULL";
 
 /** System tables for built-in auth (credentials, sessions, one-time codes, failed attempts). */
 const authDdl = (time: string) => [
@@ -200,6 +208,7 @@ export const sqliteDialect: Dialect = {
     "CREATE TABLE IF NOT EXISTS _indexes (name TEXT PRIMARY KEY, def TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS _scheduled (id TEXT PRIMARY KEY, fn TEXT NOT NULL, args TEXT NOT NULL, run_at REAL NOT NULL, state TEXT NOT NULL, error TEXT)",
     "CREATE INDEX IF NOT EXISTS _scheduled_pending ON _scheduled(state, run_at)",
+    "CREATE INDEX IF NOT EXISTS _scheduled_by_fn ON _scheduled(state, fn, run_at)",
     "CREATE TABLE IF NOT EXISTS _crons (name TEXT PRIMARY KEY, spec TEXT NOT NULL, next_run REAL NOT NULL, last_run REAL, last_error TEXT)",
     "CREATE TABLE IF NOT EXISTS _storage (id TEXT PRIMARY KEY, ct REAL NOT NULL, sha256 TEXT NOT NULL, size INTEGER NOT NULL, content_type TEXT)",
     "CREATE TABLE IF NOT EXISTS _upload_tokens (token TEXT PRIMARY KEY, expires REAL NOT NULL)",
@@ -210,6 +219,7 @@ export const sqliteDialect: Dialect = {
     "CREATE TABLE IF NOT EXISTS _search_ids (rid INTEGER PRIMARY KEY, doc_id TEXT NOT NULL UNIQUE)",
     ...authDdl("REAL"),
   ],
+  pendingFunctions: PENDING_FUNCTIONS,
   createIndex: (name, table, columns) =>
     `CREATE INDEX "${name}" ON documents(${columns.join(", ")}) WHERE tbl = ${tableLiteral(table)}`,
   indexedBy: (name) => `INDEXED BY "${name}"`,
@@ -347,6 +357,7 @@ export const postgresDialect: Dialect = {
     "CREATE TABLE IF NOT EXISTS _indexes (name TEXT PRIMARY KEY, def TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS _scheduled (id TEXT PRIMARY KEY, fn TEXT NOT NULL, args TEXT NOT NULL, run_at DOUBLE PRECISION NOT NULL, state TEXT NOT NULL, error TEXT)",
     "CREATE INDEX IF NOT EXISTS _scheduled_pending ON _scheduled(state, run_at)",
+    "CREATE INDEX IF NOT EXISTS _scheduled_by_fn ON _scheduled(state, fn, run_at)",
     "CREATE TABLE IF NOT EXISTS _crons (name TEXT PRIMARY KEY, spec TEXT NOT NULL, next_run DOUBLE PRECISION NOT NULL, last_run DOUBLE PRECISION, last_error TEXT)",
     "CREATE TABLE IF NOT EXISTS _storage (id TEXT PRIMARY KEY, ct DOUBLE PRECISION NOT NULL, sha256 TEXT NOT NULL, size BIGINT NOT NULL, content_type TEXT)",
     "CREATE TABLE IF NOT EXISTS _upload_tokens (token TEXT PRIMARY KEY, expires DOUBLE PRECISION NOT NULL)",
@@ -355,6 +366,7 @@ export const postgresDialect: Dialect = {
     "CREATE TABLE IF NOT EXISTS _deployments (id TEXT PRIMARY KEY, created DOUBLE PRECISION NOT NULL, code TEXT NOT NULL, assets TEXT)",
     ...authDdl("DOUBLE PRECISION"),
   ],
+  pendingFunctions: PENDING_FUNCTIONS,
   createIndex: (name, table, columns) =>
     `CREATE INDEX "${name}" ON documents(${columns.join(", ")}) WHERE tbl = ${tableLiteral(table)}`,
   dropIndex: (name) => `DROP INDEX IF EXISTS "${name}"`,
@@ -440,7 +452,7 @@ export const mysqlDialect: Dialect = {
   ddl: [
     `CREATE TABLE IF NOT EXISTS documents (id ${MY_KEY} PRIMARY KEY, tbl ${MY_KEY} NOT NULL, ct DOUBLE NOT NULL, doc JSON NOT NULL, KEY documents_by_creation_time (tbl, ct, id)) ${MY_TABLE}`,
     `CREATE TABLE IF NOT EXISTS _indexes (name ${MY_KEY} PRIMARY KEY, def TEXT NOT NULL) ${MY_TABLE}`,
-    `CREATE TABLE IF NOT EXISTS _scheduled (id ${MY_KEY} PRIMARY KEY, fn ${MY_KEY} NOT NULL, args LONGTEXT NOT NULL, run_at DOUBLE NOT NULL, state VARCHAR(32) NOT NULL, error TEXT, KEY _scheduled_pending (state, run_at)) ${MY_TABLE}`,
+    `CREATE TABLE IF NOT EXISTS _scheduled (id ${MY_KEY} PRIMARY KEY, fn ${MY_KEY} NOT NULL, args LONGTEXT NOT NULL, run_at DOUBLE NOT NULL, state VARCHAR(32) NOT NULL, error TEXT, KEY _scheduled_pending (state, run_at), KEY _scheduled_by_fn (state, fn, run_at)) ${MY_TABLE}`,
     `CREATE TABLE IF NOT EXISTS _crons (name ${MY_KEY} PRIMARY KEY, spec TEXT NOT NULL, next_run DOUBLE NOT NULL, last_run DOUBLE, last_error TEXT) ${MY_TABLE}`,
     `CREATE TABLE IF NOT EXISTS _storage (id ${MY_KEY} PRIMARY KEY, ct DOUBLE NOT NULL, sha256 VARCHAR(64) NOT NULL, size BIGINT NOT NULL, content_type ${MY_KEY}) ${MY_TABLE}`,
     `CREATE TABLE IF NOT EXISTS _upload_tokens (token ${MY_KEY} PRIMARY KEY, expires DOUBLE NOT NULL) ${MY_TABLE}`,
@@ -457,6 +469,8 @@ export const mysqlDialect: Dialect = {
     `CREATE TABLE IF NOT EXISTS _commits (id ${MY_KEY} PRIMARY KEY, at DOUBLE NOT NULL, payload LONGTEXT NOT NULL, KEY _commits_at (at)) ${MY_TABLE}`,
     `CREATE TABLE IF NOT EXISTS _env (name ${MY_KEY} PRIMARY KEY, value MEDIUMTEXT NOT NULL, updated DOUBLE NOT NULL) ${MY_TABLE}`,
   ],
+  // Grouping by `state` too is what makes MySQL skip from name to name in the index.
+  pendingFunctions: "SELECT fn, MIN(run_at) AS at FROM _scheduled WHERE state = 'pending' GROUP BY state, fn",
   // Nothing to build (see above); DO 0 is MySQL's no-op statement.
   createIndex: () => "DO 0",
   dropIndex: (name) => (/^[sv]x_/.test(name) ? `DROP TABLE IF EXISTS "${name}"` : "DO 0"),

@@ -882,6 +882,7 @@ function onDuplicateKey(sql: string): string {
 }
 
 const MYSQL_DEADLOCK = 1213;
+const MYSQL_NO_PRIVILEGE = 1142;
 
 /** Deadlocks and lock wait timeouts: MySQL rolled the transaction back (or can be retried). */
 function mysqlRetryable(err: any): boolean {
@@ -973,6 +974,14 @@ export class MysqlDriver implements Driver {
       await tx.get("SELECT GET_LOCK('onebase_init', 60)");
       try {
         for (const ddl of this.dialect.ddl) await tx.run(ddl);
+        // MySQL has no CREATE INDEX IF NOT EXISTS: a table made by an older onebase gets its new index here.
+        const index = await tx.get("SELECT 1 AS found FROM information_schema.statistics WHERE table_schema = DATABASE() AND table_name = '_scheduled' AND index_name = '_scheduled_by_fn'");
+        if (!index) {
+          await tx.run("CREATE INDEX _scheduled_by_fn ON _scheduled (state, fn, run_at)").catch((err) => {
+            // The user may create tables but not indexes: finding jobs is slower then, but works.
+            if (err?.errno !== MYSQL_NO_PRIVILEGE) throw err;
+          });
+        }
       } finally {
         await tx.get("SELECT RELEASE_LOCK('onebase_init')");
       }

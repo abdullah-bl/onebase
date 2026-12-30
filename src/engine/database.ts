@@ -370,6 +370,12 @@ function decodeCursor(cursor: string): unknown[] {
 export const MAX_SEARCH_RESULTS = 1024;
 /** Most documents one .paginate() page returns. */
 export const MAX_PAGE_SIZE = 8192;
+/**
+ * How many documents a loop over a query reads first, and how many times more with each step after that. Every step has to
+ * pass those before it, so there are few: three reach the default read limit.
+ */
+const FIRST_STEP = 256;
+const STEP_GROWTH = 32;
 
 export const searchIndexName = (table: string, index: string) => indexIdent("sx", table, index);
 const searchFiltersName = (table: string, index: string) => indexIdent("sf", table, index);
@@ -778,7 +784,8 @@ class QueryImpl {
     return condSql(this.db.dialect, cond, params);
   }
 
-  private async run(opts: { limit?: number; cursor?: string | null; endCursor?: string | null }) {
+  /** `skip`: leaves out as many documents from the start, instead of those up to a cursor. `later`: more of a query that ran already. */
+  private async run(opts: { limit?: number; cursor?: string | null; endCursor?: string | null; skip?: number; later?: boolean }) {
     if (this.search) return this.runSearch(this.search, opts);
     const d = this.db.dialect;
     const asc = this.direction === "asc";
@@ -809,7 +816,7 @@ class QueryImpl {
     };
     const orderingKey = (key: unknown[]) => key.filter((_, i) => ordering.includes(keys[i]!));
     // A field sort may have no index to seek in, so its pages skip rows instead.
-    const skip = this.sortField && opts.cursor ? searchOffset(opts.cursor) : 0;
+    const skip = opts.skip ?? (this.sortField && opts.cursor ? searchOffset(opts.cursor) : 0);
     const after = opts.cursor && !this.sortField ? position(opts.cursor) : undefined;
     const until = opts.endCursor ? position(opts.endCursor) : undefined;
     let ranges: Part[];
@@ -875,7 +882,7 @@ class QueryImpl {
     const choose = several ? shorterWay(d, () => this.waysToRead(ranges[0]), sql, params, opts.limit === undefined || until ? null : inOrderOf, ordering[0]!.kind === "ct") : undefined;
     // Looked up by a field, the index leaves few documents for the filter: nothing to warn about. Awaited all the same, so
     // that every read takes as many turns: reads side by side end in the order they began.
-    await this.db.checkPlan(sql, params, this.table, index?.fields.length ? [] : this.filters);
+    await this.db.checkPlan(sql, params, this.table, opts.later || index?.fields.length ? [] : this.filters);
     const raw = await this.rows(sql, params, index?.name, choose);
     const docs = raw.map((row) => ({ _id: row.id, _creationTime: Number(row.ct), ...d.parseDoc(row.doc) }) as Doc);
     // Only the last row's key is ever needed (for a cursor or the read window), so keys are decoded
@@ -1114,8 +1121,60 @@ class QueryImpl {
     };
   }
 
+  /**
+   * `for await (const doc of query)`. Where it can, it reads more only when the loop asks for more, each time several times as
+   * many documents: a loop that ends early leaves the rest unread, and one that doesn't costs about what .collect() does.
+   */
   async *[Symbol.asyncIterator]() {
-    for (const doc of await this.collect()) yield doc;
+    // Little else in here: whatever this function holds is saved and restored for every document.
+    const next = this.steps();
+    for (let docs = await next(); docs; docs = await next()) {
+      for (const doc of docs) yield doc;
+    }
+  }
+
+  /** The documents of a loop: each call reads some more, until there are none. */
+  private steps(): () => Promise<Doc[] | null> {
+    let done = false;
+    if (!this.readsInSteps()) {
+      return async () => {
+        if (done) return null;
+        done = true;
+        return this.collect();
+      };
+    }
+    // The loop may go on to change this query, or a document it was given: what comes next stays the same.
+    const query: QueryImpl = Object.assign(Object.create(QueryImpl.prototype), this, { rangeConds: [...this.rangeConds], filters: [...this.filters] });
+    let from: Parameters<QueryImpl["run"]>[0] = {};
+    let limit = FIRST_STEP;
+    let read = 0;
+    return async () => {
+      if (done) return null;
+      const { docs, keyAt } = await query.run({ ...from, limit });
+      read += docs.length;
+      done = docs.length < limit;
+      // Skipping is quicker than comparing every key with a cursor's, but it runs filters again.
+      if (!done) from = query.filters.length ? { later: true, cursor: encodeCursor(keyAt(limit - 1)) } : { later: true, skip: read };
+      limit *= STEP_GROWTH;
+      return docs;
+    };
+  }
+
+  /**
+   * Whether a loop may read this query in steps: that has to give the documents .collect() would, for about the same work.
+   * Only a query has a read set, and it reads one snapshot. In a mutation, later steps would see what the loop itself wrote.
+   * With a remote database each step is a trip. A search ranks every match each time. After a filter, a step can only go on
+   * from the last document in creation order, and not if another index may answer the filter: every step would sort all matches.
+   */
+  private readsInSteps(): boolean {
+    const { dialect: d, readSet } = this.db;
+    if (!readSet || d.name !== "sqlite" || d.remote || this.search || this.sortField) return false;
+    if (!this.filters.length) return true;
+    const pinned = this.rangeConds.filter((c) => c.op === "eq").map((c) => c.field);
+    const byTime = this.indexFields.every((f) => f === "_creationTime" || pinned.includes(f));
+    if (!byTime) return false;
+    const others = this.db.indexesOf(this.table).filter((i) => i.name !== this.indexName);
+    return !this.filters.flatMap(comparedFields).some((f) => systemKind(f) || others.some((i) => i.fields[0] === f));
   }
 }
 

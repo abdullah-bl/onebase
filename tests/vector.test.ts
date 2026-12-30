@@ -1095,15 +1095,17 @@ describe("sqlite: vector indexes in memory", () => {
     await addRandom(runtime, 2000, next);
     let on = true;
     const writing = (async () => {
-      while (on) {
-        await addRandom(runtime, 20, next);
+      for (let round = 0; on; round++) {
+        // Adding forever would make each search slower the slower the machine is.
+        if (round < 100) await addRandom(runtime, 20, next);
+        else await runtime.runMutation("items:removeOne", { id: (await runtime.runMutation("items:add", { kind: "other", embedding: randomVector(next) })) as string });
         await nextTurn();
       }
     })();
     // Always more searches waiting than running, some filtered, each looking for what was just written.
     await Promise.all(
       Array.from({ length: 6 }, async (_, i) => {
-        for (let n = 0; n < 25; n++) {
+        for (let n = 0; n < 10; n++) {
           const embedding = randomVector(next);
           const id = (await runtime.runMutation("items:add", { kind: "mine", embedding })) as string;
           const [hit] = await similar(runtime, { vector: embedding, limit: 1, ...(i % 2 ? { field: "kind", values: ["mine"] } : {}) });

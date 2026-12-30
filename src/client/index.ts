@@ -42,10 +42,10 @@ type Sub = {
   /** What callers see: the server result with pending optimistic updates applied. */
   last: QueryResult | null;
   /**
-   * The server's last result as JSON, which the next delta edits, and the tag that names it. The text
-   * and not the value, because an app may have sorted or changed that in place.
+   * The server's last result as JSON, which the next delta edits, the tag that names it, and what
+   * callers got for it. The delta needs the text, because an app may have changed the value in place.
    */
-  base?: { tag: string; text: string } | null;
+  base?: { tag: string; text: string; result: QueryResult } | null;
   /** A delta didn't fit: this query gets whole results from now on. */
   whole?: boolean;
   /** Offline cache for this query, held until the server confirms who is asking. */
@@ -211,6 +211,15 @@ function reuse(prev: any, next: any): any {
     }
   }
   return same ? prev : next;
+}
+
+/** Whether a value is exactly what this JSON says. What can't be written as JSON isn't: an app changed it. */
+function isStill(value: unknown, json: string): boolean {
+  try {
+    return JSON.stringify(value) === json;
+  } catch {
+    return false;
+  }
 }
 
 const isRecord = (value: unknown): value is Record<string, any> => typeof value === "object" && value !== null && !Array.isArray(value);
@@ -903,9 +912,11 @@ export class OnebaseClient {
       sub.base = null;
       return { ok: false, error: toError(u as any) };
     }
+    const last = sub.base;
     let value = u.value;
+    let text: string | null = null;
     if (u.same !== undefined || u.delta !== undefined) {
-      const text = this.newText(sub.base, u);
+      text = this.newText(last, u);
       if (text === null) {
         sub.base = null;
         if (sub.whole) return null; // asked already
@@ -915,15 +926,19 @@ export class OnebaseClient {
         return null;
       }
       value = JSON.parse(text);
-      sub.base = { tag: u.tag ?? u.same, text };
     } else if (typeof u.tag === "string" && !sub.whole) {
       // In a message of its own, the value's text is all that follows its name.
-      sub.base = { tag: u.tag, text: message ? message.slice(message.indexOf('"value":') + 8, -1) : JSON.stringify(value) };
-    } else sub.base = null;
-    const prev = sub.server;
-    if (!prev?.ok) return { ok: true, value };
-    const kept = reuse(prev.value, value);
-    return Object.is(kept, prev.value) ? prev : { ok: true, value: kept };
+      text = message ? message.slice(message.indexOf('"value":') + 8, -1) : JSON.stringify(value);
+    }
+    let result: QueryResult = { ok: true, value };
+    // Parts are taken from the last result only if it still is what the server sent. If the app
+    // changed it in place, even to what the server says now, everything is new, so everything updates.
+    if (text !== null && last?.result.ok && last.result === sub.server && isStill(last.result.value, last.text)) {
+      const kept = reuse(last.result.value, value);
+      result = Object.is(kept, last.result.value) ? last.result : { ok: true, value: kept };
+    }
+    sub.base = text === null ? null : { tag: u.tag ?? u.same, text, result };
+    return result;
   }
 
   /** The JSON of the result a delta (or "same") leads to; null if it isn't about the result this client has. */

@@ -427,6 +427,29 @@ describe("the client", () => {
     client.close();
   });
 
+  test("an app's own change in place that the server then confirms still arrives as a new result", async () => {
+    await empty();
+    await call("mutation", "t:add", { rows: Array.from({ length: 20 }, (_, i) => row(i)) });
+    const { client, messages } = connect();
+    const seen: any[] = [];
+    client.onUpdate("t:list", {}, (rows: any) => void seen.push({ rows, first: rows[0], text: rows[0].text }));
+    await until(() => seen.length === 1);
+    // As in `row.done = true; toggle(row)`: a memoized row shows the change only if it gets another object.
+    seen[0].first.text = "done";
+    await call("mutation", "t:edit", { edits: [{ id: seen[0].first._id, set: { text: "done" } }] });
+    await until(() => seen.length === 2);
+    expect(messages.at(-1)).toContain('"delta"');
+    expect(seen[1].text).toBe("done");
+    expect(seen[1].rows).not.toBe(seen[0].rows);
+    expect(seen[1].first).not.toBe(seen[0].first);
+    // Nor is an update lost when the app made it something JSON can't hold.
+    seen[1].first.self = seen[1].first;
+    await call("mutation", "t:edit", { edits: [{ id: seen[1].first._id, set: { text: "done again" } }] });
+    await until(() => seen.length === 3);
+    expect(seen[2].rows).toEqual((await call("query", "t:list", {})).value);
+    client.close();
+  });
+
   test("a delta that doesn't fit is never shown: the client asks for everything, once", async () => {
     await empty();
     await call("mutation", "t:add", { rows: Array.from({ length: 20 }, (_, i) => row(i)) });
@@ -510,12 +533,14 @@ describe("the client", () => {
     const start = ([path, args]: (typeof shapes)[number]) =>
       stops.set(path, client.subscribe(path as any, args, (u) => {
         shown.set(path, u.ok ? { ok: true, value: structuredClone(u.value) } : { ok: false });
-        // Some apps do this to what they get.
-        const list: any = u.ok && r() < 0.2 ? ((u.value as any)?.rows ?? (u.value as any)?.page ?? u.value) : null;
+        // Some apps do this to what they get. Not with t:list: an optimistic update that ends without
+        // a new result shows the last object again, with the app's changes in it.
+        const list: any = u.ok && path !== "t:list" && r() < 0.2 ? ((u.value as any)?.rows ?? (u.value as any)?.page ?? u.value) : null;
         if (!Array.isArray(list)) return;
         if (r() < 0.5) list.reverse();
         for (const x of list) if (x && typeof x === "object" && r() < 0.3) (x as any).text = "mine";
       }));
+    const changes: Promise<unknown>[] = [];
     const stop = (path: string) => {
       stops.get(path)!();
       stops.delete(path);
@@ -545,6 +570,7 @@ describe("the client", () => {
             if (stops.has(shape[0])) stop(shape[0]);
             if (r() < 0.8) start(shape);
           } else for (const shape of shapes) if (!stops.has(shape[0])) start(shape);
+          if (done) changes.push(done);
           if (r() < 0.5) await done;
         }
         if (r() < 0.3) continue; // compared later, after more of the same
@@ -561,6 +587,7 @@ describe("the client", () => {
         }
         expect(wrong).toEqual([]);
       }
+      await Promise.all(changes); // the last ones may still be under way
       // It was about deltas: they were sent, and each one fitted.
       const count = (what: string) => messages.filter((m) => m.includes(`"${what}":`)).length;
       expect(count("delta")).toBeGreaterThan(steps / 4);

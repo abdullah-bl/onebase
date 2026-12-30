@@ -163,7 +163,7 @@ const REPEATED: Record<string, Record<string, string>> = {
     sqliteEncode: "ba8a4296", tableLiteral: "16e2e97", sqliteDialect: "5f1ee6ac",
   },
   "engine/driver.ts": {
-    retrying: "a48f4710", savepoint: "f1ba3605", whileOpen: "a65e248e", "PostgresDriver.read": "affc02f4", "PostgresDriver.write": "6132228e", "SqliteDriver.exec": "78b95d4f", "SqliteDriver.write": "7c0e3e70",
+    retrying: "a48f4710", savepoint: "f1ba3605", whileOpen: "a65e248e", "PostgresDriver.read": "affc02f4", "PostgresDriver.write": "36b934c6", "SqliteDriver.exec": "78b95d4f", "SqliteDriver.write": "7c0e3e70",
   },
   "engine/files.ts": {
     fileMetadata: "63f17386",

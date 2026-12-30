@@ -243,7 +243,7 @@ static void text_int(Text *t, int64_t x) {
 static void text_double(Text *t, double d) {
     if (!isfinite(d)) {
         text_add(t, "null", 4);
-    } else if (fabs(d) < 9007199254740.0) {
+    } else if (fabs(d) < 8796093022208.0) { /* 2^43: from there on, more than one number of thousandths can mean the same double */
         /* Creation times are often whole microseconds: much quicker to write than any other fraction. */
         double us = d * 1000.0;
         int64_t n = (int64_t)(us + (d < 0 ? -0.5 : 0.5));

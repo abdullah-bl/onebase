@@ -144,7 +144,7 @@ Every flag also has an environment variable, and environment variables can come 
 | `--admin-host` | `ONEBASE_ADMIN_HOST` | any host; a host name such as `admin.example.com` to serve the dashboard and admin API only there |
 | | `ONEBASE_SECRET_KEY` | off; a secret of 32 or more characters that encrypts stored environment variables and backups |
 | | `ONEBASE_DB_POOL` | `10`; Postgres connections each instance may hold |
-| | `ONEBASE_WRITE_CONCURRENCY` | `1`; Postgres only: mutations one instance runs at once (see [Databases](./databases.md#several-instances)) |
+| | `ONEBASE_WRITE_CONCURRENCY` | `1`; Postgres only: mutations one instance runs side by side, which then no longer share transactions (see [Databases](./databases.md#several-instances)) |
 | | `ONEBASE_LOG_FORMAT=json` | coloured text; `json` writes one JSON object per line (`time`, `level`, `msg`) |
 | `--no-deploy` | `ONEBASE_DEPLOY=off` | deploys on (see [onebase deploy](#onebase-deploy)) |
 | `--no-update-check` | `ONEBASE_UPDATE_CHECK=off` | on in the binary; a daily look at GitHub's latest release for the dashboard's notice (see [Upgrading onebase](#upgrading-onebase)) |

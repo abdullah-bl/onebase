@@ -2,6 +2,7 @@
 // a local SQLite file, Postgres, MySQL, or Turso/libSQL.
 
 import { Database } from "bun:sqlite";
+import { AsyncResource } from "node:async_hooks";
 import { mkdirSync, statSync } from "node:fs";
 import { dirname } from "node:path";
 import { describeFullDisk, diskRoom, StorageFullError } from "./disk";
@@ -648,6 +649,23 @@ export class SqliteDriver implements Driver {
 
 const CHANNEL = "onebase_commits";
 
+/** Writes that share a transaction. Postgres looks up more than 64 savepoints of one in a slower way. */
+const PG_GROUP_WRITES = 64;
+/** No other write joins a transaction that has been going for this long. */
+const PG_GROUP_MS = 50;
+/** After this many conflicts in a row, a transaction asks for the others to wait (see PgWrites). */
+const PG_LOCK_AFTER = 2;
+/** It waits this long for them, which may be long writes, and everyone else waits with it. After that, it doesn't ask again for a while. */
+const PG_LOCK_WAIT_MS = 1000;
+const PG_LOCK_REST_MS = 10_000;
+/** How often a write is tried when even that doesn't help. */
+const PG_ATTEMPTS = 20;
+/** Changes whose answer the engine doesn't look at, so nothing waits for it (see PgWrites). */
+const PG_UNSEEN = /^(INSERT INTO documents|UPDATE documents|DELETE FROM documents|INSERT INTO _scheduled|SELECT pg_notify)\b/;
+/** After this many of them, or this much, a write waits for the database to catch up. */
+const PG_UNSEEN_MAX = 256;
+const PG_UNSEEN_CHARS = 1 << 20;
+
 const converted = new Map<string, string>();
 /** Converts `?` placeholders to $1, $2... (our SQL never has `?` inside literals). */
 export function numbered(sql: string): string {
@@ -660,15 +678,218 @@ export function numbered(sql: string): string {
   return made;
 }
 
+const PG_LOCK_TIMEOUT = "55P03";
+
+/** Another transaction touched the same rows, or kept its lock for too long, so Postgres refused this one. It can be done again. */
+const pgConflict = (err: any) => err?.errno === "40001" || err?.errno === "40P01" || err?.errno === PG_LOCK_TIMEOUT;
+
+type PgOutcome = { value: unknown } | { err: unknown };
+type PgWrite = {
+  fn: (tx: Exec) => Promise<unknown>;
+  committed?: (result: any) => void;
+  answer: (outcome: PgOutcome) => void;
+  /** Conflicts it had in a transaction of its own. */
+  conflicts: number;
+  /** Something it hadn't waited for failed: now it waits for every answer, so the app sees what failed, and where. */
+  careful: boolean;
+};
+
+/**
+ * Group commit for Postgres. Writes run one after another, in the order they were asked for. The
+ * ones that are waiting when a transaction starts share it, each in a savepoint, so one that fails
+ * is undone alone; all of them are answered once it has committed. Saving takes several trips to
+ * the database and a wait for its disk, however much there is to save.
+ *
+ * What isn't looked at (BEGIN, an insert, a savepoint) is sent without waiting for its answer.
+ * Postgres works through it in order and refuses everything after a failure, so nothing is saved
+ * then, and the writes run again: together after a conflict, otherwise in ever smaller groups.
+ *
+ * Instances that keep changing the same rows take turns: each transaction holds a shared lock, and
+ * one that had two conflicts in a row asks for it alone. That waits for the transactions already
+ * going, holds up new ones, and leaves nobody to conflict with.
+ */
+class PgWrites {
+  private readonly queue: PgWrite[] = [];
+  private busy = false;
+  /** How many may share a transaction now. */
+  private room = PG_GROUP_WRITES;
+  /** Goes up with every conflict, and down again with every transaction that is saved. */
+  private conflicts = 0;
+
+  /** `lock`: when it may be asked for again. */
+  constructor(private readonly sql: any, private readonly lock = { notBefore: 0 }) {}
+
+  add<T>(fn: (tx: Exec) => Promise<T>, committed?: (result: T) => void): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      const answer = (o: PgOutcome) => ("err" in o ? reject(o.err) : resolve(o.value as T));
+      // Whoever's write starts the queue, each runs as the call it belongs to (its log lines, say).
+      this.queue.push({ fn: AsyncResource.bind(fn), committed, answer, conflicts: 0, careful: false });
+      if (!this.busy) void this.run();
+    });
+  }
+
+  private async run() {
+    this.busy = true;
+    while (this.queue.length) await this.next(this.take());
+    this.busy = false;
+  }
+
+  /**
+   * Only writes that are waiting already: a transaction sees the database as it was at its first
+   * statement, and a later write may have been asked for because of something saved since.
+   */
+  private take(): PgWrite[] {
+    const alone = (w: PgWrite) => w.careful || w.committed;
+    let n = 1;
+    if (!alone(this.queue[0]!)) while (n < this.room && n < this.queue.length && !alone(this.queue[n]!)) n++;
+    return this.queue.splice(0, n);
+  }
+
+  private async next(group: PgWrite[]) {
+    let outcomes: PgOutcome[];
+    try {
+      outcomes = await this.transaction(group);
+    } catch (err) {
+      // Nothing was saved, so it can all run again.
+      const only = group.length === 1 ? group[0]! : null;
+      if (pgConflict(err)) {
+        // At once: whoever was first has just finished. The lock doesn't help against an older onebase, which doesn't take it.
+        if (++this.conflicts > PG_LOCK_AFTER) this.room = Math.max(1, group.length >> 2);
+        if ((err as any).errno === PG_LOCK_TIMEOUT) this.lock.notBefore = performance.now() + PG_LOCK_REST_MS;
+        if (only && ++only.conflicts >= PG_ATTEMPTS) return only.answer({ err });
+      } else if (only) {
+        if (only.careful) return only.answer({ err });
+        only.careful = true;
+      } else {
+        this.room = Math.max(1, group.length >> 2); // until the one that failed is on its own
+      }
+      this.queue.unshift(...group);
+      return;
+    }
+    this.conflicts = Math.max(0, Math.min(this.conflicts, PG_LOCK_AFTER) - 1);
+    this.room = Math.min(PG_GROUP_WRITES, this.room * 2);
+    this.queue.unshift(...group.slice(outcomes.length)); // the transaction's time was up before these
+    outcomes.forEach((outcome, i) => {
+      const { committed, answer } = group[i]!;
+      try {
+        if (committed && "value" in outcome) committed(outcome.value);
+        answer(outcome);
+      } catch (err) {
+        answer({ err });
+      }
+    });
+  }
+
+  /** Runs the writes in one transaction, as many as there is time for, and returns what to answer them. Throws if nothing was saved. */
+  private async transaction(group: PgWrite[]): Promise<PgOutcome[]> {
+    let conn: any;
+    try {
+      conn = await this.sql.reserve();
+    } catch (err) {
+      return group.map(() => ({ err }));
+    }
+    const shared = group.length > 1;
+    const outcomes: PgOutcome[] = [];
+    /** The first failure that keeps the transaction from being saved. */
+    let broken: { err: unknown } | undefined;
+    const failed = (err: unknown) => void (broken ??= { err });
+    const tell = (query: any) => void query.execute().catch(failed);
+    try {
+      tell(conn`BEGIN ISOLATION LEVEL SERIALIZABLE`);
+      // Before the first query, which is what decides how recent the data is that it sees. Any table would do.
+      if (this.conflicts >= PG_LOCK_AFTER && performance.now() >= this.lock.notBefore) {
+        tell(conn.unsafe(`SET LOCAL lock_timeout = ${PG_LOCK_WAIT_MS}`, []));
+        tell(conn`LOCK TABLE _meta IN EXCLUSIVE MODE`);
+        tell(conn`SET LOCAL lock_timeout TO DEFAULT`);
+      } else {
+        tell(conn`LOCK TABLE _meta IN ROW SHARE MODE`);
+      }
+      const exec = this.exec(conn, group[0]!.careful, failed);
+      let until = Infinity;
+      for (const w of group) {
+        if (performance.now() > until) break;
+        if (shared) tell(conn`SAVEPOINT onebase_write`);
+        let outcome: PgOutcome;
+        try {
+          outcome = { value: await whileOpen(exec, w.fn) };
+        } catch (err) {
+          outcome = { err };
+        }
+        if (broken) throw broken.err;
+        if ("err" in outcome) {
+          if (!shared) {
+            tell(conn`ROLLBACK`);
+            return [outcome];
+          }
+          tell(conn`ROLLBACK TO SAVEPOINT onebase_write`);
+        }
+        if (shared) tell(conn`RELEASE SAVEPOINT onebase_write`);
+        // One that failed is told so once the others are saved: it may have failed because of what they wrote.
+        outcomes.push(outcome);
+        if (until === Infinity) until = performance.now() + PG_GROUP_MS;
+      }
+      let command: string;
+      try {
+        command = (await conn`COMMIT`.execute()).command;
+      } catch (err) {
+        if (pgConflict(err)) throw err;
+        // Nobody knows whether it was saved, as when the connection is lost now: so it mustn't run again.
+        return outcomes.map(() => ({ err }));
+      }
+      // That's how Postgres answers when something before it had failed.
+      if (command !== "COMMIT") throw new Error("Nothing was saved: a statement in this transaction had failed.");
+      return outcomes;
+    } catch (err) {
+      tell(conn`ROLLBACK`);
+      throw broken?.err ?? err;
+    } finally {
+      conn.release();
+    }
+  }
+
+  private exec(conn: any, careful: boolean, failed: (err: unknown) => void): Exec {
+    const ask = async (sql: string, params: unknown[] = []) => {
+      try {
+        return await conn.unsafe(numbered(sql), params);
+      } catch (err) {
+        // A handler may catch this and go on, but its transaction can't be saved any more.
+        if (pgConflict(err)) failed(err);
+        throw err;
+      }
+    };
+    let unseen = 0;
+    let chars = 0;
+    return {
+      all: async (sql, params) => [...(await ask(sql, params))],
+      get: async (sql, params) => (await ask(sql, params))[0] ?? null,
+      run: async (sql, params = []) => {
+        if (careful || !PG_UNSEEN.test(sql)) return { changes: (await ask(sql, params)).count ?? 0 };
+        const sent = conn.unsafe(numbered(sql), params).execute().catch(failed);
+        for (const p of params) if (typeof p === "string") chars += p.length;
+        if (++unseen >= PG_UNSEEN_MAX || chars >= PG_UNSEEN_CHARS) {
+          unseen = chars = 0;
+          await sent;
+        }
+        return { changes: 1 };
+      },
+    };
+  }
+}
+
 export class PostgresDriver implements Driver {
   readonly dialect = postgresDialect;
   readonly kind = "postgres";
   readonly shared = true;
+  readonly pipelined: boolean = !((envNumber("ONEBASE_WRITE_CONCURRENCY") ?? 1) >= 2);
   private readonly sql: InstanceType<typeof Bun.SQL>;
+  /** Shared by all writes, also those that run side by side. */
+  private readonly lock = { notBefore: 0 };
+  private readonly writes: PgWrites;
 
   constructor(private readonly url: string) {
     // $ONEBASE_DB_POOL: connections this instance may hold. Reads, writes and live-query re-runs share them.
     this.sql = new Bun.SQL(url, { max: Math.max(2, envNumber("ONEBASE_DB_POOL") ?? 10) });
+    this.writes = new PgWrites(this.sql, this.lock);
   }
 
   get description() {
@@ -699,21 +920,14 @@ export class PostgresDriver implements Driver {
     }) as Promise<T>;
   }
 
-  write<T>(fn: (tx: Exec) => Promise<T>): Promise<T> {
-    // Serialization failures (another instance touched the same rows) are retried.
-    return retrying(
-      () =>
-        this.sql.begin(async (tx: any) => {
-          await tx.unsafe("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE");
-          return whileOpen(this.exec(tx), fn);
-        }) as Promise<T>,
-      (err: any) => err?.errno === "40001" || err?.errno === "40P01",
-    );
+  /** With $ONEBASE_WRITE_CONCURRENCY the caller decides how many run side by side, each in a transaction of its own. */
+  write<T>(fn: (tx: Exec) => Promise<T>, committed?: (result: T) => void): Promise<T> {
+    return (this.pipelined ? this.writes : new PgWrites(this.sql, this.lock)).add(fn, committed);
   }
 
   async publish(tx: Exec, message: string) {
     // NOTIFY is transactional: it's delivered only if the transaction commits.
-    await tx.get("SELECT pg_notify(?, ?)", [CHANNEL, message]);
+    await tx.run("SELECT pg_notify(?, ?)", [CHANNEL, message]);
   }
 
   async subscribe(onMessage: (message: string) => void) {

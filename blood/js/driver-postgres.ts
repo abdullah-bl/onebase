@@ -52,7 +52,7 @@ export class HostPostgres extends PostgresDriver {
   override readonly dialect = { ...postgresDialect, ...documents } as Dialect;
 
   /** Writes that wait for each other are saved together: see writes.ts. */
-  readonly pipelined = true;
+  override readonly pipelined = true;
 
   /** For remote.ts. */
   get pool() {

@@ -2,7 +2,7 @@ import type { SchemaDefinition, SearchIndexDef, VectorIndexDef } from "../schema
 import type { PaginationOptions, PaginationResult } from "../server";
 import { describeValue, isPlainObject, validate, type AnyValidator } from "../values";
 import { cosineDistance, FIELD_PATH, isIdForTable, newId, systemKind, tableLiteral, type Dialect, type ValueKind, type VectorHit } from "./dialect";
-import type { Exec } from "./driver";
+import type { Choose, Exec, Row } from "./driver";
 import { indexIdent, TableScope, tableMount, validatesTable, type Catalog } from "./catalog";
 import type { CallBudget } from "./limits";
 
@@ -316,6 +316,20 @@ function comparedFields(e: Expr): string[] {
   return [];
 }
 
+/** The conditions an expression joins with "and", at its top level. */
+const conditionsIn = (e: Expr): Expr[] => (e.op === "and" ? ((e as any).args as Expr[]).flatMap(conditionsIn) : [e]);
+
+const FLIPPED = { eq: "eq", gt: "lt", gte: "lte", lt: "gt", lte: "gte" } as const;
+
+/** `field <op> value`, either way round, as the condition .withIndex() would have made of it. */
+function asCond(e: Expr): Cond[] {
+  if (!(e.op in FLIPPED)) return [];
+  const op = e.op as Cond["op"];
+  const [a, b] = (e as any).args as [any, any];
+  if (a.op === "field" && b.op === "lit") return [{ field: a.path, op, value: b.value }];
+  return b.op === "field" && a.op === "lit" ? [{ field: b.path, op: FLIPPED[op], value: a.value }] : [];
+}
+
 // ---- Cursors ----
 
 /** A cursor is the key of a page's last row. Fields that row lacks (undefined) are listed by position in an extra last entry. */
@@ -398,6 +412,8 @@ function condSql(d: Dialect, cond: Cond, params: unknown[]): string {
 
 type Key = { sql: string; kind: ValueKind; field?: string };
 type Part = { sql: string; params: unknown[] };
+/** An index a query could read, and the conditions on `fields` that say which part of it. In `order` if creation time is next. */
+type Way = Part & { index: string; fields: string[]; order: boolean };
 
 const allOf = (...parts: Part[]): Part => ({
   sql: parts.map((p) => p.sql).filter(Boolean).join(" AND "),
@@ -434,6 +450,57 @@ function rowsBeyond(d: Dialect, keys: Key[], key: unknown[], op: "<" | "<=" | ">
     }
   }
   return parts;
+}
+
+type Query = Parameters<Choose>[0];
+
+/** A statement named an index that a deploy has dropped since. */
+const indexGone = (err: unknown) => /no such index|no query solution/.test(err instanceof Error ? err.message : "");
+
+/** Where to look for part of the matches: the first `limit` of them among `count` documents in order, from the `skip`th on. */
+type Page = { limit: number; within: (query: Query, skip: number, count: number, limit: number) => Row[] };
+
+/** How much further ahead of the documents read the indexes are looked at, shared among them. */
+const AHEAD = 8;
+
+/**
+ * Runs `sql` with the index that leaves the least to read. SQLite's planner goes by what a value has on average: for a
+ * "failed" job and a "done" one alike, and it may take the whole table for less than either. This looks at the values asked
+ * for: is there a 100th entry? Then a 200th, and so on, until one index has none. Finding that out takes a small part of the
+ * time of reading as many documents. For a page of the matches, reading in order may fill it long before that, so documents
+ * are read in between, a few more each time. In all, it reads at most a few times what the best index would.
+ */
+function shortestWay(d: Dialect, { ways, sure }: { ways: Way[]; sure: boolean }, sql: string, params: unknown[], page: Page | null): Choose {
+  return (query) => {
+    const from = (way: Way) => `FROM documents ${d.indexedBy!(way.index)}`;
+    const [own] = ways;
+    // When it's all documents either way, those of an index that conditions look up are quicker to sort than to read in another's order.
+    const inTurn = !own!.fields.length && (page || !own!.order) ? [...ways.slice(1), own!] : ways;
+    const read = (way: Way) => query(sql.replace("FROM documents", () => from(way)), params);
+    const ends = (way: Way, at: number) => !query(`SELECT 1 ${from(way)} WHERE ${way.sql} LIMIT 1 OFFSET ?`, [...way.params, at]).length;
+    const found: Row[] = [];
+    let skip = 0;
+    let gained = 0;
+    try {
+      if (sure && ways.length === 1) return read(own!);
+      for (let most = page ? Math.min(100, 2 * (page.limit + 10)) : 100; ; most *= page ? 4 : 2) {
+        // Looking further ahead costs less than reading documents for nothing. Needless if the next ones should fill the page.
+        const ahead = skip ? Math.ceil(most * Math.max(1, AHEAD / ways.length)) : most;
+        const short = page && gained * 3 >= page.limit - found.length ? undefined : inTurn.find((w) => ends(w, ahead));
+        if (short && !(skip && short === own)) return read(short);
+        if (!sure) return null;
+        if (!page || most < page.limit) continue;
+        const rows = page.within(query, skip, short ? -1 : most - skip, page.limit - found.length);
+        found.push(...rows);
+        if (short || found.length >= page.limit) return found;
+        gained = rows.length;
+        skip = most;
+      }
+    } catch (err) {
+      if (!indexGone(err)) throw err;
+      return null;
+    }
+  };
 }
 
 class QueryImpl {
@@ -599,6 +666,7 @@ class QueryImpl {
     for (const cond of this.rangeConds) where.push(this.condSql(cond, params));
     const compiler = new ExprCompiler(d, params);
     for (const f of this.filters) where.push(compiler.bool(f));
+    const matching: Part = { sql: where.slice(1).join(" AND "), params: [...params] };
 
     const keys = this.keys().map((k, i) => ({ ...k, alias: `k${i}` }));
     const select = keys.map((k) => `${k.sql} AS ${k.alias}`).join(", ");
@@ -630,8 +698,9 @@ class QueryImpl {
     const left = this.db.budget?.readsLeft() ?? Infinity;
     const limit = opts.limit !== undefined && opts.limit <= left ? opts.limit : left === Infinity ? opts.limit : left + 1;
     const dir = asc ? "ASC" : "DESC";
+    const inOrder = (by: "sql" | "alias") => ` ORDER BY ${ordering.map((k) => `${k[by]} ${dir}`).join(", ")}`;
     const sorted = (by: "sql" | "alias") =>
-      ` ORDER BY ${ordering.map((k) => `${k[by]} ${dir}`).join(", ")}${limit === undefined ? "" : ` LIMIT ${Math.floor(limit)}${skip ? ` OFFSET ${skip}` : ""}`}`;
+      `${inOrder(by)}${limit === undefined ? "" : ` LIMIT ${Math.floor(limit)}${skip ? ` OFFSET ${skip}` : ""}`}`;
     const rows = (...conds: string[]) => `SELECT id, ct, doc, ${select} FROM documents WHERE ${[...where, ...conds].join(" AND ")}${sorted("sql")}`;
     let sql: string;
     if (ranges.length > 1 && d.name === "postgres") {
@@ -649,10 +718,20 @@ class QueryImpl {
     }
 
     const index = this.indexToRead(opts.limit !== undefined);
+    // A cursor is a place in each of several indexes only in creation order. Other pages after the first are left to the planner.
+    const found = index || (ranges.length && ordering[0]!.kind !== "ct") ? null : this.waysToRead(ranges[0]);
+    let choose: Choose | undefined;
+    if (found) {
+      const [own] = found.ways;
+      const inOwn = `SELECT id, ct, doc, ${select} FROM documents ${d.indexedBy!(own!.index)} WHERE ${own!.sql}${inOrder("sql")} LIMIT ? OFFSET ?`;
+      const within: Page["within"] = (query, skip, count, limit) =>
+        query(`SELECT * FROM (${inOwn}) WHERE ${matching.sql} LIMIT ?`, [...own!.params, count, skip, ...matching.params, limit]);
+      choose = shortestWay(d, found, sql, params, opts.limit === undefined || until ? null : { limit: Math.floor(limit!), within });
+    }
     // Looked up by a field, the index leaves few documents for the filter: nothing to warn about. Awaited all the same, so
     // that every read takes as many turns: reads side by side end in the order they began.
-    await this.db.checkPlan(sql, params, this.table, index?.fields.length ? [] : this.filters);
-    const raw = await this.rows(sql, params, index?.name);
+    await this.db.checkPlan(sql, params, this.table, index?.fields.length || found?.sure ? [] : this.filters);
+    const raw = await this.rows(sql, params, index?.name, choose);
     const docs = raw.map((row) => ({ _id: row.id, _creationTime: Number(row.ct), ...d.parseDoc(row.doc) }) as Doc);
     // Only the last row's key is ever needed (for a cursor or the read window), so keys are decoded
     // on demand rather than for every row: a full scan would otherwise build one array per document.
@@ -677,8 +756,8 @@ class QueryImpl {
     return { docs, keyAt };
   }
 
-  /** Runs run()'s SQL, on SQLite reading the index indexToRead() chose. */
-  private async rows(sql: string, params: unknown[], index: string | undefined) {
+  /** Runs run()'s SQL, on SQLite reading the index indexToRead() chose, or else the one `choose` does. */
+  private async rows(sql: string, params: unknown[], index: string | undefined, choose?: Choose) {
     const { dialect: d, tx } = this.db;
     if (d.indexedBy && index) {
       const from = `FROM documents ${d.indexedBy(indexIdent("cl", this.table, index))}`;
@@ -686,10 +765,10 @@ class QueryImpl {
         return await tx.all(sql.replace("FROM documents", () => from), params);
       } catch (err) {
         // A call that was running when a deploy dropped the index: the planner finds another way.
-        if (!/no such index|no query solution/.test(err instanceof Error ? err.message : "")) throw err;
+        if (!indexGone(err)) throw err;
       }
     }
-    return tx.all(sql, params);
+    return tx.all(sql, params, choose);
   }
 
   /**
@@ -725,6 +804,54 @@ class QueryImpl {
     if (!own || this.indexFields[0] === "_creationTime") return null;
     if (!this.filters.length) return own;
     return (limited || this.rangeConds.length > 0) && best(own) ? own : null;
+  }
+
+  /**
+   * Where indexToRead() leaves it open: the indexes that conditions look documents up by, for shortestWay() to choose from.
+   * First the one to read in the order asked for: the one .withIndex() named, or one that's in creation order.
+   * `sure` is false when the planner may know another way, for a q.or().
+   */
+  private waysToRead(cursor: Part | undefined): { ways: Way[]; sure: boolean } | null {
+    const { dialect: d } = this.db;
+    if (!d.indexedBy || this.sortField || !this.filters.length) return null;
+    const conditions = this.filters.flatMap(conditionsIn);
+    const conds = [...this.rangeConds, ...conditions.flatMap(asCond)];
+    if (conds.some((c) => c.field === "_id")) return null; // that has an index of its own
+    const declared = this.db.indexesOf(this.table);
+    const way = (index: string, fields: string[]): Way => {
+      const used: Cond[] = [];
+      let i = 0;
+      for (; i < fields.length; i++) {
+        const on = conds.filter((c) => c.field === fields[i]);
+        const eq = on.find((c) => c.op === "eq");
+        // SQLite looks up by one lower and one upper bound, and nothing after those.
+        used.push(...(eq ? [eq] : [on.find((c) => c.op.startsWith("g")), on.find((c) => c.op.startsWith("l"))].filter((c) => c !== undefined)));
+        if (!eq) break;
+      }
+      const order = i >= fields.length - 1;
+      const where = [`tbl = ${tableLiteral(this.table)}`];
+      const params: unknown[] = [];
+      // Before a bound on the creation time: of two on the same side, SQLite looks up by the one it sees first.
+      if (order && cursor) {
+        where.push(cursor.sql);
+        params.push(...cursor.params);
+      }
+      where.push(...used.map((c) => this.condSql(c, params)));
+      return { index, fields: [...new Set(used.map((c) => c.field))], order, sql: where.join(" AND "), params };
+    };
+    const byTime = way("documents_by_creation_time", ["_creationTime"]);
+    const ways = declared.map((i) => way(indexIdent("cl", this.table, i.name), i.fields.at(-1) === "_creationTime" ? i.fields : [...i.fields, "_creationTime"]));
+    const named = this.indexFields[0] === "_creationTime" ? undefined : ways[declared.findIndex((i) => i.name === this.indexName)];
+    const own = named ?? ways.find((w) => w.order && w.fields.length > 0) ?? byTime;
+    // Left out: an index that others look documents up in by the same fields or more. Of equals, one in order stays.
+    const others: Way[] = [];
+    for (const w of [...ways, byTime].sort((a, b) => Number(b.order) - Number(a.order))) {
+      if (w === own || !w.fields.length || [own, ...others].some((o) => w.fields.every((f) => o.fields.includes(f)))) continue;
+      others.splice(0, others.length, ...others.filter((o) => !o.fields.every((f) => w.fields.includes(f))), w);
+    }
+    if (!own.fields.length && !others.length) return null;
+    const leads = (f: string) => systemKind(f) || declared.some((i) => i.fields[0] === f);
+    return { ways: [own, ...others], sure: !conditions.some((e) => e.op === "or" && comparedFields(e).some(leads)) };
   }
 
   /** Relevance-ordered search; each row's key is its position, for cursors. */

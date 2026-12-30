@@ -11,9 +11,13 @@ import { VectorCache, withVectorCache } from "./vectors";
 
 export type Row = Record<string, any>;
 
+/** Finds rows by running statements of its own, in one go. Null: run the one it came with. */
+export type Choose = (query: (sql: string, params: unknown[]) => Row[]) => Row[] | null;
+
 /** A connection inside a transaction. All SQL uses `?` placeholders. */
 export interface Exec {
-  all(sql: string, params?: unknown[]): Promise<Row[]>;
+  /** `choose` may answer instead, where a statement takes no round trip (SQLite). Other databases ignore it. */
+  all(sql: string, params?: unknown[], choose?: Choose): Promise<Row[]>;
   get(sql: string, params?: unknown[]): Promise<Row | null>;
   run(sql: string, params?: unknown[]): Promise<{ changes: number }>;
 }
@@ -105,6 +109,12 @@ export class Semaphore {
   }
 }
 
+/** Exec.all() of a SQLite connection. */
+export function allNow(db: Database, sql: string, params: unknown[], choose?: Choose): Row[] {
+  const query = (sql: string, params: unknown[]) => db.query(sql).all(...(params as any[])) as Row[];
+  return choose?.(query) ?? query(sql, params);
+}
+
 /**
  * Runs `fn` with a `tx` that refuses every statement once `fn` is done. A call nobody awaited can
  * come that late, and would run outside of any transaction, or in somebody else's.
@@ -113,7 +123,7 @@ export async function whileOpen<T>(tx: Exec, fn: (tx: Exec) => Promise<T>): Prom
   let open = true;
   try {
     return await fn({
-      all: (sql, params) => (open ? tx.all(sql, params) : Promise.reject(alreadyFinished())),
+      all: (sql, params, choose) => (open ? tx.all(sql, params, choose) : Promise.reject(alreadyFinished())),
       get: (sql, params) => (open ? tx.get(sql, params) : Promise.reject(alreadyFinished())),
       run: (sql, params) => (open ? tx.run(sql, params) : Promise.reject(alreadyFinished())),
     });
@@ -485,7 +495,7 @@ export class SqliteDriver implements Driver {
       }
     };
     return {
-      all: async (sql, params = []) => attempt(() => db.query(sql).all(...(params as any[])) as Row[]),
+      all: async (sql, params = [], choose) => attempt(() => allNow(db, sql, params, choose)),
       get: async (sql, params = []) => attempt(() => (db.query(sql).get(...(params as any[])) as Row | null) ?? null),
       run: async (sql, params = []) => attempt(() => ({ changes: db.query(sql).run(...(params as any[])).changes })),
     };

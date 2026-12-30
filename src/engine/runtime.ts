@@ -1715,7 +1715,7 @@ export class Runtime {
       const state = hookState(progress, hook.fingerprint);
       return { table: hook.table, state, ready: state === "ready" };
     };
-    return { auth: this.authFor(identity, reads), config: mount.config, component: { mount: mount.name }, hooks: { status } };
+    return { auth: this.authFor(identity, reads), config: mount.config, component: { mount: mount.name, codePointOrder: this.driver.dialect.name !== "postgres" }, hooks: { status } };
   }
 
   /**

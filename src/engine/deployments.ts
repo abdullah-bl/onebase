@@ -3,6 +3,7 @@
 
 import { extname } from "node:path";
 import type { Exec } from "./driver";
+import { cacheControlFor, serveStatic } from "./static";
 
 /** Deployments kept for --rollback; older ones are deleted when a new one is pushed. */
 export const KEEP_DEPLOYMENTS = 10;
@@ -16,7 +17,8 @@ export type StoredDeployment = {
   assets: string | null;
 };
 
-export type Asset = { body: Uint8Array<ArrayBuffer>; type: string };
+/** `key` names it among those of all deployments; `path` is its own. */
+export type Asset = { key: string; path: string; body: Blob; type: string };
 
 /** What a runtime is running from `onebase deploy`. */
 export type Deployment = { id: string; created: number; assets: Map<string, Asset> | null };
@@ -84,7 +86,7 @@ export function toDeployment(stored: StoredDeployment): Deployment {
   if (!stored.assets) return { id: stored.id, created: stored.created, assets: null };
   const assets = new Map<string, Asset>();
   for (const [path, base64] of Object.entries(JSON.parse(stored.assets) as Record<string, string>)) {
-    assets.set(path, { body: new Uint8Array(Buffer.from(base64, "base64")), type: Bun.file(path).type });
+    assets.set(path, { key: `deployment ${stored.id} ${path}`, path, body: new Blob([Buffer.from(base64, "base64")]), type: Bun.file(path).type });
   }
   return { id: stored.id, created: stored.created, assets };
 }
@@ -124,7 +126,7 @@ export function releaseModules(exceptId: string | null): void {
 }
 
 /** Like a directory of files: /dir/ serves /dir/index.html, and unknown paths without an extension get /index.html. */
-export function serveAsset(assets: Map<string, Asset>, pathname: string): Response | null {
+export function serveAsset(assets: Map<string, Asset>, pathname: string, req?: Request): Response | Promise<Response> | null {
   let path: string;
   try {
     path = decodeURIComponent(pathname);
@@ -133,5 +135,7 @@ export function serveAsset(assets: Map<string, Asset>, pathname: string): Respon
   }
   const asset =
     assets.get(path) ?? assets.get(path.replace(/\/?$/, "/index.html")) ?? (!extname(path) ? assets.get("/index.html") : undefined);
-  return asset ? new Response(asset.body, { headers: { "Content-Type": asset.type } }) : null;
+  if (!asset) return null;
+  if (!req) return new Response(asset.body, { headers: { "Content-Type": asset.type } });
+  return serveStatic(req, { ...asset, version: asset.key, cacheControl: cacheControlFor(asset.path) });
 }

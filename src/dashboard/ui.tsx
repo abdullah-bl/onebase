@@ -78,7 +78,9 @@ export function throttle(fn: () => void, ms: number) {
 }
 
 export const fullTime = (ts: number) => new Date(ts).toLocaleString();
-export const clockTime = (ts: number) => new Date(ts).toLocaleTimeString([], { hour12: false });
+// One formatter for all: toLocaleTimeString makes a new one every time, which was most of the work of drawing Logs.
+const clock = new Intl.DateTimeFormat([], { hour: "numeric", minute: "numeric", second: "numeric", hour12: false });
+export const clockTime = (ts: number) => clock.format(ts);
 
 /** Re-renders every `ms` so relative times stay fresh. */
 export function useTick(ms = 5000) {

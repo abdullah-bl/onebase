@@ -6,7 +6,7 @@ import { mkdirSync, statSync } from "node:fs";
 import os from "node:os";
 import { dirname } from "node:path";
 import { describeFullDisk, diskRoom, StorageFullError } from "./disk";
-import { mysqlDialect, newId, postgresDialect, sqliteDialect, vector32, vectorDistanceCos, type Dialect } from "./dialect";
+import { MYSQL_ADDED_INDEXES, mysqlDialect, newId, postgresDialect, sqliteDialect, vector32, vectorDistanceCos, type Dialect } from "./dialect";
 import { alreadyFinished, unguardedFetch } from "./guard";
 import { memoryGauge } from "./memory";
 import { VectorScanner, type VectorScan } from "./vector-scan";
@@ -933,6 +933,7 @@ function onDuplicateKey(sql: string): string {
 }
 
 const MYSQL_DEADLOCK = 1213;
+const MYSQL_DUPLICATE_INDEX = 1061;
 
 /** Deadlocks and lock wait timeouts: MySQL rolled the transaction back (or can be retried). */
 function mysqlRetryable(err: any): boolean {
@@ -1024,6 +1025,13 @@ export class MysqlDriver implements Driver {
       await tx.get("SELECT GET_LOCK('onebase_init', 60)");
       try {
         for (const ddl of this.dialect.ddl) await tx.run(ddl);
+        for (const { table, name, columns } of MYSQL_ADDED_INDEXES) {
+          const found = await tx.get("SELECT 1 AS found FROM information_schema.statistics WHERE table_schema = DATABASE() AND table_name = ? AND index_name = ? LIMIT 1", [table, name]);
+          // On a huge table another instance may still be building it, long after GET_LOCK gave up waiting.
+          if (!found) await tx.run(`CREATE INDEX ${name} ON ${table}(${columns})`).catch((err) => {
+            if (err?.errno !== MYSQL_DUPLICATE_INDEX) throw err;
+          });
+        }
       } finally {
         await tx.get("SELECT RELEASE_LOCK('onebase_init')");
       }

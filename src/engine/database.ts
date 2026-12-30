@@ -649,8 +649,9 @@ class QueryImpl {
     }
 
     const index = this.indexToRead(opts.limit !== undefined);
-    // Looked up by a field, the index leaves few documents for the filter: nothing to warn about.
-    if (!index?.fields.length) await this.db.checkPlan(sql, params, this.table, this.filters);
+    // Looked up by a field, the index leaves few documents for the filter: nothing to warn about. Awaited all the same, so
+    // that every read takes as many turns: reads side by side end in the order they began.
+    await this.db.checkPlan(sql, params, this.table, index?.fields.length ? [] : this.filters);
     const raw = await this.rows(sql, params, index?.name);
     const docs = raw.map((row) => ({ _id: row.id, _creationTime: Number(row.ct), ...d.parseDoc(row.doc) }) as Doc);
     // Only the last row's key is ever needed (for a cursor or the read window), so keys are decoded

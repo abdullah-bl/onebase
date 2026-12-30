@@ -275,6 +275,27 @@ describe("sqlite plans where many documents share a value", () => {
     await left((db) => db.query("jobs").withIndex("by_status", (q: any) => q.eq("status", "done")).filter({ _id }).collect());
   });
 
+  test("reads side by side end in the order they began, with an index named or not", async () => {
+    const reads: ((q: any) => Promise<any>)[] = [
+      (q) => q.collect(),
+      (q) => q.withIndex("by_status", failed).collect(),
+      (q) => q.filter({ status: "failed" }).first(),
+      (q) => q.withIndex("by_status").take(1),
+      (q) => q.withIndex("by_status", failed).filter({ worker: "w1" }).first(),
+      (q) => q.first(),
+    ];
+    (runtime as any).dev = false; // in development, the first run of a filter also asks for its plan
+    for (const order of [reads, [...reads].reverse()]) {
+      const { value } = await run(async (db) => {
+        const ended: number[] = [];
+        await Promise.all(order.map((read, i) => read(db.query("jobs")).then(() => ended.push(i))));
+        return ended;
+      });
+      expect(value).toEqual([0, 1, 2, 3, 4, 5]);
+    }
+    (runtime as any).dev = true;
+  });
+
   test("only a filter that no index looks up is warned about", async () => {
     warnings.length = 0;
     await run((db) => db.query("jobs").withIndex("by_status", failed).filter({ n: 8 }).collect());

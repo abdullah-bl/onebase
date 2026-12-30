@@ -44,7 +44,7 @@ stop(); // unsubscribe
 ```
 
 The client uses one WebSocket:
-- It reconnects with backoff and re-subscribes automatically.
+- It reconnects with backoff and re-subscribes automatically. In a browser it does so at once when the network comes back or the page is shown again.
 - `client.onConnectionChange(state => ...)` reports `"connecting"`, `"open"` or `"closed"`.
 - If the connection drops before a call is answered, the call rejects instead of being retried silently, so you never run a mutation twice by accident.
 

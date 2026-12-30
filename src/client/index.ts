@@ -158,6 +158,8 @@ function toError(msg: { error: string; data?: unknown }): Error {
 }
 
 const browserLocation = (globalThis as { location?: { href: string; origin: string } }).location;
+/** What only a page has. Workers have no document, and Node and React Native no such events either. */
+const browserEvents = globalThis as Partial<EventTarget> & { document?: Partial<EventTarget> & { visibilityState?: string } };
 
 function httpUrl(address: string): string {
   const url = new URL(address, browserLocation?.href);
@@ -183,6 +185,14 @@ function syncUrl(address: string): string {
   return url.toString();
 }
 
+/** Clients behind one router all hear at the same moment that the network is back: they reconnect spread over this long. */
+const ONLINE_SPREAD_MS = 250;
+/**
+ * How long a connection from before an outage may stay silent when asked. Long, because the answer
+ * comes after whatever is already on its way: 5 MB take half a minute at 1.6 Mbit/s.
+ */
+const ONLINE_SILENCE_MS = 60_000;
+
 export class OnebaseClient {
   private ws: WebSocket | null = null;
   private subs = new Map<string, Sub>();
@@ -192,6 +202,8 @@ export class OnebaseClient {
   private layers: Layer[] = [];
   private nextId = 1;
   private retryMs = 100;
+  private retryTimer: ReturnType<typeof setTimeout> | undefined;
+  private silenceTimer: ReturnType<typeof setTimeout> | undefined;
   private closed = false;
   private fetchToken: TokenFetcher | null = null;
   /**
@@ -254,6 +266,8 @@ export class OnebaseClient {
     }
     void this.completeRedirect();
     this.connect();
+    browserEvents.addEventListener?.("online", this.onOnline);
+    browserEvents.document?.addEventListener?.("visibilitychange", this.onVisible);
   }
 
   get connectionState(): ConnectionState {
@@ -278,6 +292,7 @@ export class OnebaseClient {
     ws.onopen = () => {
       this.retryMs = 100;
       this.authSent = false;
+      this.authAcks = 0; // answers the last connection still owed never come
       for (const sub of this.subs.values()) sub.sent = false;
       void this.authenticate();
     };
@@ -303,9 +318,44 @@ export class OnebaseClient {
       for (const p of lost) p.reject(new Error("Connection lost before the server replied; the call may or may not have run."));
       if (this.closed) return this.setState("closed");
       this.setState("connecting");
-      setTimeout(() => this.connect(), this.retryMs);
+      this.retryTimer = setTimeout(() => this.connect(), this.retryMs);
       this.retryMs = Math.min(this.retryMs * 2, 10_000);
     };
+  }
+
+  /** The network is back: no need to wait out the backoff, up to 10 seconds after a longer outage. */
+  private readonly onOnline = () => {
+    const ws = this.ws;
+    this.wake(Math.random() * ONLINE_SPREAD_MS);
+    if (ws?.readyState !== 1) return;
+    // It looks open, but may have died with the old network without a word. Any message says it hasn't.
+    clearTimeout(this.silenceTimer);
+    this.silenceTimer = setTimeout(() => {
+      if (this.ws !== ws) return;
+      ws.onmessage = null;
+      (ws.onclose as () => void)();
+      ws.close();
+    }, ONLINE_SILENCE_MS);
+  };
+
+  /** Someone is looking at the page again, perhaps after the device slept. */
+  private readonly onVisible = () => {
+    if (browserEvents.document?.visibilityState === "visible") this.wake(0);
+  };
+
+  /**
+   * Between two attempts: makes the next one after `delay` instead. Connected: sends a query for
+   * nothing, which every server answers with an error that's ignored here. If the server let go of
+   * the connection meanwhile, sending is what makes the browser notice.
+   */
+  private wake(delay: number) {
+    // If the attempt under way or the next one fails (`online` can come a little early), another
+    // follows within a second. Not many at once: Chrome makes a page wait seconds for its next
+    // WebSocket once a dozen or so have failed.
+    this.retryMs = Math.min(this.retryMs, 1000);
+    if (this.ws) return this.raw({ type: "sub", id: 0, path: "" });
+    clearTimeout(this.retryTimer);
+    this.retryTimer = setTimeout(() => this.connect(), delay);
   }
 
   private raw(msg: unknown) {
@@ -362,6 +412,7 @@ export class OnebaseClient {
    * a warning instead of throwing out of the socket handler.
    */
   private receive(data: unknown) {
+    clearTimeout(this.silenceTimer);
     let msg: any;
     try {
       msg = JSON.parse(String(data));
@@ -1068,6 +1119,9 @@ export class OnebaseClient {
 
   close() {
     this.closed = true;
+    clearTimeout(this.silenceTimer);
+    browserEvents.removeEventListener?.("online", this.onOnline);
+    browserEvents.document?.removeEventListener?.("visibilitychange", this.onVisible);
     if (this.cacheTimer) {
       clearTimeout(this.cacheTimer);
       this.cacheTimer = null;

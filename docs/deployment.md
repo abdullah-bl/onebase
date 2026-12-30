@@ -187,6 +187,17 @@ It talks to `ONEBASE_DEPLOY_URL` with `ONEBASE_DEPLOY_KEY`, like [`onebase deplo
 - **Not for server settings:** `ONEBASE_*` names are refused, since the server reads them when it starts. Set those in its environment.
 - **Where they're kept:** in the database (the `_env` table), so [backups](./backups.md) include them. They are plain text unless the server has `ONEBASE_SECRET_KEY` (at least 32 characters), which encrypts each value in the database; values saved earlier are encrypted the next time the server starts. Every instance needs the same key, and a server without it refuses to start on encrypted values instead of running half-configured. Anyone with the admin key can read them. Names are letters, digits and `_`; values can be up to 64 KB.
 
+## How the frontend is served
+
+It's the same for a `public/` folder, a deployment's frontend and files built into a binary:
+
+- **Compressed:** text files (HTML, CSS, JavaScript, JSON, SVG, WebAssembly) from 1 KB to 8 MB are sent gzipped to browsers that take it. Each is compressed once and kept in memory, 16 MB at most for all of them. Images, video and other files go as they are.
+- **Always up to date:** a browser asks each time whether a file has changed (`Cache-Control: no-cache` with an `ETag`), and gets a short `304` if it hasn't. So a deploy, or a file you change in the folder, shows at once.
+- **Kept for good:** scripts and styles named after their contents, as bundlers do it (`/assets/index-B71cUw87.js` from Vite, `main.3f9a1c2e.js` from webpack), are cached for a year without asking. Don't change such a file and keep its name.
+- **Other rules:** serve the file from an [HTTP route](./http-actions.md) with the headers you want. Routes come before static files.
+
+Function results aren't compressed.
+
 ## Behind a reverse proxy
 
 onebase uses WebSockets at `/api/sync`, so make sure your proxy forwards upgrades. With Caddy, it works out of the box:

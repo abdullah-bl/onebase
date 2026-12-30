@@ -2,7 +2,8 @@
 import { Fragment } from "preact";
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { call, on, type CallRecord } from "../api";
-import { Badge, Empty, Icon, clockTime, duration, errorText, rowLink, throttle } from "../ui";
+import { Badge, Empty, Icon, clockTime, duration, errorText, rowLink } from "../ui";
+import { throttle } from "../refresh";
 
 const SOURCES = ["client", "http", "subscription", "scheduler", "cron", "function", "mcp", "dashboard", "auth"];
 /** Failures that aren't faults: shown quietly, so the real ones stand out. */
@@ -39,7 +40,7 @@ export function LogsView({ scope, fn, go }: { scope?: string; fn?: string; go: (
   useEffect(() => {
     call<CallRecord[]>("calls", { limit: 1000 }).then((past) => setRecords((list) => join(past, list))).catch((e) => setError(errorText(e)));
     // A busy server makes hundreds of calls a second: draw them a few times a second, not one by one.
-    const add = throttle(() => !pausedRef.current && flush(), 250);
+    const add = throttle(() => !pausedRef.current && flush(), 250, () => 0);
     const off = on("call", (r) => {
       buffer.current.push(r);
       add();

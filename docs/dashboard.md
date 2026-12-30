@@ -54,6 +54,8 @@ Click a column's name to sort by it, and again to turn the order around. **Colum
 
 Text search reads the documents one by one, up to 5,000 at a time: past that, **Search further** goes on from there. Sorting by a field sorts the whole table for each page. For either on a large table in your app, use an index or a [search index](./search.md).
 
+A page follows the table as it changes, up to twice a second. One that is slow to read, like a sort of a million documents, refreshes less often, so that an open dashboard takes a tenth of the server's time at most; the line under the table says how often. What you do yourself (sorting, filtering, paging, editing) shows at once, and a tab in the background doesn't refresh at all. On SQLite, sorting or filtering a table with 20,000 documents or more runs on a [query worker](./functions.md#live-queries-on-worker-threads), if there is one, so the app doesn't wait for it.
+
 ## Editing data
 
 Click a row to open the document, or move to it with the arrow keys and press Enter. Closing it with unsaved changes asks first.

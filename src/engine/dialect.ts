@@ -14,6 +14,8 @@ export type ValueKind = "json" | "ct" | "id" | "num";
 
 export interface Dialect {
   readonly name: "sqlite" | "postgres" | "mysql";
+  /** The database is SQLite's kind, but on the other side of a network. */
+  readonly remote?: boolean;
   /** Comparable expression for a document field (validated path). */
   field(path: string): string;
   /** Numeric expression for a document field, for arithmetic in filters. */

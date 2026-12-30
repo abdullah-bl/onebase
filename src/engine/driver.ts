@@ -324,6 +324,20 @@ export class SqliteDriver implements Driver {
       this.reader = this.writer;
     } else {
       this.reader = this.openReader();
+      if (this.vectors) this.vectors.apart = (fn) => this.readApart(fn);
+    }
+  }
+
+  /** Reads on a connection of its own, so that other reads don't wait for it. */
+  private async readApart<T>(fn: (tx: Exec) => Promise<T>): Promise<T> {
+    const own = this.openReader();
+    try {
+      own.run("BEGIN");
+      const result = await whileOpen(this.exec(own), fn);
+      own.run("COMMIT");
+      return result;
+    } finally {
+      own.close();
     }
   }
 

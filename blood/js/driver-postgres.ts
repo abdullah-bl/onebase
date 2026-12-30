@@ -56,6 +56,9 @@ export class HostPostgres extends PostgresDriver {
   /** But not as in driver.ts: it takes no turns. */
   protected override readonly sharing = false;
 
+  /** Its connections are the server's. So a deploy creates indexes in its transaction, while other writes wait. */
+  override readonly connect = undefined;
+
   /** For remote.ts. */
   get pool() {
     return this.inner.sql;

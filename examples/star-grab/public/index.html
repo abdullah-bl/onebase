@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>star grab</title>
+    <style>
+      :root { color-scheme: light dark; }
+      body { margin: 0 auto; max-width: 800px; padding: 16px; font: 15px/1.45 system-ui, sans-serif; text-align: center; }
+      canvas { width: 100%; border: 1px solid #8886; border-radius: 8px; touch-action: none; }
+      #stats { font-variant-numeric: tabular-nums; }
+      button { font: inherit; padding: 4px 14px; }
+      p { color: #888; font-size: 13px; }
+    </style>
+  </head>
+  <body>
+    <h1>star grab</h1>
+    <div id="stats">connecting…</div>
+    <canvas id="board" width="800" height="500"></canvas>
+    <button id="addBot">Add bot</button>
+    <button id="clearBots">Remove bots</button>
+    <p>Move your dot onto the star with the mouse or a finger. Open a second window, or add bots, to see real time under load.</p>
+
+    <script type="module">
+      import { OnebaseClient, anyApi as api } from "/_onebase/client.js";
+
+      const $ = (id) => document.getElementById(id);
+      const ctx = $("board").getContext("2d");
+      let world = { players: [], star: null };
+      let updates = 0;
+      let perSecond = 0;
+      let ping = 0;
+
+      /** One player with its own connection, sending its position to the server. */
+      function join(client) {
+        const me = {
+          client,
+          key: Math.random().toString(36).slice(2),
+          color: `hsl(${Math.floor(Math.random() * 360)} 75% 50%)`,
+          x: Math.random() * 800,
+          y: Math.random() * 500,
+          alive: true,
+        };
+        // Send only after the last move was answered, at most ~30 times a second,
+        // so a slow network means fewer moves instead of a growing queue.
+        (async function send() {
+          let last = "";
+          let sentAt = 0;
+          while (me.alive) {
+            const spot = `${Math.round(me.x)},${Math.round(me.y)}`;
+            // Standing still, one move every 2 seconds says "still here".
+            if (spot !== last || performance.now() - sentAt > 2000) {
+              last = spot;
+              sentAt = performance.now();
+              try {
+                await client.mutation(api.game.move, { key: me.key, color: me.color, x: Math.round(me.x), y: Math.round(me.y) });
+                if (me === you) ping = performance.now() - sentAt;
+              } catch (err) {
+                console.error(err);
+              }
+            }
+            await new Promise((done) => setTimeout(done, 33));
+          }
+        })();
+        return me;
+      }
+
+      const client = new OnebaseClient();
+      const you = join(client);
+      client.onUpdate(api.game.world, {}, (next) => {
+        world = next;
+        updates++;
+      });
+
+      $("board").onpointermove = $("board").onpointerdown = (e) => {
+        const box = $("board").getBoundingClientRect();
+        you.x = ((e.clientX - box.left) / box.width) * 800;
+        you.y = ((e.clientY - box.top) / box.height) * 500;
+      };
+
+      const bots = [];
+      $("addBot").onclick = () => bots.push(join(new OnebaseClient()));
+      $("clearBots").onclick = () => {
+        for (const bot of bots.splice(0)) {
+          bot.alive = false;
+          bot.client.close();
+        }
+      };
+      // Bots head for the star, slower than a person can.
+      setInterval(() => {
+        if (!world.star) return;
+        for (const bot of bots) {
+          const dx = world.star.x - bot.x;
+          const dy = world.star.y - bot.y;
+          const step = Math.min(1, 5 / (Math.hypot(dx, dy) || 1));
+          bot.x += dx * step + (Math.random() - 0.5) * 4;
+          bot.y += dy * step + (Math.random() - 0.5) * 4;
+        }
+      }, 33);
+
+      setInterval(() => {
+        perSecond = updates;
+        updates = 0;
+      }, 1000);
+
+      function dot(x, y, color, radius) {
+        ctx.fillStyle = color;
+        ctx.beginPath();
+        ctx.arc(x, y, radius, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      (function draw() {
+        ctx.clearRect(0, 0, 800, 500);
+        ctx.font = "14px system-ui";
+        ctx.textAlign = "center";
+        if (world.star) dot(world.star.x, world.star.y, "gold", 10);
+        for (const p of world.players) {
+          // Your own dot is drawn where your pointer is; the others where the server says.
+          const mine = p.key === you.key;
+          const x = mine ? you.x : p.x;
+          const y = mine ? you.y : p.y;
+          dot(x, y, p.color, 12);
+          ctx.fillText(mine ? `you ${p.score}` : p.score, x, y - 18);
+        }
+        $("stats").textContent = `${world.players.length} players · ${perSecond} updates/s · ${Math.round(ping)} ms round trip`;
+        requestAnimationFrame(draw);
+      })();
+    </script>
+  </body>
+</html>

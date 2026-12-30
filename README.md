@@ -51,6 +51,7 @@ Each folder in [`examples/`](examples) is a self-contained app: `cd examples/<na
 | [`vector-search`](examples/vector-search) | `vectorIndex` and `ctx.vectorSearch` for "find similar notes", with locally computed embeddings and filtered search |
 | [`jobs`](examples/jobs) | Background work: the work-queue component with retries and completion callbacks, the scheduler, cron jobs and HTTP routes |
 | [`offline-todo`](examples/offline-todo) | The client's offline mode: cached results, optimistic updates, mutations queued while disconnected and replayed on reconnect |
+| [`star-grab`](examples/star-grab) | A tiny multiplayer game for testing real time, with bots and live latency |
 
 ## Compared to Convex
 

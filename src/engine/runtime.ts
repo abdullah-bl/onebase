@@ -47,6 +47,7 @@ import { isMcpTool, type McpDefinition } from "../mcp";
 import { createAuthenticate, type AuthConfig, type AuthenticateCtx } from "./jwt";
 import { checkEnvVar, encryptStoredEnvVars, processEnvVars, readEnvVars, writeEnvVars, type EnvVars, type StoredEnvVar } from "./env-vars";
 import { secretKey } from "./secrets";
+import { totalsReader, type ItemChange } from "./totals";
 import {
   activeDeployment,
   activeDeploymentId,
@@ -1874,7 +1875,7 @@ export class Runtime {
       return this.invoke(name, fn, this.queryCtx(db, id, target, within), args, db.readSet);
     };
     const scoped = readerView(db.withScope(mount?.scope ?? TableScope.app));
-    if (mount) return { db: scoped, ...this.componentBase(mount, id, db.tx, db.readSet), runQuery };
+    if (mount) return { db: scoped, totals: totalsReader(db.withScope(mount.scope)), ...this.componentBase(mount, id, db.tx, db.readSet), runQuery };
     return { db: scoped, auth: this.authFor(id, db.readSet), storage: this.storageReader(db.tx, db.readSet), runQuery, components: this.componentsProxy("query", { runQuery }) };
   }
 
@@ -1904,7 +1905,10 @@ export class Runtime {
     const scope = mount?.scope ?? TableScope.app;
     const db = writerView(reader.withScope(scope), state.db.withScope(scope), (write) => turns.write(write));
     const scheduler = this.schedulerFor(within, mount);
-    if (mount) return { db, ...this.componentBase(mount, id, reads), scheduler, runQuery, runMutation };
+    if (mount) {
+      const totals = { patch: (id: string, value: unknown, items: ItemChange) => turns.write(() => state.db.withScope(scope).patchTotals(id, value, items)) };
+      return { db, totals, ...this.componentBase(mount, id, reads), scheduler, runQuery, runMutation };
+    }
     return {
       db,
       auth: { ...this.authFor(id), ...this.authInMutation(state, turns) },

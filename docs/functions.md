@@ -55,6 +55,8 @@ Each worker loads its own copy of your code and opens its own read-only connecti
 
 A query on a worker can do everything a query can, with the same results and errors. Like action workers, each has its own copy of your modules, so a module-level variable a query reads isn't shared with the main thread. It also gets the same read limit and the same time limit. One that runs past its time limit is stopped with its worker, even in the middle of `while (true) {}`. A new worker takes its place.
 
+The dashboard uses a query worker too, to [sort or filter a large table](./dashboard.md#finding-data), one page at a time.
+
 Two cases run on the main thread from then on: a query that uses a function handle, and every query if the workers can't load your code (with a warning). After a deploy, or a change to environment variables, no result from the old code is delivered: queries running on the old code's workers run again on the new code.
 
 Each worker costs about 15–30 MB of memory once it has started; workers beyond the first stop again after 30 idle seconds. Measured with `bun scripts/bench-query-workers.ts`: 2,000 per-user subscribers to one query, on a 20-core machine.

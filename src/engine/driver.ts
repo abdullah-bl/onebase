@@ -692,11 +692,43 @@ export class PostgresDriver implements Driver {
     });
   }
 
-  read<T>(fn: (tx: Exec) => Promise<T>): Promise<T> {
-    return this.sql.begin(async (tx: any) => {
-      await tx.unsafe("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY");
-      return whileOpen(this.exec(tx), fn);
-    }) as Promise<T>;
+  /**
+   * Nothing waits for the answer to BEGIN, which comes with the first statement's, or to COMMIT,
+   * which has nothing to save. So a read takes as many trips to the database as its statements do.
+   */
+  async read<T>(fn: (tx: Exec) => Promise<T>): Promise<T> {
+    const conn: any = await this.sql.reserve();
+    /** Statements that failed, or aren't answered yet. */
+    let open = 1;
+    const begun = conn`BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY`.execute().then(() => open--);
+    begun.catch(() => {});
+    const unsafe = async (sql: string, params: unknown[]) => {
+      open++;
+      const rows = await conn.unsafe(sql, params);
+      open--;
+      return rows;
+    };
+    let ended: Promise<{ command: string }>;
+    let result: T;
+    try {
+      result = await whileOpen(this.exec({ unsafe }), fn);
+    } finally {
+      // The next one to use the connection gets it once all of this has been answered.
+      ended = conn`COMMIT`.execute();
+      ended.catch(() => {});
+      conn.release();
+    }
+    if (open) {
+      // Maybe one that `fn` caught or didn't wait for: then what it returns can't be trusted.
+      await begun;
+      if ((await ended).command !== "COMMIT") {
+        // As Bun's sql.begin() says it.
+        throw new Bun.SQL.PostgresError("COMMIT was rolled back by the server because the transaction was already aborted", {
+          code: "ERR_POSTGRES_COMMIT_ROLLED_BACK",
+        });
+      }
+    }
+    return result;
   }
 
   write<T>(fn: (tx: Exec) => Promise<T>): Promise<T> {

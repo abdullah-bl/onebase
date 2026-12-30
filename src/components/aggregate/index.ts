@@ -21,7 +21,8 @@ import {
 } from "..";
 import { defineSchema, defineTable, type DataModelFromSchema } from "../../schema";
 import { v } from "../../values";
-import { at, compareItems, compareKeys, countBefore, insert, remove, type Item, type NodeDoc, type Store } from "./btree";
+import type { Cover, ItemChange } from "../../engine/totals";
+import { at, before, compareItems, countBefore, insert, remove, type Edge, type Item, type NodeDoc, type Store } from "./btree";
 
 export { compareKeys } from "./btree";
 
@@ -50,6 +51,13 @@ type Config = {
 const DEFAULT_NODE_SIZE = 32;
 const { query, mutation, internalMutation } = componentServer<DataModelFromSchema<typeof schema>, Config>();
 type Ctx = { db: any; config: Config };
+/**
+ * What the engine gives components besides that, for totals only (see engine/totals.ts): a live
+ * query says which items its answer depends on, a write which item it took out and put in.
+ */
+type Totals<T> = { totals: T };
+type TotalsReader = { read<T>(read: (db: any) => Promise<{ value: T; covers?: Cover[] }>): Promise<T> };
+type TotalsWriter = { patch(id: string, value: object, items: ItemChange): Promise<void> };
 
 /** Node reads cached for the length of one call: a query walks the same top nodes again and again. */
 function store(db: any): Store {
@@ -90,29 +98,39 @@ function storedKey(key: unknown): unknown {
   return JSON.parse(json);
 }
 
-async function getTree(ctx: Ctx, namespace: unknown) {
-  return ctx.db.query("trees").withIndex("by_ns", (q: any) => q.eq("ns", nsKey(namespace))).unique();
+type Tree = { _id: string; root: string; count: number; sum: number };
+
+async function getTree(db: any, namespace: unknown): Promise<Tree | null> {
+  return db.query("trees").withIndex("by_ns", (q: any) => q.eq("ns", nsKey(namespace))).unique();
 }
 
-async function addItem(ctx: Ctx, namespace: unknown, x: Item) {
+/**
+ * Takes an item out of a namespace, puts one in, or both: a changed document is one change, so that
+ * live queries can tell when it makes no difference to them. Returns whether it found the one to take out.
+ */
+async function update(ctx: Ctx, namespace: unknown, out: { k: unknown; id: string } | null, added: Item | null): Promise<boolean> {
   const s = store(ctx.db);
-  let tree = await getTree(ctx, namespace);
-  if (!tree) {
-    const root = await s.newNode({ leaf: true, items: [], children: [] });
-    const id = await ctx.db.insert("trees", { ns: nsKey(namespace), root, count: 0, sum: 0 });
-    tree = { _id: id, root, count: 0, sum: 0 };
+  let tree = await getTree(ctx.db, namespace);
+  let removed: Item | null = null;
+  if (tree && out) {
+    const r = await remove(s, tree.root, out);
+    removed = r.removed;
+    if (removed) tree = { ...tree, root: r.root, count: tree.count - 1, sum: tree.sum - removed.s };
   }
-  const root = await insert(s, tree.root, x, ctx.config.maxNodeSize ?? DEFAULT_NODE_SIZE);
-  await ctx.db.patch(tree._id, { root, count: tree.count + 1, sum: tree.sum + x.s });
-}
-
-async function removeItem(ctx: Ctx, namespace: unknown, key: { k: unknown; id: string }): Promise<boolean> {
-  const tree = await getTree(ctx, namespace);
-  if (!tree) return false;
-  const { root, removed } = await remove(store(ctx.db), tree.root, key);
-  if (!removed) return false;
-  await ctx.db.patch(tree._id, { root, count: tree.count - 1, sum: tree.sum - removed.s });
-  return true;
+  if (added) {
+    if (!tree) {
+      const root = await s.newNode({ leaf: true, items: [], children: [] });
+      const id = await ctx.db.insert("trees", { ns: nsKey(namespace), root, count: 0, sum: 0 });
+      tree = { _id: id, root, count: 0, sum: 0 };
+    }
+    const root = await insert(s, tree.root, added, ctx.config.maxNodeSize ?? DEFAULT_NODE_SIZE);
+    tree = { ...tree, root, count: tree.count + 1, sum: tree.sum + added.s };
+  }
+  if (tree && (removed || added)) {
+    const { root, count, sum } = tree;
+    await (ctx as unknown as Totals<TotalsWriter>).totals.patch(tree._id, { root, count, sum }, { removed: removed ?? undefined, added: added ?? undefined });
+  }
+  return removed !== null;
 }
 
 /** What a document of the followed table contributes, or null when `filter` leaves it out. */
@@ -129,15 +147,28 @@ const bound = v.optional(v.object({ key: v.any(), inclusive: v.boolean() }));
 const boundsArg = v.optional(v.object({ lower: bound, upper: bound }));
 type Bound = { key: unknown; inclusive: boolean } | undefined;
 
-/** Items before the start (or after the end) of all items with this key. */
-const startOf = (key: unknown) => (x: Item) => compareKeys(x.k, key) < 0;
-const endOf = (key: unknown) => (x: Item) => compareKeys(x.k, key) <= 0;
+/** Reads a namespace's tree, or answers `none` if there isn't one. `covers` are the items the answer depends on. */
+function overTree<T>(ctx: unknown, namespace: unknown, none: T, read: (s: Store, tree: Tree) => Promise<{ value: T; covers?: Cover[] }>): Promise<T> {
+  return (ctx as Totals<TotalsReader>).totals.read(async (db) => {
+    const tree = await getTree(db, namespace);
+    return tree ? read(store(db), tree) : { value: none };
+  });
+}
 
-/** Positions (in key order) of the first item within the bounds and just past the last. */
-async function range(s: Store, tree: { root: string; count: number }, bounds?: { lower?: Bound; upper?: Bound }) {
-  const lower = bounds?.lower ? await countBefore(s, tree.root, bounds.lower.inclusive ? startOf(bounds.lower.key) : endOf(bounds.lower.key)) : { count: 0, sum: 0 };
-  const upper = bounds?.upper ? await countBefore(s, tree.root, bounds.upper.inclusive ? endOf(bounds.upper.key) : startOf(bounds.upper.key)) : null;
-  return { lower, upper };
+/** Whether a key is plain data, which can be kept with a live query and sent to other threads. */
+const plain = (k: unknown): boolean => k === null || typeof k === "string" || typeof k === "boolean" || Number.isFinite(k) || (Array.isArray(k) && k.every(plain));
+/** A copy, since the app may change an array it passed or got. */
+const kept = (e: Edge | undefined): Edge | undefined => e && { ...e, k: Array.isArray(e.k) ? structuredClone(e.k) : e.k };
+const covering = (...covers: Cover[]): Cover[] | undefined =>
+  covers.every((c) => [c.from, c.to].every((e) => !e || plain(e.k))) ? covers.map((c) => ({ of: c.of, from: kept(c.from), to: kept(c.to) })) : undefined;
+
+/** Positions (in key order) of the first item within the bounds and just past the last, and the edges between items there. */
+async function range(s: Store, tree: Tree, bounds?: { lower?: Bound; upper?: Bound }) {
+  const from: Edge | undefined = bounds?.lower && { k: bounds.lower.key, after: !bounds.lower.inclusive };
+  const to: Edge | undefined = bounds?.upper && { k: bounds.upper.key, after: bounds.upper.inclusive };
+  const lower = from ? await countBefore(s, tree.root, before(from)) : { count: 0, sum: 0 };
+  const upper = to ? await countBefore(s, tree.root, before(to)) : { count: tree.count, sum: tree.sum };
+  return { lower, upper, from, to };
 }
 
 const out = (x: Item | null) => (x ? { key: x.k, id: x.id, sumValue: x.s } : null);
@@ -145,25 +176,23 @@ const out = (x: Item | null) => (x ? { key: x.k, id: x.id, sumValue: x.s } : nul
 /** How many items (within `bounds`, if given). */
 const count = query({
   args: { namespace: v.optional(v.any()), bounds: boundsArg },
-  handler: async (ctx, { namespace, bounds }) => {
-    const tree = await getTree(ctx, namespace);
-    if (!tree) return 0;
-    if (!bounds) return tree.count;
-    const { lower, upper } = await range(store(ctx.db), tree, bounds);
-    return Math.max(0, (upper?.count ?? tree.count) - lower.count);
-  },
+  handler: (ctx, { namespace, bounds }) =>
+    overTree(ctx, namespace, 0, async (s, tree) => {
+      const { lower, upper, from, to } = await range(s, tree, bounds);
+      return { value: Math.max(0, upper.count - lower.count), covers: covering({ of: "count", from, to }) };
+    }),
 });
 
 /** The total of sumValue over the items (within `bounds`, if given). */
 const sum = query({
   args: { namespace: v.optional(v.any()), bounds: boundsArg },
-  handler: async (ctx, { namespace, bounds }) => {
-    const tree = await getTree(ctx, namespace);
-    if (!tree) return 0;
-    if (!bounds) return tree.sum;
-    const { lower, upper } = await range(store(ctx.db), tree, bounds);
-    return (upper?.sum ?? tree.sum) - lower.sum;
-  },
+  handler: (ctx, { namespace, bounds }) =>
+    overTree(ctx, namespace, 0, async (s, tree) => {
+      const { lower, upper, from, to } = await range(s, tree, bounds);
+      // With fractions in the tree, items outside the bounds can change the last digits too.
+      const whole = [tree.sum, lower.sum, upper.sum].every(Number.isSafeInteger);
+      return { value: upper.sum - lower.sum, covers: whole ? covering({ of: "sum", from, to }) : undefined };
+    }),
 });
 
 /**
@@ -172,44 +201,39 @@ const sum = query({
  */
 const indexOf = query({
   args: { namespace: v.optional(v.any()), key: v.any(), id: v.optional(v.string()), order: v.optional(v.union(v.literal("asc"), v.literal("desc"))) },
-  handler: async (ctx, { namespace, key, id, order }) => {
-    const tree = await getTree(ctx, namespace);
-    if (!tree) return 0;
-    const s = store(ctx.db);
-    const k = storedKey(key);
-    if (order === "desc") {
-      const upTo = id === undefined ? endOf(k) : (x: Item) => compareItems(x, { k, id }) <= 0;
-      return tree.count - (await countBefore(s, tree.root, upTo)).count;
-    }
-    const before = id === undefined ? startOf(k) : (x: Item) => compareItems(x, { k, id }) < 0;
-    return (await countBefore(s, tree.root, before)).count;
-  },
+  handler: (ctx, { namespace, key, id, order }) =>
+    overTree(ctx, namespace, 0, async (s, tree) => {
+      const edge: Edge = { k: storedKey(key), id, after: order === "desc" };
+      const { count } = await countBefore(s, tree.root, before(edge));
+      return order === "desc"
+        ? { value: tree.count - count, covers: covering({ of: "count", from: edge }) }
+        : { value: count, covers: covering({ of: "count", to: edge }) };
+    }),
 });
+
+/** An item stays at its position for as long as it's there and as many come before it (in "desc" order: after it). */
+const atPosition = (ctx: unknown, namespace: unknown, index: number, order: "asc" | "desc" = "asc") =>
+  overTree(ctx, namespace, null, async (s, tree) => {
+    if (!Number.isInteger(index) || index < 0 || index >= tree.count) return { value: null, covers: covering({ of: "count" }) };
+    const x = (await at(s, tree.root, order === "desc" ? tree.count - 1 - index : index))!;
+    const [from, to] = [false, true].map((after): Edge => ({ k: x.k, id: x.id, after }));
+    return { value: out(x), covers: covering({ of: "items", from, to }, order === "desc" ? { of: "count", from: to } : { of: "count", to: from }) };
+  });
 
 /** The item at a 0-based position, in key order or (with order: "desc") from the largest. */
 const atIndex = query({
   args: { namespace: v.optional(v.any()), index: v.number(), order: v.optional(v.union(v.literal("asc"), v.literal("desc"))) },
-  handler: async (ctx, { namespace, index, order }) => {
-    const tree = await getTree(ctx, namespace);
-    if (!tree || !Number.isInteger(index) || index < 0 || index >= tree.count) return null;
-    return out(await at(store(ctx.db), tree.root, order === "desc" ? tree.count - 1 - index : index));
-  },
+  handler: (ctx, { namespace, index, order }) => atPosition(ctx, namespace, index, order),
 });
 
 const min = query({
   args: { namespace: v.optional(v.any()) },
-  handler: async (ctx, { namespace }) => {
-    const tree = await getTree(ctx, namespace);
-    return tree?.count ? out(await at(store(ctx.db), tree.root, 0)) : null;
-  },
+  handler: (ctx, { namespace }) => atPosition(ctx, namespace, 0),
 });
 
 const max = query({
   args: { namespace: v.optional(v.any()) },
-  handler: async (ctx, { namespace }) => {
-    const tree = await getTree(ctx, namespace);
-    return tree?.count ? out(await at(store(ctx.db), tree.root, tree.count - 1)) : null;
-  },
+  handler: (ctx, { namespace }) => atPosition(ctx, namespace, 0, "desc"),
 });
 
 /** Items in key order (or "desc"), a page at a time; pass back continueCursor for the next page. */
@@ -221,26 +245,26 @@ const paginate = query({
     numItems: v.number(),
     order: v.optional(v.union(v.literal("asc"), v.literal("desc"))),
   },
-  handler: async (ctx, { namespace, bounds, cursor, numItems, order }) => {
-    const tree = await getTree(ctx, namespace);
-    if (!tree) return { page: [], isDone: true, continueCursor: cursor ?? "" };
-    const s = store(ctx.db);
-    const { lower, upper } = await range(s, tree, bounds);
-    const first = lower.count;
-    const end = upper?.count ?? tree.count;
-    const last = cursor ? (JSON.parse(cursor) as { k: unknown; id: string }) : null;
-    const page: Item[] = [];
-    if (order === "desc") {
-      let i = last ? (await countBefore(s, tree.root, (x) => compareItems(x, last) < 0)).count - 1 : end - 1;
-      for (; i >= first && page.length < numItems; i--) page.push((await at(s, tree.root, i))!);
-      const isDone = i < first;
-      return { page: page.map(out), isDone, continueCursor: page.length ? JSON.stringify({ k: page.at(-1)!.k, id: page.at(-1)!.id }) : (cursor ?? "") };
-    }
-    let i = last ? (await countBefore(s, tree.root, (x) => compareItems(x, last) <= 0)).count : first;
-    for (; i < end && page.length < numItems; i++) page.push((await at(s, tree.root, i))!);
-    const isDone = i >= end;
-    return { page: page.map(out), isDone, continueCursor: page.length ? JSON.stringify({ k: page.at(-1)!.k, id: page.at(-1)!.id }) : (cursor ?? "") };
-  },
+  handler: (ctx, { namespace, bounds, cursor, numItems, order }) =>
+    overTree(ctx, namespace, { page: [] as ReturnType<typeof out>[], isDone: true, continueCursor: cursor ?? "" }, async (s, tree) => {
+      const { lower, upper, from, to } = await range(s, tree, bounds);
+      const desc = order === "desc";
+      const last = cursor ? (JSON.parse(cursor) as { k: unknown; id: string }) : null;
+      // Where the page starts: after the last item of the one before, or at the bound.
+      const start: Edge | undefined = last ? { ...last, after: !desc } : desc ? to : from;
+      const begin = last ? (await countBefore(s, tree.root, before(start!))).count : desc ? upper.count : lower.count;
+      const page: Item[] = [];
+      let i = desc ? begin - 1 : begin;
+      for (; (desc ? i >= lower.count : i < upper.count) && page.length < numItems; i += desc ? -1 : 1) page.push((await at(s, tree.root, i))!);
+      const isDone = desc ? i < lower.count : i >= upper.count;
+      // It isn't the last page for as long as the item after it is there, so that one matters too.
+      const next = isDone ? null : (await at(s, tree.root, i))!;
+      const end: Edge | undefined = next ? { k: next.k, id: next.id, after: !desc } : desc ? from : to;
+      return {
+        value: { page: page.map(out), isDone, continueCursor: page.length ? JSON.stringify({ k: page.at(-1)!.k, id: page.at(-1)!.id }) : (cursor ?? "") },
+        covers: covering({ of: "items", ...(desc ? { from: end, to: start } : { from: start, to: end }) }),
+      };
+    }),
 });
 
 /** Whether the aggregate has caught up with its table (it counts only part of it while backfilling). */
@@ -260,7 +284,7 @@ const insertItem = mutation({
   args: { namespace: v.optional(v.any()), key: v.any(), id: v.string(), sumValue: v.optional(v.number()) },
   handler: async (ctx, { namespace, key, id, sumValue }) => {
     manualOnly(ctx.config);
-    await addItem(ctx, namespace, { k: storedKey(key), id, s: sumValue ?? 0 });
+    await update(ctx, namespace, null, { k: storedKey(key), id, s: sumValue ?? 0 });
     return null;
   },
 });
@@ -269,7 +293,7 @@ const deleteItem = mutation({
   args: { namespace: v.optional(v.any()), key: v.any(), id: v.string() },
   handler: async (ctx, { namespace, key, id }) => {
     manualOnly(ctx.config);
-    return removeItem(ctx, namespace, { k: storedKey(key), id });
+    return update(ctx, namespace, { k: storedKey(key), id }, null);
   },
 });
 
@@ -280,8 +304,10 @@ const replaceItem = mutation({
   },
   handler: async (ctx, { from, to }) => {
     manualOnly(ctx.config);
-    if (!(await removeItem(ctx, from.namespace, { k: storedKey(from.key), id: from.id }))) throw new Error(`Item ${from.id} isn't in the aggregate.`);
-    await addItem(ctx, to.namespace, { k: storedKey(to.key), id: to.id, s: to.sumValue ?? 0 });
+    const item = { k: storedKey(to.key), id: to.id, s: to.sumValue ?? 0 };
+    const within = nsKey(from.namespace) === nsKey(to.namespace);
+    if (!(await update(ctx, from.namespace, { k: storedKey(from.key), id: from.id }, within ? item : null))) throw new Error(`Item ${from.id} isn't in the aggregate.`);
+    if (!within) await update(ctx, to.namespace, null, item);
     return null;
   },
 });
@@ -294,17 +320,13 @@ const onChange = internalMutation({
     for (const change of changes) {
       const before = change.before ? itemOf(ctx.config, change.before) : null;
       const after = change.after ? itemOf(ctx.config, change.after) : null;
-      if (
-        before &&
-        after &&
-        nsKey(before.namespace) === nsKey(after.namespace) &&
-        compareItems(before.item, after.item) === 0 &&
-        before.item.s === after.item.s
-      ) {
+      if (before && after && nsKey(before.namespace) === nsKey(after.namespace)) {
+        if (compareItems(before.item, after.item) === 0 && before.item.s === after.item.s) continue;
+        await update(ctx, after.namespace, before.item, after.item);
         continue;
       }
-      if (before) await removeItem(ctx, before.namespace, before.item);
-      if (after) await addItem(ctx, after.namespace, after.item);
+      if (before) await update(ctx, before.namespace, before.item, null);
+      if (after) await update(ctx, after.namespace, null, after.item);
     }
     return null;
   },
@@ -325,7 +347,7 @@ const clear = mutation({
   args: { namespace: v.optional(v.any()) },
   handler: async (ctx, { namespace }) => {
     manualOnly(ctx.config);
-    const tree = await getTree(ctx, namespace);
+    const tree = await getTree(ctx.db, namespace);
     if (!tree) return null;
     const s = store(ctx.db);
     const drop = async (id: string): Promise<void> => {
@@ -334,7 +356,7 @@ const clear = mutation({
       await s.deleteNode(id);
     };
     await drop(tree.root);
-    await ctx.db.delete(tree._id);
+    await s.deleteNode(tree._id);
     return null;
   },
 });

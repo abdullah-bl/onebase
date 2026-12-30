@@ -8,6 +8,8 @@ import type { Runtime } from "./runtime";
 const MAX_RUNNING_JOBS = 20;
 /** Finished, failed and canceled jobs are kept this long. */
 const KEEP_FINISHED_MS = 7 * 86400_000;
+/** Every state but pending by name: for "not pending", Postgres, MySQL and libSQL read the whole table instead of the (state, run_at) index. */
+export const FORGET_OLD_JOBS = "DELETE FROM _scheduled WHERE state IN ('running', 'done', 'failed', 'canceled') AND run_at < ?";
 
 /** A running job's lease, as text that sorts by time (13 digits until the year 2286). */
 export const leaseMark = (at: number) => `lease:${String(Math.floor(at)).padStart(13, "0")}`;
@@ -38,7 +40,7 @@ export class Scheduler {
    */
   async start(onHeartbeat?: () => void) {
     const { runtime } = this;
-    await runtime.withWriter((tx) => tx.run("DELETE FROM _scheduled WHERE state <> 'pending' AND run_at < ?", [Date.now() - KEEP_FINISHED_MS]));
+    await runtime.withWriter((tx) => tx.run(FORGET_OLD_JOBS, [Date.now() - KEEP_FINISHED_MS]));
     await this.recoverInterrupted();
     this.poke();
     // With a shared database, pick up jobs left by instances that went away.

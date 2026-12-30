@@ -31,6 +31,41 @@ export function emptyLog(db: Database) {
   }
 }
 
+/** The log may grow by this much during a copy at any speed… */
+const LOG_FREE_BYTES = 256 * 2 ** 20;
+/** …and by this much a millisecond from then on. */
+const LOG_BYTES_PER_MS = 16_000;
+/** Writes are held back for at most this long at a time, so that small ones get their turn behind a huge one. */
+const LOG_MAX_WAIT_MS = 250;
+
+/**
+ * How long to hold writes back while the database is copied, so that writes going flat out all the
+ * while neither fill the disk nor outrun emptying the log. Only growth counts: the file may be big
+ * from before. (Where an undone transaction left it bigger than the log in it, the log fills that
+ * first, unseen; it's room on the disk that was already taken.)
+ */
+export class LogBudget {
+  private free = LOG_FREE_BYTES;
+  /** Time the growth so far should still take. */
+  private owedMs = 0;
+
+  constructor(
+    private size: number,
+    private now: number,
+  ) {}
+
+  /** Given the log's size now: milliseconds to wait before more is written, or 0. */
+  wait(size: number, now: number): number {
+    const grown = Math.max(0, size - this.size);
+    const over = Math.max(0, grown - this.free);
+    this.free -= grown - over;
+    this.owedMs = Math.max(0, this.owedMs + over / LOG_BYTES_PER_MS - (now - this.now));
+    this.size = size;
+    this.now = now;
+    return Math.min(this.owedMs, LOG_MAX_WAIT_MS);
+  }
+}
+
 /**
  * What's wrong with the SQLite file at `path`, or null. quick_check skips the slow index comparison,
  * which a copy can't get wrong. `mapped`: read the file through memory-mapping, all of it (SQLite

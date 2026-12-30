@@ -8,7 +8,7 @@ import { describeFullDisk, diskRoom, StorageFullError } from "./disk";
 import { mysqlDialect, newId, postgresDialect, sqliteDialect, vector32, vectorDistanceCos, type Dialect } from "./dialect";
 import { alreadyFinished, unguardedFetch } from "./guard";
 import type { Logger } from "./runtime";
-import { copyDatabase, findDamage, snapshotOnThread } from "./snapshot";
+import { copyDatabase, findDamage, LogBudget, snapshotOnThread } from "./snapshot";
 import { VectorCache, withVectorCache } from "./vectors";
 
 export type Row = Record<string, any>;
@@ -184,12 +184,7 @@ const MAX_PAGES = 4294967294;
 const FULL_FOR_MS = 60_000;
 /** Pages in the log at which a commit moves them into the database: SQLite's default. */
 const CHECKPOINT_PAGES = 1000;
-/**
- * While a backup copies the database the log can't start over. Past this size it may only grow this
- * fast, so that writes going flat out all the while neither fill the disk nor outrun emptying it.
- */
-const COPY_LOG_BYTES = 256 * 2 ** 20;
-const COPY_LOG_BYTES_PER_MS = 16_000;
+/** How often a backup looks at the log's size while it copies the database (see LogBudget). */
 const COPY_LOG_CHECK_MS = 20;
 /** A group commit closes after this many writes or this long, even while more are waiting. */
 const GROUP_MAX_WRITES = 512;
@@ -290,6 +285,8 @@ export class SqliteDriver implements Driver {
   private lastFull = -Infinity;
   /** Backups reading the database now: meanwhile their threads look after the log (see snapshot.ts). */
   private copying = 0;
+  /** Ends the watch on the log that those backups share. */
+  private stopPacing: (() => void) | null = null;
 
   constructor(readonly path: string) {
     const vectorMb = envNumber("ONEBASE_VECTOR_MEMORY_MB") ?? VECTOR_MEMORY_MB;
@@ -644,14 +641,18 @@ export class SqliteDriver implements Driver {
 
   /** snapshotOnThread(), with the log left to it until it's done with the database. */
   private async snapshotAside(to: string, mmapBytes: number, signal?: AbortSignal): Promise<string | null> {
-    let pace: ReturnType<typeof setInterval> | null = setInterval(this.logPacer(), COPY_LOG_CHECK_MS);
+    let copied = false;
     const onCopied = () => {
-      if (!pace) return;
-      clearInterval(pace);
-      pace = null;
-      if (--this.copying === 0) this.writer.run(`PRAGMA wal_autocheckpoint = ${CHECKPOINT_PAGES}`);
+      if (copied) return;
+      copied = true;
+      if (--this.copying > 0) return;
+      this.stopPacing?.();
+      this.writer.run(`PRAGMA wal_autocheckpoint = ${CHECKPOINT_PAGES}`);
     };
-    if (this.copying++ === 0) this.writer.run("PRAGMA wal_autocheckpoint = 0");
+    if (this.copying++ === 0) {
+      this.writer.run("PRAGMA wal_autocheckpoint = 0");
+      this.stopPacing = this.paceLog();
+    }
     try {
       return await snapshotOnThread({ from: this.path, to, mmapBytes, signal, onCopied });
     } finally {
@@ -659,18 +660,27 @@ export class SqliteDriver implements Driver {
     }
   }
 
-  /** Called regularly, it holds the next writes back when the log is big and has grown fast since (see COPY_LOG_BYTES). */
-  private logPacer(): () => void {
-    let before = 0;
-    return () => {
-      const size = statSync(`${this.path}-wal`, { throwIfNoEntry: false })?.size ?? 0;
-      const wait = (size - before) / COPY_LOG_BYTES_PER_MS - COPY_LOG_CHECK_MS;
-      before = size;
-      if (size <= COPY_LOG_BYTES || wait <= 0) return;
+  /** Holds writes back when they make the log grow too fast for a backup, until the returned function is called. */
+  private paceLog(): () => void {
+    const size = () => statSync(`${this.path}-wal`, { throwIfNoEntry: false })?.size ?? 0;
+    const budget = new LogBudget(size(), performance.now());
+    let stop!: () => void;
+    const stopped = new Promise<void>((resolve) => (stop = resolve));
+    let pausing = false;
+    const timer = setInterval(() => {
+      const wait = budget.wait(size(), performance.now());
+      if (!wait || pausing) return;
+      pausing = true;
+      // One pause at a time, in the writes' own queue: those already waiting go first.
       void this.writes.run(async () => {
         this.commitGroup();
-        await Bun.sleep(wait);
+        await Promise.race([Bun.sleep(wait), stopped]);
+        pausing = false;
       });
+    }, COPY_LOG_CHECK_MS);
+    return () => {
+      clearInterval(timer);
+      stop();
     };
   }
 

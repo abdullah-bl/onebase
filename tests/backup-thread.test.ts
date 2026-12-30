@@ -3,12 +3,12 @@
 
 import { afterAll, afterEach, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { backupNow, removeAbandonedCopies, restore, startBackups } from "../src/backup";
 import { SqliteDriver } from "../src/engine/driver";
-import { emptyLog } from "../src/engine/snapshot";
+import { emptyLog, LogBudget } from "../src/engine/snapshot";
 import { newId } from "../src/ids";
 import { fakeS3 } from "./fake-s3";
 
@@ -144,32 +144,96 @@ test("the log is emptied but for the last bit, and not waited for when a read ho
   expect(left().checkpointed).toBe(left().log);
 });
 
-test("writes that would make a backup's log huge are held back, and others aren't", async () => {
-  const { driver } = open();
-  driver.writer.run("PRAGMA wal_autocheckpoint = 0");
+test("only a log that grows a lot, and fast, holds writes back", () => {
+  const MB = 2 ** 20;
+  // Big from before, then cut by the first write and filled again: nothing to wait for.
+  const old = new LogBudget(4000 * MB, 0);
+  expect(old.wait(4000 * MB, 20)).toBe(0);
+  expect(old.wait(4001 * MB, 40)).toBe(0);
+  expect(old.wait(64 * MB, 60)).toBe(0);
+  expect(old.wait(200 * MB, 80)).toBe(0);
+
+  // Flat out, 2 MB every 20 ms: free up to 256 MB, then waits that keep it to 16 MB a second.
+  const fast = new LogBudget(0, 0);
+  let size = 0;
+  let now = 0;
+  for (; size < 256 * MB; ) expect(fast.wait((size += 2 * MB), (now += 20))).toBe(0);
+  const from = now;
+  for (let i = 0; i < 1000; i++) now += 20 + fast.wait((size += 2 * MB), now);
+  expect((size - 256 * MB) / (now - from)).toBeLessThan(17_000);
+  expect((size - 256 * MB) / (now - from)).toBeGreaterThan(12_000);
+
+  // Slowly, for as long as it likes.
+  const slow = new LogBudget(0, 0);
+  for (let i = 1; i <= 100_000; i++) expect(slow.wait(i * 200_000, i * 20)).toBe(0);
+
+  // One huge write: short waits, with turns for others in between, until it's paid off.
+  const huge = new LogBudget(0, 0);
+  expect(huge.wait(656 * MB, 20)).toBe(250);
+  expect(huge.wait(656 * MB, 520)).toBe(250);
+  expect(huge.wait(656 * MB, 40_000)).toBe(0);
+});
+
+test("a log that was big before the backup holds nothing back", async () => {
+  const { dir, driver } = open();
   const write = (bytes: number) => driver.write((tx) => tx.run("INSERT INTO documents (id, tbl, ct, doc) VALUES (?, 'big', 0, ?)", [newId("big"), JSON.stringify("x".repeat(bytes))]));
+  await write(300 * 2 ** 20);
+  expect(statSync(`${driver.path}-wal`).size).toBeGreaterThan(300 * 2 ** 20);
   const waits: number[] = [];
   const sleep = Bun.sleep;
   Bun.sleep = ((ms: number) => (waits.push(ms), sleep(0))) as typeof Bun.sleep;
   try {
-    const check = (driver as any).logPacer() as () => void;
-    for (let i = 0; i < 12; i++) await write(20_000_000); // 240 MB: under the limit
-    check();
+    const copied = driver.snapshot(join(dir, "copy.sqlite"));
+    await sleep(60); // the log is looked at a few times before anything is written
     await write(10);
+    await copied;
     expect(waits).toEqual([]);
-    for (let i = 0; i < 2; i++) await write(20_000_000);
-    check();
-    await write(10); // behind the pause
-    expect(waits).toHaveLength(1);
-    expect(waits[0]).toBeGreaterThan(2000); // 40 MB at 16 MB a second
-    // Still big, but growing slowly.
-    await write(100_000);
-    check();
-    await write(10);
-    expect(waits).toHaveLength(1);
   } finally {
     Bun.sleep = sleep;
   }
+});
+
+test("writes held back go on in turns, and at once when the last backup has its copy", async () => {
+  const { driver } = open();
+  const write = (bytes: number) => driver.write((tx) => tx.run("INSERT INTO documents (id, tbl, ct, doc) VALUES (?, 'big', 0, ?)", [newId("big"), JSON.stringify("x".repeat(bytes))]));
+  driver.writer.run("PRAGMA wal_autocheckpoint = 0");
+  const waits: number[] = [];
+  const sleep = Bun.sleep;
+  let endless = false;
+  let paused!: () => void;
+  const pause = new Promise<void>((resolve) => (paused = resolve));
+  Bun.sleep = ((ms: number) => (waits.push(ms), endless ? (paused(), new Promise(() => {})) : sleep(0))) as typeof Bun.sleep;
+  const stop = (driver as any).paceLog() as () => void;
+  try {
+    await write(300 * 2 ** 20);
+    while (waits.length < 3) await sleep(1);
+    await write(10);
+    expect(Math.max(...waits)).toBeLessThanOrEqual(250);
+    // A pause that wouldn't end by itself.
+    endless = true;
+    await pause;
+    const held = write(10);
+    stop();
+    await held;
+  } finally {
+    stop();
+    Bun.sleep = sleep;
+  }
+});
+
+test("backups at the same time share the watch on the log, and the last one ends it", async () => {
+  const { dir, driver } = open(5000);
+  let watches = 0;
+  let ended = 0;
+  const paceLog = (driver as any).paceLog.bind(driver);
+  (driver as any).paceLog = () => {
+    watches++;
+    const stop = paceLog();
+    return () => (ended++, expect((driver as any).copying).toBe(0), stop());
+  };
+  await Promise.all([1, 2, 3].map((n) => driver.snapshot(join(dir, `copy${n}.sqlite`))));
+  expect([watches, ended]).toEqual([1, 1]);
+  expect(pragma(driver.writer, "wal_autocheckpoint")).toBe(1000);
 });
 
 test("without a thread the backup is made on the main one, and says so", async () => {

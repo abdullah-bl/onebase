@@ -95,9 +95,9 @@ async function one(workers: number, kind: keyof typeof QUERIES) {
   let seen = 0;
   let allUpdated: () => void = () => {};
   for (let i = 0; i < SUBSCRIBERS; i++) {
-    subs.subscribe("notes:feed", {}, { subject: `user${i}`, issuer: "bench", tokenIdentifier: `bench|user${i}` }, (_u, json) => {
+    subs.subscribe("notes:feed", {}, { subject: `user${i}`, issuer: "bench", tokenIdentifier: `bench|user${i}` }, (_u, result) => {
       seen++;
-      if (marker && json?.includes(marker) && ++updated === SUBSCRIBERS) allUpdated();
+      if (marker && result?.json.includes(marker) && ++updated === SUBSCRIBERS) allUpdated();
     });
   }
   while (seen < SUBSCRIBERS) await Bun.sleep(5);

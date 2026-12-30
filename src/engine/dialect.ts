@@ -99,6 +99,13 @@ const SYSTEM = { _creationTime: "ct", _id: "id" } as Record<string, string>;
 export const systemKind = (path: string): ValueKind | null =>
   path === "_creationTime" ? "ct" : path === "_id" ? "id" : null;
 
+/** The rows on one side of a creation time and id: a condition the index on those two is read from there for. */
+export function besideCreation(d: Dialect, op: "<" | "<=" | ">" | ">=", ct: unknown, id: unknown): { sql: string; params: unknown[] } {
+  // MySQL reads an index from its start for a row comparison.
+  if (d.name === "mysql") return { sql: `(ct ${op[0]} ? OR (ct = ? AND id ${op} ?))`, params: [ct, ct, id] };
+  return { sql: `(ct, id) ${op} (${d.placeholder("ct")}, ${d.placeholder("id")})`, params: [ct, id] };
+}
+
 function sqliteEncode(value: unknown): unknown {
   if (typeof value === "boolean") return value ? 1 : 0;
   if (typeof value === "object" && value !== null) return JSON.stringify(value);

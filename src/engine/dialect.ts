@@ -111,7 +111,10 @@ const authDdl = (time: string) => [
   "CREATE INDEX IF NOT EXISTS _auth_accounts_user ON _auth_accounts(user_id)",
   `CREATE TABLE IF NOT EXISTS _auth_sessions (id TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE, user_id TEXT NOT NULL, created ${time} NOT NULL, expires ${time} NOT NULL, last_used ${time} NOT NULL)`,
   "CREATE INDEX IF NOT EXISTS _auth_sessions_user ON _auth_sessions(user_id)",
+  "CREATE INDEX IF NOT EXISTS _auth_sessions_expires ON _auth_sessions(expires)",
   `CREATE TABLE IF NOT EXISTS _auth_codes (code_hash TEXT PRIMARY KEY, kind TEXT NOT NULL, data TEXT NOT NULL, expires ${time} NOT NULL)`,
+  "CREATE INDEX IF NOT EXISTS _auth_codes_kind ON _auth_codes(kind, expires)",
+  "CREATE INDEX IF NOT EXISTS _auth_codes_expires ON _auth_codes(expires)",
   `CREATE TABLE IF NOT EXISTS _auth_attempts ("key" TEXT PRIMARY KEY, count INTEGER NOT NULL, window_start ${time} NOT NULL)`,
   // MCP: registered agents, approved connections, and their tokens (hashed).
   `CREATE TABLE IF NOT EXISTS _mcp_clients (id TEXT PRIMARY KEY, data TEXT NOT NULL, created ${time} NOT NULL)`,
@@ -421,6 +424,13 @@ const myPath = (path: string) => `'$.${checkPath(path)}'`;
 /** Text columns that are keys need a length in MySQL; binary collation compares them like the other databases do. */
 const MY_TABLE = "ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin";
 const MY_KEY = "VARCHAR(255)";
+
+/** Indexes added after their table was: MySQL has no CREATE INDEX IF NOT EXISTS, so the driver looks which are missing. */
+export const MYSQL_ADDED_INDEXES = [
+  { table: "_auth_sessions", name: "_auth_sessions_expires", columns: "expires" },
+  { table: "_auth_codes", name: "_auth_codes_kind", columns: "kind, expires" },
+  { table: "_auth_codes", name: "_auth_codes_expires", columns: "expires" },
+];
 
 /**
  * MySQL 8 (not MariaDB, whose JSON is plain text and can't be ordered by value). It can't index

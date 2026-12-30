@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { defineComponents } from "../src/components";
-import { actionCache, cached } from "../src/components/action-cache";
+import { actionCache, cached, prefixBounds } from "../src/components/action-cache";
 import type { Driver } from "../src/engine/driver";
 import type { Runtime } from "../src/engine/runtime";
 import { anyApi, action, defineSchema, defineTable, internalAction, internalMutation, mutation, query } from "../src/server";
@@ -61,6 +61,12 @@ const modules = {
     peek: query({ args: { key: v.string() }, handler: (ctx: any, { key }) => ctx.components.cache.peek({ key }) }),
     read: mutation({ args: { key: v.string() }, handler: (ctx: any, { key }) => ctx.components.cache.read({ key }) }),
     write: mutation({ args: { key: v.string(), value: v.any(), claim: v.optional(v.string()) }, handler: (ctx: any, args) => ctx.components.cache.write(args) }),
+    fill: mutation({
+      args: { keys: v.array(v.string()) },
+      handler: async (ctx: any, { keys }) => {
+        for (const key of keys) await ctx.components.cache.write({ key, value: 1 });
+      },
+    }),
     runs: query({ args: {}, handler: async (ctx) => (await ctx.db.query("runs").collect()).length }),
   },
 };
@@ -173,4 +179,60 @@ for (const D of DRIVERS) describe(`${D.name}: action cache`, () => {
     await runtime.runMutation("admin:write", { key: "data:compute:busy", value: "from holder", claim: held.claim });
     expect(await q("admin:peek", { key: "data:compute:busy" })).toMatchObject({ result: "from holder" });
   });
+
+  test("a prefix forgets exactly the keys that start with it, whatever the characters", async () => {
+    // Letters that collations fold or skip, LIKE's wildcards, and the edges of UTF-8 and UTF-16.
+    const chars = ["a", "A", "b", "é", "e\u0301", "ß", "-", "_", "%", "\\", '"', " ", ":", "\u0001", "\ud7ff", "\ue000", "\uffff", "\u{10000}", "😀", "😁", "\u{10ffff}"];
+    if (D.name !== "postgres") chars.push("\0"); // jsonb can't hold it
+    let seed = 7;
+    const pick = (n: number) => (seed = (seed * 48271) % 2147483647) % n;
+    const text = (max: number) => Array.from({ length: pick(max + 1) }, () => chars[pick(chars.length)]).join("");
+    const keys = [...new Set([...Array.from({ length: 150 }, () => text(4)), "\u{10ffff}", "\u{10ffff}a", "a\u{10ffff}", "a\u{10ffff}\u{10ffff}b", "a😀", "a😁"])];
+    const prefixes = ["\u{10ffff}", "a\u{10ffff}", "a\ud83d", "\ud83d", "a\ude00", "nothing", "", ...Array.from({ length: 40 }, () => text(2))];
+    await runtime.runMutation("admin:fill", { keys });
+    for (const prefix of prefixes) {
+      const matching = keys.filter((k) => k.startsWith(prefix));
+      const got = { prefix, n: await runtime.runMutation("admin:invalidate", { prefix }) };
+      expect(got).toEqual({ prefix, n: matching.length });
+      if (matching.length) await runtime.runMutation("admin:fill", { keys: matching });
+    }
+  }, 60_000);
+
+  // Postgres orders text by its collation, so there a prefix still reads the whole cache.
+  test.if(D.name !== "postgres")("a prefix reads the keys that start with it, not the whole cache", async () => {
+    await runtime.runMutation("admin:fill", { keys: Array.from({ length: 200 }, (_, i) => `f:${String(i).padStart(3, "0")}`) });
+    let read = 0;
+    const write = driver.write.bind(driver);
+    driver.write = ((fn: any) =>
+      write((tx) =>
+        fn({
+          ...tx,
+          all: async (sql: string, params?: unknown[]) => {
+            const rows = await tx.all(sql, params);
+            if (sql.includes("cache.entries")) read += rows.length;
+            return rows;
+          },
+        }),
+      )) as Driver["write"];
+    expect(await runtime.runMutation("admin:invalidate", { prefix: "f:01" })).toBe(10);
+    expect(read).toBe(10);
+  });
+});
+
+test("prefixBounds holds every text with the prefix and ends right after them", () => {
+  const order = (a: string, b: string) => Buffer.compare(Buffer.from(a), Buffer.from(b)); // UTF-8 bytes: code point order
+  expect(prefixBounds("f:a")).toEqual({ from: "f:a", before: "f:b" });
+  expect(prefixBounds("")).toEqual({ from: "", before: null });
+  expect(prefixBounds("\u{10ffff}\u{10ffff}")).toEqual({ from: "\u{10ffff}\u{10ffff}", before: null });
+  expect(prefixBounds("a\ud7ff")).toEqual({ from: "a\ud7ff", before: "a\ue000" });
+  expect(prefixBounds("a\uffff")).toEqual({ from: "a\uffff", before: "a\u{10000}" });
+  expect(prefixBounds("a\ud83dz")).toEqual({ from: "a", before: "b" });
+  expect(prefixBounds("x".repeat(500_000)).before).toHaveLength(500_000);
+  for (const prefix of ["f:a", "a\ud7ff", "a\uffff", "😀", "a\u{10ffff}"]) {
+    const { from, before } = prefixBounds(prefix);
+    for (const rest of ["", "\0", "a", "\uffff", "😀", "\u{10ffff}\u{10ffff}"]) {
+      expect(order(from, prefix + rest)).toBeLessThanOrEqual(0);
+      expect(order(prefix + rest, before!)).toBeLessThan(0);
+    }
+  }
 });

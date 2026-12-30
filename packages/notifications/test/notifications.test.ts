@@ -81,6 +81,45 @@ describe("notifications", () => {
     }
   });
 
+  test("list gives what sorting the whole history would, and reads only what it returns", async () => {
+    const app = await open();
+    try {
+      const at = Date.UTC(2026, 0, 1);
+      for (let i = 0; i < 120; i++) {
+        setSystemTime(at + ((i * 37) % 20)); // six notifications in each millisecond, published out of order
+        await publish(app, { subject: `u${i % 4 ? 1 : 2}`, kind: "k", title: `t${i}` });
+      }
+      const rows = await app.driver.read((tx) => tx.all("SELECT ct, doc FROM documents WHERE tbl = 'notes.events'"));
+      const sorted = rows
+        .map((r) => ({ ct: Number(r.ct), ...(JSON.parse(r.doc as string) as { subject: string; title: string; createdAtMs: number }) }))
+        .filter((r) => r.subject === "u1")
+        .sort((a, b) => b.createdAtMs - a.createdAtMs || b.ct - a.ct)
+        .map((r) => r.title);
+      expect(sorted).toHaveLength(90);
+      for (const limit of [undefined, 0, 1, 7, 89, 90, 1000, 2.5, -3, 1e21]) {
+        expect((await list(app, "u1", limit)).map((n) => n.title)).toEqual(sorted.slice(0, limit ?? 50));
+      }
+
+      let read = 0;
+      const original = app.driver.read.bind(app.driver);
+      app.driver.read = ((fn: any) =>
+        original((tx) =>
+          fn({
+            ...tx,
+            all: async (sql: string, params?: unknown[]) => {
+              const found = await tx.all(sql, params);
+              if (sql.includes("notes.events")) read += found.length;
+              return found;
+            },
+          }),
+        )) as typeof app.driver.read;
+      expect(await list(app, "u1", 11)).toHaveLength(11);
+      expect(read).toBe(11);
+    } finally {
+      await app.close();
+    }
+  });
+
   test("the email channel delivers matching severities only", async () => {
     const app = await open();
     try {

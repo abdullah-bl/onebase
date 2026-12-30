@@ -13,6 +13,7 @@ import { join } from "node:path";
 import { startApp } from "../src/app";
 import { DIRECT_UPLOAD_DEFAULT_SECONDS, RESERVATION_GRACE_MS, typeAllowed } from "../src/engine/files";
 import { action, mutation, query, type DirectUploadUrl } from "../src/server";
+import { until } from "./helpers";
 import { v } from "../src/values";
 
 const MAX = 4096;
@@ -228,7 +229,7 @@ for (const [backend, filesUrl] of BACKENDS) describe(`direct uploads (${backend}
     // Deleted, it stays deleted.
     await call("mutation", "files:remove", { id: u.storageId });
     expect((await send(u, "again")).status).toBe(200);
-    expect(await stat(u.storageId)).toBeNull();
+    await until(async () => !(await stat(u.storageId))); // S3 is asked once the mutation has answered
     expect(await call("query", "files:meta", { id: u.storageId })).toBeNull();
     await expect(call("mutation", "files:confirm", { id: u.storageId })).rejects.toThrow("no upload");
 

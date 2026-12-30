@@ -46,3 +46,12 @@ export function countRuns(runtime: Runtime): Record<string, number> {
   }) as typeof runtime.runQuery;
   return runs;
 }
+
+/** Waits for `check` to be true, and fails if that takes longer than `ms`. */
+export async function until(check: () => Promise<boolean> | boolean, ms = 5_000) {
+  const end = Date.now() + ms;
+  while (!(await check())) {
+    if (Date.now() > end) throw new Error(`Still not so after ${ms} ms: ${check}`);
+    await Bun.sleep(5);
+  }
+}

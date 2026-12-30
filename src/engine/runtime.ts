@@ -8,6 +8,7 @@ import { parseCron } from "../cron";
 import type { SchemaDefinition } from "../schema";
 import { isRegisteredFunction, type CronJob, type HttpAction, type HttpRouter, type RegisteredFunction, type UserIdentity } from "../server";
 import { OneBaseError, describeValue, isPlainObject, validate, type AnyValidator } from "../values";
+import { AfterCommit, type AfterCommitWork } from "./after-commit";
 import { ActionPool, defaultActionWorkers, defaultWorkerEntry } from "./action-pool";
 import { defaultQueryWorkers, QUERY_WORKERS_AFTER_MS, QueryPool } from "./query-pool";
 import type { CodeSource } from "./action-wire";
@@ -24,6 +25,7 @@ import { Turns } from "./turns";
 import { envNumber, savepoint, Semaphore, SerialQueue, SqliteDriver, type Driver, type Exec, type Row } from "./driver";
 import {
   CONFIRMED,
+  DELETED,
   DIRECT_UPLOAD_DEFAULT_SECONDS,
   DIRECT_UPLOAD_MAX_SECONDS,
   FileStore,
@@ -211,6 +213,10 @@ export type ConfirmUploadOptions = {
 };
 
 const SWEEP_INTERVAL_MS = 10 * 60_000;
+/** Deleted files whose bytes are gone, noted down together. */
+const REMOVED_PER_WRITE = 500;
+/** A shutdown waits this long at most for the bytes of deleted files. The next start deletes the rest. */
+const FINISH_MS = 2_000;
 
 /** What an environment variable change did. */
 export type EnvChange = {
@@ -334,7 +340,8 @@ type TxState = {
   lost?: { error: unknown };
   writes: Write[];
   scheduled: boolean;
-  afterCommit: (() => Promise<void> | void)[];
+  /** What's left to do after the commit, in the background: see AfterCommit. */
+  afterCommit: AfterCommitWork[];
   /** Auth sessions ended in this transaction; connections using them are signed out after commit. */
   revoked: string[];
   /** Per table hook: how many of `writes` it has been given. */
@@ -420,6 +427,12 @@ export class Runtime {
   /** Scheduled jobs: the timer, claims, leases and recovery (scheduler.ts). */
   private readonly scheduler = new Scheduler(this);
   private uploadSweeper: ReturnType<typeof setInterval> | null = null;
+  private readonly afterCommit = new AfterCommit();
+  /** Calls of finish() still at it. */
+  private finishing = 0;
+  private sweeping = false;
+  /** Deleted files whose bytes are gone, which the database doesn't know yet. */
+  private removed: string[] = [];
   readonly maxUploadBytes: number;
   private lastCreationTime = 0;
   private readonly warnedQueries = new Set<string>();
@@ -1487,9 +1500,51 @@ export class Runtime {
 
   /** Deletes a file's metadata as a write, so queries that read the file see it go; the bytes go once it commits. */
   private async removeFile(state: TxState, id: string) {
+    // Noted down with S3, which may be slow or down. Files on disk are gone at once, and a full disk has no room for a note.
+    const noted = this.files.backend.remote === true && !this.driver.storageFull?.();
     await this.files.deleteMetadata(state.tx, id);
+    if (noted) await this.files.noteDeleted(state.tx, id);
     state.writes.push({ table: "_storage", id, before: null, after: null });
-    state.afterCommit.push(() => this.files.backend.remove(id));
+    state.afterCommit.push(() => this.removeBytes(id, noted));
+  }
+
+  private async removeBytes(id: string, noted = true) {
+    try {
+      await this.files.backend.remove(id);
+    } catch (err) {
+      if (!noted && !this.stopped) await this.withWriter((tx) => this.files.noteDeleted(tx, id)).catch(() => {});
+      throw err;
+    }
+    if (!noted) return;
+    this.removed.push(id);
+    if (this.removed.length >= REMOVED_PER_WRITE) await this.forgetRemoved();
+  }
+
+  /** If this fails, the sweep deletes the same bytes again, which does no harm. */
+  private async forgetRemoved() {
+    const ids = this.removed.splice(0);
+    if (!ids.length || this.stopped) return;
+    try {
+      await this.withWriter((tx) => this.files.forgetDeleted(tx, ids));
+    } catch {}
+  }
+
+  /** Does what committed writes left to do, in the background, and resolves to how much of it was done. */
+  private async finish(works: AfterCommitWork[]): Promise<number> {
+    this.finishing++;
+    try {
+      const { left, error } = await this.afterCommit.run(works);
+      await this.forgetRemoved();
+      if (error) {
+        this.log.warn(
+          `Files: couldn't delete the bytes of ${left} deleted file(s) from ${this.files.backend.description} (${error instanceof Error ? error.message : String(error)}). ` +
+            `Trying again within ${SWEEP_INTERVAL_MS / 60_000} minutes.`,
+        );
+      }
+      return works.length - left;
+    } finally {
+      this.finishing--;
+    }
   }
 
   /** generateUploadUrl(): the Convex-style POST URL; with { direct: true }, a DirectUploadUrl. */
@@ -1571,7 +1626,7 @@ export class Runtime {
       return existing;
     }
     const r = await this.files.reservation(state.tx, id);
-    if (!r || r.size === CONFIRMED) {
+    if (!r || r.size === CONFIRMED || r.size === DELETED) {
       throw new OnebaseError(`confirmUpload(): no upload "${id}". Its URL may have expired; get a new one from generateUploadUrl({ direct: true }).`);
     }
     if (r.size === -1) throw new OnebaseError(`confirmUpload(): upload "${id}" is still in progress.`);
@@ -1635,6 +1690,22 @@ export class Runtime {
       if (gone.length) await this.withWriter((tx) => this.files.dropExpiredReservations(tx, gone, now));
       removed += gone.length;
       if (gone.length < ids.length || this.stopped) return removed;
+    }
+  }
+
+  /** Deletes the bytes of deleted files that are still there: S3 couldn't be reached then, or the server stopped. */
+  async sweepDeleted(): Promise<void> {
+    if (this.sweeping) return; // S3 may take longer than until the next one
+    this.sweeping = true;
+    try {
+      for (let after = ""; !this.stopped && !this.draining; ) {
+        const ids = await this.withReader((tx) => this.files.deletedFiles(tx, after));
+        // One that can't be deleted doesn't keep the others; when none can, it's S3.
+        if (!ids.length || !(await this.finish(ids.map((id) => () => this.removeBytes(id))))) return;
+        after = ids[ids.length - 1]!;
+      }
+    } finally {
+      this.sweeping = false;
     }
   }
 
@@ -2155,9 +2226,11 @@ export class Runtime {
       limit ? this.withinLimit("mutation", limit, (deadline) => attempt(deadline.exec(tx))) : attempt(tx),
     );
     if (revoked.length) this.notifyRevoked(revoked);
-    for (const fn of afterCommit) await fn();
     if (scheduled) this.pokeScheduler();
-    if (writes.length) await this.notifyCommit({ writes, settle: opts.settle });
+    const told = writes.length ? this.notifyCommit({ writes, settle: opts.settle }) : null;
+    // Everyone has heard of it, whatever happens now.
+    if (afterCommit.length) void this.finish(afterCommit);
+    await told;
     return value;
   }
 
@@ -2302,8 +2375,10 @@ export class Runtime {
       void this.sweepUploads()
         .then((n) => n && this.log.info(`Uploads: deleted ${n} unconfirmed upload(s).`))
         .catch((err) => this.log.error(`Uploads: ${err instanceof Error ? err.message : String(err)}`));
+    const sweepDeleted = () => void this.sweepDeleted().catch((err) => this.log.error(`Files: ${err instanceof Error ? err.message : String(err)}`));
     sweep();
-    this.uploadSweeper = setInterval(sweep, SWEEP_INTERVAL_MS);
+    sweepDeleted();
+    this.uploadSweeper = setInterval(() => (sweep(), sweepDeleted()), SWEEP_INTERVAL_MS);
     this.uploadSweeper.unref?.();
     await this.startCrons();
   }
@@ -2327,6 +2402,8 @@ export class Runtime {
       if (Date.now() >= until) return false;
       await new Promise((r) => setTimeout(r, 20));
     }
+    const finishUntil = Math.min(until, Date.now() + FINISH_MS);
+    while (this.finishing > 0 && Date.now() < finishUntil) await new Promise((r) => setTimeout(r, 20));
     return true;
   }
 
@@ -2342,6 +2419,7 @@ export class Runtime {
 
   stop() {
     this.stopped = true;
+    this.afterCommit.stop();
     this.actionPool?.stop();
     this.queryPool?.stop();
     this.cronRunner?.stop();

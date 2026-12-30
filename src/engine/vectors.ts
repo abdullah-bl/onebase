@@ -21,7 +21,7 @@ const LOG_TRIM = 1024;
 /** Rows read in one go while loading. Everything else on this thread waits that long. */
 const LOAD_PAGE = 256;
 /** A search loads or catches up on this many rows itself. More than that happens apart, without holding up other reads. */
-const AT_ONCE = 256;
+export const AT_ONCE = 256;
 /** An index this many changes behind may be loaded again, if that's less work than catching up. */
 const MANY_CHANGES = 1024;
 /** How often an index loaded apart catches up with what was written meanwhile, before a search takes over. */
@@ -573,8 +573,11 @@ export class VectorCache {
   /** Smaller indexes aren't worth a worker. */
   minWorkerFloats = MIN_WORKER_FLOATS;
   private readonly tables = new Map<string, VectorTable>();
-  /** Indexes that don't fit in the budget: SQL ranks them until the schema changes or memory frees up. */
-  private readonly tooBig = new Set<string>();
+  /**
+   * Indexes that don't fit in the budget, with how many rows did: they're searched in the file until
+   * the schema changes, memory frees up or the index has become smaller than that.
+   */
+  private readonly tooBig = new Map<string, number>();
   private readonly budget: { left: number };
   private readonly filling = new Map<string, Filling>();
   /** Whole indexes load one after another, so that two don't each take the memory the other needs. */
@@ -591,7 +594,7 @@ export class VectorCache {
   private readonly waiting: (() => void)[] = [];
 
   constructor(
-    private readonly maxBytes: number,
+    readonly maxBytes: number,
     workers = Math.min(MAX_DEFAULT_WORKERS, availableParallelism() - 1),
   ) {
     this.budget = { left: maxBytes };
@@ -660,7 +663,7 @@ export class VectorCache {
       if (fill.state === "ready") {
         fill.table.usedAt = Date.now();
         this.tables.set(fill.name, fill.table);
-      } else this.tooBig.add(fill.name);
+      } else this.tooBig.set(fill.name, fill.table.size);
     }
     if (!this.tables.size) return;
     const log = await logEnds(tx);
@@ -677,7 +680,7 @@ export class VectorCache {
         this.fill(name, table);
       } else if (!(await this.catchUp(tx, name, table, log.last))) {
         this.drop(name);
-        if (!this.mightFitLater(table)) this.tooBig.add(name);
+        if (!this.mightFitLater(table)) this.tooBig.set(name, table.size);
       }
     }
     for (const [name, table] of this.tables) if (table.wasteful) this.drop(name);
@@ -759,6 +762,12 @@ export class VectorCache {
     return false;
   }
 
+  /** An index was searched in the file and has this many rows: if it shrank enough to fit, the next search loads it. */
+  counted(name: string, rows: number) {
+    const fitted = this.tooBig.get(name);
+    if (fitted !== undefined && rows < fitted * 0.9) this.tooBig.delete(name);
+  }
+
   /** Runs on a worker, outside the read queue, so that other searches and reads carry on meanwhile. */
   private async searchOnWorker(table: VectorTable, vector: number[], limit: number, filter: VectorMatch | null) {
     this.workers ??= new VectorWorkers(this.workerCount, (reason) => {
@@ -803,7 +812,7 @@ export class VectorCache {
         if (!fitted) this.release(table);
       }
       if (!fitted) {
-        if (!this.mightFitLater(table)) this.tooBig.add(name);
+        if (!this.mightFitLater(table)) this.tooBig.set(name, table.size);
         return null;
       }
       this.tables.set(name, table);

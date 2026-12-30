@@ -20,6 +20,10 @@ The server closes idle connections after 120 seconds, so a client pings (WebSock
 are fine; the server answers them) at least once a minute, reconnects with backoff, and
 re-sends its auth token, subscriptions and queued calls in that order.
 
+A client that can't send ping frames, like a browser, can find out whether an open connection
+still works with `{ "type": "sub", "id": 0, "path": "" }`: every server answers it with an error
+for `id` 0. The answer comes after anything already on its way, which can take a while on a slow network.
+
 A client that reads more slowly than its live queries change doesn't get every result in between:
 while messages to it are waiting to be sent, the server keeps only the newest result of each query
 and sends it once the client has caught up. Results never go backwards, and an answer to a call

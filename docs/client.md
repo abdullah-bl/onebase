@@ -44,7 +44,7 @@ stop(); // unsubscribe
 ```
 
 The client uses one WebSocket:
-- It reconnects with backoff and re-subscribes automatically.
+- It reconnects with backoff and re-subscribes automatically. In a browser it does so at once when the network comes back or the page is shown again.
 - `client.onConnectionChange(state => ...)` reports `"connecting"`, `"open"` or `"closed"`.
 - Live queries receive only [what changed](./client-protocol.md#deltas-optional), and nothing after a reconnect if nothing did. A document that didn't change is the same object in the next result, so `React.memo` rows and the like skip it.
 - If the connection drops before a call is answered, the call rejects instead of being retried silently, so you never run a mutation twice by accident.

@@ -8,6 +8,7 @@ import type { Driver } from "../src/engine/driver";
 import type { Runtime } from "../src/engine/runtime";
 import { defineSchema, defineTable, mutation, query } from "../src/server";
 import { v } from "../src/values";
+import { SubscriptionManager } from "../src/engine/sync";
 import { DRIVERS, openRuntime } from "./helpers";
 
 const components = defineComponents({ here: presence({ heartbeatInterval: 10_000, heartbeatTimer: 500 }) });
@@ -48,6 +49,17 @@ for (const D of DRIVERS) describe(`${D.name}: presence`, () => {
     throw new Error("timed out waiting");
   };
 
+  /** Runs one of the component's own functions, as the scheduler would. */
+  const own = (fn: string, args: Record<string, unknown> = {}) => runtime.runMutation(`components/here:${fn}`, args, { allowInternal: true, source: "dashboard" });
+  const stored = (table: "presence" | "beats", sessionId: string) =>
+    runtime.adminRead((db) => db.query(`here.${table}`).filter((q: any) => q.eq(q.field("sessionId"), sessionId)).unique()) as Promise<any>;
+  const change = (table: "presence" | "beats", sessionId: string, fields: Record<string, unknown>) =>
+    runtime.adminWrite(async (db) => {
+      const doc = await db.query(`here.${table}`).filter((q: any) => q.eq(q.field("sessionId"), sessionId)).unique();
+      await db.patch(doc!._id, fields);
+    });
+  const pendingChecks = () => runtime.adminRead((_db, tx) => tx.all("SELECT id FROM _scheduled WHERE state = 'pending' AND fn = 'components/here:checkSession'"));
+
   test("a heartbeat shows the session online, and disconnect marks it offline", async () => {
     await runtime.runMutation("admin:heartbeat", { room: "lobby", user: "ada", sessionId: "s1" });
     const [entry] = await list("lobby");
@@ -69,17 +81,17 @@ for (const D of DRIVERS) describe(`${D.name}: presence`, () => {
   test("the scheduled check marks a quiet session offline", async () => {
     await runtime.runMutation("admin:heartbeat", { room: "lobby", user: "ada", sessionId: "s1" });
     // 20s of silence: past the 10s window (plus 500ms grace).
-    let at = 0;
-    await runtime.adminWrite(async (db) => {
-      const row = await db.query("here.presence").withIndex("by_session", (q: any) => q.eq("sessionId", "s1")).unique();
-      at = row!.checkAt as number;
-      await db.patch(row!._id, { lastActive: Date.now() - 20_000 });
-    });
+    const { checkAt: at } = await stored("presence", "s1");
+    const heard = Date.now() - 20_000;
+    await change("presence", "s1", { lastActive: heard - 30_000 });
+    await change("beats", "s1", { at: heard });
     // A check that isn't the live one leaves the session alone.
-    await runtime.runMutation("components/here:checkSession", { sessionId: "s1", at: at - 1 }, { allowInternal: true, source: "dashboard" });
+    await own("checkSession", { sessionId: "s1", at: at - 1 });
     expect((await list("lobby"))[0]!.online).toBe(true);
-    await runtime.runMutation("components/here:checkSession", { sessionId: "s1", at }, { allowInternal: true, source: "dashboard" });
-    expect((await list("lobby"))[0]!.online).toBe(false);
+    await own("checkSession", { sessionId: "s1", at });
+    // Offline, it shows its last heartbeat, however long ago the row was brought up to date.
+    expect((await list("lobby"))[0]!).toMatchObject({ online: false, lastActive: heard });
+    expect(await stored("beats", "s1")).toBeNull();
   });
 
   test("a session keeps one check however many heartbeats it sends", async () => {
@@ -124,6 +136,131 @@ for (const D of DRIVERS) describe(`${D.name}: presence`, () => {
     });
     await runtime.runMutation("components/here:prune", {}, { allowInternal: true, source: "dashboard" });
     expect((await list("lobby")).map((e) => e.user).sort()).toEqual(["live", "recent"]);
+  });
+
+  test("heartbeats that change nothing re-run no live list; a refresh does, once for the whole room", async () => {
+    const people = Array.from({ length: 20 }, (_, i) => ({ room: "lobby", user: `u${i}`, sessionId: `s${i}` }));
+    for (const p of people) await runtime.runMutation("admin:heartbeat", p);
+    const sync = new SubscriptionManager(runtime);
+    let sent = 0;
+    const unsubscribe = sync.subscribe("admin:list", { room: "lobby" }, null, () => void sent++);
+    await Bun.sleep(100);
+    const before = { sent, runs: sync.counts.runs };
+    const written: string[] = [];
+    runtime.onCommit(async (event) => void written.push(...(event.writes ?? []).map((w) => w.table)));
+
+    await Bun.sleep(5);
+    for (let round = 0; round < 3; round++) for (const p of people) await runtime.runMutation("admin:heartbeat", p);
+    await Bun.sleep(100);
+    // One small document per heartbeat, which no list reads.
+    expect(written).toEqual(Array(60).fill("here.beats"));
+    expect({ sent, runs: sync.counts.runs }).toEqual(before);
+
+    await own("refresh");
+    await until(async () => sent > before.sent);
+    await Bun.sleep(100);
+    expect(sent).toBe(before.sent + 1);
+    for (const e of await list("lobby")) expect(e.lastActive).toBe((await stored("beats", `s${e.user.slice(1)}`)).at);
+    // Nobody was heard from since: nothing to send.
+    await own("refresh");
+    await Bun.sleep(100);
+    expect(sent).toBe(before.sent + 1);
+    unsubscribe();
+  });
+
+  test("a refresh reaches every session, however many there are", async () => {
+    const behind = Date.now() - 50_000;
+    await runtime.adminWrite(async (db) => {
+      for (let i = 0; i < 250; i++) {
+        const session = { sessionId: `s${i}`, room: `r${i % 7}`, interval: 300_000 };
+        const beat = await db.get(await db.insert("here.beats", { ...session, at: behind + 40_000, checkDue: Date.now() + 300_000 }));
+        await db.insert("here.presence", { ...session, user: `u${i}`, online: true, lastActive: behind, checkAt: Math.floor(beat!._creationTime) });
+      }
+    });
+    await own("refresh");
+    await until(async () => (await Promise.all([0, 1, 2, 3, 4, 5, 6].map((r) => list(`r${r}`)))).flat().filter((e) => e.lastActive === behind + 40_000).length === 250, 20_000);
+  }, 40_000);
+
+  test("disconnect keeps the last heartbeat's time, and coming back keeps the one check", async () => {
+    for (let i = 0; i < 4; i++) {
+      await runtime.runMutation("admin:heartbeat", { room: "lobby", user: "ada", sessionId: "s1" });
+      await runtime.runMutation("admin:heartbeat", { room: "lobby", user: "ada", sessionId: "s1" });
+      const { at } = await stored("beats", "s1");
+      await runtime.runMutation("admin:disconnect", { sessionId: "s1" });
+      expect((await list("lobby"))[0]!).toMatchObject({ online: false, lastActive: at });
+    }
+    expect(await pendingChecks()).toHaveLength(1);
+    // The check that finds it gone forgets its beat.
+    await change("beats", "s1", { at: Date.now() - 20_000 });
+    await own("checkSession", { sessionId: "s1", at: (await stored("presence", "s1")).checkAt });
+    expect(await stored("beats", "s1")).toBeNull();
+    expect((await stored("presence", "s1")).checkAt).toBeUndefined();
+  });
+
+  test("a session that heartbeats another room moves there, and a user's tabs are separate", async () => {
+    for (const sessionId of ["tab1", "tab2"]) await runtime.runMutation("admin:heartbeat", { room: "a", user: "ada", sessionId });
+    await runtime.runMutation("admin:heartbeat", { room: "b", user: "ada", sessionId: "tab2" });
+    expect([(await list("a")).length, (await list("b")).length]).toEqual([1, 1]);
+    await runtime.runMutation("admin:disconnect", { sessionId: "tab1" });
+    expect([(await list("a"))[0]!.online, (await list("b"))[0]!.online]).toEqual([false, true]);
+    expect(await pendingChecks()).toHaveLength(2);
+  });
+
+  test("a row deleted by hand comes back with the next heartbeat, and its beat is forgotten if there's none", async () => {
+    for (const sessionId of ["back", "gone"]) {
+      await runtime.runMutation("admin:heartbeat", { room: "lobby", user: sessionId, sessionId });
+      await runtime.adminWrite(async (db) => db.delete((await db.query("here.presence").withIndex("by_session", (q: any) => q.eq("sessionId", sessionId)).unique())!._id));
+      await change("beats", sessionId, { checkDue: Date.now() - 1 });
+    }
+    await runtime.runMutation("admin:heartbeat", { room: "lobby", user: "back", sessionId: "back" });
+    await own("refresh");
+    expect((await list("lobby")).map((e) => e.user)).toEqual(["back"]);
+    expect(await stored("beats", "gone")).toBeNull();
+    expect(Math.floor((await stored("beats", "back"))._creationTime)).toBe((await stored("presence", "back")).checkAt);
+  });
+
+  // Before `beats`, the listed row had the last heartbeat and when the check is due.
+  describe("sessions stored by an older onebase", () => {
+    const old = async (sessionId: string, fields: Record<string, unknown>) => {
+      const row = { room: "lobby", user: sessionId, sessionId, online: true, lastActive: Date.now(), interval: 10_000, ...fields };
+      await runtime.adminWrite((db) => db.insert("here.presence", row));
+      return row as typeof row & { checkAt: number };
+    };
+    const online = async () => Object.fromEntries((await list("lobby")).map((e) => [e.user, e.online]));
+
+    test("their pending checks still take them offline, or wait for them", async () => {
+      const now = Date.now();
+      const silent = await old("silent", { lastActive: now - 20_000, checkAt: now - 9_500 });
+      const fresh = await old("fresh", { lastActive: now - 2_000, checkAt: now - 1 });
+      const left = await old("left", { online: false, disconnectedAt: now - 1_000, checkAt: now - 1 });
+      for (const row of [silent, fresh, left]) await own("checkSession", { sessionId: row.sessionId, at: row.checkAt });
+      expect(await online()).toEqual({ silent: false, fresh: true, left: false });
+      expect((await list("lobby")).find((e) => e.user === "silent").lastActive).toBe(silent.lastActive);
+      // Only the fresh one is checked again.
+      expect(await pendingChecks()).toHaveLength(1);
+    });
+
+    test("a heartbeat starts a check of its own, and the pending one then does nothing", async () => {
+      const row = await old("ada", { lastActive: Date.now() - 20_000, checkAt: Date.now() - 1 });
+      await runtime.runMutation("admin:heartbeat", { room: "lobby", user: "ada", sessionId: "ada" });
+      await own("checkSession", { sessionId: "ada", at: row.checkAt });
+      expect(await online()).toEqual({ ada: true });
+      expect(await pendingChecks()).toHaveLength(1);
+    });
+
+    test("going back to it and forward again leaves nobody online for ever", async () => {
+      await runtime.runMutation("admin:heartbeat", { room: "lobby", user: "ada", sessionId: "ada" });
+      const now = Date.now();
+      // The older onebase started a check of its own and heard from the session last.
+      await change("beats", "ada", { at: now - 90_000, checkDue: now - 80_000 });
+      await change("presence", "ada", { lastActive: now - 3_000, checkAt: now + 7_500 });
+      await own("checkSession", { sessionId: "ada", at: now + 7_500 });
+      expect(await online()).toEqual({ ada: true });
+      await change("presence", "ada", { lastActive: now - 20_000 });
+      await own("checkSession", { sessionId: "ada", at: now + 7_500 });
+      expect(await online()).toEqual({ ada: false });
+      expect((await list("lobby"))[0]!.lastActive).toBe(now - 20_000);
+    });
   });
 
   test("reconnecting flips a session back online", async () => {

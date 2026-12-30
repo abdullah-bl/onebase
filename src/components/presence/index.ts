@@ -35,12 +35,28 @@ const schema = defineSchema({
     disconnectedAt: v.optional(v.number()),
     /** The heartbeat interval this session last asked for. */
     interval: v.number(),
-    /** When the session's one live check is due; a check due at any other time does nothing. */
+    /**
+     * The session's one live check; a check with any other `at` does nothing. It's the millisecond in
+     * which the session's document in `beats` was created (before there was `beats`: when the check is due).
+     */
     checkAt: v.optional(v.number()),
   })
     .index("by_room", ["room", "online", "lastActive"])
     .index("by_session", ["sessionId"])
     .index("by_online_disconnectedAt", ["online", "disconnectedAt"]),
+  /**
+   * The last heartbeat of each online session. Apart from `presence`, which `list` reads: there,
+   * every heartbeat would send the whole room to everyone in it.
+   */
+  beats: defineTable({
+    sessionId: v.string(),
+    at: v.number(),
+    /** When the live check runs next. */
+    checkDue: v.number(),
+    // As in the session's row, so that its check needn't read that.
+    room: v.string(),
+    interval: v.number(),
+  }).index("by_room", ["room"]),
 });
 
 const { query, mutation, internalMutation } = componentServer<DataModelFromSchema<typeof schema>, InternalConfig>();
@@ -52,12 +68,28 @@ const intervalFor = (config: Config, override?: number) =>
   Math.max(1_000, override === undefined ? (config.heartbeatInterval ?? 10_000) : Math.min(override, MAX_SESSION_INTERVAL));
 const staleAfter = (config: Config, interval: number) => interval + (config.heartbeatTimer ?? 5_000);
 
-/** Makes this the session's one live check, due `delayMs` from now. */
-async function scheduleCheck(ctx: { db: any; scheduler: any }, id: unknown, sessionId: string, delayMs: number) {
-  const at = Date.now() + delayMs;
-  await ctx.scheduler.runAfter(delayMs, checkSession, { sessionId, at });
-  await ctx.db.patch(id, { checkAt: at });
-}
+/** Online sessions whose `lastActive` one `refresh` transaction brings up to date. Few, so that on a shared database it seldom meets their heartbeats. */
+const REFRESH_BATCH = 50;
+/** The pause between two of them, so that not every room's list is sent at the same moment. */
+const REFRESH_PAUSE_MS = 100;
+
+const rowOf = (db: any, sessionId: string) => db.query("presence").withIndex("by_session", (q: any) => q.eq("sessionId", sessionId)).unique();
+
+/**
+ * The session's beat, by the `checkAt` its row has. By creation time because every database looks
+ * that up directly: Postgres reads all of a table that's too new to have statistics rather than use
+ * an index of its own, and then the heartbeats of several instances conflict.
+ */
+const beatOf = async (db: any, sessionId: string, checkAt: number | undefined) =>
+  checkAt === undefined
+    ? null
+    : db
+        .query("beats")
+        .withIndex("by_creation_time", (q: any) => q.gte("_creationTime", checkAt).lt("_creationTime", checkAt + 1))
+        .filter((q: any) => q.eq(q.field("sessionId"), sessionId))
+        .first();
+/** The `checkAt` that finds this beat. In whole milliseconds: MySQL rounds a stored number's last digits. */
+const checkOf = (beat: any) => Math.floor(beat._creationTime);
 
 /**
  * Records a heartbeat, making sure a check is due to mark the session offline if it goes quiet.
@@ -82,13 +114,22 @@ const heartbeat = mutation({
     const now = Date.now();
     const interval = intervalFor(ctx.config, args.interval);
     const window = staleAfter(ctx.config, interval);
-    const row = await ctx.db.query("presence").withIndex("by_session", (q: any) => q.eq("sessionId", args.sessionId)).unique();
-    const id = row?._id ?? (await ctx.db.insert("presence", { room: args.room, user: args.user, sessionId: args.sessionId, online: true, lastActive: now, interval }));
-    if (row) await ctx.db.patch(row._id, { room: args.room, user: args.user, online: true, lastActive: now, disconnectedAt: undefined, interval });
-    // A live check re-arms itself, so it covers this heartbeat too. Schedule a new one only if
-    // there's none, the last one is overdue, or a shorter interval needs an earlier one.
-    const due = row?.checkAt;
-    if (due === undefined || due <= now || due > now + window) await scheduleCheck(ctx, id, args.sessionId, window);
+    const row = await rowOf(ctx.db, args.sessionId);
+    let beat = await beatOf(ctx.db, args.sessionId, row?.checkAt);
+    // A live check re-arms itself, so it covers this heartbeat too. Start a new one only if there's
+    // none, the last one is overdue, or a shorter interval needs an earlier one.
+    const covered = beat && beat.checkDue > now && beat.checkDue <= now + window;
+    if (covered) await ctx.db.patch(beat._id, { at: now, room: args.room, interval });
+    else {
+      if (beat) await ctx.db.delete(beat._id);
+      beat = await ctx.db.get(await ctx.db.insert("beats", { sessionId: args.sessionId, at: now, checkDue: now + window, room: args.room, interval }));
+      await ctx.scheduler.runAfter(window, checkSession, { sessionId: args.sessionId, at: checkOf(beat) });
+    }
+    const session = { room: args.room, user: args.user, online: true, lastActive: now, interval, checkAt: checkOf(beat) };
+    if (!row) await ctx.db.insert("presence", { ...session, sessionId: args.sessionId });
+    // Written only if it changes, because everyone watching the room is sent the change.
+    else if (!covered || !row.online || row.room !== args.room || row.user !== args.user || row.interval !== interval)
+      await ctx.db.patch(row._id, { ...session, disconnectedAt: undefined });
     return null;
   },
 });
@@ -97,19 +138,55 @@ const heartbeat = mutation({
 const checkSession = internalMutation({
   args: { sessionId: v.string(), at: v.number() },
   handler: async (ctx, { sessionId, at }) => {
-    const row = await ctx.db.query("presence").withIndex("by_session", (q: any) => q.eq("sessionId", sessionId)).unique();
+    const now = Date.now();
+    // Checks again under the same `at`, so the listed row needn't change.
+    const again = (delayMs: number) => ctx.scheduler.runAfter(delayMs, checkSession, { sessionId, at });
+    const beat = await beatOf(ctx.db, sessionId, at);
+    if (beat) {
+      const left = beat.at + staleAfter(ctx.config, beat.interval) - now;
+      if (left >= 0) {
+        await again(left);
+        await ctx.db.patch(beat._id, { checkDue: now + left });
+        return null;
+      }
+      await ctx.db.delete(beat._id);
+    }
+    const row = await rowOf(ctx.db, sessionId);
     if (!row || row.checkAt !== at) return null; // a newer check took over
-    if (!row.online) {
-      await ctx.db.patch(row._id, { checkAt: undefined });
-      return null;
+    if (row.online && !beat) {
+      // A session from before there was `beats`: its row has its last heartbeat.
+      const left = row.lastActive + staleAfter(ctx.config, row.interval) - now;
+      if (left >= 0) {
+        await again(left);
+        return null;
+      }
     }
-    const window = staleAfter(ctx.config, row.interval);
-    const quietFor = Date.now() - row.lastActive;
-    if (quietFor > window) {
-      await ctx.db.patch(row._id, { online: false, disconnectedAt: Date.now(), checkAt: undefined });
-      return null;
-    }
-    await scheduleCheck(ctx, row._id, sessionId, window - quietFor);
+    await ctx.db.patch(row._id, { checkAt: undefined, ...(row.online ? offline(row, beat, now) : {}) });
+    return null;
+  },
+});
+
+/** What going offline changes in a session's row: its last heartbeat, exactly, and when it was given up on. */
+const offline = (row: any, beat: any, now: number) => ({ online: false, lastActive: Math.max(row.lastActive, beat?.at ?? 0), disconnectedAt: now });
+
+/**
+ * Every minute: brings the listed `lastActive` of online sessions up to their last heartbeat, a
+ * room at a time, so a live list hears of all of its sessions' heartbeats once a minute.
+ */
+const refresh = internalMutation({
+  args: { cursor: v.optional(v.string()) },
+  handler: async (ctx, { cursor }) => {
+    const now = Date.now();
+    const { page, isDone, continueCursor } = await ctx.db.query("beats").withIndex("by_room").paginate({ cursor: cursor ?? null, numItems: REFRESH_BATCH });
+    await Promise.all(
+      page.map(async (beat: any) => {
+        const row = await rowOf(ctx.db, beat.sessionId);
+        if (row?.online && row.checkAt === checkOf(beat)) {
+          if (beat.at > row.lastActive) await ctx.db.patch(row._id, { lastActive: beat.at });
+        } else if (beat.checkDue < now) await ctx.db.delete(beat._id); // no check did: an older onebase ran in between
+      }),
+    );
+    if (!isDone) await ctx.scheduler.runAfter(REFRESH_PAUSE_MS, refresh, { cursor: continueCursor });
     return null;
   },
 });
@@ -118,9 +195,9 @@ const checkSession = internalMutation({
 const disconnect = mutation({
   args: { sessionId: v.string() },
   handler: async (ctx, { sessionId }) => {
-    const row = await ctx.db.query("presence").withIndex("by_session", (q: any) => q.eq("sessionId", sessionId)).unique();
+    const row = await rowOf(ctx.db, sessionId);
     if (!row || !row.online) return false;
-    await ctx.db.patch(row._id, { online: false, disconnectedAt: Date.now() });
+    await ctx.db.patch(row._id, offline(row, await beatOf(ctx.db, sessionId, row.checkAt), Date.now()));
     return true;
   },
 });
@@ -151,8 +228,11 @@ const prune = internalMutation({
 export const definition = defineComponent({
   name: "presence",
   schema,
-  functions: { heartbeat, list, disconnect, checkSession, prune },
-  crons: () => [{ name: "prune", schedule: { minutes: 1 }, fn: prune }],
+  functions: { heartbeat, list, disconnect, checkSession, refresh, prune },
+  crons: () => [
+    { name: "refresh", schedule: { minutes: 1 }, fn: refresh },
+    { name: "prune", schedule: { minutes: 1 }, fn: prune },
+  ],
 });
 
 // ---- Types for the app ----

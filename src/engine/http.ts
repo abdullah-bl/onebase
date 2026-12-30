@@ -466,7 +466,7 @@ export function serve(opts: ServeOptions): Server<SocketData> {
     let waiting = newest.get(ws);
     if (!waiting) newest.set(ws, (waiting = new Map()));
     waiting.delete(id); // so that it goes to the end
-    waiting.set(id, { update, json });
+    waiting.set(id, json === undefined ? { update } : { update: {}, json }); // the JSON is enough: the value would take several times its memory
   };
 
   const reply = (ws: ServerWebSocket<SocketData>, msg: { requestId: number }) => {

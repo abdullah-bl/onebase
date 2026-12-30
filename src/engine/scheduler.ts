@@ -127,9 +127,14 @@ export class Scheduler {
     }
     // The other kind's jobs have to wait, and there may be any number of them due before the next one of this kind.
     const kind = kinds[0]!;
-    const fns = (await this.runtime.driver.dialect.pendingFunctions(tx)).map((f) => ({ fn: f.fn, at: Number(f.at) })).filter((f) => this.kindOf(f.fn) === kind);
-    fns.sort((a, b) => a.at - b.at);
+    const fns = await this.pendingOf(tx, kind);
     return fns.length ? { at: fns[0]!.at, only: { kind, fns } } : null;
+  }
+
+  /** The functions of this kind that have pending jobs, the one with the earliest job first. */
+  private async pendingOf(tx: Exec, kind: Kind) {
+    const fns = (await this.runtime.driver.dialect.pendingFunctions(tx)).map((f) => ({ fn: f.fn, at: Number(f.at) })).filter((f) => this.kindOf(f.fn) === kind);
+    return fns.sort((a, b) => a.at - b.at);
   }
 
   /** Before a shutdown: starts no more jobs. The ones already running finish on their own (see `running`). */
@@ -237,7 +242,14 @@ export class Scheduler {
       .withWriter(async (tx) => {
         // Counted again here: more slots may have come free while this waited its turn to write.
         const room = { mutation: this.room("mutation"), other: this.room("other") };
-        const due = await this.due(tx, only ? room[only.kind] : Math.max(room.mutation, room.other), only);
+        const limit = only ? room[only.kind] : Math.max(room.mutation, room.other);
+        const due = await this.due(tx, limit, only);
+        // More may be due than these. Mutations don't wait for the actions that are ahead of them.
+        if (!only && due.length === limit && room.mutation > 0) {
+          const taken = new Set(due.map((job) => job.id));
+          const fns = await this.pendingOf(tx, "mutation");
+          for (const job of await this.due(tx, room.mutation, { kind: "mutation", fns })) if (!taken.has(job.id)) due.push(job);
+        }
         // Those there's no slot for stay in the queue: the lookup after this one looks past them.
         const jobs = due.filter((job) => room[this.kindOf(job.fn)]-- > 0);
         if (!jobs.length) return jobs;

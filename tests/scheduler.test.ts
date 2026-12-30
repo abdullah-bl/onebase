@@ -160,6 +160,16 @@ for (const D of DRIVERS) {
       expect((runtime as any).scheduler.ending.size).toBe(0);
     }, 60_000);
 
+    test("due mutations don't wait for older actions either when slots of both kinds are free", async () => {
+      await runtime.withWriter((tx) => insertJobs(tx, [...jobs("jobs:look", 500, (i) => i), ...jobs("jobs:note", 30, (i) => 1000 + i)]));
+      const scheduler = (runtime as any).scheduler;
+      const started: string[] = [];
+      scheduler.runJob = async (job: Row) => (started.push(job.id), new Promise(() => {}));
+      await scheduler.runDue();
+      scheduler.drain();
+      expect(started).toEqual([...jobs("jobs:look", ACTIONS, () => 0), ...jobs("jobs:note", MUTATIONS, () => 0)].map((j) => j.id));
+    });
+
     test("jobs that end together each get their own result", async () => {
       await runtime.withWriter((tx) => insertJobs(tx, jobs("jobs:fail", 20, (i) => i)));
       await runtime.startScheduler();
@@ -316,7 +326,7 @@ for (const D of DRIVERS) {
         await scheduler.runDue();
         scheduler.drain();
         await until(() => scheduler.running === 0, "the claimed jobs");
-        expect(await done()).toBe(2 * ACTIONS);
+        expect(await done()).toBe(2 * ACTIONS + 2); // and the two mutations, though 3,000 jobs were due before them
         driver.write = write;
         expect(updates.map(([sql]) => /SET (.*?) WHERE/.exec(sql)![1]).slice(0, 3)).toEqual(["error = ?", "state = ?, error = ?", "state = 'running', run_at = ?, error = ?"]);
         if (!mysql)

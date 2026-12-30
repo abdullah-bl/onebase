@@ -1,6 +1,7 @@
 // Scheduled jobs (ctx.scheduler.runAfter / runAt): the timer for the next due job, claiming and
 // running jobs, and getting back the ones a stopped server left behind. Crons are CronRunner's.
 
+import { BY_FUNCTION, BY_TIME } from "./dialect";
 import type { Exec } from "./driver";
 import type { Runtime } from "./runtime";
 
@@ -103,7 +104,7 @@ export class Scheduler {
     }
     // The other kind's jobs have to wait, and there may be any number of them due before the next one of this kind.
     const kind = kinds[0]!;
-    const fns = (await tx.all(this.runtime.driver.dialect.pendingFunctions)).map((r) => ({ fn: r.fn as string, at: Number(r.at) })).filter((f) => this.kindOf(f.fn) === kind);
+    const fns = (await this.runtime.driver.dialect.pendingFunctions(tx)).map((f) => ({ fn: f.fn, at: Number(f.at) })).filter((f) => this.kindOf(f.fn) === kind);
     fns.sort((a, b) => a.at - b.at);
     return fns.length ? { at: fns[0]!.at, only: { kind, fns } } : null;
   }
@@ -190,12 +191,14 @@ export class Scheduler {
   /** The jobs due first, at most `limit`. */
   private async due(tx: Exec, limit: number, only: Next["only"]): Promise<Job[]> {
     const now = Date.now();
-    if (!only) return (await tx.all("SELECT id, fn, args FROM _scheduled WHERE state = 'pending' AND run_at <= ? ORDER BY run_at LIMIT ?", [now, limit])) as Job[];
+    if (!only) return (await tx.all(`SELECT ${BY_TIME} id, fn, args FROM _scheduled WHERE state = 'pending' AND run_at <= ? ORDER BY run_at LIMIT ?`, [now, limit])) as Job[];
     // The first `limit` jobs are jobs of the `limit` functions whose first job is due earliest.
     const fns = only.fns.filter((f) => f.at <= now).slice(0, limit);
     if (!fns.length) return [];
-    const ofOne = "SELECT * FROM (SELECT id, fn, args, run_at FROM _scheduled WHERE state = 'pending' AND fn = ? AND run_at <= ? ORDER BY run_at LIMIT ?) AS j";
-    return (await tx.all(`${fns.map(() => ofOne).join(" UNION ALL ")} ORDER BY run_at LIMIT ?`, [...fns.flatMap((f) => [f.fn, now, limit]), limit])) as Job[];
+    // What's due is picked from each function's first jobs: with run_at in the inner condition, a planner could use the index by time.
+    const { pendingByFn } = this.runtime.driver.dialect;
+    const ofOne = `SELECT * FROM (SELECT ${BY_FUNCTION} id, fn, args, run_at FROM _scheduled WHERE ${pendingByFn} AND fn = ? ORDER BY run_at LIMIT ?) AS j WHERE run_at <= ?`;
+    return (await tx.all(`${fns.map(() => ofOne).join(" UNION ALL ")} ORDER BY run_at LIMIT ?`, [...fns.flatMap((f) => [f.fn, limit, now]), limit])) as Job[];
   }
 
   private async runDue(only: Next["only"]) {

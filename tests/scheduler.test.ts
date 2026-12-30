@@ -158,28 +158,57 @@ for (const D of DRIVERS) {
       }
     }, 60_000);
 
-    test("looks for the next job in an index, whatever waits", async () => {
-      await runtime.withWriter((tx) => insertJobs(tx, [...jobs("jobs:wait", 3000, (i) => i), ...jobs("jobs:note", 2, (i) => 5000 + i)]));
-      const scheduler = (runtime as any).scheduler;
-      const asked: [string, unknown[]][] = [];
-      const plans = await runtime.withReader(async (tx) => {
-        const spy = { ...tx, all: (sql: string, params: unknown[] = []) => (asked.push([sql, params]), tx.all(sql, params)) } as Exec;
-        for (let i = 0; i < SLOTS; i++) scheduler.runningJobs.set(`x${i}`, "other");
-        const next = await scheduler.next(spy);
-        expect(next).toEqual({ at: 5000, only: { kind: "mutation", fns: [{ fn: "jobs:note", at: 5000 }] } });
-        expect((await scheduler.due(spy, SLOTS, next.only)).map((j: Row) => j.id)).toEqual(["note0", "note1"]);
-        scheduler.runningJobs.clear();
-        const explain = D.name === "mysql" ? "EXPLAIN FORMAT=TREE " : D.name === "postgres" ? "EXPLAIN " : "EXPLAIN QUERY PLAN ";
-        return Promise.all(asked.map(async ([sql, params]) => JSON.stringify(await tx.all(explain + sql, params))));
-      });
-      expect(asked).toHaveLength(2); // two statements, not one for each waiting job
-      for (const plan of plans) {
-        expect(plan).toContain("_scheduled_by_fn");
-        expect(plan).not.toMatch(/_scheduled_pending|SCAN _scheduled|SCAN s\b|Seq Scan|Table scan on _scheduled/);
+    test("looks for the next jobs in an index, whatever waits and however old the statistics are", async () => {
+      const mysql = D.name === "mysql";
+      const run = (sql: string) => driver.write((tx) => tx.run(sql));
+      // The planner knows an empty table; then the jobs come.
+      if (mysql) await run("ALTER TABLE _scheduled STATS_AUTO_RECALC = 0");
+      if (D.name !== "libsql") await run(mysql ? "ANALYZE TABLE _scheduled" : "ANALYZE _scheduled");
+      try {
+        await runtime.withWriter((tx) => insertJobs(tx, [...jobs("jobs:look", 3000, (i) => i), ...jobs("jobs:note", 2, (i) => 5000 + i)]));
+        if (mysql) await run("FLUSH TABLES _scheduled"); // forget what it noticed since
+        const scheduler = (runtime as any).scheduler;
+        await runtime.withReader(async (tx) => {
+          const asked: [string, unknown[]][] = [];
+          const spy: Exec = {
+            ...tx,
+            get: (sql, params = []) => (asked.push([sql, params]), tx.get(sql, params)),
+            all: (sql, params = []) => (asked.push([sql, params]), tx.all(sql, params)),
+          };
+          const rowsRead = async () => (await tx.all("SHOW SESSION STATUS LIKE 'Handler_read%'")).reduce((n, r) => n + Number(Object.values(r)[1]), 0);
+          /** What `work` asked the database, after checking that it read few of the 3,002 jobs. */
+          const cheap = async (index: string, work: () => Promise<any>) => {
+            asked.length = 0;
+            const before = mysql ? await rowsRead() : 0;
+            const result = await work();
+            if (mysql) expect((await rowsRead()) - before).toBeLessThan(200);
+            else
+              for (const [sql, params] of asked) {
+                const plan = JSON.stringify(await tx.all((D.name === "postgres" ? "EXPLAIN " : "EXPLAIN QUERY PLAN ") + sql, params));
+                expect(plan).toContain(index);
+                expect(plan).not.toMatch(/SCAN _scheduled(?! USING COVERING INDEX _scheduled_by_fn)|SCAN s\b|Seq Scan/);
+                expect(plan).not.toContain(index === "_scheduled_pending" ? "_scheduled_by_fn" : "_scheduled_pending");
+              }
+            return result;
+          };
+
+          // (Postgres may sort all the jobs here when it thinks there are none, with or without the other index.)
+          if (D.name !== "postgres") expect((await cheap("_scheduled_pending", () => scheduler.due(spy, SLOTS))).map((j: Row) => j.id)).toEqual(jobs("jobs:look", SLOTS, () => 0).map((j) => j.id));
+
+          for (let i = 0; i < SLOTS; i++) scheduler.runningJobs.set(`x${i}`, "other");
+          const next = await cheap("_scheduled_by_fn", () => scheduler.next(spy));
+          scheduler.runningJobs.clear();
+          expect(next).toEqual({ at: 5000, only: { kind: "mutation", fns: [{ fn: "jobs:note", at: 5000 }] } });
+          expect(asked).toHaveLength(mysql ? 3 : 1); // for two functions, not for each waiting job
+          if (!mysql && D.name !== "postgres") expect(JSON.stringify(await tx.all("EXPLAIN QUERY PLAN " + asked[0]![0]))).toContain("(fn>?)");
+          expect((await cheap("_scheduled_by_fn", () => scheduler.due(spy, SLOTS, next.only))).map((j: Row) => j.id)).toEqual(["note0", "note1"]);
+          // Also when the function that waits longest is one of those looked for.
+          const both = { kind: "other", fns: [{ fn: "jobs:look", at: 0 }, { fn: "jobs:note", at: 5000 }] };
+          expect(await cheap("_scheduled_by_fn", () => scheduler.due(spy, SLOTS, both))).toHaveLength(SLOTS);
+        });
+      } finally {
+        if (mysql) await run("ALTER TABLE _scheduled STATS_AUTO_RECALC = DEFAULT");
       }
-      // One step in the index for each function.
-      if (D.name === "mysql") expect(plans[0]).toContain("skip scan for grouping");
-      else if (D.name !== "postgres") expect(plans[0]).toContain("(state=? AND fn>?)");
     });
 
     test("a database of an older onebase gets the index, and one that doesn't know it can use it", async () => {

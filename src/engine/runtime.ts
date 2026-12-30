@@ -20,7 +20,7 @@ import type { Watchdog } from "./watchdog";
 import { BACKFILL_BATCH, backfilled, coalesce, hookState, readProgress, writeProgress, type HookProgress, type ResolvedHook } from "./hooks";
 import { StorageFullError } from "./disk";
 import { applySchema, DatabaseImpl, newestCreationTime, OnebaseError, readerView, writerView, type ReadSet, type VectorSearchQuery, type Write } from "./database";
-import { isIdForTable, newId } from "./dialect";
+import { besideCreation, isIdForTable, newId } from "./dialect";
 import { Turns } from "./turns";
 import { envNumber, savepoint, Semaphore, SerialQueue, SqliteDriver, type Driver, type Exec, type Row } from "./driver";
 import {
@@ -597,10 +597,8 @@ export class Runtime {
     const d = this.driver.dialect;
     let after: [number, string] = [-1, ""];
     for (;;) {
-      const rows = await all(
-        `SELECT id, ct, doc FROM documents WHERE tbl = ? AND (ct, id) > (${d.placeholder("ct")}, ${d.placeholder("id")}) ORDER BY ct, id LIMIT 500`,
-        [table, ...after],
-      );
+      const next = besideCreation(d, ">", ...after);
+      const rows = await all(`SELECT id, ct, doc FROM documents WHERE tbl = ? AND ${next.sql} ORDER BY ct, id LIMIT 500`, [table, ...next.params]);
       this.checkRows(table, def, rows, found);
       if (rows.length < 500) break;
       after = [Number(rows[rows.length - 1]!.ct), rows[rows.length - 1]!.id as string];
@@ -2315,9 +2313,10 @@ export class Runtime {
       return false;
     }
     const d = this.driver.dialect;
+    const after = besideCreation(d, ">", ...(progress.cursor ?? ([-1, ""] as const)));
     const rows = await state.tx.all(
-      `SELECT id, ct, doc FROM documents WHERE tbl = ? AND (ct, id) > (${d.placeholder("ct")}, ${d.placeholder("id")}) ORDER BY ct, id LIMIT ${BACKFILL_BATCH}`,
-      [hook.table, ...(progress.cursor ?? [-1, ""])],
+      `SELECT id, ct, doc FROM documents WHERE tbl = ? AND ${after.sql} ORDER BY ct, id LIMIT ${BACKFILL_BATCH}`,
+      [hook.table, ...after.params],
     );
     const changes = rows.map((row) => ({
       op: "insert",

@@ -71,6 +71,24 @@ const modules = {
     }),
     get: query({ args: {}, handler: async (ctx) => (await ctx.db.query("counters").first())?.value ?? 0 }),
   },
+  left: {
+    look: query({
+      args: { id: v.id("notes") },
+      handler: async (ctx, { id }) => {
+        const seen: string[] = [];
+        for (let i = 0; i < 4; i++) seen.push(await ctx.db.get(id).then(() => "found", () => "refused"));
+        return seen;
+      },
+    }),
+    behind: mutation({
+      args: { id: v.id("notes") },
+      handler: async (ctx, { id }) => {
+        const trace: unknown[] = [];
+        void ctx.runQuery("left:look" as any, { id }).then((seen) => trace.push(seen), (err: Error) => trace.push(err.message));
+        return trace;
+      },
+    }),
+  },
   made: { up: mutation({ args: { steps: v.array(step) }, handler: (ctx, { steps }) => perform(ctx, steps as Step[], []) }) },
 };
 
@@ -197,6 +215,46 @@ describe.skipIf(!URL_)("postgres: writes share transactions", () => {
     const seen = await Promise.all(Array.from({ length: 20 }, (_, i) => whose.run(i, () => driver.write(async (tx) => (await tx.get("SELECT 1"), whose.getStore())))));
     expect(seen).toEqual(Array.from({ length: 20 }, (_, i) => i));
   });
+
+  test("what a mutation didn't wait for still gets into its answer, if it only had to be refused", async () => {
+    const { runtime } = await start(() => createDriver(URL_!));
+    const id = await runtime.runMutation("notes:add", { text: "left", n: 0 });
+    for (let i = 0; i < 10; i++) {
+      const trace = await runtime.runMutation("left:behind", { id });
+      expect(trace).toEqual([["found", "refused", "refused", "refused"]]);
+    }
+  });
+
+  test("whoever is told that a write was saved finds all of it, whatever the others in its transaction did", async () => {
+    const { driver } = await start(() => createDriver(URL_!));
+    let seed = 7;
+    const random = (n: number) => (seed = (seed * 48271) % 2147483647) % n;
+    const put = (tx: Exec, tbl: string, n: number, text = "x") =>
+      tx.run("INSERT INTO documents (id, tbl, ct, doc) VALUES (?, ?, ?, ?::text::jsonb)", [crypto.randomUUID(), tbl, n, JSON.stringify({ text })]);
+    const count = async (tbl: string) => (await driver.read((tx) => tx.get("SELECT count(*)::int AS n FROM documents WHERE tbl = ?", [tbl])))!.n as number;
+    for (let round = 0; round < 60; round++) {
+      const writes = Array.from({ length: 2 + random(12) }, (_, i) => ({ tbl: `r${round}w${i}`, rows: random(4), refused: !random(5), reads: !random(3), throws: !random(3), leaves: !random(3) }));
+      const results = await Promise.allSettled(
+        writes.map((w) =>
+          driver.write(async (tx) => {
+            if (w.reads) await tx.get("SELECT 1");
+            for (let n = 0; n < w.rows; n++) await put(tx, w.tbl, n);
+            // The database doesn't take this character, and nobody waits to hear that.
+            if (w.refused) await put(tx, w.tbl, 100, "\u0000");
+            // Goes on after the write is over, when the next one has the connection.
+            if (w.leaves) void (async () => { for (let n = 0; n < 20; n++) { await tx.get("SELECT 1"); await put(tx, `${w.tbl}left`, n); } })().catch(() => {});
+            if (w.throws) throw new Error("changed its mind");
+          }),
+        ),
+      );
+      for (const [i, w] of writes.entries()) {
+        const saved = results[i]!.status === "fulfilled";
+        expect(saved).toBe(!w.refused && !w.throws);
+        expect(await count(w.tbl)).toBe(saved ? w.rows : 0);
+        if (!saved) expect(await count(`${w.tbl}left`)).toBe(0);
+      }
+    }
+  }, 60_000);
 
   test("a statement whose failure a handler ignores still saves nothing, and says so", async () => {
     const { driver } = await start(() => createDriver(URL_!));

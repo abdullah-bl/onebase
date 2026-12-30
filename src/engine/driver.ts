@@ -794,6 +794,9 @@ class PgWrites {
     let broken: { err: unknown } | undefined;
     const failed = (err: unknown) => void (broken ??= { err });
     const tell = (query: any) => void query.execute().catch(failed);
+    const check = () => {
+      if (broken) throw broken.err;
+    };
     try {
       tell(conn`BEGIN ISOLATION LEVEL SERIALIZABLE`);
       // Before the first query, which is what decides how recent the data is that it sees. Any table would do.
@@ -808,19 +811,23 @@ class PgWrites {
       let until = Infinity;
       for (const w of group) {
         if (performance.now() > until) break;
-        if (shared) tell(conn`SAVEPOINT onebase_write`);
+        const point: Promise<unknown> | null = shared ? conn`SAVEPOINT onebase_write`.execute().catch(failed) : null;
         let outcome: PgOutcome;
         try {
           outcome = { value: await whileOpen(exec, w.fn) };
         } catch (err) {
           outcome = { err };
         }
-        if (broken) throw broken.err;
+        check();
         if ("err" in outcome) {
           if (!shared) {
             tell(conn`ROLLBACK`);
             return [outcome];
           }
+          // Something before this write may have failed without anyone knowing yet. Then its savepoint wasn't made, and this would
+          // go back to an earlier write's: the transaction would work again and be saved without that write.
+          await point;
+          check();
           tell(conn`ROLLBACK TO SAVEPOINT onebase_write`);
         }
         if (shared) tell(conn`RELEASE SAVEPOINT onebase_write`);
@@ -838,6 +845,8 @@ class PgWrites {
       }
       // That's how Postgres answers when something before it had failed.
       if (command !== "COMMIT") throw new Error("Nothing was saved: a statement in this transaction had failed.");
+      // Calls that a write didn't wait for are answered together with COMMIT. What it returned may still change because of them: they go first.
+      await new Promise((resolve) => setImmediate(resolve));
       return outcomes;
     } catch (err) {
       tell(conn`ROLLBACK`);

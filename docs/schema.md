@@ -95,7 +95,7 @@ schema.ts doesn't match 2 existing documents:
   - people k9a… : document.age is required (expected v.number())
 ```
 
-Either make the schema accept the data (`v.optional(...)`, `v.union(...)`), or fix the data: start with `{ schemaValidation: false }`, update the documents in a mutation or the [dashboard](./dashboard.md), then turn validation back on. The check runs only when the schema changes.
+Either make the schema accept the data (`v.optional(...)`, `v.union(...)`), or fix the data: start with `{ schemaValidation: false }`, update the documents in a mutation or the [dashboard](./dashboard.md), then turn validation back on. The check runs only when the schema changes, and reads only the tables it matters for: a table that stayed the same, or that only accepts more than before (another optional field, another member of a union, `v.optional()` or `v.any()` around what was there), isn't read. Everything is checked once at the first schema change after an upgrade of onebase, and a table that is new or accepts less than before is checked again at the change after that.
 
 ## Validation errors
 

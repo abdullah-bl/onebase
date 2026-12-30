@@ -7,7 +7,7 @@ import type { ComponentsDefinition } from "../components";
 import { parseCron } from "../cron";
 import type { SchemaDefinition } from "../schema";
 import { isRegisteredFunction, type CronJob, type HttpAction, type HttpRouter, type RegisteredFunction, type UserIdentity } from "../server";
-import { OneBaseError, describeValue, isPlainObject, validate, type AnyValidator } from "../values";
+import { OneBaseError, covers, describeValue, isPlainObject, validate, type AnyValidator } from "../values";
 import { ActionPool, defaultActionWorkers, defaultWorkerEntry } from "./action-pool";
 import { defaultQueryWorkers, QUERY_WORKERS_AFTER_MS, QueryPool } from "./query-pool";
 import type { CodeSource } from "./action-wire";
@@ -281,8 +281,21 @@ export type CallOptions = {
 
 /** Documents that don't match the schema: how many, and the first few. */
 type InvalidDocuments = { invalid: number; examples: string[] };
-/** A document check done ahead of a deploy's transaction: the schema it was for, and what was written during and after it. */
-type PrecheckedDocuments = { fingerprint: string; touched: Set<string>; overflowed: boolean };
+/** A document check done ahead of a deploy's transaction: the schema it was for, the tables it read, and what was written during and after it. */
+type PrecheckedDocuments = { fingerprint: string; read: Set<string>; touched: Set<string>; overflowed: boolean };
+/**
+ * _meta "schema:tables", next to "schema" (the fingerprint, all that older versions know): each
+ * table's validator when its documents last matched. Void unless `schema` is the fingerprint
+ * stored there, so a schema recorded by an older version makes the next change check everything.
+ */
+type CheckedSchema = {
+  schema: string;
+  /** The onebase that checked. Another one may have other rules, so it checks every table once more. */
+  onebase: string;
+  tables: Record<string, AnyValidator>;
+  /** Tables whose validator refuses something it accepted before. Another server may have written under the old one after the check, so the next change reads them again. */
+  again: string[];
+};
 /** Past this many documents written during a precheck, the deploy checks everything again in its transaction. */
 const MAX_PRECHECK_WRITES = 100_000;
 
@@ -557,7 +570,9 @@ export class Runtime {
       // Applying this schema after another instance deployed would drop that deployment's indexes.
       if (this.loadCode && (await activeDeploymentId(tx)) !== expected) return null;
       const result = await applySchema(tx, this.driver.dialect, this.catalog);
-      return { result, warnings: await this.checkDocuments(tx, this.catalog) };
+      const { warnings, record } = await this.checkDocuments(tx, this.catalog);
+      await record();
+      return { result, warnings };
     });
     if (applied?.result.created.length) await this.driver.optimize?.(); // new indexes need statistics too
     return applied;
@@ -572,6 +587,40 @@ export class Runtime {
     const tables = Object.entries(catalog.tables).filter(([t]) => validatesTable(catalog, t)) as [string, { validator: AnyValidator }][];
     const fingerprint = new Bun.CryptoHasher("sha256").update(JSON.stringify(tables.map(([t, d]) => [t, d.validator]))).digest("hex");
     return { tables, fingerprint };
+  }
+
+  private async checkedSchema(tx: Exec): Promise<{ fingerprint: string | null; checked: CheckedSchema | null }> {
+    const rows = await tx.all(`SELECT "key", value FROM _meta WHERE "key" IN ('schema', 'schema:tables')`);
+    const value = (key: string) => (rows.find((r) => r.key === key)?.value as string | undefined) ?? null;
+    const fingerprint = value("schema");
+    let checked: CheckedSchema | null = null;
+    try {
+      checked = JSON.parse(value("schema:tables") ?? "null");
+    } catch {} // unreadable is as good as none: everything is checked
+    return { fingerprint, checked: checked && checked.schema === fingerprint ? checked : null };
+  }
+
+  private async recordSchema(tx: Exec, checked: CheckedSchema) {
+    const upsert = "INSERT INTO _meta (\"key\", value) VALUES (?, ?) ON CONFLICT(\"key\") DO UPDATE SET value = excluded.value";
+    await tx.run(upsert, ["schema:tables", JSON.stringify(checked)]);
+    await tx.run(upsert, ["schema", checked.schema]);
+  }
+
+  /**
+   * Which of `tables` have to be read: all but those whose documents were checked against a
+   * validator that the new one covers. The code running here has to agree, or it may have written
+   * something else since. `narrowed` are the ones that aren't covered.
+   */
+  private tablesToCheck(tables: [string, { validator: AnyValidator }][], checked: CheckedSchema | null) {
+    const before = new Map(Object.entries(checked?.tables ?? {}));
+    const running = new Map(this.catalog ? this.checkedTables(this.catalog).tables : []);
+    const covered = (t: string, now: AnyValidator) => {
+      const [old, ours] = [before.get(t), running.get(t)?.validator];
+      return Boolean(old && ours && covers(now, old) && covers(now, ours));
+    };
+    const narrowed = tables.filter(([t, def]) => !covered(t, def.validator)).map(([t]) => t);
+    const again = new Set([...narrowed, ...(checked?.again ?? [])]);
+    return { narrowed, unread: checked?.onebase === VERSION ? tables.filter(([t]) => again.has(t)) : tables };
   }
 
   private checkRows(table: string, def: { validator: AnyValidator }, rows: Row[], found: InvalidDocuments) {
@@ -615,7 +664,7 @@ export class Runtime {
   }
 
   /**
-   * A deploy's document check, without the write lock. Checking every document inside the
+   * A deploy's document check, without the write lock. Checking documents inside the
    * deploy's transaction would hold up every write (and, with one thread, every request) for as
    * long as the scan takes. So the scan happens first, a batch at a time with requests served in
    * between, while the ids of documents written meanwhile are collected; the transaction then
@@ -628,15 +677,16 @@ export class Runtime {
   private async precheckDocuments(catalog: Catalog | null): Promise<PrecheckedDocuments | null> {
     if (!catalog || this.driver.shared) return null;
     const { tables, fingerprint } = this.checkedTables(catalog);
-    const stored = await this.driver.read((tx) => tx.get("SELECT value FROM _meta WHERE \"key\" = 'schema'"));
-    if (stored?.value === fingerprint) return null;
-    const prechecked: PrecheckedDocuments = { fingerprint, touched: new Set(), overflowed: false };
+    const stored = await this.driver.read((tx) => this.checkedSchema(tx));
+    if (stored.fingerprint === fingerprint) return null;
+    const { unread } = this.tablesToCheck(tables, stored.checked);
+    const prechecked: PrecheckedDocuments = { fingerprint, read: new Set(unread.map(([t]) => t)), touched: new Set(), overflowed: false };
     this.precheck = prechecked;
     const found: InvalidDocuments = { invalid: 0, examples: [] };
     const read = (sql: string, params: unknown[]) => this.driver.read((tx) => tx.all(sql, params));
     const breathe = () => new Promise<void>((resolve) => setImmediate(resolve));
     try {
-      for (const [table, def] of tables) await this.checkTable(table, def, found, read, breathe);
+      for (const [table, def] of unread) await this.checkTable(table, def, found, read, breathe);
     } catch (err) {
       this.endPrecheck();
       throw err;
@@ -653,47 +703,60 @@ export class Runtime {
   }
 
   /**
-   * When schema.ts (or a component's schema) changes, every stored document is checked against
-   * it, like a Convex deploy. The schema's fingerprint is saved once the data matches (unless
-   * `record` is false, for a dry run), so unchanged schemas cost nothing. Returns warnings about
-   * data the schema ignores.
+   * When schema.ts (or a component's schema) changes, stored documents are checked against it,
+   * like a Convex deploy: those of every table whose validator might refuse something it accepted
+   * before (tablesToCheck). Returns warnings about data the schema ignores, and `record`, which
+   * saves that the data matches, so an unchanged schema costs nothing. Call it last: MySQL commits
+   * what was written so far when it creates an index, and a deploy can still fail after that.
    */
-  private async checkDocuments(tx: Exec, catalog: Catalog | null, record = true, prechecked: PrecheckedDocuments | null = null): Promise<string[]> {
+  private async checkDocuments(
+    tx: Exec,
+    catalog: Catalog | null,
+    prechecked: PrecheckedDocuments | null = null,
+  ): Promise<{ warnings: string[]; record: () => Promise<void> }> {
     if (!catalog) {
-      if (record) await tx.run("DELETE FROM _meta WHERE \"key\" = 'schema'");
-      return [];
+      return { warnings: [], record: async () => void (await tx.run(`DELETE FROM _meta WHERE "key" IN ('schema', 'schema:tables')`)) };
     }
     const { tables, fingerprint } = this.checkedTables(catalog);
-    const stored = await tx.get("SELECT value FROM _meta WHERE \"key\" = 'schema'");
-    if (stored?.value === fingerprint) return [];
+    const stored = await this.checkedSchema(tx);
+    const checked = (onebase: string, again: string[]): CheckedSchema => ({
+      schema: fingerprint,
+      onebase,
+      tables: Object.fromEntries(tables.map(([t, d]) => [t, d.validator])),
+      again,
+    });
+    if (stored.fingerprint === fingerprint) {
+      // Checked by an older version, which didn't keep the tables. Keep them now, as not checked by this one.
+      return { warnings: [], record: async () => void (stored.checked || (await this.recordSchema(tx, checked("", [])))) };
+    }
 
     const found: InvalidDocuments = { invalid: 0, examples: [] };
-    if (prechecked?.fingerprint === fingerprint && !prechecked.overflowed) {
-      // Every document was checked a moment ago without the write lock (precheckDocuments). Only
-      // the ones written since then need another look, which is what keeps this transaction short.
+    const { unread, narrowed } = this.tablesToCheck(tables, stored.checked);
+    const ahead = prechecked?.fingerprint === fingerprint && !prechecked.overflowed ? prechecked : null;
+    if (ahead) {
+      // These tables were read a moment ago without the write lock (precheckDocuments). Only the
+      // documents written since then need another look, which is what keeps this transaction short.
       const byTable = new Map(tables);
-      for (const id of prechecked.touched) {
+      for (const id of ahead.touched) {
         const row = await tx.get("SELECT id, tbl, doc FROM documents WHERE id = ?", [id]);
         const def = row ? byTable.get(row.tbl as string) : undefined;
         if (def) this.checkRows(row!.tbl as string, def, [row!], found);
       }
-    } else {
-      for (const [table, def] of tables) await this.checkTable(table, def, found, (sql, params) => tx.all(sql, params));
+    }
+    for (const [table, def] of unread) {
+      if (!ahead?.read.has(table)) await this.checkTable(table, def, found, (sql, params) => tx.all(sql, params));
     }
     if (found.invalid) throw this.schemaMismatch(found);
     const known = new Set(Object.keys(catalog.tables));
     const orphans = (await tx.all("SELECT DISTINCT tbl FROM documents"))
       .map((r) => r.tbl as string)
       .filter((t) => !known.has(t) && !(catalog.open && tableMount(t) === null));
-    if (record) {
-      await tx.run("INSERT INTO _meta (\"key\", value) VALUES ('schema', ?) ON CONFLICT(\"key\") DO UPDATE SET value = excluded.value", [fingerprint]);
-    }
     const unmounted = new Map<string, string[]>();
     for (const t of orphans) {
       const mount = tableMount(t);
       if (mount) unmounted.set(mount, [...(unmounted.get(mount) ?? []), t]);
     }
-    return [
+    const warnings = [
       ...orphans
         .filter((t) => tableMount(t) === null)
         .map((t) => `Table "${t}" has documents but isn't in schema.ts, so functions can't read them. Add it back to keep using them.`),
@@ -703,6 +766,7 @@ export class Runtime {
           `Mount it again under the same name to use them, or delete them from the dashboard.`,
       ),
     ];
+    return { warnings, record: () => this.recordSchema(tx, checked(VERSION, narrowed)) };
   }
 
   // ---- Code & deploys ----
@@ -936,7 +1000,7 @@ export class Runtime {
 
   /**
    * Replaces the running code with a bundle from `onebase deploy`, without a restart. Like a
-   * Convex push, the new schema is checked against every document first, in the same transaction
+   * Convex push, the new schema is checked against the documents first, in the same transaction
    * that updates indexes, and nothing changes if anything fails. Live queries re-run on the new code.
    *
    * A dry run only checks: it ships the schema as data (with the function count) and never runs
@@ -1018,11 +1082,12 @@ export class Runtime {
     // The long part of a schema change, done before the transaction (and, for a dry run, instead of a long read).
     const prechecked = await this.precheckDocuments(schema);
     const apply = async (tx: Exec) => {
-      const warnings = await this.checkDocuments(tx, schema, !opts.dryRun, prechecked);
+      const { warnings, record } = await this.checkDocuments(tx, schema, prechecked);
       if (opts.dryRun) return { indexes: { created: [], dropped: [] }, warnings };
       const indexes = await applySchema(tx, this.driver.dialect, schema);
       if (opts.save) await saveDeployment(tx, stored);
       await setActiveDeployment(tx, stored.id, opts.save ? "deploy" : "rollback");
+      await record();
       if (this.driver.shared && this.driver.publish) await this.driver.publish(tx, JSON.stringify({ o: this.instanceId, d: stored.id }));
       return { indexes, warnings };
     };

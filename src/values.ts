@@ -168,6 +168,46 @@ export function validate(val: AnyValidator, value: unknown, path = "value", opts
   }
 }
 
+/**
+ * Whether every value `old` accepts is sure to pass `now` too: they're the same (fields and
+ * members in any order), or `now` is plainly wider: another optional field, another union member,
+ * v.optional() or v.any() around what was there. False when it isn't that plain, so it never says
+ * that `now` refuses something. Keep it in step with validate(): a deploy skips documents by it.
+ */
+export function covers(now: AnyValidator, old: AnyValidator): boolean {
+  return (now.isOptional || !old.isOptional) && coversValue(now, old);
+}
+
+/** covers() for a value that is there, which is all that counts for the members of a union. */
+function coversValue(now: AnyValidator, old: AnyValidator): boolean {
+  if (now.kind === "any") return true;
+  if (old.kind === "union") return old.members!.every((m) => coversValue(now, m));
+  if (now.kind === "union") return now.members!.some((m) => coversValue(m, old));
+  if (now.kind !== old.kind) return false;
+  switch (old.kind) {
+    case "string":
+    case "number":
+    case "boolean":
+    case "null":
+      return true;
+    case "id":
+      return now.tableName === old.tableName;
+    case "literal":
+      return now.value === old.value;
+    case "array":
+      return covers(now.element!, old.element!);
+    case "record":
+      return covers(now.values!, old.values!);
+    case "object":
+      return (
+        Object.entries(old.fields!).every(([k, field]) => Object.hasOwn(now.fields!, k) && covers(now.fields![k]!, field)) &&
+        Object.entries(now.fields!).every(([k, field]) => field.isOptional || Object.hasOwn(old.fields!, k))
+      );
+    default:
+      return false;
+  }
+}
+
 export function isPlainObject(x: unknown): x is Record<string, unknown> {
   return typeof x === "object" && x !== null && !Array.isArray(x);
 }

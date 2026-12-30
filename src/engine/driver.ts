@@ -984,7 +984,7 @@ function libsqlRetryable(err: any): boolean {
  * _commits log written inside each mutation's transaction.
  */
 export class LibsqlDriver implements Driver {
-  readonly dialect = sqliteDialect;
+  readonly dialect: Dialect = { ...sqliteDialect, remote: true };
   readonly kind = "libsql";
   readonly shared = true;
   private client: any;

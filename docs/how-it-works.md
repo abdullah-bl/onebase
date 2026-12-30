@@ -56,7 +56,7 @@ Each query run records what it read:
 - **Ids** from `db.get(id)`.
 - **Ranges:** table plus equality conditions from `withIndex(...eq...)` and `.filter(eq...)`, such as `messages where channel = X`.
 - **Bounds:** `gt` / `gte` / `lt` / `lte` conditions from `withIndex`.
-- **The scanned slice:** for `take(n)`, `first()` and `paginate()`, the part of the index order that was actually read, from the cursor to the last row returned.
+- **The scanned slice:** for `take(n)`, `first()`, `paginate()` and a `for await` loop that stops early, the part of the index order that was actually read, from the cursor to the last row returned.
 
 Each commit produces a list of writes, with each document's before and after state. A subscription re-runs only if one of the writes touched an id it read, or a document (old or new version) falls inside one of its ranges. A new message in channel A never re-runs the query for channel B. Editing an old message doesn't re-run a "latest 50" query it isn't part of, and a new message doesn't re-run an older pinned page of `usePaginatedQuery`.
 

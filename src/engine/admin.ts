@@ -102,6 +102,9 @@ function contains(value: unknown, text: string): boolean {
   return String(value).toLowerCase().includes(text);
 }
 
+/** What may wait for a slow reader of the event stream, in bytes. */
+const MAX_UNREAD_EVENTS = 256 * 1024;
+
 /** A pending job this late means the scheduler isn't keeping up (or nothing is running it). */
 const OVERDUE_MS = 60_000;
 
@@ -444,13 +447,22 @@ export function createAdmin(opts: {
       }),
   };
 
-  /** Server-sent events: each call, each commit (tables touched) and stats every few seconds. */
+  /**
+   * Server-sent events: each call, each commit (tables touched) and stats every few seconds.
+   * A reader too slow for all of it misses calls and stats, so that they don't pile up in memory;
+   * the tables that changed meanwhile are sent once it has caught up.
+   */
   const events = (req: Request) => {
     const encoder = new TextEncoder();
     let cleanup = () => {};
+    const missed = new Set<string>();
     const stream = new ReadableStream<Uint8Array>({
       start(controller) {
         const send = (event: string, data: unknown) => {
+          if (controller.desiredSize! <= 0) {
+            if (event === "commit") for (const table of (data as { tables: string[] }).tables) missed.add(table);
+            return;
+          }
           try {
             controller.enqueue(encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`));
           } catch {
@@ -491,10 +503,15 @@ export function createAdmin(opts: {
         });
         stats();
       },
+      pull(controller) {
+        if (!missed.size) return;
+        controller.enqueue(encoder.encode(`event: commit\ndata: ${JSON.stringify({ tables: [...missed] })}\n\n`));
+        missed.clear();
+      },
       cancel() {
         cleanup();
       },
-    });
+    }, { highWaterMark: MAX_UNREAD_EVENTS, size: (chunk) => chunk!.byteLength });
     return new Response(stream, {
       headers: { "Content-Type": "text/event-stream", "Cache-Control": "no-store", Connection: "keep-alive", "X-Accel-Buffering": "no" },
     });

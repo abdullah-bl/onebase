@@ -45,7 +45,8 @@ export const defaultQueryWorkers = () => Math.min(2, availableParallelism() - 1)
 /** A round of background re-runs works on the main thread this long before the rest goes to the workers. */
 export const QUERY_WORKERS_AFTER_MS = 4;
 
-export type QueryCall = { name: string; args: unknown; identity: UserIdentity | null };
+/** `documents`: not a function, but a page of a table for the dashboard (`args` are documentsPage()'s). */
+export type QueryCall = { name: string; args: unknown; identity: UserIdentity | null; documents?: true };
 
 /** How a query run on a worker ended. */
 export type QueryOutcome =
@@ -64,6 +65,9 @@ type Job = {
   timer: ReturnType<typeof setTimeout> | null;
   resolve: (outcome: QueryOutcome) => void;
 };
+
+/** What a page for the dashboard weighs next to a query: it can take long, so queries go to another worker while there is one. */
+const DOCUMENTS_LOAD = 1000;
 
 let nextJob = 1;
 
@@ -106,7 +110,7 @@ class Thread {
   }
 
   get load() {
-    return this.queue.length;
+    return this.queue.reduce((n, job) => n + (job.call.documents ? DOCUMENTS_LOAD : 1), 0);
   }
 }
 

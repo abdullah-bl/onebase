@@ -106,7 +106,8 @@ export async function adminCall(url: string, key: string, name: string, body: un
       method: "POST",
       headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
       body: JSON.stringify(body),
-    });
+      timeout: false, // Bun gives up after five minutes, and building an index for a big table can take longer
+    } as RequestInit);
   } catch (err) {
     throw new Error(`Couldn't reach ${url}: ${err instanceof Error ? err.message : String(err)}`);
   }

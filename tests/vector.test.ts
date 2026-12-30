@@ -1,10 +1,11 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { vectorDistanceCos, vector32 } from "../src/engine/dialect";
-import { SqliteDriver, type Driver } from "../src/engine/driver";
+import { defaultVectorMemory, openSqliteReader, SqliteDriver, type Driver } from "../src/engine/driver";
 import { Runtime } from "../src/engine/runtime";
+import { scanVectors } from "../src/engine/vector-scan";
 import { VectorTable } from "../src/engine/vectors";
 import { action, defineSchema, defineTable, mutation } from "../src/server";
 import { v } from "../src/values";
@@ -218,6 +219,7 @@ describe("sqlite: vector indexes in memory", () => {
           return ctx.db.insert("items", args as any);
         },
       }),
+      setEmbedding: mutation({ args: { id: v.string(), embedding: v.array(v.number()) }, handler: (ctx, { id, embedding }) => ctx.db.patch(id as any, { embedding }) }),
       setKind: mutation({ args: { id: v.string(), kind: v.any() }, handler: (ctx, { id, kind }) => ctx.db.patch(id as any, { kind }) }),
       removeOne: mutation({ args: { id: v.string() }, handler: (ctx, { id }) => ctx.db.delete(id as any) }),
       removeAll: mutation({
@@ -592,7 +594,7 @@ describe("sqlite: vector indexes in memory", () => {
     }
     const target = (await runtime.runMutation("items:add", { embedding: [1, 1, 1, 1, 1] })) as string;
     const rows = driver.writer.query("SELECT COUNT(*) AS n FROM _vector_log").get() as { n: number };
-    expect(rows.n).toBeLessThanOrEqual(2048);
+    expect(rows.n).toBe(4502); // as many as were written: far from the most it keeps
 
     const found = await similar(runtime, { vector: [1, 1, 1, 1, 1], limit: 256 });
     expect(found[0]!._id).toBe(target);
@@ -674,5 +676,543 @@ describe("sqlite: vector indexes in memory", () => {
     expect(ids(await similar(second.runtime, { vector: axis(0) }))).toEqual([id]);
     const added = (await second.runtime.runMutation("items:add", { embedding: axis(1) })) as string;
     expect(ids(await similar(second.runtime, { vector: axis(1), limit: 1 }))).toEqual([added]);
+  });
+
+  // ---------- Loading beside other reads ----------
+
+  type Apart = NonNullable<SqliteDriver["vectors"]>["apart"];
+  /** Lets `each` see (and hold up, or fail) every statement of what's read apart. */
+  function watchApart(db: SqliteDriver, each: (sql: string) => unknown) {
+    const apart = db.vectors!.apart!;
+    db.vectors!.apart = ((fn) =>
+      apart((tx) =>
+        fn({
+          all: async (sql, params) => (await each(sql), tx.all(sql, params)),
+          get: async (sql, params) => (await each(sql), tx.get(sql, params)),
+          run: async (sql, params) => (await each(sql), tx.run(sql, params)),
+        }),
+      )) as Apart;
+  }
+  const isPage = (sql: string) => sql.includes("ORDER BY v.doc_id LIMIT");
+  /** Holds up loading at its `at`th page until open() is called. */
+  function gate(db: SqliteDriver, at = 2) {
+    let open!: () => void;
+    let arrived!: () => void;
+    const opened = new Promise<void>((resolve) => (open = resolve));
+    const reached = new Promise<void>((resolve) => (arrived = resolve));
+    const seen = { pages: 0, open, reached };
+    watchApart(db, (sql) => {
+      if (!isPage(sql) || ++seen.pages !== at) return;
+      arrived();
+      return opened;
+    });
+    return seen;
+  }
+  const addRandom = async (runtime: Runtime, count: number, next: () => number, extra: Record<string, unknown> = {}) => {
+    for (let left = count; left > 0; left -= 500) {
+      await runtime.runMutation("items:addMany", { docs: Array.from({ length: Math.min(left, 500) }, () => ({ ...extra, embedding: randomVector(next) })) });
+    }
+  };
+  const target = [1, 1, 1, 1, 1];
+
+  test("while an index loads, other reads carry on, searches share the one load, and what's written meanwhile is found", async () => {
+    const { runtime, driver } = await start();
+    await addRandom(runtime, 1000, randoms(51));
+    const gone = (await runtime.runMutation("items:add", { embedding: target })) as string;
+    const moved = (await runtime.runMutation("items:add", { kind: "before", embedding: target })) as string;
+    const load = gate(driver);
+
+    const searches = [similar(runtime, { vector: target, limit: 5 }), similar(runtime, { vector: target, limit: 5 })];
+    await load.reached;
+    // The read queue is free: this would never finish otherwise.
+    expect(await driver.read((tx) => tx.get("SELECT COUNT(*) AS n FROM documents WHERE tbl = 'items'"))).toEqual({ n: 1002 });
+    await runtime.runMutation("items:removeOne", { id: gone });
+    await runtime.runMutation("items:setKind", { id: moved, kind: "after" });
+    const late = (await runtime.runMutation("items:add", { embedding: target })) as string;
+    searches.push(similar(runtime, { vector: target, limit: 5 }));
+    const filtered = similar(runtime, { vector: target, field: "kind", values: ["after"] });
+    const old = similar(runtime, { vector: target, field: "kind", values: ["before"] });
+    load.open();
+
+    for (const hits of await Promise.all(searches)) {
+      expect(ids(hits).slice(0, 2)).toEqual([moved, late].sort());
+      expect(ids(hits)).not.toContain(gone);
+    }
+    expect(ids(await filtered)).toEqual([moved]);
+    expect(await old).toEqual([]);
+    expect(load.pages).toBe(Math.floor(1002 / 256) + 1); // one load for all of them
+  });
+
+  test("falling far behind means catching up, not loading everything again", async () => {
+    const { runtime, driver } = await start();
+    const next = randoms(52);
+    await addRandom(runtime, 5000, next);
+    await similar(runtime, { vector: target });
+    let pages = 0;
+    watchApart(driver, (sql) => void (isPage(sql) && pages++));
+
+    await addRandom(runtime, 2000, next);
+    const added = (await runtime.runMutation("items:add", { embedding: target })) as string;
+    expect(ids(await similar(runtime, { vector: target, limit: 1 }))).toEqual([added]);
+    expect(pages).toBe(0);
+    // As much again as it holds: quicker to load.
+    await addRandom(runtime, 5000, next);
+    await runtime.runMutation("items:removeOne", { id: added });
+    expect(ids(await similar(runtime, { vector: target, limit: 256 }))).not.toContain(added);
+    expect(pages).toBeGreaterThan(0);
+  });
+
+  test("the log of changes stays bounded, and an index further behind than it reaches is loaded again", async () => {
+    const { runtime, driver } = await start();
+    await addRandom(runtime, 300, randoms(53));
+    await similar(runtime, { vector: target });
+    const last = (await runtime.runMutation("items:add", { embedding: target })) as string;
+    // As another index's writes would.
+    for (let i = 0; i < 53; i++) {
+      await driver.write(async (tx) => {
+        for (let j = 0; j < 1000; j++) await driver.vectors!.log(tx, "x", [{ name: "another" }]);
+      });
+    }
+    const { n } = driver.writer.query("SELECT COUNT(*) AS n FROM _vector_log").get() as { n: number };
+    expect(n).toBeGreaterThanOrEqual(50_000);
+    expect(n).toBeLessThanOrEqual(51_024);
+    expect(ids(await similar(runtime, { vector: target, limit: 1 }))).toEqual([last]);
+  });
+
+  test("a load that fails fails the searches waiting for it, and the next one starts over", async () => {
+    const { runtime, driver } = await start();
+    await addRandom(runtime, 1000, randoms(54));
+    let failing = true;
+    let pages = 0;
+    watchApart(driver, (sql) => {
+      if (failing && isPage(sql) && ++pages === 3) throw new Error("disk I/O error");
+    });
+    const results = await Promise.allSettled([similar(runtime, { vector: target }), similar(runtime, { vector: target })]);
+    expect(results.map((r) => r.status === "rejected" && String(r.reason))).toEqual(Array(2).fill(expect.stringContaining("disk I/O error")));
+    expect(driver.vectors!.usedBytes).toBe(0);
+    failing = false;
+    expect(await similar(runtime, { vector: target })).toHaveLength(10);
+  });
+
+  test("an index that turns out too big while loading is left to SQL", async () => {
+    const { runtime, driver } = await start("0.02"); // about 400 rows
+    await addRandom(runtime, 1000, randoms(55));
+    const added = (await runtime.runMutation("items:add", { embedding: target })) as string;
+    let pages = 0;
+    watchApart(driver, (sql) => void (isPage(sql) && pages++));
+    const both = await Promise.all([similar(runtime, { vector: target, limit: 256 }), similar(runtime, { vector: target, limit: 256 })]);
+    for (const hits of both) {
+      expect(hits).toHaveLength(256);
+      expect(hits[0]!._id).toBe(added);
+    }
+    expect(driver.vectors!.usedBytes).toBe(0);
+    const tried = pages;
+    expect(tried).toBeGreaterThan(0);
+    await similar(runtime, { vector: target });
+    expect(pages).toBe(tried); // not tried again for every search
+  });
+
+  test("closing while an index loads doesn't wait for all of it", async () => {
+    const { runtime, driver } = await start();
+    await addRandom(runtime, 3000, randoms(56));
+    const load = gate(driver);
+    const search = similar(runtime, { vector: target }).then(() => "answered", () => "refused");
+    await load.reached;
+    open.pop();
+    runtime.stop();
+    const closed = driver.close();
+    load.open();
+    await closed;
+    expect(await search).toBe("refused");
+    expect(load.pages).toBeLessThan(6); // of 12
+    expect(driver.vectors!.usedBytes).toBe(0);
+  });
+
+  test("a deploy that changes the index while it loads", async () => {
+    const { runtime, driver } = await start();
+    await addRandom(runtime, 1000, randoms(57), { other: "o" });
+    const id = (await runtime.runMutation("items:add", { other: "mine", embedding: target })) as string;
+
+    // Other filter fields: the same side table.
+    const first = gate(driver);
+    const old = similar(runtime, { vector: target, limit: 1 });
+    await first.reached;
+    runtime.stop();
+    const refiltered = new Runtime({ driver, schema: items(["other"]), modules: itemModules, log: quiet });
+    await refiltered.init();
+    const filtered = similar(refiltered, { vector: target, field: "other", values: ["mine"] });
+    first.open();
+    expect(ids(await filtered)).toEqual([id]);
+    expect(ids(await old)).toEqual([id]);
+
+    // Another size: the side table is made again, without any of these documents.
+    driver.vectors!.evictIdle(Date.now() + 60 * 60 * 1000);
+    const second = gate(driver);
+    const before = similar(refiltered, { vector: target, limit: 1 }).then(() => "settled", () => "settled");
+    await second.reached;
+    refiltered.stop();
+    const resized = new Runtime({ driver, schema: items(["other"], 3), modules: itemModules, log: quiet });
+    await resized.init();
+    const empty = similar(resized, { vector: [1, 0, 0] });
+    second.open();
+    expect(await empty).toEqual([]);
+    expect(await before).toBe("settled");
+    const added = (await resized.runMutation("items:add", { embedding: [1, 0, 0] })) as string;
+    expect(ids(await similar(resized, { vector: [1, 0, 0] }))).toEqual([added]);
+    resized.stop();
+    open[0]!.runtime = resized;
+  });
+
+  test("a loaded index isn't used if the side table is made again before a search gets to it", async () => {
+    const { runtime, driver } = await start();
+    await addRandom(runtime, 1000, randoms(61));
+    const load = gate(driver);
+    const search = similar(runtime, { vector: target });
+    await load.reached;
+    let release!: () => void;
+    const queue = driver.read(() => new Promise<void>((resolve) => (release = resolve))); // the search's next turn has to wait
+    load.open();
+    const filling = [...(driver.vectors as any).filling.values()];
+    await filling[0].done;
+    expect(filling[0].state).toBe("ready");
+    driver.writer.run("BEGIN; DROP TABLE vx_items__by_embedding; CREATE TABLE vx_items__by_embedding (doc_id TEXT PRIMARY KEY, vec BLOB NOT NULL) WITHOUT ROWID; COMMIT");
+    release();
+    await queue;
+    expect(await search).toEqual([]);
+  });
+
+  test("a search never waits forever for an index that keeps being given up", async () => {
+    const { runtime, driver } = await start();
+    await addRandom(runtime, 1000, randoms(58));
+    let started = 0;
+    watchApart(driver, (sql) => {
+      if (!isPage(sql)) return;
+      // Any change of the schema makes it start over.
+      if (++started < 100) driver.writer.run(`CREATE TABLE extra_${started} (x)`);
+    });
+    expect(await similar(runtime, { vector: target })).toHaveLength(10);
+    expect(started).toBeLessThan(100);
+  });
+
+  test("in-memory databases have nothing to load apart", async () => {
+    const opened = await openRuntime(() => new SqliteDriver(":memory:"), { schema: items(), modules: itemModules });
+    open.push(opened);
+    expect((opened.driver as SqliteDriver).vectors!.apart).toBeNull();
+    await addRandom(opened.runtime, 1000, randoms(59));
+    const added = (await opened.runtime.runMutation("items:add", { embedding: target })) as string;
+    expect(ids(await similar(opened.runtime, { vector: target, limit: 1 }))).toEqual([added]);
+  });
+
+  test("searches are right whatever happens around a load", async () => {
+    process.env.ONEBASE_VECTOR_WORKERS = "2";
+    const { runtime, driver } = await start();
+    driver.vectors!.minWorkerFloats = 0;
+    const next = randoms(Number(process.env.VECTOR_FUZZ_SEED ?? 60));
+    const upTo = (n: number) => Math.floor((next() + 0.5) * n);
+    let pages = 0;
+    watchApart(driver, async (sql) => {
+      if (isPage(sql)) pages++;
+      for (let turns = upTo(4); turns > 0; turns--) await nextTurn(); // so that more happens meanwhile
+    });
+    await addRandom(runtime, 1500, next);
+
+    // Everything each document of kind "p" has been, and from when until when: times are ticks of a counter.
+    type Version = { score: number; from: number; to: number };
+    let now = 0;
+    const query = randomVector(next);
+    const history = new Map<string, Version[]>();
+    /** A write is seen by searches asked for once it's answered, and may be from when it's sent. */
+    const write = async (id: string | null, embedding: number[] | null, run: () => Promise<unknown>) => {
+      const sent = now++;
+      const made = (await run()) as string;
+      const done = now++;
+      const versions = history.get(id ?? made) ?? [];
+      const last = versions[versions.length - 1];
+      if (last && last.to === Infinity) last.to = done; // no search asked for later may show it
+      if (embedding) versions.push({ score: cosine(query, embedding), from: sent, to: Infinity });
+      history.set(id ?? made, versions);
+      (versions as any).settled = done; // from here on, its last version must be shown
+    };
+    const busy = new Set<string>();
+    const wrong: string[] = [];
+    let searched = 0;
+    const search = async () => {
+      const asked = now++;
+      const must = [...history].filter(([, versions]) => versions[versions.length - 1]?.to === Infinity && (versions as any).settled < asked).map(([id]) => id);
+      const hits = await similar(runtime, { vector: query, limit: 256, field: "kind", values: ["p"] });
+      const end = now++;
+      searched++;
+      await nextTurn(); // writes that this search saw have been answered by now, and are in the history
+      const found = new Map(hits.map((h) => [h._id, h._score]));
+      for (const id of must) {
+        const { settled } = history.get(id) as any;
+        if (settled < asked && !busy.has(id) && !found.has(id)) wrong.push(`missed ${id}`);
+      }
+      for (const [id, score] of found) {
+        const versions = history.get(id);
+        if (!versions || busy.has(id)) continue; // its last write isn't answered yet
+        if (!versions.some((v) => Math.abs(v.score - score) < 1e-4 && v.from < end && v.to > asked)) wrong.push(`${id} as it wasn't then`);
+      }
+    };
+
+    const pick = () => [...history.keys()].filter((id) => !busy.has(id) && history.get(id)!.at(-1)?.to === Infinity)[upTo(40)];
+    const alone = async (id: string, run: () => Promise<void>) => {
+      busy.add(id);
+      await run();
+      busy.delete(id);
+    };
+    const step = async () => {
+      const dice = upTo(100);
+      const id = pick();
+      const embedding = randomVector(next);
+      if (dice < 40) await search();
+      else if (dice < 60 || !id) {
+        if (history.size < 200) await write(null, embedding, () => runtime.runMutation("items:add", { kind: "p", embedding }));
+      } else if (dice < 72) await alone(id, () => write(id, embedding, () => runtime.runMutation("items:setEmbedding", { id, embedding })));
+      else if (dice < 80) await alone(id, () => write(id, null, () => runtime.runMutation("items:setKind", { id, kind: "q" })));
+      else if (dice < 88) await alone(id, () => write(id, null, () => runtime.runMutation("items:removeOne", { id })));
+      else if (dice < 93) await addRandom(runtime, 100 + upTo(500), next); // falls behind
+      else if (dice < 98) await driver.read(async () => driver.vectors!.evictIdle(Date.now() + 60 * 60 * 1000)); // loads again
+      else driver.writer.inTransaction || driver.writer.run(`CREATE TABLE IF NOT EXISTS extra_${now} (x)`); // as a deploy would
+    };
+    await Promise.all(Array.from({ length: 8 }, async () => {
+      for (let i = 0; i < 60; i++) await step();
+    }));
+    await search();
+    expect(wrong).toEqual([]);
+    expect(searched).toBeGreaterThan(100);
+    expect(pages).toBeGreaterThan(20);
+
+    // And the whole index is what SQL says it is.
+    const { runtime: sql } = await start("0");
+    for (let i = 0; i < 5; i++) {
+      const vector = randomVector(next);
+      expect(ids(await similar(runtime, { vector, limit: 256 }))).toEqual(ids(await similar(sql, { vector, limit: 256 })));
+    }
+  }, 60_000);
+
+  /** A runtime whose indexes don't fit in memory, so that all but small ones are searched in the file. */
+  const startInFile = (schema = items()) => {
+    delete process.env.ONEBASE_VECTOR_WORKERS;
+    return start("0", schema);
+  };
+  /** One that runs every search in SQL, on this thread. */
+  const startSql = async (schema = items()) => {
+    process.env.ONEBASE_VECTOR_WORKERS = "0";
+    const started = await start("0", schema);
+    expect(started.driver.scanner).toBeNull();
+    return started;
+  };
+  /** The SQL a driver's queued reads run on this thread. */
+  const watchReads = (driver: SqliteDriver) => {
+    const seen: string[] = [];
+    const read = driver.read.bind(driver);
+    driver.read = ((fn: any) =>
+      read((tx) => fn({ all: (sql: string, p: any) => (seen.push(sql), tx.all(sql, p)), get: (sql: string, p: any) => (seen.push(sql), tx.get(sql, p)), run: tx.run }))) as any;
+    return seen;
+  };
+
+  for (const indexed of [false, true]) test(`an index that isn't in memory gives exactly SQL's answers${indexed ? ", with an index on the filter field" : ""}`, async () => {
+    const schema = defineSchema({
+      items: indexed
+        ? defineTable(itemFields).vectorIndex("by_embedding", { vectorField: "embedding", dimensions: DIMENSIONS, filterFields: ["kind", "meta.tag"] }).index("by_kind", ["kind"])
+        : defineTable(itemFields).vectorIndex("by_embedding", { vectorField: "embedding", dimensions: DIMENSIONS, filterFields: ["kind", "meta.tag"] }),
+    });
+    const { runtime, driver } = await startInFile(schema);
+    const next = randoms(71);
+    const kinds = ["a", "b", 1, 2.5, true, false, null, undefined, ["x", 1], { y: 1 }, "1", '["x",1]'];
+    const docs = Array.from({ length: 900 }, (_, i) => ({
+      ...(kinds[i % kinds.length] === undefined ? {} : { kind: kinds[i % kinds.length] }),
+      ...(i % 3 ? { meta: { tag: ["red", "blue"][i % 2] } } : {}),
+      // Equal distances, and vectors that point the same way, are ordered by id; one is all zeros.
+      ...(i % 37 === 0 ? {} : { embedding: i % 10 === 1 ? [1, 2, 3, 4, 5] : i % 50 === 2 ? [2, 4, 6, 8, 10] : i === 3 ? [0, 0, 0, 0, 0] : randomVector(next) }),
+    }));
+    await runtime.runMutation("items:addMany", { docs });
+    await nextTurn();
+    const { runtime: sql } = await startSql(schema);
+    const runs = spyOn(driver.scanner!, "run");
+    const queries: { vector: number[]; limit?: number; field?: string; values?: unknown[] }[] = [
+      { vector: [1, 2, 3, 4, 5], limit: 20 },
+      { vector: [-1, -2, -3, -4, -5], limit: 256 },
+      { vector: randomVector(next), limit: 1 },
+      { vector: randomVector(next) },
+      { vector: randomVector(next), limit: 40, field: "kind", values: ["a", 1, null] },
+      { vector: randomVector(next), limit: 40, field: "meta.tag", values: ["red"] },
+      { vector: randomVector(next), limit: 256, field: "meta.tag", values: [null] },
+    ];
+    for (const value of [...kinds.filter((k) => k !== undefined), 0, "c", [], {}]) {
+      queries.push({ vector: randomVector(next), limit: 40, field: "kind", values: [value] }, { vector: [1, 2, 3, 4, 5], limit: 5, field: "kind", values: [value] });
+    }
+    // Scores too, to the last bit.
+    for (const query of queries) expect(await similar(runtime, query)).toEqual(await similar(sql, query));
+    expect(runs).toHaveBeenCalledTimes(queries.length);
+  });
+
+  test("searching an index that isn't in memory leaves the server's thread alone", async () => {
+    const { runtime, driver } = await startInFile();
+    await addRandom(runtime, 1000, randoms(72));
+    const seen = watchReads(driver);
+    expect(await similar(runtime, { vector: axis(0), limit: 5, field: "kind", values: ["a"] })).toBeArray();
+    // This thread only looks whether the index is worth a worker: it never compares or fetches vectors.
+    expect(seen.length).toBeGreaterThan(0);
+    for (const sql of seen) expect(sql).not.toMatch(/vector_distance_cos|SELECT .*vec|json_extract/);
+  });
+
+  test("a small index is searched right here", async () => {
+    const { runtime, driver } = await startInFile();
+    await addRandom(runtime, 200, randoms(79));
+    expect(await similar(runtime, { vector: axis(0) })).toHaveLength(10);
+    expect(driver.scanner!.started).toBe(false);
+  });
+
+  test("a filter most documents match looks at few of them", async () => {
+    const { runtime, driver } = await startInFile();
+    const next = randoms(73);
+    await runtime.runMutation("items:addMany", { docs: Array.from({ length: 1000 }, (_, i) => ({ kind: i % 2 ? "a" : "b", embedding: randomVector(next) })) });
+    const name = (driver.writer.query("SELECT name FROM sqlite_master WHERE name LIKE 'vx%'").get() as { name: string }).name;
+    const db = openSqliteReader(join(dir, "db.sqlite"));
+    let looked = 0;
+    const watched = {
+      prepare: (sql: string) => db.prepare(sql),
+      query: (sql: string) => {
+        const statement = db.query(sql);
+        return { iterate: (...p: any[]) => statement.iterate(...p), get: (...p: any[]) => (looked++, statement.get(...p)) };
+      },
+    } as any;
+    const filter = { from: `"${name}" JOIN documents ON documents.id = "${name}".doc_id`, where: "tbl = 'items' AND json_extract(doc, '$.kind') = ?", params: ["a"] };
+    const found = scanVectors(watched, { name, vector: axis(0), limit: 10, filter }, () => false)!;
+    expect(found.hits).toHaveLength(10);
+    expect(found.read).toBe(1000);
+    expect(looked).toBeLessThan(100);
+    expect(scanVectors(watched, { name, vector: axis(0), limit: 10, filter }, () => true)).toBeNull(); // told to stop
+    expect(scanVectors(watched, { name, vector: [1, 2, 3], limit: 10, filter: null }, () => false)).toBeNull(); // made again with other dimensions
+    db.close();
+  });
+
+  test("searches of an index that isn't in memory see every write before them, and the log doesn't pile up", async () => {
+    const { runtime, driver } = await startInFile();
+    const next = randoms(74);
+    await addRandom(runtime, 2000, next);
+    let on = true;
+    const writing = (async () => {
+      for (let round = 0; on; round++) {
+        // Adding forever would make each search slower the slower the machine is.
+        if (round < 100) await addRandom(runtime, 20, next);
+        else await runtime.runMutation("items:removeOne", { id: (await runtime.runMutation("items:add", { kind: "other", embedding: randomVector(next) })) as string });
+        await nextTurn();
+      }
+    })();
+    // Always more searches waiting than running, some filtered, each looking for what was just written.
+    await Promise.all(
+      Array.from({ length: 6 }, async (_, i) => {
+        for (let n = 0; n < 10; n++) {
+          const embedding = randomVector(next);
+          const id = (await runtime.runMutation("items:add", { kind: "mine", embedding })) as string;
+          const [hit] = await similar(runtime, { vector: embedding, limit: 1, ...(i % 2 ? { field: "kind", values: ["mine"] } : {}) });
+          expect(hit!._id).toBe(id);
+          await runtime.runMutation("items:removeOne", { id });
+          expect(ids(await similar(runtime, { vector: embedding, limit: 1 }))).not.toContain(id);
+        }
+      }),
+    );
+    on = false;
+    await writing;
+    // Once nothing reads, a checkpoint gets everything: no search left its snapshot open.
+    await nextTurn();
+    const { log, checkpointed } = driver.writer.query("PRAGMA wal_checkpoint(PASSIVE)").get() as { log: number; checkpointed: number };
+    expect(checkpointed).toBe(log);
+  }, 30_000);
+
+  test("an index goes to the file when it outgrows its memory, and back once it's small enough", async () => {
+    const { runtime, driver } = await start("0.03"); // about 650 rows of 12 floats
+    const next = randoms(75);
+    const search = () => similar(runtime, { vector: axis(0), limit: 256 });
+    await addRandom(runtime, 500, next);
+    await search();
+    expect(driver.vectors!.usedBytes).toBeGreaterThan(0);
+
+    await addRandom(runtime, 600, next);
+    expect(await search()).toHaveLength(256);
+    expect(driver.vectors!.usedBytes).toBe(0);
+    const scans = spyOn(driver.scanner!, "run");
+    expect(await search()).toHaveLength(256);
+    expect(scans).toHaveBeenCalledTimes(1);
+
+    await runtime.runMutation("items:removeAll", { keep: 300 });
+    const inFile = await search(); // notices how small it is now
+    expect(scans).toHaveBeenCalledTimes(2);
+    const inMemory = await search();
+    expect(scans).toHaveBeenCalledTimes(2);
+    expect(ids(inMemory)).toEqual(ids(inFile));
+    expect(driver.vectors!.usedBytes).toBeGreaterThan(0);
+  });
+
+  test("a deploy that changes or removes the index while it's searched in the file", async () => {
+    const { runtime, driver } = await startInFile();
+    const next = randoms(76);
+    await addRandom(runtime, 1000, next);
+    const run = driver.scanner!.run.bind(driver.scanner!);
+    let change: (() => void) | null = () => driver.writer.run(`DROP TABLE "${name}"`);
+    const name = (driver.writer.query("SELECT name FROM sqlite_master WHERE name LIKE 'vx%'").get() as { name: string }).name;
+    driver.scanner!.run = (scan) => {
+      change?.(); // after the search was planned, before the worker starts reading
+      change = null;
+      return run(scan);
+    };
+    await expect(similar(runtime, { vector: axis(0) })).rejects.toThrow(/no such table/);
+
+    driver.writer.run(`CREATE TABLE "${name}" (doc_id TEXT PRIMARY KEY, vec BLOB NOT NULL) WITHOUT ROWID`);
+    const fill = (dimensions: number) => () => {
+      driver.writer.run(`DELETE FROM "${name}"`);
+      const insert = driver.writer.query(`INSERT INTO "${name}" SELECT id, vector32(?) FROM documents WHERE tbl = 'items' AND id = ?`);
+      const all = driver.writer.query("SELECT id FROM documents WHERE tbl = 'items'").all() as { id: string }[];
+      driver.writer.transaction(() => all.forEach(({ id }) => insert.run(JSON.stringify(randomVector(next, dimensions)), id)))();
+    };
+    fill(3)();
+    change = fill(DIMENSIONS);
+    expect(await similar(runtime, { vector: axis(0) })).toHaveLength(10);
+  });
+
+  test("without its worker, an index that isn't in memory is searched in SQL", async () => {
+    const { runtime, driver } = await startInFile();
+    const next = randoms(77);
+    await addRandom(runtime, 1000, next);
+    const vector = randomVector(next);
+    const expected = await similar(runtime, { vector });
+    const errors: string[] = [];
+    const original = console.error;
+    console.error = (message: string) => void errors.push(message);
+    try {
+      const running = Array.from({ length: 4 }, () => similar(runtime, { vector }));
+      await nextTurn();
+      (driver.scanner as any).worker.terminate();
+      for (const hits of await Promise.all(running)) expect(hits).toEqual(expected);
+      await Bun.sleep(20);
+      expect(driver.scanner!.usable).toBe(false);
+      expect(await similar(runtime, { vector })).toEqual(expected);
+    } finally {
+      console.error = original;
+    }
+    expect(errors.join()).toContain("the vector search worker stopped");
+  });
+
+  test("closing gives up searches in the file, and leaves nothing open", async () => {
+    const { runtime, driver } = await startInFile();
+    await addRandom(runtime, 5000, randoms(78));
+    await similar(runtime, { vector: axis(0) });
+    const running = Array.from({ length: 5 }, () => similar(runtime, { vector: axis(1), field: "kind", values: ["nothing"] }).catch(() => null));
+    await Bun.sleep(1);
+    open.pop();
+    runtime.stop();
+    await driver.close();
+    await Promise.all(running);
+    expect(driver.scanner!.started).toBe(false);
+    expect(existsSync(join(dir, "db.sqlite-wal"))).toBe(false); // the last connection to close removes it
+  });
+
+  test("by default indexes leave memory for the rest of a small server", async () => {
+    const { driver } = await start();
+    expect(driver.vectors!.maxBytes).toBe(defaultVectorMemory() * 2 ** 20);
+    expect([16_384, 2240, 1024, 512, 200].map((mb) => defaultVectorMemory(mb * 2 ** 20))).toEqual([2048, 2048, 832, 320, 50]);
   });
 });

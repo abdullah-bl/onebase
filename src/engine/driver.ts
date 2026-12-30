@@ -3,20 +3,39 @@
 
 import { Database } from "bun:sqlite";
 import { mkdirSync, statSync } from "node:fs";
+import os from "node:os";
 import { dirname } from "node:path";
+import { CheckpointThread } from "./checkpoint";
 import { describeFullDisk, diskRoom, StorageFullError } from "./disk";
 import { MYSQL_ADDED_INDEXES, mysqlDialect, newId, postgresDialect, sqliteDialect, vector32, vectorDistanceCos, type Dialect } from "./dialect";
-import { alreadyFinished, unguardedFetch } from "./guard";
-import { VectorCache, withVectorCache } from "./vectors";
+import { alreadyFinished, unguardedFetch, unguardedNow } from "./guard";
+import { memoryGauge } from "./memory";
+import type { Logger } from "./runtime";
+import { copyDatabase, findDamage, LogBudget, snapshotOnThread } from "./snapshot";
+import { VectorScanner, type VectorScan } from "./vector-scan";
+import { AT_ONCE, VectorCache, withVectorCache } from "./vectors";
 
 export type Row = Record<string, any>;
 
+/** What a slow statement has taken, and the index SQLite's planner reads for it, if it's just one. */
+type Slow = { ms: number; index: string | null };
+
+/**
+ * Finds the rows of a statement that has been slow by running others, in one go. Null: run that one again. `usual` if it
+ * read what that one would have, and no more.
+ */
+export type Choose = (query: (sql: string, params: unknown[]) => Row[], slow: Slow) => { rows: Row[]; usual?: boolean } | null;
+
 /** A connection inside a transaction. All SQL uses `?` placeholders. */
 export interface Exec {
-  all(sql: string, params?: unknown[]): Promise<Row[]>;
+  /** `choose` may answer for a statement that has been slow, where others take no round trip (SQLite). Other databases ignore it. */
+  all(sql: string, params?: unknown[], choose?: Choose): Promise<Row[]>;
   get(sql: string, params?: unknown[]): Promise<Row | null>;
   run(sql: string, params?: unknown[]): Promise<{ changes: number }>;
 }
+
+/** A connection of its own, outside any transaction (PostgresDriver.connect). */
+export type Connection = Exec & { close(): Promise<void> };
 
 export interface Driver {
   readonly dialect: Dialect;
@@ -47,6 +66,10 @@ export interface Driver {
   explain?(tx: Exec, sql: string, params: unknown[]): Promise<string[]>;
   /** Refreshes the planner's statistics (SQLite only); called after indexes are created. */
   optimize?(): Promise<void>;
+  /** Remembers this moment, for writtenSince() (Postgres only). */
+  moment?(): Promise<string>;
+  /** Ids of the documents that any instance wrote since then, `limit` at most, with maybe some from just before. */
+  writtenSince?(tx: Exec, moment: string, limit: number): Promise<string[]>;
   /** Why new data can't be stored right now, or null when it can (SQLite only). */
   storageFull?(): string | null;
   close(): Promise<void>;
@@ -105,6 +128,61 @@ export class Semaphore {
   }
 }
 
+const choiceSetting = process.env.ONEBASE_INDEX_CHOICE_MS?.trim() || "1";
+/** From how many milliseconds on a statement is slow, not counting 5 µs for each row it finds. 0: all are. */
+export const indexChoice = { fromMs: /^(off|false|no)$/i.test(choiceSetting) ? Infinity : Number(choiceSetting) >= 0 ? Number(choiceSetting) : 1 };
+
+/**
+ * The slow statements of each connection, and whether they were so more than once: the first time may be for a cold cache.
+ * Without STAT4, SQLite's plan for one doesn't depend on its parameters.
+ */
+const slowOnes = new WeakMap<Database, Map<string, Slow & { again: boolean }>>();
+const MAX_SLOW = 1000;
+
+/**
+ * Exec.all() of a SQLite connection. A statement runs as it is until it has been slow twice. From then on `choose` goes
+ * first, and may spend a part of the time it took on looking for a shorter way.
+ */
+export function allNow(db: Database, sql: string, params: unknown[], choose?: Choose): Row[] {
+  const query = (sql: string, params: unknown[]) => db.query(sql).all(...(params as any[])) as Row[];
+  const { fromMs } = indexChoice;
+  if (!choose || fromMs === Infinity) return query(sql, params);
+  let slow = slowOnes.get(db);
+  if (!slow) slowOnes.set(db, (slow = new Map()));
+  let known = slow.get(sql);
+  if (!known && fromMs === 0) slow.set(sql, (known = { ms: Infinity, index: plannedIndex(db, sql, params), again: true }));
+  const chosen = known?.again && choose(query, known);
+  if (chosen) {
+    if (chosen.usual) fade(slow, sql, known!, fromMs);
+    return chosen.rows;
+  }
+  const started = unguardedNow();
+  const found = query(sql, params);
+  const took = unguardedNow() - started - found.length * 0.005;
+  if (known) {
+    if (took >= fromMs && !known.again) Object.assign(known, { index: plannedIndex(db, sql, params), again: true });
+    fade(slow, sql, known, fromMs, took);
+  } else if (took >= fromMs) {
+    if (slow.size >= MAX_SLOW) slow.clear();
+    slow.set(sql, { ms: took, index: null, again: false });
+  }
+  return found;
+}
+
+/** One that was slow for other values, or by chance, is forgotten little by little. */
+function fade(slow: Map<string, Slow>, sql: string, known: Slow, fromMs: number, took = 0) {
+  known.ms = Math.max(took, known.ms * 0.98);
+  if (known.ms < fromMs) slow.delete(sql);
+}
+
+function plannedIndex(db: Database, sql: string, params: unknown[]): string | null {
+  // Finalized: Bun leaves it open after all(), and dropping an index fails while it is.
+  using explain = db.prepare(`EXPLAIN QUERY PLAN ${sql}`);
+  const plan = explain.all(...(params as any[])) as { detail: string }[];
+  const read = plan.flatMap(({ detail }) => /^(?:SEARCH|SCAN) documents(?: USING (?:COVERING )?INDEX (\S+))?/.exec(detail)?.slice(1) ?? []);
+  return read.length === 1 ? (read[0] ?? null) : null;
+}
+
 /**
  * Runs `fn` with a `tx` that refuses every statement once `fn` is done. A call nobody awaited can
  * come that late, and would run outside of any transaction, or in somebody else's.
@@ -113,7 +191,7 @@ export async function whileOpen<T>(tx: Exec, fn: (tx: Exec) => Promise<T>): Prom
   let open = true;
   try {
     return await fn({
-      all: (sql, params) => (open ? tx.all(sql, params) : Promise.reject(alreadyFinished())),
+      all: (sql, params, choose) => (open ? tx.all(sql, params, choose) : Promise.reject(alreadyFinished())),
       get: (sql, params) => (open ? tx.get(sql, params) : Promise.reject(alreadyFinished())),
       run: (sql, params) => (open ? tx.run(sql, params) : Promise.reject(alreadyFinished())),
     });
@@ -180,11 +258,29 @@ const NEARLY_FULL_BYTES = 16 * 2 ** 20;
 const MAX_PAGES = 4294967294;
 /** After a write didn't fit, the storage counts as full for this long, even if a smaller one still would. */
 const FULL_FOR_MS = 60_000;
+/** Pages waiting in the log at which they're moved into the database: SQLite's default. */
+const CHECKPOINT_PAGES = 1000;
+/**
+ * Pages in the log after which it's made to start over. Writes wait for that, since there would
+ * always be one more page in it: for two trips to the disk, however long the log is. (At 16,000
+ * the slowest 1% of writes were a third faster still, for a file four times as big.)
+ */
+const LOG_RESTART_PAGES = 4000;
+/** How often a backup looks at the log's size while it copies the database (see LogBudget). */
+const COPY_LOG_CHECK_MS = 20;
 /** A group commit closes after this many writes or this long, even while more are waiting. */
 const GROUP_MAX_WRITES = 512;
 const GROUP_MAX_MS = 20;
-/** How much memory vector indexes may use, unless ONEBASE_VECTOR_MEMORY_MB says otherwise (0: none, SQL ranks them). */
+/** How much memory vector indexes may use, unless ONEBASE_VECTOR_MEMORY_MB says otherwise (0: none, they're searched in the file). */
 const VECTOR_MEMORY_MB = 2048;
+/** On a small server they leave this much for everything else: a server that runs out of memory is killed. */
+const OTHER_MEMORY_MB = 192;
+
+/** The default, in MB: `limit` is the machine's memory in bytes, or less where a limit is set on the server. */
+export function defaultVectorMemory(limit = Math.min(os.totalmem(), memoryGauge()?.()?.limit ?? Infinity)): number {
+  const mb = limit / 2 ** 20;
+  return Math.min(VECTOR_MEMORY_MB, Math.max(mb - OTHER_MEMORY_MB, mb / 4));
+}
 
 /** A number from the environment, or null when it isn't set to one. */
 export function envNumber(name: string): number | null {
@@ -202,10 +298,11 @@ export function envNumber(name: string): number | null {
  */
 const SQLITE_MMAP_MB = 256;
 
+const mmapSize = () => Math.floor((envNumber("ONEBASE_SQLITE_MMAP_MB") ?? SQLITE_MMAP_MB) * 2 ** 20);
+
 /** Turns on memory-mapped reads for one connection (see SQLITE_MMAP_MB). */
 function useMmap(db: Database) {
-  const mb = envNumber("ONEBASE_SQLITE_MMAP_MB") ?? SQLITE_MMAP_MB;
-  db.run(`PRAGMA mmap_size = ${Math.floor(mb * 2 ** 20)}`);
+  db.run(`PRAGMA mmap_size = ${mmapSize()}`);
 }
 
 /** The vector functions libSQL has built in, so vector indexes use the same SQL on both. */
@@ -224,6 +321,12 @@ export function openSqliteReader(path: string): Database {
   useMmap(reader);
   addVectorFunctions(reader);
   return reader;
+}
+
+/** Whether this SQLite can say what's in its log without moving it. Before 3.51 that request made a whole checkpoint. */
+function canReadLog(db: Database): boolean {
+  const { version } = db.query("SELECT sqlite_version() AS version").get() as { version: string };
+  return Bun.semver.order(version, "3.51.0") >= 0;
 }
 
 export type SqliteSpace = { pages: number; free: number; pageSize: number; autoVacuum: "none" | "full" | "incremental" };
@@ -251,6 +354,8 @@ export function worthVacuuming(space: SqliteSpace): boolean {
 export class SqliteDriver implements Driver {
   readonly dialect: Dialect;
   readonly vectors: VectorCache | null;
+  /** Searches the vector indexes that aren't in memory. Null without workers, and for a database that's in memory itself: only this connection can read it. */
+  readonly scanner: VectorScanner | null;
   readonly kind = "sqlite";
   readonly shared = false;
   readonly pipelined = true;
@@ -276,13 +381,36 @@ export class SqliteDriver implements Driver {
   private nearlyFull = false;
   /** When a write last failed for lack of room. */
   private lastFull = -Infinity;
+  /** Backups reading the database now: meanwhile their threads look after the log (see snapshot.ts). */
+  private copying = 0;
+  /** Ends the watch on the log that those backups share. */
+  private stopPacing: (() => void) | null = null;
+  /**
+   * The thread that checkpoints the log (see checkpoint.ts). Undefined until there's been enough in
+   * the log for one, null where there can't be: then commits do it on this thread, as SQLite does.
+   */
+  private checkpointer: CheckpointThread | null | undefined;
+  /** Set from when the thread is asked for a pass until it has made it. */
+  private checkpointing = false;
+  /** Pages in the log at the last pass, 0 once it has started over. */
+  private logAtPass = 0;
+  /** How many the log may grow by during a pass before writes wait for its end. */
+  private logMayGrow = Infinity;
+  private closed = false;
 
   constructor(readonly path: string) {
-    const vectorMb = envNumber("ONEBASE_VECTOR_MEMORY_MB") ?? VECTOR_MEMORY_MB;
-    this.vectors = vectorMb > 0 ? new VectorCache(vectorMb * 2 ** 20, envNumber("ONEBASE_VECTOR_WORKERS") ?? undefined) : null;
-    this.dialect = this.vectors ? withVectorCache(this.vectors) : sqliteDialect;
+    const vectorMb = envNumber("ONEBASE_VECTOR_MEMORY_MB") ?? defaultVectorMemory();
+    const vectorWorkers = envNumber("ONEBASE_VECTOR_WORKERS") ?? undefined;
+    this.vectors = vectorMb > 0 ? new VectorCache(vectorMb * 2 ** 20, vectorWorkers) : null;
+    this.scanner = path === ":memory:" || vectorWorkers === 0 ? null : new VectorScanner(path, mmapSize(), () => this.checkpoint());
+    this.dialect = {
+      ...(this.vectors ? withVectorCache(this.vectors) : sqliteDialect),
+      scanVectors: (tx, scan) => this.scanVectors(tx, scan),
+    };
     if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
     this.writer = new Database(path, { create: true, strict: true });
+    // What a killed server left in the log can be a lot: not for the first commit below to move.
+    this.writer.run("PRAGMA wal_autocheckpoint = 0");
     // Only takes effect before the first table exists; `onebase vacuum` turns it on for older files.
     this.writer.run("PRAGMA auto_vacuum = INCREMENTAL");
     this.writer.run("PRAGMA journal_mode = WAL");
@@ -302,6 +430,9 @@ export class SqliteDriver implements Driver {
     // was never analyzed now, and keep the statistics fresh as the data grows.
     this.writer.run("PRAGMA analysis_limit = 1000");
     this.writer.run("PRAGMA optimize = 0x10002");
+    if (path === ":memory:" || !canReadLog(this.writer)) this.checkpointer = null;
+    if (this.checkpointer !== null && this.log().waiting >= CHECKPOINT_PAGES) this.startCheckpointer();
+    else this.setAutocheckpoint();
     if (path !== ":memory:") {
       this.optimizeTimer = setInterval(() => void this.optimize().catch(() => {}), OPTIMIZE_INTERVAL_MS);
       this.optimizeTimer.unref?.();
@@ -312,7 +443,119 @@ export class SqliteDriver implements Driver {
       this.reader = this.writer;
     } else {
       this.reader = this.openReader();
+      if (this.vectors) this.vectors.apart = (fn) => this.readApart(fn);
     }
+  }
+
+  /** Pages in the log, and how many of them aren't in the database yet. Not during a transaction. */
+  private log(): { pages: number; waiting: number } {
+    const { log, checkpointed } = this.writer.query("PRAGMA wal_checkpoint(NOOP)").get() as { log: number; checkpointed: number };
+    return { pages: log, waiting: log - checkpointed };
+  }
+
+  private startCheckpointer() {
+    const lost = () => {
+      this.checkpointer = null;
+      this.setAutocheckpoint();
+    };
+    try {
+      this.checkpointer = new CheckpointThread(this.path, this.synchronous, lost);
+      this.setAutocheckpoint();
+    } catch {
+      lost();
+    }
+  }
+
+  /** Whether commits checkpoint the log themselves: only while no thread does. */
+  private setAutocheckpoint() {
+    if (this.closed) return;
+    const elsewhere = this.copying > 0 || (this.checkpointer && !this.growthLimited);
+    this.writer.run(`PRAGMA wal_autocheckpoint = ${elsewhere ? 0 : CHECKPOINT_PAGES}`);
+  }
+
+  /** After a commit: has enough been added to the log for the thread to move it? */
+  private checkLog() {
+    // On a disk that's short of room the log is kept small, by every commit that makes it bigger.
+    if (this.checkpointer === null || this.copying || this.growthLimited) return;
+    let pages: number, waiting: number;
+    try {
+      ({ pages, waiting } = this.log());
+    } catch {
+      return; // in the middle of a write, or closed; whatever it is, the next commit looks again
+    }
+    if (!this.checkpointer) {
+      if (pages >= CHECKPOINT_PAGES / 2) this.startCheckpointer();
+      return;
+    }
+    if (pages < this.logAtPass) this.logAtPass = 0;
+    if (this.checkpointing) {
+      // Written faster than the disk can move it, the log would grow from pass to pass.
+      if (pages - this.logAtPass < this.logMayGrow) return;
+      this.logMayGrow = Infinity; // once for each pass
+      const { done } = this.checkpointer;
+      void this.writes.run(async () => {
+        this.commitGroup(); // what's already written isn't kept waiting for its answer
+        await done;
+      });
+      return;
+    }
+    // Where a long read keeps pages from being moved, asking again after every commit wouldn't help.
+    if (waiting < CHECKPOINT_PAGES || pages - this.logAtPass < CHECKPOINT_PAGES) return;
+    this.checkpointing = true;
+    this.logMayGrow = Math.max(2 * CHECKPOINT_PAGES, waiting);
+    void this.moveLog(this.checkpointer, pages >= LOG_RESTART_PAGES, this.logAtPass)
+      .catch(() => {})
+      .finally(() => {
+        this.checkpointing = false;
+        this.checkLog(); // for what was added meanwhile, if no commit follows
+      });
+    this.logAtPass = pages;
+  }
+
+  private async moveLog(thread: CheckpointThread, restart: boolean, logAtPassBefore: number) {
+    await thread.pass();
+    if (!restart) return;
+    // Now with writes waiting, but only for the little that was added in the meantime.
+    await this.writes.run(async () => {
+      if (this.closed || this.copying) return;
+      this.commitGroup();
+      const { pages, waiting } = this.log();
+      // Not even what was there at the pass before is moved: a long read needs it, and writes don't wait for that.
+      if (pages - waiting >= logAtPassBefore) await thread.restart();
+    });
+  }
+
+  /** Reads on a connection of its own, so that other reads don't wait for it. */
+  private async readApart<T>(fn: (tx: Exec) => Promise<T>): Promise<T> {
+    const own = this.openReader();
+    try {
+      own.run("BEGIN");
+      const result = await whileOpen(this.exec(own), fn);
+      own.run("COMMIT");
+      return result;
+    } finally {
+      own.close();
+    }
+  }
+
+  /** A search of a vector index that isn't in memory, on a worker. Null for one so small that it's quicker right here. */
+  private async scanVectors(tx: Exec, scan: VectorScan) {
+    if (!this.scanner?.usable || !(await tx.get(`SELECT 1 FROM "${scan.name}" LIMIT 1 OFFSET ${AT_ONCE}`))) return null;
+    const results = this.scanner.run(scan).then((found) => {
+      if (found?.read != null) this.vectors?.counted(scan.name, found.read);
+      return found && found.hits;
+    });
+    return { results };
+  }
+
+  /** Moves what it can of the log into the file, so that the next write starts the log over unless someone still reads from it. */
+  private async checkpoint() {
+    await this.writes.run(async () => {
+      this.commitGroup();
+      if (this.copying) return; // a backup's thread looks after the log (see snapshot.ts)
+      if (this.checkpointer) await this.checkpointer.pass();
+      else this.writer.run("PRAGMA wal_checkpoint(PASSIVE)");
+    });
   }
 
   private openReader(): Database {
@@ -369,9 +612,10 @@ export class SqliteDriver implements Driver {
     }
     await this.writes.run(async () => {
       this.commitGroup();
+      await this.checkpointer?.pass(); // leaves the one below nothing to wait for the disk for
       // A read in progress still uses the WAL, and waiting for it here would stall this thread
       // (and so the read itself). Another process's reader makes the checkpoint stop short instead.
-      if (!this.reader.inTransaction) {
+      if (!this.reader.inTransaction && !this.copying) {
         this.writer.run("PRAGMA busy_timeout = 0");
         try {
           this.writer.run("PRAGMA wal_checkpoint(TRUNCATE)");
@@ -390,6 +634,7 @@ export class SqliteDriver implements Driver {
   async vacuum(): Promise<void> {
     await this.writes.run(async () => {
       this.commitGroup();
+      await this.checkpointer?.pass(); // and isn't in the way of the one below
       this.rebuildDocuments();
       this.writer.run("PRAGMA auto_vacuum = INCREMENTAL");
       this.writer.run("VACUUM");
@@ -436,7 +681,10 @@ export class SqliteDriver implements Driver {
     const disk = diskRoom(this.path);
     const limited = disk !== null && disk.room < GROWTH_CHECK_BYTES;
     if (!limited && !this.growthLimited) return;
-    this.growthLimited = limited;
+    if (limited !== this.growthLimited) {
+      this.growthLimited = limited;
+      this.setAutocheckpoint();
+    }
     let pages = MAX_PAGES;
     this.nearlyFull = false;
     if (limited) {
@@ -485,7 +733,7 @@ export class SqliteDriver implements Driver {
       }
     };
     return {
-      all: async (sql, params = []) => attempt(() => db.query(sql).all(...(params as any[])) as Row[]),
+      all: async (sql, params = [], choose) => attempt(() => allNow(db, sql, params, choose)),
       get: async (sql, params = []) => attempt(() => (db.query(sql).get(...(params as any[])) as Row | null) ?? null),
       run: async (sql, params = []) => attempt(() => ({ changes: db.query(sql).run(...(params as any[])).changes })),
     };
@@ -596,6 +844,7 @@ export class SqliteDriver implements Driver {
     const group = this.group;
     this.group = [];
     for (const w of group) w.resolve();
+    this.checkLog();
     const before = this.writeCount;
     this.writeCount += group.length;
     if (Math.floor(before / OPTIMIZE_EVERY_WRITES) !== Math.floor(this.writeCount / OPTIMIZE_EVERY_WRITES)) {
@@ -613,10 +862,67 @@ export class SqliteDriver implements Driver {
     for (const w of group) w.reject(err);
   }
 
-  /** Writes a consistent copy of the database to `path` without blocking writers. */
-  snapshot(path: string): Promise<void> {
-    const quoted = path.replace(/'/g, "''");
-    return this.reads.run(async () => void this.reader.run(`VACUUM INTO '${quoted}'`));
+  /**
+   * Writes a consistent copy of the database to `path`, and checks it, on a thread of its own: reads
+   * and writes go on meanwhile. Without a thread it's done on this one, and `log` says so.
+   */
+  async snapshot(path: string, opts: { signal?: AbortSignal; log?: Logger } = {}): Promise<void> {
+    const mmapBytes = mmapSize();
+    // Another connection to an in-memory database would find it empty.
+    const noThread = this.path === ":memory:" ? "in memory" : await this.snapshotAside(path, mmapBytes, opts.signal);
+    if (noThread === null) return;
+    opts.log?.warn(`Copying the database on the main thread, so nothing else is answered until it's done: a thread for it didn't start (${noThread}).`);
+    await this.reads.run(async () => copyDatabase(this.reader, path));
+    const damage = findDamage(Database, path, mmapBytes > 0);
+    if (damage) throw new Error(`The snapshot failed its integrity check (${damage}).`);
+  }
+
+  /** snapshotOnThread(), with the log left to it until it's done with the database. */
+  private async snapshotAside(to: string, mmapBytes: number, signal?: AbortSignal): Promise<string | null> {
+    let copied = false;
+    const onCopied = () => {
+      if (copied) return;
+      copied = true;
+      if (--this.copying > 0) return;
+      this.stopPacing?.();
+      this.setAutocheckpoint();
+    };
+    if (this.copying++ === 0) {
+      this.setAutocheckpoint();
+      this.stopPacing = this.paceLog();
+    }
+    try {
+      return await snapshotOnThread({ from: this.path, to, mmapBytes, signal, onCopied });
+    } finally {
+      onCopied();
+    }
+  }
+
+  private logBytes(): number {
+    return statSync(`${this.path}-wal`, { throwIfNoEntry: false })?.size ?? 0;
+  }
+
+  /** Holds writes back when they make the log grow too fast for a backup, until the returned function is called. */
+  private paceLog(): () => void {
+    const budget = new LogBudget(this.logBytes(), performance.now());
+    let stop!: () => void;
+    const stopped = new Promise<void>((resolve) => (stop = resolve));
+    let pausing = false;
+    const timer = setInterval(() => {
+      const wait = budget.wait(this.logBytes(), performance.now());
+      if (!wait || pausing) return;
+      pausing = true;
+      // One pause at a time, in the writes' own queue: those already waiting go first.
+      void this.writes.run(async () => {
+        this.commitGroup();
+        await Promise.race([Bun.sleep(wait), stopped]);
+        pausing = false;
+      });
+    }, COPY_LOG_CHECK_MS);
+    return () => {
+      clearInterval(timer);
+      stop();
+    };
   }
 
   async explain(tx: Exec, sql: string, params: unknown[]) {
@@ -635,11 +941,14 @@ export class SqliteDriver implements Driver {
   async close() {
     if (this.optimizeTimer) clearInterval(this.optimizeTimer);
     if (this.maintainTimer) clearInterval(this.maintainTimer);
+    this.stopPacing?.(); // a copy still being made has a connection of its own, and can finish
     try {
       await this.optimize();
     } catch {}
-    await this.vectors?.close();
+    // Before the writer: the last connection to close empties the log and deletes it.
+    await Promise.all([this.vectors?.close(), this.scanner?.close(), this.checkpointer?.close()]);
     if (this.reader !== this.writer) this.reader.close();
+    this.closed = true;
     this.writer.close();
   }
 }
@@ -688,15 +997,67 @@ export class PostgresDriver implements Driver {
     await this.sql.begin(async (tx: any) => {
       // Serialize schema setup when several instances start at once.
       await tx.unsafe("SELECT pg_advisory_xact_lock(7302461)");
-      for (const ddl of this.dialect.ddl) await tx.unsafe(ddl);
+      for (const ddl of this.dialect.ddl) {
+        // Even with IF NOT EXISTS, this locks the table first. It would wait for an index that another
+        // instance is building there (postgres-indexes.ts), and everybody's writes would wait for it.
+        const index = /^CREATE INDEX IF NOT EXISTS (\w+)/.exec(ddl)?.[1];
+        if (index && (await tx.unsafe("SELECT to_regclass($1::text)::text AS name", [index]))[0]?.name) continue;
+        await tx.unsafe(ddl);
+      }
     });
   }
 
-  read<T>(fn: (tx: Exec) => Promise<T>): Promise<T> {
-    return this.sql.begin(async (tx: any) => {
-      await tx.unsafe("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY");
-      return whileOpen(this.exec(tx), fn);
-    }) as Promise<T>;
+  /** For what can't run in a transaction, or may take minutes: it isn't one of the pool's. */
+  readonly connect?: () => Promise<Connection> = async () => {
+    const sql = new Bun.SQL(this.url, { max: 1 });
+    // At once, whatever is still running on it. Without the timeout, Bun waits for a reserved connection forever.
+    const close = () => sql.close({ timeout: 0 }).catch(() => {});
+    try {
+      // Reserved, so nothing goes on on another connection if this one is lost.
+      return { ...this.exec(await sql.reserve()), close };
+    } catch (err) {
+      await close();
+      throw err;
+    }
+  };
+
+  /**
+   * Nothing waits for the answer to BEGIN, which comes with the first statement's, or to COMMIT,
+   * which has nothing to save. So a read takes as many trips to the database as its statements do.
+   */
+  async read<T>(fn: (tx: Exec) => Promise<T>): Promise<T> {
+    const conn: any = await this.sql.reserve();
+    /** Statements that failed, or aren't answered yet. */
+    let open = 1;
+    const begun = conn`BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY`.execute().then(() => open--);
+    begun.catch(() => {});
+    const unsafe = async (sql: string, params: unknown[]) => {
+      open++;
+      const rows = await conn.unsafe(sql, params);
+      open--;
+      return rows;
+    };
+    let ended: Promise<{ command: string }>;
+    let result: T;
+    try {
+      result = await whileOpen(this.exec({ unsafe }), fn);
+    } finally {
+      // The next one to use the connection gets it once all of this has been answered.
+      ended = conn`COMMIT`.execute();
+      ended.catch(() => {});
+      conn.release();
+    }
+    if (open) {
+      // Maybe one that `fn` caught or didn't wait for: then what it returns can't be trusted.
+      await begun;
+      if ((await ended).command !== "COMMIT") {
+        // As Bun's sql.begin() says it.
+        throw new Bun.SQL.PostgresError("COMMIT was rolled back by the server because the transaction was already aborted", {
+          code: "ERR_POSTGRES_COMMIT_ROLLED_BACK",
+        });
+      }
+    }
+    return result;
   }
 
   write<T>(fn: (tx: Exec) => Promise<T>): Promise<T> {
@@ -709,6 +1070,22 @@ export class PostgresDriver implements Driver {
         }) as Promise<T>,
       (err: any) => err?.errno === "40001" || err?.errno === "40P01",
     );
+  }
+
+  /**
+   * The oldest transaction that's still running, in any database of this server. Whatever isn't
+   * visible yet was written by that one or by a later one, and each row says which one (xmin).
+   */
+  async moment() {
+    const row = await this.read((tx) => tx.get("SELECT (txid_snapshot_xmin(txid_current_snapshot()) % 4294967296)::text AS xid"));
+    return row!.xid as string;
+  }
+
+  /** Reads the whole table, but only its row headers: 40 ms for 500,000 documents. */
+  async writtenSince(tx: Exec, moment: string, limit: number) {
+    // By age, as transaction numbers start over after four billion.
+    const rows = await tx.all("SELECT id FROM documents WHERE age(xmin) <= age(?::text::xid) LIMIT ?::bigint", [moment, limit]);
+    return rows.map((r) => r.id as string);
   }
 
   async publish(tx: Exec, message: string) {
@@ -787,7 +1164,7 @@ function libsqlRetryable(err: any): boolean {
  * _commits log written inside each mutation's transaction.
  */
 export class LibsqlDriver implements Driver {
-  readonly dialect = sqliteDialect;
+  readonly dialect: Dialect = { ...sqliteDialect, remote: true };
   readonly kind = "libsql";
   readonly shared = true;
   private client: any;
@@ -883,6 +1260,7 @@ function onDuplicateKey(sql: string): string {
 
 const MYSQL_DEADLOCK = 1213;
 const MYSQL_DUPLICATE_INDEX = 1061;
+const MYSQL_NO_PRIVILEGE = 1142;
 
 /** Deadlocks and lock wait timeouts: MySQL rolled the transaction back (or can be retried). */
 function mysqlRetryable(err: any): boolean {
@@ -976,9 +1354,10 @@ export class MysqlDriver implements Driver {
         for (const ddl of this.dialect.ddl) await tx.run(ddl);
         for (const { table, name, columns } of MYSQL_ADDED_INDEXES) {
           const found = await tx.get("SELECT 1 AS found FROM information_schema.statistics WHERE table_schema = DATABASE() AND table_name = ? AND index_name = ? LIMIT 1", [table, name]);
-          // On a huge table another instance may still be building it, long after GET_LOCK gave up waiting.
+          // On a huge table another instance may still be building it, long after GET_LOCK gave up waiting. And the user
+          // may create tables but not indexes: what the index is for is slower then, but works.
           if (!found) await tx.run(`CREATE INDEX ${name} ON ${table}(${columns})`).catch((err) => {
-            if (err?.errno !== MYSQL_DUPLICATE_INDEX) throw err;
+            if (err?.errno !== MYSQL_DUPLICATE_INDEX && err?.errno !== MYSQL_NO_PRIVILEGE) throw err;
           });
         }
       } finally {

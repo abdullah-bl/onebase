@@ -19,7 +19,7 @@ export type ToQueryThread =
       callLimits: CallLimits;
     }
   /** Runs one query in a snapshot of its own. `name` was already resolved and checked on the main thread. */
-  | { t: "query"; job: number; name: string; args: unknown; identity: UserIdentity | null };
+  | { t: "query"; job: number; name: string; args: unknown; identity: UserIdentity | null; documents?: true };
 
 /** Query worker → main thread. */
 export type FromQueryThread =

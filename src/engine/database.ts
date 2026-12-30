@@ -1,10 +1,13 @@
 import type { SchemaDefinition, SearchIndexDef, VectorIndexDef } from "../schema";
 import type { PaginationOptions, PaginationResult } from "../server";
 import { describeValue, isPlainObject, validate, type AnyValidator } from "../values";
-import { cosineDistance, FIELD_PATH, isIdForTable, newId, systemKind, tableLiteral, type Dialect, type ValueKind, type VectorHit } from "./dialect";
-import type { Exec } from "./driver";
+import { besideCreation, cosineDistance, FIELD_PATH, isIdForTable, newId, systemKind, tableLiteral, type Dialect, type RankedVectors, type ValueKind } from "./dialect";
+import type { Choose, Exec, Row } from "./driver";
+import type { IndexBuild } from "./index-build";
 import { indexIdent, TableScope, tableMount, validatesTable, type Catalog } from "./catalog";
+import { unguardedNow } from "./guard";
 import type { CallBudget } from "./limits";
+import { changesCovered, type Cover, type ItemChange } from "./totals";
 
 export type Doc = Record<string, unknown> & { _id: string; _creationTime: number };
 
@@ -17,6 +20,8 @@ export type ReadRange = {
   bounds?: { field: string; op: "gt" | "gte" | "lt" | "lte"; value: unknown }[];
   /** The slice of index order that was scanned: keys after `after`, up to and including `until`. */
   window?: { keys: string[]; order: "asc" | "desc"; after?: unknown[]; until?: unknown[] };
+  /** The documents hold totals, and the result depends only on these items in them (see totals.ts). */
+  cover?: Cover;
 };
 export type ReadSet = {
   ids: Set<string>;
@@ -26,7 +31,14 @@ export type ReadSet = {
   /** The query asked who is calling, so its result belongs to that identity alone. */
   identity?: boolean;
 };
-export type Write = { table: string; id: string; before: Doc | null; after: Doc | null };
+export type Write = {
+  table: string;
+  id: string;
+  before: Doc | null;
+  after: Doc | null;
+  /** The document holds totals: which item came and went, for a `cover`. */
+  items?: ItemChange;
+};
 
 export type DbOptions = {
   tx: Exec;
@@ -46,6 +58,8 @@ export type DbOptions = {
   budget?: CallBudget;
   /** Called with the sessions of a user that was deleted, so connections using them can be closed. */
   revokeSessions?: (sessionIds: string[]) => void;
+  /** Indexes a deploy is filling: writes keep them in step too (see index-build.ts). */
+  building?: readonly IndexBuild[];
 };
 
 export class OnebaseError extends Error {
@@ -118,6 +132,7 @@ function inRange(range: ReadRange, doc: Doc | null, d: Dialect): boolean {
 /** Does this write possibly change the result of a query that read `range`? */
 export function writeAffects(range: ReadRange, write: Write, dialect: Dialect): boolean {
   if (range.table !== write.table) return false;
+  if (range.cover && write.items && !changesCovered(range.cover, write.items)) return false;
   return inRange(range, write.before, dialect) || inRange(range, write.after, dialect);
 }
 
@@ -316,6 +331,20 @@ function comparedFields(e: Expr): string[] {
   return [];
 }
 
+/** The conditions an expression joins with "and", at its top level. */
+const conditionsIn = (e: Expr): Expr[] => (e.op === "and" ? ((e as any).args as Expr[]).flatMap(conditionsIn) : [e]);
+
+const FLIPPED = { eq: "eq", gt: "lt", gte: "lte", lt: "gt", lte: "gte" } as const;
+
+/** `field <op> value`, either way round, as the condition .withIndex() would have made of it. */
+function asCond(e: Expr): Cond[] {
+  if (!(e.op in FLIPPED)) return [];
+  const op = e.op as Cond["op"];
+  const [a, b] = (e as any).args as [any, any];
+  if (a.op === "field" && b.op === "lit") return [{ field: a.path, op, value: b.value }];
+  return b.op === "field" && a.op === "lit" ? [{ field: b.path, op: FLIPPED[op], value: a.value }] : [];
+}
+
 // ---- Cursors ----
 
 /** A cursor is the key of a page's last row. Fields that row lacks (undefined) are listed by position in an extra last entry. */
@@ -341,8 +370,23 @@ function decodeCursor(cursor: string): unknown[] {
 export const MAX_SEARCH_RESULTS = 1024;
 /** Most documents one .paginate() page returns. */
 export const MAX_PAGE_SIZE = 8192;
+/**
+ * How many documents a loop over a query reads first, and how many times more with each step after that. Every step has to
+ * pass those before it, so there are few: three reach the default read limit.
+ */
+const FIRST_STEP = 256;
+const STEP_GROWTH = 32;
 
 export const searchIndexName = (table: string, index: string) => indexIdent("sx", table, index);
+const searchFiltersName = (table: string, index: string) => indexIdent("sf", table, index);
+
+/**
+ * Whether a search index's filter values get an index of their own. Reading them from a document means
+ * parsing all of it, which takes about 0.1 ms with an embedding inside, for every document that matches.
+ * Small documents gain little and would pay for it on every write.
+ */
+const indexesFilters = (d: Dialect, tableDef: any, index: SearchIndexDef) =>
+  Boolean(d.searchFilters && index.filterFields.length && tableDef?.vectorIndexes?.length);
 
 /** Words in a search string (letters, digits and combining marks), at most 16. */
 export function searchTerms(text: string): string[] {
@@ -382,6 +426,12 @@ function documentVector(index: VectorIndexDef, table: string, doc: Record<string
   return value as number[];
 }
 
+/** The same, but null when it isn't. */
+function fittingVector(index: VectorIndexDef, doc: Record<string, unknown>): number[] | null {
+  const value = getPath(doc, index.vectorField);
+  return Array.isArray(value) && value.length === index.dimensions && value.every((x) => typeof x === "number") ? value : null;
+}
+
 // ---- Queries ----
 
 type Cond = { field: string; op: "eq" | "gt" | "gte" | "lt" | "lte"; value: unknown };
@@ -397,12 +447,34 @@ function condSql(d: Dialect, cond: Cond, params: unknown[]): string {
 }
 
 type Key = { sql: string; kind: ValueKind; field?: string };
-type Part = { sql: string; params: unknown[] };
+/** `fixed`: how many of the leading keys have one value in all these rows. */
+type Part = { sql: string; params: unknown[]; fixed?: number };
+/** An index a query could read, and the conditions on `fields` that say which part of it. In `order` if creation time is next. */
+type Way = Part & { index: string; fields: string[]; order: boolean };
 
 const allOf = (...parts: Part[]): Part => ({
   sql: parts.map((p) => p.sql).filter(Boolean).join(" AND "),
   params: parts.flatMap((p) => p.params),
 });
+
+/** Postgres reads at most this many stretches of an index apart: each may read a whole page, and takes time to plan. */
+const MAX_APART = 16;
+
+/**
+ * q.eq(field, null) finds both a missing field and a stored null. For Postgres that's an OR, for which it reads every match and
+ * sorts them, but each of the two alone is in index order. So this returns every way to pick one of the two for each such
+ * field: maps from the condition for both to the one for the pick.
+ */
+function nullsApart(d: Dialect, conds: Cond[]): Map<string, string>[] {
+  let picks = [new Map<string, string>()];
+  for (const { field, op, value } of conds) {
+    if (op !== "eq" || (value !== null && value !== undefined) || systemKind(field)) continue;
+    const col = d.field(field);
+    const both = d.isNull(col, "json");
+    picks = picks.flatMap((pick) => [`${col} IS NULL`, `${col} = 'null'::jsonb`].map((one) => new Map(pick).set(both, one)));
+  }
+  return picks;
+}
 
 /**
  * Conditions for the rows on one side of `key` in index order; each row meets at most one of them.
@@ -418,7 +490,9 @@ function rowsBeyond(d: Dialect, keys: Key[], key: unknown[], op: "<" | "<=" | ">
   for (let i = 0; i < keys.length; i++) {
     let end = i;
     while (end < keys.length && !isNull(end)) end++;
-    if (end > i) {
+    if (end > i && keys[i]!.kind === "ct") {
+      parts.push(allOf(same, besideCreation(d, op, value(i), value(i + 1))));
+    } else if (end > i) {
       const run = keys.slice(i, end);
       const sql = `(${run.map((k) => k.sql).join(", ")}) ${end === keys.length ? op : op[0]} (${run.map((k) => d.placeholder(k.kind)).join(", ")})`;
       parts.push(allOf(same, { sql, params: run.map((_, j) => value(i + j)) }));
@@ -434,6 +508,125 @@ function rowsBeyond(d: Dialect, keys: Key[], key: unknown[], op: "<" | "<=" | ">
     }
   }
   return parts;
+}
+
+/**
+ * The rows after one key, up to and including another, or both, as stretches of the index in the order
+ * they're read. SQLite can't seek with a row comparison that starts with an expression: it reads the index
+ * from its start. In each of these, every field but the last is fixed, so it starts at the right place.
+ * `bounded`: the query bounds the first field, which rules out a missing one.
+ */
+function indexStretches(d: Dialect, keys: Key[], asc: boolean, after?: unknown[], until?: unknown[], bounded = false): Part[] {
+  const last = keys.length - 2; // creation time and id come last, and seek as a pair
+  const [past, short] = asc ? [">", "<"] : ["<", ">"];
+  const value = (key: unknown[], i: number) => d.encode(key[i], keys[i]!.kind) ?? null;
+  const at = (key: unknown[], i: number, op: string): Part => ({ sql: `${keys[i]!.sql} ${op} ${d.placeholder(keys[i]!.kind)}`, params: [value(key, i)] });
+  const missing = (i: number): Part => ({ sql: `${keys[i]!.sql} IS NULL`, params: [], fixed: 1 });
+  // Every value sorts after minus infinity; with IS NOT NULL SQLite would read through the missing ones.
+  const present = (i: number): Part => ({ sql: `${keys[i]!.sql} >= -9e999`, params: [] });
+  /** Rows equal to the key in its first `n` fields. */
+  const same = (key: unknown[], n: number) => allOf(...keys.slice(0, n).map((_, i) => (value(key, i) === null ? missing(i) : at(key, i, "="))));
+  const pair = (key: unknown[], op: string): Part => ({
+    sql: `(${keys[last]!.sql}, ${keys[last + 1]!.sql}) ${op} (?, ?)`,
+    params: [value(key, last), value(key, last + 1)],
+  });
+  /** Rows equal to the key in its first `n` fields that also meet `rest`. */
+  const within = (key: unknown[], n: number, ...rest: Part[]): Part => ({ ...allOf(same(key, n), ...rest), fixed: n + (rest[0]?.fixed ?? 0) });
+  // An ascending index starts with the rows that lack the field.
+  const lacking = (i: number) => (keys[i]!.kind !== "json" || (i === 0 && bounded) ? [] : [missing(i)]);
+  const start = (key: unknown[], from: number) => {
+    const parts = [within(key, last, pair(key, past))];
+    for (let i = last - 1; i >= from; i--) {
+      const rest = value(key, i) === null ? (asc ? [present(i)] : []) : [at(key, i, past), ...(asc ? [] : lacking(i))];
+      parts.push(...rest.map((r) => within(key, i, r)));
+    }
+    return parts;
+  };
+  const end = (key: unknown[], from: number) => {
+    const parts: Part[] = [];
+    for (let i = from; i < last; i++) {
+      const rest = value(key, i) === null ? (asc ? [] : [present(i)]) : [...(asc ? lacking(i) : []), at(key, i, short)];
+      parts.push(...rest.map((r) => within(key, i, r)));
+    }
+    return [...parts, within(key, last, pair(key, `${short}=`))];
+  };
+  if (!after || !until) return after ? start(after, 0) : until ? end(until, 0) : [];
+  // Between two keys, the fields they share are fixed.
+  let shared = 0;
+  while (shared < last && value(after, shared) === value(until, shared)) shared++;
+  if (shared === last) return [within(after, last, pair(after, past), pair(until, `${short}=`))];
+  const [a, b] = [value(after, shared), value(until, shared)];
+  const ordered = d.compare(a, b, keys[shared]!.kind) ?? 0;
+  if (asc ? ordered > 0 : ordered < 0) return [{ sql: "0", params: [] }]; // the end comes first: no rows
+  const between = within(after, shared, ...(a === null ? [] : [at(after, shared, past)]), ...(b === null ? [] : [at(until, shared, short)]));
+  return [...start(after, shared + 1), between, ...end(until, shared + 1)];
+}
+
+/** The ways worth looking at, first the one to read in the order asked for. `sure` if the planner knows no other. */
+type Ways = { ways: Way[]; sure: boolean };
+
+type Query = Parameters<Choose>[0];
+
+/** A statement named an index that a deploy has dropped since. */
+const indexGone = (err: unknown) => /no such index|no query solution/.test(err instanceof Error ? err.message : "");
+
+/** Where to look for part of the matches: the first `limit` of them among `count` documents in order, from the `skip`th on. */
+type Page = { limit: number; within: (query: Query, skip: number, count: number, limit: number) => Row[] };
+
+/** How much further ahead of the documents read the indexes are looked at, shared among them. */
+const AHEAD = 8;
+
+/**
+ * Finds a shorter way for `sql`, which took SQLite `ms` before, reading `planned`. Its planner goes by what a value has on
+ * average: for a "failed" job and a "done" one alike, and it may take the whole table for less than either. This looks at
+ * the values asked for: is there a 100th entry? Then a 200th, and so on, until one index has none. Finding that out takes a
+ * small part of the time of reading as many documents. For a page of the matches, reading in order may fill it long before
+ * that, so documents are read in between, a few more each time. Null, for the planner's way: if that's about as short, or
+ * no other turned up in a small part of `ms`.
+ */
+function shorterWay(d: Dialect, waysToRead: () => Ways | null, sql: string, params: unknown[], page: ((way: Way) => Page) | null, byTime: boolean): Choose {
+  return (query, { ms, index: planned }) => {
+    const started = unguardedNow();
+    const { ways, sure } = waysToRead() ?? { ways: [], sure: false };
+    if (!ways.some((w) => w.index !== planned)) return null;
+    const from = (way: Way) => `FROM documents ${d.indexedBy!(way.index)}`;
+    const ends = (way: Way, at: number) => !query(`SELECT 1 ${from(way)} WHERE ${way.sql} LIMIT 1 OFFSET ?`, [...way.params, at]).length;
+    const usual = ways.find((w) => w.index === planned);
+    // Read for a page: the planner's way if it's in the order asked for, which costs nothing if it fills the page.
+    const own = byTime && usual?.order ? usual : ways[0]!;
+    const inOrder = page && page(own);
+    // The planner's way wins a tie. When it's all documents either way, those of an index that conditions look up are quicker
+    // to sort than to read in another's order.
+    const last = !own.fields.length && (inOrder || !own.order) ? own : undefined;
+    const inTurn = [...new Set([...(usual ? [usual] : []), ...ways.filter((w) => w !== last), ...ways])];
+    // Documents that take a quarter of `ms` at most, wherever in the file they are.
+    const worthwhile = Math.max(100, Math.floor(ms * 250));
+    const found: Row[] = [];
+    let skip = 0;
+    let gained = 0;
+    try {
+      for (let most = inOrder ? Math.min(100, 2 * (inOrder.limit + 10)) : 100; ; most *= inOrder ? 4 : 2) {
+        // Looking further ahead costs less than reading documents for nothing. Needless if the next ones should fill the page.
+        const ahead = Math.min(worthwhile, skip ? Math.ceil(most * Math.max(1, AHEAD / ways.length)) : most);
+        let short = inOrder && gained * 3 >= inOrder.limit - found.length ? undefined : inTurn.find((w) => ends(w, ahead));
+        if (short && usual && short !== usual && ends(usual, 2 * ahead)) short = usual;
+        if (short && !(skip && short === own)) return short === usual ? null : { rows: query(sql.replace("FROM documents", () => from(short)), params) };
+        if (!sure || (!inOrder && ahead === worthwhile)) return null;
+        if (inOrder && most >= inOrder.limit) {
+          const rows = inOrder.within(query, skip, short ? -1 : most - skip, inOrder.limit - found.length);
+          found.push(...rows);
+          if (short || found.length >= inOrder.limit) return { rows: found, usual: own === usual };
+          gained = rows.length;
+          skip = most;
+        }
+        // The next round takes about four times as long as all before it.
+        if (unguardedNow() - started > ms / 32) return null;
+      }
+    } catch (err) {
+      if (!indexGone(err)) throw err;
+      return null;
+    }
+  };
 }
 
 class QueryImpl {
@@ -591,12 +784,18 @@ class QueryImpl {
     return condSql(this.db.dialect, cond, params);
   }
 
-  private async run(opts: { limit?: number; cursor?: string | null; endCursor?: string | null }) {
+  /** `skip`: leaves out as many documents from the start, instead of those up to a cursor. `later`: more of a query that ran already. */
+  private async run(opts: { limit?: number; cursor?: string | null; endCursor?: string | null; skip?: number; later?: boolean }) {
     if (this.search) return this.runSearch(this.search, opts);
     const d = this.db.dialect;
+    const asc = this.direction === "asc";
     const params: unknown[] = [];
     const where = [`tbl = ${tableLiteral(this.table)}`];
-    for (const cond of this.rangeConds) where.push(this.condSql(cond, params));
+    for (const cond of this.rangeConds) {
+      // SQLite seeks with one bound on each side. Where a cursor is the nearer one, the + leaves it the only choice.
+      const cursor = cond.op !== "eq" && (cond.op.startsWith("g") === asc ? opts.cursor : opts.endCursor);
+      where.push(`${cursor && d.name === "sqlite" ? "+" : ""}${this.condSql(cond, params)}`);
+    }
     const compiler = new ExprCompiler(d, params);
     for (const f of this.filters) where.push(compiler.bool(f));
 
@@ -606,6 +805,7 @@ class QueryImpl {
     // out lets the planner read the index in order (with it SQLite sorts the rows instead).
     const pinned = new Set(this.rangeConds.filter((c) => c.op === "eq").map((c) => c.field));
     const ordering = keys.filter((k) => !(k.field && pinned.has(k.field)));
+    const shared = [...params];
     /** A cursor's values for the fields in `ordering`. */
     const position = (cursor: string) => {
       const key = decodeCursor(cursor);
@@ -615,44 +815,75 @@ class QueryImpl {
       return orderingKey(key);
     };
     const orderingKey = (key: unknown[]) => key.filter((_, i) => ordering.includes(keys[i]!));
-    const asc = this.direction === "asc";
     // A field sort may have no index to seek in, so its pages skip rows instead.
-    const skip = this.sortField && opts.cursor ? searchOffset(opts.cursor) : 0;
+    const skip = opts.skip ?? (this.sortField && opts.cursor ? searchOffset(opts.cursor) : 0);
     const after = opts.cursor && !this.sortField ? position(opts.cursor) : undefined;
     const until = opts.endCursor ? position(opts.endCursor) : undefined;
-    let ranges: Part[] = after ? rowsBeyond(d, ordering, after, asc ? ">" : "<") : [];
-    if (until) {
-      const ends = rowsBeyond(d, ordering, until, asc ? "<=" : ">=");
-      ranges = ranges.length ? ranges.flatMap((r) => ends.map((e) => allOf(r, e))) : ends;
+    let ranges: Part[];
+    if (d.name === "sqlite") {
+      ranges = indexStretches(d, ordering, asc, after, until, this.rangeConds.some((c) => c.op !== "eq" && c.field === ordering[0]!.field));
+    } else {
+      ranges = after ? rowsBeyond(d, ordering, after, asc ? ">" : "<") : [];
+      if (until) {
+        const ends = rowsBeyond(d, ordering, until, asc ? "<=" : ">=");
+        ranges = ranges.length ? ranges.flatMap((r) => ends.map((e) => allOf(r, e))) : ends;
+      }
     }
 
     // Never load more than the call may still read: one row past that is enough to know it's over.
     const left = this.db.budget?.readsLeft() ?? Infinity;
     const limit = opts.limit !== undefined && opts.limit <= left ? opts.limit : left === Infinity ? opts.limit : left + 1;
     const dir = asc ? "ASC" : "DESC";
-    const sorted = (by: "sql" | "alias") =>
-      ` ORDER BY ${ordering.map((k) => `${k[by]} ${dir}`).join(", ")}${limit === undefined ? "" : ` LIMIT ${Math.floor(limit)}${skip ? ` OFFSET ${skip}` : ""}`}`;
-    const rows = (...conds: string[]) => `SELECT id, ct, doc, ${select} FROM documents WHERE ${[...where, ...conds].join(" AND ")}${sorted("sql")}`;
+    const inOrder = (by: "sql" | "alias", fixed = 0) => ` ORDER BY ${ordering.slice(fixed).map((k) => `${k[by]} ${dir}`).join(", ")}`;
+    const sorted = (by: "sql" | "alias", fixed = 0) =>
+      `${inOrder(by, fixed)}${limit === undefined ? "" : ` LIMIT ${Math.floor(limit)}${skip ? ` OFFSET ${skip}` : ""}`}`;
+    const rows = (range?: Part) =>
+      `SELECT id, ct, doc, ${select} FROM documents WHERE ${[...where, ...(range ? [range.sql] : [])].join(" AND ")}${sorted("sql", range?.fixed)}`;
     let sql: string;
-    if (ranges.length > 1 && d.name === "postgres") {
-      // Given an OR, Postgres reads the index from its start on every page. Read apart, each range starts at its key.
-      sql = `SELECT * FROM (${ranges.map((r) => `(${rows(r.sql)})`).join(" UNION ALL ")}) AS ranges${sorted("alias")}`;
-      params.splice(0, params.length, ...ranges.flatMap((r) => [...params, ...r.params]));
+    if (ranges.length > 1 && d.name !== "mysql") {
+      const each = [...params];
+      params.splice(0, params.length, ...ranges.flatMap((r) => [...each, ...r.params]));
+      if (d.name === "postgres") {
+        // Given an OR, Postgres reads the index from its start on every page. Read apart, each range starts at its key.
+        sql = `SELECT * FROM (${ranges.map((r) => `(${rows(r)})`).join(" UNION ALL ")}) AS ranges${sorted("alias")}`;
+      } else {
+        // SQLite answers a UNION ALL one part after the other and stops at the LIMIT, so stretches past the end of the
+        // page aren't read. The LIMIT in each part keeps its ORDER BY, which SQLite may drop from a subquery without one.
+        const most = limit === undefined ? -1 : Math.floor(limit);
+        const part = (r: Part) => `SELECT * FROM (${rows(r)}${limit === undefined ? " LIMIT -1" : ""})`;
+        sql = `${ranges.map(part).join(" UNION ALL ")} LIMIT ${most}`;
+      }
     } else {
-      let cond = ranges.map((r) => (ranges.length > 1 ? `(${r.sql})` : r.sql)).join(" OR ");
-      // SQLite would look up "IS NULL" by itself, perhaps in another index, and sort what it finds. The + makes it a plain
-      // condition, checked while reading the index in order.
-      const nulls = ranges.length > 1 || [after, until].some((key) => key?.some((v) => v === null || v === undefined));
-      if (nulls && d.name !== "postgres") cond = `+(${cond})`;
-      sql = cond ? rows(cond) : rows();
+      sql = rows(ranges.length > 1 ? { sql: `(${ranges.map((r) => `(${r.sql})`).join(" OR ")})`, params: [] } : ranges[0]);
       params.push(...ranges.flatMap((r) => r.params));
+    }
+    // Only for a part of the matches: to read them all, one way is as good as the other.
+    const picks = d.name === "postgres" && opts.limit !== undefined ? nullsApart(d, this.rangeConds) : [];
+    const stretches = ranges.length ? ranges : [{ sql: "", params: [] }];
+    if (picks.length > 1 && picks.length * stretches.length <= MAX_APART) {
+      // Sorted by every key: Postgres knows that = leaves a field one value, but not that IS NULL does.
+      const inOrder = `ORDER BY ${keys.map((k) => `${k.sql} ${dir}`).join(", ")} LIMIT ${Math.floor(limit!)}`;
+      const apart = picks.flatMap((pick) =>
+        stretches.map((r) => `(SELECT id, ct, doc, ${select} FROM documents WHERE ${[...where.map((w) => pick.get(w) ?? w), r.sql].filter(Boolean).join(" AND ")} ${inOrder})`),
+      );
+      sql = `SELECT * FROM (${apart.join(" UNION ALL ")}) AS ranges${sorted("alias")}`;
+      params.splice(0, params.length, ...picks.flatMap(() => stretches.flatMap((r) => [...shared, ...r.params])));
     }
 
     const index = this.indexToRead(opts.limit !== undefined);
+    // A cursor is a place in each of several indexes only in creation order, where the rest is a single stretch. Other pages after
+    // the first are left to the planner.
+    const several = !index && d.indexedBy && this.filters.length > 0 && !(ranges.length && ordering[0]!.kind !== "ct");
+    const inOrderOf = (own: Way): Page => {
+      const part = `SELECT id, ct, doc, ${select} FROM documents ${d.indexedBy!(own.index)} WHERE ${own.sql}${inOrder("sql")} LIMIT ? OFFSET ?`;
+      const matching = `SELECT * FROM (${part}) WHERE ${where.slice(1).join(" AND ")} LIMIT ?`;
+      return { limit: Math.floor(limit!), within: (query, skip, count, most) => query(matching, [...own.params, count, skip, ...shared, most]) };
+    };
+    const choose = several ? shorterWay(d, () => this.waysToRead(ranges[0]), sql, params, opts.limit === undefined || until ? null : inOrderOf, ordering[0]!.kind === "ct") : undefined;
     // Looked up by a field, the index leaves few documents for the filter: nothing to warn about. Awaited all the same, so
     // that every read takes as many turns: reads side by side end in the order they began.
-    await this.db.checkPlan(sql, params, this.table, index?.fields.length ? [] : this.filters);
-    const raw = await this.rows(sql, params, index?.name);
+    await this.db.checkPlan(sql, params, this.table, opts.later || index?.fields.length ? [] : this.filters);
+    const raw = await this.rows(sql, params, index?.name, choose);
     const docs = raw.map((row) => ({ _id: row.id, _creationTime: Number(row.ct), ...d.parseDoc(row.doc) }) as Doc);
     // Only the last row's key is ever needed (for a cursor or the read window), so keys are decoded
     // on demand rather than for every row: a full scan would otherwise build one array per document.
@@ -677,19 +908,19 @@ class QueryImpl {
     return { docs, keyAt };
   }
 
-  /** Runs run()'s SQL, on SQLite reading the index indexToRead() chose. */
-  private async rows(sql: string, params: unknown[], index: string | undefined) {
+  /** Runs run()'s SQL, on SQLite reading the index indexToRead() chose, or else a shorter way than the planner's if `choose` finds one. */
+  private async rows(sql: string, params: unknown[], index: string | undefined, choose?: Choose) {
     const { dialect: d, tx } = this.db;
     if (d.indexedBy && index) {
       const from = `FROM documents ${d.indexedBy(indexIdent("cl", this.table, index))}`;
       try {
-        return await tx.all(sql.replace("FROM documents", () => from), params);
+        return await tx.all(sql.replaceAll("FROM documents", () => from), params);
       } catch (err) {
         // A call that was running when a deploy dropped the index: the planner finds another way.
-        if (!/no such index|no query solution/.test(err instanceof Error ? err.message : "")) throw err;
+        if (!indexGone(err)) throw err;
       }
     }
-    return tx.all(sql, params);
+    return tx.all(sql, params, choose);
   }
 
   /**
@@ -727,6 +958,54 @@ class QueryImpl {
     return (limited || this.rangeConds.length > 0) && best(own) ? own : null;
   }
 
+  /**
+   * Where indexToRead() leaves it open: the indexes that conditions look documents up by, for shorterWay() to choose from.
+   * First the one to read in the order asked for: the one .withIndex() named, or one that's in creation order.
+   * `sure` is false when the planner may know another way, for a q.or().
+   */
+  private waysToRead(cursor: Part | undefined): Ways | null {
+    const { dialect: d } = this.db;
+    if (!d.indexedBy || this.sortField || !this.filters.length) return null;
+    const conditions = this.filters.flatMap(conditionsIn);
+    const conds = [...this.rangeConds, ...conditions.flatMap(asCond)];
+    if (conds.some((c) => c.field === "_id")) return null; // that has an index of its own
+    const declared = this.db.indexesOf(this.table);
+    const way = (index: string, fields: string[]): Way => {
+      const used: Cond[] = [];
+      let i = 0;
+      for (; i < fields.length; i++) {
+        const on = conds.filter((c) => c.field === fields[i]);
+        const eq = on.find((c) => c.op === "eq");
+        // SQLite looks up by one lower and one upper bound, and nothing after those.
+        used.push(...(eq ? [eq] : [on.find((c) => c.op.startsWith("g")), on.find((c) => c.op.startsWith("l"))].filter((c) => c !== undefined)));
+        if (!eq) break;
+      }
+      const order = i >= fields.length - 1;
+      const where = [`tbl = ${tableLiteral(this.table)}`];
+      const params: unknown[] = [];
+      // Before a bound on the creation time: of two on the same side, SQLite looks up by the one it sees first.
+      if (order && cursor) {
+        where.push(cursor.sql);
+        params.push(...cursor.params);
+      }
+      where.push(...used.map((c) => this.condSql(c, params)));
+      return { index, fields: [...new Set(used.map((c) => c.field))], order, sql: where.join(" AND "), params };
+    };
+    const byTime = way("documents_by_creation_time", ["_creationTime"]);
+    const ways = declared.map((i) => way(indexIdent("cl", this.table, i.name), i.fields.at(-1) === "_creationTime" ? i.fields : [...i.fields, "_creationTime"]));
+    const named = this.indexFields[0] === "_creationTime" ? undefined : ways[declared.findIndex((i) => i.name === this.indexName)];
+    const own = named ?? ways.find((w) => w.order && w.fields.length > 0) ?? byTime;
+    // Left out: an index that others look documents up in by the same fields or more. Of equals, one in order stays.
+    const others: Way[] = [];
+    for (const w of [...ways, byTime].sort((a, b) => Number(b.order) - Number(a.order))) {
+      if (w === own || !w.fields.length || [own, ...others].some((o) => w.fields.every((f) => o.fields.includes(f)))) continue;
+      others.splice(0, others.length, ...others.filter((o) => !o.fields.every((f) => w.fields.includes(f))), w);
+    }
+    if (!own.fields.length && !others.length) return null;
+    const leads = (f: string) => systemKind(f) || declared.some((i) => i.fields[0] === f);
+    return { ways: [own, ...others], sure: !conditions.some((e) => e.op === "or" && comparedFields(e).some(leads)) };
+  }
+
   /** Relevance-ordered search; each row's key is its position, for cursors. */
   private async runSearch(search: Search, opts: { limit?: number; cursor?: string | null; endCursor?: string | null }) {
     const d = this.db.dialect;
@@ -750,15 +1029,32 @@ class QueryImpl {
     for (const f of this.filters) where.push(compiler.bool(f));
     if (sql.rankTakesQuery) params.push(query);
     const capped = Math.min(limit, (this.db.budget?.readsLeft() ?? Infinity) + 1);
-    const rows = await this.db.tx.all(
-      `SELECT id, ct, doc FROM ${sql.from} WHERE ${where.join(" AND ")} ORDER BY ${sql.rank}, ct DESC, id LIMIT ${Math.floor(capped)} OFFSET ${offset}`,
-      params,
-    );
+    const select = (from: string, conds: string[]) =>
+      this.db.tx.all(
+        `SELECT id, ct, doc FROM ${from} WHERE ${conds.join(" AND ")} ORDER BY ${sql.rank}, ct DESC, id LIMIT ${Math.floor(capped)} OFFSET ${offset}`,
+        params,
+      );
+    const rows = await this.searchRows(search, sql.from, where, select);
     this.db.budget?.read(rows.length);
     return {
       docs: rows.map((row) => ({ _id: row.id, _creationTime: Number(row.ct), ...d.parseDoc(row.doc) }) as Doc),
       keyAt: (i: number): unknown[] => ["search", offset + i + 1],
     };
+  }
+
+  /** Runs runSearch()'s SQL, on SQLite reading the values it filters by from their index if there is one. */
+  private async searchRows(search: Search, from: string, where: string[], select: (from: string, where: string[]) => ReturnType<Exec["all"]>) {
+    const { dialect: d } = this.db;
+    if (search.eq.length && this.db.indexesFilters(this.table, search.index)) {
+      const named = `JOIN documents ${d.indexedBy!(searchFiltersName(this.table, search.index.name))}`;
+      try {
+        return await select(from.replace("JOIN documents", () => named), [...where, d.searchFilters!.condition]);
+      } catch (err) {
+        // As in rows(): a call that was running when a deploy dropped the index.
+        if (!/no such index|no query solution/.test(err instanceof Error ? err.message : "")) throw err;
+      }
+    }
+    return select(from, where);
   }
 
   private recordRead(scanned: { keys: string[]; after?: unknown[]; until?: unknown[] }) {
@@ -825,8 +1121,60 @@ class QueryImpl {
     };
   }
 
+  /**
+   * `for await (const doc of query)`. Where it can, it reads more only when the loop asks for more, each time several times as
+   * many documents: a loop that ends early leaves the rest unread, and one that doesn't costs about what .collect() does.
+   */
   async *[Symbol.asyncIterator]() {
-    for (const doc of await this.collect()) yield doc;
+    // Little else in here: whatever this function holds is saved and restored for every document.
+    const next = this.steps();
+    for (let docs = await next(); docs; docs = await next()) {
+      for (const doc of docs) yield doc;
+    }
+  }
+
+  /** The documents of a loop: each call reads some more, until there are none. */
+  private steps(): () => Promise<Doc[] | null> {
+    let done = false;
+    if (!this.readsInSteps()) {
+      return async () => {
+        if (done) return null;
+        done = true;
+        return this.collect();
+      };
+    }
+    // The loop may go on to change this query, or a document it was given: what comes next stays the same.
+    const query: QueryImpl = Object.assign(Object.create(QueryImpl.prototype), this, { rangeConds: [...this.rangeConds], filters: [...this.filters] });
+    let from: Parameters<QueryImpl["run"]>[0] = {};
+    let limit = FIRST_STEP;
+    let read = 0;
+    return async () => {
+      if (done) return null;
+      const { docs, keyAt } = await query.run({ ...from, limit });
+      read += docs.length;
+      done = docs.length < limit;
+      // Skipping is quicker than comparing every key with a cursor's, but it runs filters again.
+      if (!done) from = query.filters.length ? { later: true, cursor: encodeCursor(keyAt(limit - 1)) } : { later: true, skip: read };
+      limit *= STEP_GROWTH;
+      return docs;
+    };
+  }
+
+  /**
+   * Whether a loop may read this query in steps: that has to give the documents .collect() would, for about the same work.
+   * Only a query has a read set, and it reads one snapshot. In a mutation, later steps would see what the loop itself wrote.
+   * With a remote database each step is a trip. A search ranks every match each time. After a filter, a step can only go on
+   * from the last document in creation order, and not if another index may answer the filter: every step would sort all matches.
+   */
+  private readsInSteps(): boolean {
+    const { dialect: d, readSet } = this.db;
+    if (!readSet || d.name !== "sqlite" || d.remote || this.search || this.sortField) return false;
+    if (!this.filters.length) return true;
+    const pinned = this.rangeConds.filter((c) => c.op === "eq").map((c) => c.field);
+    const byTime = this.indexFields.every((f) => f === "_creationTime" || pinned.includes(f));
+    if (!byTime) return false;
+    const others = this.db.indexesOf(this.table).filter((i) => i.name !== this.indexName);
+    return !this.filters.flatMap(comparedFields).some((f) => systemKind(f) || others.some((i) => i.fields[0] === f));
   }
 }
 
@@ -868,6 +1216,11 @@ export class DatabaseImpl {
     return new DatabaseImpl({ ...this.opts, warned: this.warned, tx });
   }
 
+  /** The same transaction, with what it reads filed elsewhere. */
+  withReadSet(readSet: ReadSet): DatabaseImpl {
+    return new DatabaseImpl({ ...this.opts, warned: this.warned, readSet });
+  }
+
   /** Checks a table name this scope uses and returns its stored name. */
   private checkTable(table: unknown): string {
     if (typeof table !== "string") {
@@ -900,6 +1253,10 @@ export class DatabaseImpl {
 
   private readonly warned: Set<string>;
 
+  indexesFilters(table: string, index: SearchIndexDef): boolean {
+    return indexesFilters(this.dialect, this.tableDef(table), index);
+  }
+
   searchIndex(table: string, indexName: string): SearchIndexDef {
     const indexes = (this.tableDef(table)?.searchIndexes ?? []) as SearchIndexDef[];
     const index = indexes.find((i) => i.name === indexName);
@@ -931,17 +1288,21 @@ export class DatabaseImpl {
   /** Checks the table's vector fields and keeps vector indexes in step with a write (where the database doesn't index documents itself). */
   private async syncVectors(table: string, id: string, doc: Record<string, unknown> | null) {
     const indexes = (this.tableDef(table)?.vectorIndexes ?? []) as VectorIndexDef[];
-    if (!indexes.length) return;
+    const building = this.opts.building?.length ? this.opts.building.filter((b) => b.vector && b.table === table) : [];
+    if (!indexes.length && !building.length) return;
     const entries = indexes.map((i) => ({ name: vectorIndexName(table, i.name), vector: doc ? documentVector(i, table, doc) : null }));
+    // The running code doesn't know this index, so a vector that doesn't fit it is left out, not an error.
+    for (const b of building) entries.push({ name: b.building, vector: doc && fittingVector(b.vector!, doc) });
     await this.dialect.syncVector?.(this.tx, id, entries);
   }
 
   /**
    * The documents nearest to `query.vector` by cosine similarity, most similar first, as
    * `{ _id, _score }` with `_score` from -1 to 1. Wrapped, because `results` may finish after
-   * the transaction: ranking in memory doesn't need it, and other reads can carry on.
+   * the transaction: ranking in memory doesn't need it, and other reads can carry on. Or it's
+   * `waiting`, to search again in a new transaction after that; never with `now`.
    */
-  async vectorSearch(table: unknown, indexName: unknown, query: VectorSearchQuery): Promise<{ results: Promise<VectorHit[]> }> {
+  async vectorSearch(table: unknown, indexName: unknown, query: VectorSearchQuery, now = false): Promise<RankedVectors> {
     const t = this.checkTable(table);
     const index = this.vectorIndex(t, indexName);
     const where = `vector index "${index.name}" on "${t}"`;
@@ -977,7 +1338,7 @@ export class DatabaseImpl {
       if (!isVectorFilter(result)) throw new OnebaseError(`vectorSearch() filter must return q.eq(...) or q.or(...).`);
       match = result;
     }
-    const ranked = await d.rankVectors?.(this.tx, vectorIndexName(t, index.name), index, vector as number[], limit as number, match);
+    const ranked = await d.rankVectors?.(this.tx, vectorIndexName(t, index.name), index, vector as number[], limit as number, match, now);
     if (ranked) return ranked;
 
     const sql = d.vectorSql(vectorIndexName(t, index.name), index);
@@ -1005,6 +1366,11 @@ export class DatabaseImpl {
         .map(({ _id, distance }) => ({ _id, _score: 1 - distance }));
       return { results: Promise.resolve(ranked) };
     }
+    if (d.scanVectors && !now) {
+      const filter = match && { from: sql.from, where: conds.join(" AND "), params: params.slice(1) };
+      const scanned = await d.scanVectors(this.tx, { name: vectorIndexName(t, index.name), vector: vector as number[], limit: limit as number, filter });
+      if (scanned) return scanned;
+    }
     params.push(params[0]); // the distance again, for ORDER BY
     await d.vectorSetup?.(this.tx, limit as number);
     const rows = await this.tx.all(
@@ -1017,11 +1383,14 @@ export class DatabaseImpl {
   /** Keeps the table's search indexes in step with a write (a no-op where the database indexes documents itself). */
   private async syncSearch(table: string, id: string, doc: Record<string, unknown> | null) {
     const indexes = (this.tableDef(table)?.searchIndexes ?? []) as SearchIndexDef[];
-    if (!indexes.length || !this.dialect.syncSearch) return;
-    const entries = indexes.map((i) => {
-      const value = doc ? getPath(doc, i.searchField) : undefined;
-      return { name: searchIndexName(table, i.name), text: typeof value === "string" ? value : null };
-    });
+    const building = this.opts.building?.length ? this.opts.building.filter((b) => b.search && b.table === table) : [];
+    if ((!indexes.length && !building.length) || !this.dialect.syncSearch) return;
+    const entry = (name: string, field: string) => {
+      const value = doc ? getPath(doc, field) : undefined;
+      return { name, text: typeof value === "string" ? value : null };
+    };
+    const entries = indexes.map((i) => entry(searchIndexName(table, i.name), i.searchField));
+    for (const b of building) entries.push(entry(b.building, b.search!.searchField));
     await this.dialect.syncSearch(this.tx, id, entries);
   }
 
@@ -1208,6 +1577,13 @@ export class DatabaseImpl {
     await this.writeDoc(table, doc, this.patched(table, doc, rest[1]));
   }
 
+  /** patch() of a document that holds totals, saying which item came and went (see totals.ts). */
+  async patchTotals(id: string, value: unknown, items: ItemChange): Promise<void> {
+    await this.patch(id, value);
+    const write = this.writes?.findLast((w) => w.id === id);
+    if (write) write.items = items;
+  }
+
   async replace(...args: unknown[]): Promise<void> {
     const { table: expected, rest } = this.tableFirst(args, 2, "replace");
     const { table, doc } = await this.existing(rest[0], "replace", expected);
@@ -1281,12 +1657,30 @@ export function writerView(reads: DatabaseImpl, db: DatabaseImpl, turn: <T>(writ
   };
 }
 
-/** Creates the indexes (and search and vector indexes) declared in the schema and drops the ones that were removed. */
-export async function applySchema(
-  tx: Exec,
-  dialect: Dialect,
-  schema: SchemaDefinition<any> | null,
-): Promise<{ created: string[]; dropped: string[] }> {
+/**
+ * The newest creation time of any document, 0 when there is none. The creation-time index starts
+ * with the table's name, so MAX(ct) alone reads all of it: from a cold disk, seconds for a million
+ * documents. This looks up each table's newest instead. Which tables there are comes from the same
+ * index, not from the schema: documents of a table that's no longer in the schema count too.
+ */
+export async function newestCreationTime(tx: Exec, dialect: Dialect): Promise<number> {
+  const row = await tx.get(dialect.name === "mysql" ? NEWEST_PER_GROUP : NEWEST_PER_TABLE);
+  return Number(row?.ct ?? 0);
+}
+
+/** Goes from each table's name to the next one, which SQLite and Postgres don't do for GROUP BY. */
+const NEWEST_PER_TABLE =
+  "WITH RECURSIVE t(tbl) AS (SELECT MIN(tbl) FROM documents " +
+  "UNION ALL SELECT (SELECT MIN(d.tbl) FROM documents d WHERE d.tbl > t.tbl) FROM t WHERE t.tbl IS NOT NULL) " +
+  "SELECT MAX((SELECT MAX(d.ct) FROM documents d WHERE d.tbl = t.tbl)) AS ct FROM t";
+/** MySQL does ("Using index for group-by"), and doesn't look up the query above in the index. */
+const NEWEST_PER_GROUP = "SELECT MAX(newest.ct) AS ct FROM (SELECT MAX(ct) AS ct FROM documents GROUP BY tbl) newest";
+
+/** An index that's complete already, under the name `building`, to become `name`. */
+export type BuiltIndex = { name: string; def: string; building: string };
+
+/** The indexes (and search and vector indexes) declared in the schema: what creates them, by name. */
+export function wantedIndexes(dialect: Dialect, schema: SchemaDefinition<any> | null): Map<string, { def: string; create: string[] }> {
   const wanted = new Map<string, { def: string; create: string[] }>();
   for (const [table, def] of Object.entries(schema?.tables ?? {})) {
     for (const index of (def as any).indexes as { name: string; fields: string[] }[]) {
@@ -1301,12 +1695,31 @@ export async function applySchema(
     for (const index of ((def as any).searchIndexes ?? []) as SearchIndexDef[]) {
       const name = searchIndexName(table, index.name);
       wanted.set(name, dialect.searchIndex(name, table, index.searchField));
+      if (indexesFilters(dialect, def, index)) {
+        const filters = searchFiltersName(table, index.name);
+        const sql = dialect.searchFilters!.index(filters, table, index.filterFields);
+        wanted.set(filters, { def: sql, create: [sql] });
+      }
     }
     for (const index of ((def as any).vectorIndexes ?? []) as VectorIndexDef[]) {
       const name = vectorIndexName(table, index.name);
       wanted.set(name, dialect.vectorIndex(name, table, index));
     }
   }
+  return wanted;
+}
+
+/**
+ * Creates the indexes declared in the schema and drops the ones that were removed. `built`: those
+ * that only need their name (see postgres-indexes.ts and index-build.ts).
+ */
+export async function applySchema(
+  tx: Exec,
+  dialect: Dialect,
+  schema: SchemaDefinition<any> | null,
+  built: readonly BuiltIndex[] = [],
+): Promise<{ created: string[]; dropped: string[] }> {
+  const wanted = wantedIndexes(dialect, schema);
   const existing = new Map((await tx.all("SELECT name, def FROM _indexes")).map((r) => [r.name as string, r.def as string]));
   const created: string[] = [];
   const dropped: string[] = [];
@@ -1320,7 +1733,9 @@ export async function applySchema(
   for (const [name, { def, create }] of wanted) {
     if (existing.get(name) === def) continue;
     await tx.run(dialect.dropIndex(name)); // left over from an older version
-    for (const sql of create) await tx.run(sql);
+    const ready = built.find((index) => index.name === name && index.def === def);
+    if (ready) await tx.run(`ALTER ${dialect.name === "postgres" ? "INDEX" : "TABLE"} "${ready.building}" RENAME TO "${name}"`);
+    else for (const sql of create) await tx.run(sql);
     await tx.run("INSERT INTO _indexes (name, def) VALUES (?, ?)", [name, def]);
     created.push(name);
   }

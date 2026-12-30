@@ -1,7 +1,8 @@
 // A stand-in for S3, in memory: enough of the API for backups (put, multipart, get, head, list,
 // delete). Signatures aren't checked. `objects` is open to tests, to plant or damage what's stored.
 
-export function fakeS3() {
+/** `onDelete` may answer a DELETE itself, or keep it waiting. */
+export function fakeS3(opts: { onDelete?: (key: string) => Promise<Response | void> | Response | void } = {}) {
   const objects = new Map<string, Uint8Array>();
   const uploads = new Map<string, Map<number, Uint8Array>>();
   const xml = (body: string, status = 200) => new Response(`<?xml version="1.0" encoding="UTF-8"?>${body}`, { status, headers: { "Content-Type": "application/xml" } });
@@ -40,6 +41,8 @@ export function fakeS3() {
         return new Response(null, { headers: { ETag: '"whole"' } });
       }
       if (req.method === "DELETE") {
+        const answer = await opts.onDelete?.(key);
+        if (answer) return answer;
         objects.delete(key);
         return new Response(null, { status: 204 });
       }

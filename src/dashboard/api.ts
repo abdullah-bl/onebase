@@ -41,12 +41,23 @@ export function setKey(value: string | null) {
   } catch {}
 }
 
+/** How long the server has worked on this tab's calls, in ms: by its own count, so a slow network isn't in it. */
+export let serverMs = 0;
+
 export async function call<T = any>(name: string, body: Record<string, unknown> = {}): Promise<T> {
-  const res = await fetch(`/_admin/api/${name}`, {
-    method: "POST",
-    headers: { Authorization: `Bearer ${key ?? ""}`, "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-  });
+  const start = Date.now();
+  let took: string | undefined;
+  let res: Response;
+  try {
+    res = await fetch(`/_admin/api/${name}`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${key ?? ""}`, "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    took = /dur=([\d.]+)/.exec(res.headers.get("Server-Timing") ?? "")?.[1];
+  } finally {
+    serverMs += took ? Number(took) : Date.now() - start;
+  }
   if (res.status === 401) throw new AuthError("Invalid admin key.");
   const data = (await res.json()) as { ok: boolean; value?: T; error?: string };
   if (!data.ok) throw new Error(data.error ?? `Request failed (${res.status})`);

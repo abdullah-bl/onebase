@@ -60,6 +60,8 @@ Each query run records what it read:
 
 Each commit produces a list of writes, with each document's before and after state. A subscription re-runs only if one of the writes touched an id it read, or a document (old or new version) falls inside one of its ranges. A new message in channel A never re-runs the query for channel B. Editing an old message doesn't re-run a "latest 50" query it isn't part of, and a new message doesn't re-run an older pinned page of `usePaginatedQuery`.
 
+The [aggregate component](./aggregate.md) keeps many items in one tree of documents, so by documents alone every write would affect every query over it. There the write also says which item came and went, and each query which items its answer depends on.
+
 Deciding whether a document falls inside a slice means comparing values the way the database orders its index. When that can't be decided in JS (Postgres compares strings by collation, for example), the subscription re-runs to be safe.
 
 Identical subscriptions (same function, arguments and user) share one execution. A query that never asks who is calling (`ctx.auth.getUserIdentity()`, directly or in a query it calls) is the same for everyone, so all its subscribers share one execution, signed in or not: a public feed watched by 10,000 people re-runs once per change. onebase learns this from the query's first run, and if a later run does read the identity, the query goes back to one execution per user before anyone is sent that result.

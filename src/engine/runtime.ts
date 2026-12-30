@@ -18,7 +18,7 @@ import { Scheduler } from "./scheduler";
 import type { Watchdog } from "./watchdog";
 import { BACKFILL_BATCH, backfilled, coalesce, hookState, readProgress, writeProgress, type HookProgress, type ResolvedHook } from "./hooks";
 import { StorageFullError } from "./disk";
-import { applySchema, DatabaseImpl, OnebaseError, readerView, writerView, type ReadSet, type VectorSearchQuery, type Write } from "./database";
+import { applySchema, DatabaseImpl, newestCreationTime, OnebaseError, readerView, writerView, type ReadSet, type VectorSearchQuery, type Write } from "./database";
 import { isIdForTable, newId } from "./dialect";
 import { Turns } from "./turns";
 import { envNumber, savepoint, Semaphore, SerialQueue, SqliteDriver, type Driver, type Exec, type Row } from "./driver";
@@ -528,8 +528,8 @@ export class Runtime {
       applied = await this.applyStartupSchema(stored?.id ?? null);
     }
     for (const w of applied.warnings) this.log.warn(w);
-    const row = await this.driver.read((tx) => tx.get("SELECT MAX(ct) AS ct FROM documents"));
-    this.lastCreationTime = Math.max(this.lastCreationTime, Number(row?.ct ?? 0));
+    const newest = await this.driver.read((tx) => newestCreationTime(tx, this.driver.dialect));
+    this.lastCreationTime = Math.max(this.lastCreationTime, newest);
     if (this.driver.shared && this.driver.subscribe) {
       await this.driver.subscribe((message) => void this.onRemoteCommit(message));
       // A deploy that committed before we were listening was never announced to us.
@@ -1715,7 +1715,7 @@ export class Runtime {
       const state = hookState(progress, hook.fingerprint);
       return { table: hook.table, state, ready: state === "ready" };
     };
-    return { auth: this.authFor(identity, reads), config: mount.config, component: { mount: mount.name }, hooks: { status } };
+    return { auth: this.authFor(identity, reads), config: mount.config, component: { mount: mount.name, codePointOrder: this.driver.dialect.name !== "postgres" }, hooks: { status } };
   }
 
   /**
@@ -2318,15 +2318,16 @@ export class Runtime {
 
   /**
    * Before a shutdown: starts no more scheduled jobs or crons, then waits for the calls and jobs
-   * already running, up to `ms`. Resolves to whether everything finished.
+   * already running, up to `ms`, or only up to `othersMs` while no mutation is among them.
+   * Resolves to whether everything finished.
    */
-  async drain(ms: number): Promise<boolean> {
+  async drain(ms: number, othersMs = ms): Promise<boolean> {
     this.draining = true;
     this.cronRunner?.stop();
     this.scheduler.drain();
-    const until = Date.now() + ms;
+    const from = Date.now();
     while (this.calls.active > 0 || this.scheduler.running > 0) {
-      if (Date.now() >= until) return false;
+      if (Date.now() - from >= (this.calls.mutating > 0 ? ms : othersMs)) return false;
       await new Promise((r) => setTimeout(r, 20));
     }
     return true;

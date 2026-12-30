@@ -397,7 +397,8 @@ function condSql(d: Dialect, cond: Cond, params: unknown[]): string {
 }
 
 type Key = { sql: string; kind: ValueKind; field?: string };
-type Part = { sql: string; params: unknown[] };
+/** `fixed`: how many of the leading keys have one value in all these rows. */
+type Part = { sql: string; params: unknown[]; fixed?: number };
 
 const allOf = (...parts: Part[]): Part => ({
   sql: parts.map((p) => p.sql).filter(Boolean).join(" AND "),
@@ -434,6 +435,58 @@ function rowsBeyond(d: Dialect, keys: Key[], key: unknown[], op: "<" | "<=" | ">
     }
   }
   return parts;
+}
+
+/**
+ * The rows after one key, up to and including another, or both, as stretches of the index in the order
+ * they're read. SQLite can't seek with a row comparison that starts with an expression: it reads the index
+ * from its start. In each of these, every field but the last is fixed, so it starts at the right place.
+ * `bounded`: the query bounds the first field, which rules out a missing one.
+ */
+function indexStretches(d: Dialect, keys: Key[], asc: boolean, after?: unknown[], until?: unknown[], bounded = false): Part[] {
+  const last = keys.length - 2; // creation time and id come last, and seek as a pair
+  const [past, short] = asc ? [">", "<"] : ["<", ">"];
+  const value = (key: unknown[], i: number) => d.encode(key[i], keys[i]!.kind) ?? null;
+  const at = (key: unknown[], i: number, op: string): Part => ({ sql: `${keys[i]!.sql} ${op} ${d.placeholder(keys[i]!.kind)}`, params: [value(key, i)] });
+  const missing = (i: number): Part => ({ sql: `${keys[i]!.sql} IS NULL`, params: [], fixed: 1 });
+  // Every value sorts after minus infinity; with IS NOT NULL SQLite would read through the missing ones.
+  const present = (i: number): Part => ({ sql: `${keys[i]!.sql} >= -9e999`, params: [] });
+  /** Rows equal to the key in its first `n` fields. */
+  const same = (key: unknown[], n: number) => allOf(...keys.slice(0, n).map((_, i) => (value(key, i) === null ? missing(i) : at(key, i, "="))));
+  const pair = (key: unknown[], op: string): Part => ({
+    sql: `(${keys[last]!.sql}, ${keys[last + 1]!.sql}) ${op} (?, ?)`,
+    params: [value(key, last), value(key, last + 1)],
+  });
+  /** Rows equal to the key in its first `n` fields that also meet `rest`. */
+  const within = (key: unknown[], n: number, ...rest: Part[]): Part => ({ ...allOf(same(key, n), ...rest), fixed: n + (rest[0]?.fixed ?? 0) });
+  // An ascending index starts with the rows that lack the field.
+  const lacking = (i: number) => (keys[i]!.kind !== "json" || (i === 0 && bounded) ? [] : [missing(i)]);
+  const start = (key: unknown[], from: number) => {
+    const parts = [within(key, last, pair(key, past))];
+    for (let i = last - 1; i >= from; i--) {
+      const rest = value(key, i) === null ? (asc ? [present(i)] : []) : [at(key, i, past), ...(asc ? [] : lacking(i))];
+      parts.push(...rest.map((r) => within(key, i, r)));
+    }
+    return parts;
+  };
+  const end = (key: unknown[], from: number) => {
+    const parts: Part[] = [];
+    for (let i = from; i < last; i++) {
+      const rest = value(key, i) === null ? (asc ? [] : [present(i)]) : [...(asc ? lacking(i) : []), at(key, i, short)];
+      parts.push(...rest.map((r) => within(key, i, r)));
+    }
+    return [...parts, within(key, last, pair(key, `${short}=`))];
+  };
+  if (!after || !until) return after ? start(after, 0) : until ? end(until, 0) : [];
+  // Between two keys, the fields they share are fixed.
+  let shared = 0;
+  while (shared < last && value(after, shared) === value(until, shared)) shared++;
+  if (shared === last) return [within(after, last, pair(after, past), pair(until, `${short}=`))];
+  const [a, b] = [value(after, shared), value(until, shared)];
+  const ordered = d.compare(a, b, keys[shared]!.kind) ?? 0;
+  if (asc ? ordered > 0 : ordered < 0) return [{ sql: "0", params: [] }]; // the end comes first: no rows
+  const between = within(after, shared, ...(a === null ? [] : [at(after, shared, past)]), ...(b === null ? [] : [at(until, shared, short)]));
+  return [...start(after, shared + 1), between, ...end(until, shared + 1)];
 }
 
 class QueryImpl {
@@ -594,9 +647,14 @@ class QueryImpl {
   private async run(opts: { limit?: number; cursor?: string | null; endCursor?: string | null }) {
     if (this.search) return this.runSearch(this.search, opts);
     const d = this.db.dialect;
+    const asc = this.direction === "asc";
     const params: unknown[] = [];
     const where = [`tbl = ${tableLiteral(this.table)}`];
-    for (const cond of this.rangeConds) where.push(this.condSql(cond, params));
+    for (const cond of this.rangeConds) {
+      // SQLite seeks with one bound on each side. Where a cursor is the nearer one, the + leaves it the only choice.
+      const cursor = cond.op !== "eq" && (cond.op.startsWith("g") === asc ? opts.cursor : opts.endCursor);
+      where.push(`${cursor && d.name === "sqlite" ? "+" : ""}${this.condSql(cond, params)}`);
+    }
     const compiler = new ExprCompiler(d, params);
     for (const f of this.filters) where.push(compiler.bool(f));
 
@@ -615,36 +673,45 @@ class QueryImpl {
       return orderingKey(key);
     };
     const orderingKey = (key: unknown[]) => key.filter((_, i) => ordering.includes(keys[i]!));
-    const asc = this.direction === "asc";
     // A field sort may have no index to seek in, so its pages skip rows instead.
     const skip = this.sortField && opts.cursor ? searchOffset(opts.cursor) : 0;
     const after = opts.cursor && !this.sortField ? position(opts.cursor) : undefined;
     const until = opts.endCursor ? position(opts.endCursor) : undefined;
-    let ranges: Part[] = after ? rowsBeyond(d, ordering, after, asc ? ">" : "<") : [];
-    if (until) {
-      const ends = rowsBeyond(d, ordering, until, asc ? "<=" : ">=");
-      ranges = ranges.length ? ranges.flatMap((r) => ends.map((e) => allOf(r, e))) : ends;
+    let ranges: Part[];
+    if (d.name === "sqlite") {
+      ranges = indexStretches(d, ordering, asc, after, until, this.rangeConds.some((c) => c.op !== "eq" && c.field === ordering[0]!.field));
+    } else {
+      ranges = after ? rowsBeyond(d, ordering, after, asc ? ">" : "<") : [];
+      if (until) {
+        const ends = rowsBeyond(d, ordering, until, asc ? "<=" : ">=");
+        ranges = ranges.length ? ranges.flatMap((r) => ends.map((e) => allOf(r, e))) : ends;
+      }
     }
 
     // Never load more than the call may still read: one row past that is enough to know it's over.
     const left = this.db.budget?.readsLeft() ?? Infinity;
     const limit = opts.limit !== undefined && opts.limit <= left ? opts.limit : left === Infinity ? opts.limit : left + 1;
     const dir = asc ? "ASC" : "DESC";
-    const sorted = (by: "sql" | "alias") =>
-      ` ORDER BY ${ordering.map((k) => `${k[by]} ${dir}`).join(", ")}${limit === undefined ? "" : ` LIMIT ${Math.floor(limit)}${skip ? ` OFFSET ${skip}` : ""}`}`;
-    const rows = (...conds: string[]) => `SELECT id, ct, doc, ${select} FROM documents WHERE ${[...where, ...conds].join(" AND ")}${sorted("sql")}`;
+    const sorted = (by: "sql" | "alias", fixed = 0) =>
+      ` ORDER BY ${ordering.slice(fixed).map((k) => `${k[by]} ${dir}`).join(", ")}${limit === undefined ? "" : ` LIMIT ${Math.floor(limit)}${skip ? ` OFFSET ${skip}` : ""}`}`;
+    const rows = (range?: Part) =>
+      `SELECT id, ct, doc, ${select} FROM documents WHERE ${[...where, ...(range ? [range.sql] : [])].join(" AND ")}${sorted("sql", range?.fixed)}`;
     let sql: string;
-    if (ranges.length > 1 && d.name === "postgres") {
-      // Given an OR, Postgres reads the index from its start on every page. Read apart, each range starts at its key.
-      sql = `SELECT * FROM (${ranges.map((r) => `(${rows(r.sql)})`).join(" UNION ALL ")}) AS ranges${sorted("alias")}`;
-      params.splice(0, params.length, ...ranges.flatMap((r) => [...params, ...r.params]));
+    if (ranges.length > 1 && d.name !== "mysql") {
+      const each = [...params];
+      params.splice(0, params.length, ...ranges.flatMap((r) => [...each, ...r.params]));
+      if (d.name === "postgres") {
+        // Given an OR, Postgres reads the index from its start on every page. Read apart, each range starts at its key.
+        sql = `SELECT * FROM (${ranges.map((r) => `(${rows(r)})`).join(" UNION ALL ")}) AS ranges${sorted("alias")}`;
+      } else {
+        // SQLite answers a UNION ALL one part after the other and stops at the LIMIT, so stretches past the end of the
+        // page aren't read. The LIMIT in each part keeps its ORDER BY, which SQLite may drop from a subquery without one.
+        const most = limit === undefined ? -1 : Math.floor(limit);
+        const part = (r: Part) => `SELECT * FROM (${rows(r)}${limit === undefined ? " LIMIT -1" : ""})`;
+        sql = `${ranges.map(part).join(" UNION ALL ")} LIMIT ${most}`;
+      }
     } else {
-      let cond = ranges.map((r) => (ranges.length > 1 ? `(${r.sql})` : r.sql)).join(" OR ");
-      // SQLite would look up "IS NULL" by itself, perhaps in another index, and sort what it finds. The + makes it a plain
-      // condition, checked while reading the index in order.
-      const nulls = ranges.length > 1 || [after, until].some((key) => key?.some((v) => v === null || v === undefined));
-      if (nulls && d.name !== "postgres") cond = `+(${cond})`;
-      sql = cond ? rows(cond) : rows();
+      sql = rows(ranges.length > 1 ? { sql: `(${ranges.map((r) => `(${r.sql})`).join(" OR ")})`, params: [] } : ranges[0]);
       params.push(...ranges.flatMap((r) => r.params));
     }
 
@@ -683,7 +750,7 @@ class QueryImpl {
     if (d.indexedBy && index) {
       const from = `FROM documents ${d.indexedBy(indexIdent("cl", this.table, index))}`;
       try {
-        return await tx.all(sql.replace("FROM documents", () => from), params);
+        return await tx.all(sql.replaceAll("FROM documents", () => from), params);
       } catch (err) {
         // A call that was running when a deploy dropped the index: the planner finds another way.
         if (!/no such index|no query solution/.test(err instanceof Error ? err.message : "")) throw err;
@@ -1280,6 +1347,25 @@ export function writerView(reads: DatabaseImpl, db: DatabaseImpl, turn: <T>(writ
     delete: (...args: unknown[]) => turn(() => db.delete(...args)),
   };
 }
+
+/**
+ * The newest creation time of any document, 0 when there is none. The creation-time index starts
+ * with the table's name, so MAX(ct) alone reads all of it: from a cold disk, seconds for a million
+ * documents. This looks up each table's newest instead. Which tables there are comes from the same
+ * index, not from the schema: documents of a table that's no longer in the schema count too.
+ */
+export async function newestCreationTime(tx: Exec, dialect: Dialect): Promise<number> {
+  const row = await tx.get(dialect.name === "mysql" ? NEWEST_PER_GROUP : NEWEST_PER_TABLE);
+  return Number(row?.ct ?? 0);
+}
+
+/** Goes from each table's name to the next one, which SQLite and Postgres don't do for GROUP BY. */
+const NEWEST_PER_TABLE =
+  "WITH RECURSIVE t(tbl) AS (SELECT MIN(tbl) FROM documents " +
+  "UNION ALL SELECT (SELECT MIN(d.tbl) FROM documents d WHERE d.tbl > t.tbl) FROM t WHERE t.tbl IS NOT NULL) " +
+  "SELECT MAX((SELECT MAX(d.ct) FROM documents d WHERE d.tbl = t.tbl)) AS ct FROM t";
+/** MySQL does ("Using index for group-by"), and doesn't look up the query above in the index. */
+const NEWEST_PER_GROUP = "SELECT MAX(newest.ct) AS ct FROM (SELECT MAX(ct) AS ct FROM documents GROUP BY tbl) newest";
 
 /** Creates the indexes (and search and vector indexes) declared in the schema and drops the ones that were removed. */
 export async function applySchema(

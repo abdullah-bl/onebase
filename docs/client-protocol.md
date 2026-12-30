@@ -25,11 +25,11 @@ still works with `{ "type": "sub", "id": 0, "path": "" }`: every server answers 
 for `id` 0. The answer comes after anything already on its way, which can take a while on a slow network.
 
 A client that reads more slowly than its live queries change doesn't get every result in between:
-while messages to it are waiting to be sent, or too much of what was sent hasn't been read, the
-server keeps only the newest result of each query and sends it once the client has caught up. To
-know what has been read it sends a WebSocket ping after every 64 KB or so, with a payload that the
-pong must repeat. WebSocket libraries do that by themselves. For a client that never answers one,
-the server stops waiting after 5 seconds. Results never go backwards, and an answer to a call
+while messages to it are waiting to be sent, the server keeps only the newest result of each query
+and sends it once the client has caught up. When connections hold much of the server's memory (see
+[Small servers](./deployment.md#small-servers)), that includes a client that hasn't read the last
+results yet. The server finds out with a WebSocket ping, whose payload the pong must repeat;
+WebSocket libraries do that by themselves. Results never go backwards, and an answer to a call
 never arrives before the updates that came ahead of it.
 
 It closes the connection of a client that stops reading in three cases: more than 16 MB is waiting

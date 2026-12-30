@@ -111,21 +111,7 @@ async function check(s: Server) {
 async function slowReader(s: Server, channel: string) {
   const socket = connect(Number(new URL(s.url).port), "127.0.0.1");
   let received = Buffer.alloc(0);
-  let at = 0; // where the next frame starts
-  socket.on("data", (d: Buffer) => {
-    received = Buffer.concat([received, d]);
-    if (!at && received.includes("\r\n\r\n")) at = received.indexOf("\r\n\r\n") + 4;
-    // Like any WebSocket client, it answers pings: onebase learns from that how far it has read.
-    while (at && at + 2 <= received.length) {
-      const short = received[at + 1]!;
-      const from = at + (short === 127 ? 10 : short === 126 ? 4 : 2);
-      if (from > received.length) break;
-      const to = from + (short === 127 ? Number(received.readBigUInt64BE(at + 2)) : short === 126 ? received.readUInt16BE(at + 2) : short);
-      if (to > received.length) break;
-      if (received[at] === 0x89) socket.write(Buffer.concat([Buffer.from([0x8a, 0x80 | short, 0, 0, 0, 0]), received.subarray(from, to)]));
-      at = to;
-    }
-  });
+  socket.on("data", (d: Buffer) => void (received = Buffer.concat([received, d])));
   socket.on("error", () => {});
   socket.write("GET /api/sync HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n");
   const text = Buffer.from(JSON.stringify({ type: "sub", id: 1, path: "messages:list", args: { channel } }));

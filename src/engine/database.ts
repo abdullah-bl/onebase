@@ -1,7 +1,7 @@
 import type { SchemaDefinition, SearchIndexDef, VectorIndexDef } from "../schema";
 import type { PaginationOptions, PaginationResult } from "../server";
 import { describeValue, isPlainObject, validate, type AnyValidator } from "../values";
-import { cosineDistance, FIELD_PATH, isIdForTable, newId, systemKind, tableLiteral, type Dialect, type ValueKind, type VectorHit } from "./dialect";
+import { besideCreation, cosineDistance, FIELD_PATH, isIdForTable, newId, systemKind, tableLiteral, type Dialect, type ValueKind, type VectorHit } from "./dialect";
 import type { Exec } from "./driver";
 import { indexIdent, TableScope, tableMount, validatesTable, type Catalog } from "./catalog";
 import type { CallBudget } from "./limits";
@@ -403,6 +403,25 @@ const allOf = (...parts: Part[]): Part => ({
   params: parts.flatMap((p) => p.params),
 });
 
+/** Postgres reads at most this many stretches of an index apart: each may read a whole page, and takes time to plan. */
+const MAX_APART = 16;
+
+/**
+ * q.eq(field, null) finds both a missing field and a stored null. For Postgres that's an OR, for which it reads every match and
+ * sorts them, but each of the two alone is in index order. So this returns every way to pick one of the two for each such
+ * field: maps from the condition for both to the one for the pick.
+ */
+function nullsApart(d: Dialect, conds: Cond[]): Map<string, string>[] {
+  let picks = [new Map<string, string>()];
+  for (const { field, op, value } of conds) {
+    if (op !== "eq" || (value !== null && value !== undefined) || systemKind(field)) continue;
+    const col = d.field(field);
+    const both = d.isNull(col, "json");
+    picks = picks.flatMap((pick) => [`${col} IS NULL`, `${col} = 'null'::jsonb`].map((one) => new Map(pick).set(both, one)));
+  }
+  return picks;
+}
+
 /**
  * Conditions for the rows on one side of `key` in index order; each row meets at most one of them.
  * Usually that's a single row comparison, which reads the index from that key. But comparing with
@@ -417,7 +436,9 @@ function rowsBeyond(d: Dialect, keys: Key[], key: unknown[], op: "<" | "<=" | ">
   for (let i = 0; i < keys.length; i++) {
     let end = i;
     while (end < keys.length && !isNull(end)) end++;
-    if (end > i) {
+    if (end > i && keys[i]!.kind === "ct") {
+      parts.push(allOf(same, besideCreation(d, op, value(i), value(i + 1))));
+    } else if (end > i) {
       const run = keys.slice(i, end);
       const sql = `(${run.map((k) => k.sql).join(", ")}) ${end === keys.length ? op : op[0]} (${run.map((k) => d.placeholder(k.kind)).join(", ")})`;
       parts.push(allOf(same, { sql, params: run.map((_, j) => value(i + j)) }));
@@ -605,6 +626,7 @@ class QueryImpl {
     // out lets the planner read the index in order (with it SQLite sorts the rows instead).
     const pinned = new Set(this.rangeConds.filter((c) => c.op === "eq").map((c) => c.field));
     const ordering = keys.filter((k) => !(k.field && pinned.has(k.field)));
+    const shared = [...params];
     /** A cursor's values for the fields in `ordering`. */
     const position = (cursor: string) => {
       const key = decodeCursor(cursor);
@@ -645,6 +667,18 @@ class QueryImpl {
       if (nulls && d.name !== "postgres") cond = `+(${cond})`;
       sql = cond ? rows(cond) : rows();
       params.push(...ranges.flatMap((r) => r.params));
+    }
+    // Only for a part of the matches: to read them all, one way is as good as the other.
+    const picks = d.name === "postgres" && opts.limit !== undefined ? nullsApart(d, this.rangeConds) : [];
+    const stretches = ranges.length ? ranges : [{ sql: "", params: [] }];
+    if (picks.length > 1 && picks.length * stretches.length <= MAX_APART) {
+      // Sorted by every key: Postgres knows that = leaves a field one value, but not that IS NULL does.
+      const inOrder = `ORDER BY ${keys.map((k) => `${k.sql} ${dir}`).join(", ")} LIMIT ${Math.floor(limit!)}`;
+      const apart = picks.flatMap((pick) =>
+        stretches.map((r) => `(SELECT id, ct, doc, ${select} FROM documents WHERE ${[...where.map((w) => pick.get(w) ?? w), r.sql].filter(Boolean).join(" AND ")} ${inOrder})`),
+      );
+      sql = `SELECT * FROM (${apart.join(" UNION ALL ")}) AS ranges${sorted("alias")}`;
+      params.splice(0, params.length, ...picks.flatMap(() => stretches.flatMap((r) => [...shared, ...r.params])));
     }
 
     await this.db.checkPlan(sql, params, this.table, this.filters);

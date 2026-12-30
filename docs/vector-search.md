@@ -66,6 +66,8 @@ The SQLite side tables are stored in the same file as the documents, so [backups
 
 An index is loaded into memory by the first search that uses it, so indexes nobody searches cost nothing, and it's dropped again after 30 minutes without a search. Writes reach it in the same order they commit: a search sees every committed write and nothing that was rolled back.
 
+Loading a big index takes a while: about 4 seconds for 100,000 vectors of 1536 dimensions with a filter field, on our test machine. Searches of that index wait for it, sharing one load, while other reads and writes carry on. The same goes for catching up after a bulk import.
+
 Vectors take `dimensions × 4` bytes each, about 60 MB for 10k vectors of 1536 dimensions, and room is added by doubling. All indexes together may use `ONEBASE_VECTOR_MEMORY_MB` (default `2048`). An index that doesn't fit is searched in SQL instead, which gives the same results much more slowly. Set it to `0` to always search in SQL.
 
 Searches of larger indexes (over about a million numbers: 700 vectors of 1536 dimensions) run on worker threads, so they don't hold up other requests or each other. The workers start with the first such search and stop when no index is left in memory. There are up to 8, one less than the CPU cores; `ONEBASE_VECTOR_WORKERS` sets how many, and `0` keeps searches on the main thread.

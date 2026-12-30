@@ -72,12 +72,15 @@ export interface Dialect {
   vectorSetup?(tx: Exec, limit: number): Promise<void>;
   /** Updates vector indexes after a document write (SQLite keeps them in separate tables). */
   syncVector?(tx: Exec, docId: string, entries: { name: string; vector: number[] | null }[]): Promise<void>;
-  /** Ranks a vector search without vectorSql(), or returns null to leave it to vectorSql(). `results` may finish after `tx` has ended. */
-  rankVectors?(tx: Exec, name: string, index: VectorIndexDef, vector: number[], limit: number, filter: VectorMatch | null): Promise<{ results: Promise<VectorHit[]> } | null>;
+  /** Ranks a vector search without vectorSql(), or returns null to leave it to vectorSql(). With `now`, it doesn't ask to wait. */
+  rankVectors?(tx: Exec, name: string, index: VectorIndexDef, vector: number[], limit: number, filter: VectorMatch | null, now?: boolean): Promise<RankedVectors | null>;
 }
 
 /** A vector search result: `_score` is the cosine similarity, from -1 to 1. */
 export type VectorHit = { _id: string; _score: number };
+
+/** `results` may finish after the transaction has ended. `waiting`: search again, in a new transaction, once this has settled. */
+export type RankedVectors = { results: Promise<VectorHit[]> } | { waiting: Promise<void> };
 
 /** A vector search filter: a field equal to a value, or any of several filters. */
 export type VectorMatch = { op: "eq"; field: string; value: unknown } | { op: "or"; args: VectorMatch[] };

@@ -1,7 +1,7 @@
 import type { SchemaDefinition, SearchIndexDef, VectorIndexDef } from "../schema";
 import type { PaginationOptions, PaginationResult } from "../server";
 import { describeValue, isPlainObject, validate, type AnyValidator } from "../values";
-import { besideCreation, cosineDistance, FIELD_PATH, isIdForTable, newId, systemKind, tableLiteral, type Dialect, type ValueKind, type VectorHit } from "./dialect";
+import { besideCreation, cosineDistance, FIELD_PATH, isIdForTable, newId, systemKind, tableLiteral, type Dialect, type RankedVectors, type ValueKind } from "./dialect";
 import type { Exec } from "./driver";
 import { indexIdent, TableScope, tableMount, validatesTable, type Catalog } from "./catalog";
 import type { CallBudget } from "./limits";
@@ -1086,9 +1086,10 @@ export class DatabaseImpl {
   /**
    * The documents nearest to `query.vector` by cosine similarity, most similar first, as
    * `{ _id, _score }` with `_score` from -1 to 1. Wrapped, because `results` may finish after
-   * the transaction: ranking in memory doesn't need it, and other reads can carry on.
+   * the transaction: ranking in memory doesn't need it, and other reads can carry on. Or it's
+   * `waiting`, to search again in a new transaction after that; never with `now`.
    */
-  async vectorSearch(table: unknown, indexName: unknown, query: VectorSearchQuery): Promise<{ results: Promise<VectorHit[]> }> {
+  async vectorSearch(table: unknown, indexName: unknown, query: VectorSearchQuery, now = false): Promise<RankedVectors> {
     const t = this.checkTable(table);
     const index = this.vectorIndex(t, indexName);
     const where = `vector index "${index.name}" on "${t}"`;
@@ -1124,7 +1125,7 @@ export class DatabaseImpl {
       if (!isVectorFilter(result)) throw new OnebaseError(`vectorSearch() filter must return q.eq(...) or q.or(...).`);
       match = result;
     }
-    const ranked = await d.rankVectors?.(this.tx, vectorIndexName(t, index.name), index, vector as number[], limit as number, match);
+    const ranked = await d.rankVectors?.(this.tx, vectorIndexName(t, index.name), index, vector as number[], limit as number, match, now);
     if (ranked) return ranked;
 
     const sql = d.vectorSql(vectorIndexName(t, index.name), index);

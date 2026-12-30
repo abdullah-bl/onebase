@@ -221,6 +221,8 @@ const FILES_AT_ONCE = 500;
 const FORGET_AFTER_MS = 500;
 /** A shutdown waits this long at most for the bytes of deleted files. The next start deletes the rest. */
 const FINISH_MS = 2_000;
+/** A vector search waits this often for its index to load beside other reads; if it still isn't there, the search loads it itself. */
+const MAX_VECTOR_WAITS = 3;
 
 /** What an environment variable change did. */
 export type EnvChange = {
@@ -1979,8 +1981,11 @@ export class Runtime {
     const runMutation = deadline.guard((ref: FunctionLike, args?: unknown) => this.runMutation(ref, args, { ...opts, settle: "none" }));
     const runAction = deadline.guard((ref: FunctionLike, args?: unknown) => this.runAction(ref, args, opts));
     const vectorSearch = deadline.guard(async (table: string, index: string, query: VectorSearchQuery) => {
-      const { results } = await this.driver.read((tx) => this.newDb(tx, {}, mount?.scope).vectorSearch(table, index, query));
-      return results;
+      for (let turn = 1; ; turn++) {
+        const found = await this.driver.read((tx) => this.newDb(tx, {}, mount?.scope).vectorSearch(table, index, query, turn > MAX_VECTOR_WAITS));
+        if ("results" in found) return found.results;
+        await found.waiting;
+      }
     });
     const ctx: Record<string, unknown> = mount
       ? { ...this.componentBase(mount, id, null), scheduler: guardAll(this.schedulerFor(null, mount)), runQuery, runMutation, runAction, vectorSearch }

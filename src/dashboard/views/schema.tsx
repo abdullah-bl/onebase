@@ -692,7 +692,8 @@ function TableCard(props: {
   onBlur: () => void;
   onOpen: () => void;
 }) {
-  const { table: t, at, links, focus, dim, needle, open, onToggle, onHover, onFocus, onBlur, onOpen } = props;
+  const { table: t, at, focus, dim, needle, open, onToggle, onHover, onFocus, onBlur, onOpen } = props;
+  const links = props.links.filter((l) => l.from === t.name);
   const shortName = t.component ? t.name.slice(t.component.length + 1) : t.name;
   const indexes = t.indexes.filter((i) => i.name !== "by_creation_time");
   return (
@@ -713,7 +714,7 @@ function TableCard(props: {
       <ul class="schema-fields">
         <li class="schema-field system"><span>_id</span><code>Id&lt;"{shortName}"&gt;</code></li>
         {fieldsOf(t).map(([name, v]) => {
-          const to = links.filter((l) => l.from === t.name && l.field === name).map((l) => l.to);
+          const to = links.filter((l) => l.field === name).map((l) => l.to);
           return (
             <Field
               id={`${t.name}.${name}`}

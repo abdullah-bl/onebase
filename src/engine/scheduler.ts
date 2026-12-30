@@ -233,6 +233,7 @@ export class Scheduler {
         await runtime.withWriter((tx) => setState(tx, "done"));
       }
     } catch (err) {
+      if (this.stopped) return; // cut off by the shutdown: it stays `running`, so it runs again (recoverInterrupted)
       const message = err instanceof Error ? err.message : String(err);
       runtime.logFailure(`Scheduled ${job.fn} failed`, err);
       await runtime.withWriter((tx) => setState(tx, "failed", message)).catch(() => {});

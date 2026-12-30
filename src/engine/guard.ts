@@ -28,6 +28,9 @@ export function alreadyFinished(): OnebaseError {
   );
 }
 
+/** Errors of runs that don't count, because the function runs again (read-groups.ts). */
+export const repeatedErrors = new WeakSet<object>();
+
 /**
  * Logs the errors nobody handled (a promise that wasn't awaited, a throw in a timer), with the
  * function they came from. Without this they end the process, and with it every other call it was
@@ -35,6 +38,7 @@ export function alreadyFinished(): OnebaseError {
  */
 export function surviveStrayErrors(log: (message: string) => void): () => void {
   const report = (err: unknown) => {
+    if (err instanceof Error && repeatedErrors.has(err)) return;
     const name = currentFunction.getStore()?.name;
     log(`${name ? `${name}: ` : ""}an error nobody handled (is an await missing?): ${err instanceof OnebaseError ? err.message : format(err)}`);
   };
@@ -48,6 +52,9 @@ export function surviveStrayErrors(log: (message: string) => void): () => void {
 
 /** The real fetch, for onebase's own network calls made inside a mutation (e.g. the libSQL driver). */
 export const unguardedFetch: typeof fetch = globalThis.fetch.bind(globalThis);
+
+/** The real clock, for onebase's own timing: a query isn't impure for being timed. */
+export const unguardedNow: () => number = performance.now.bind(performance);
 
 let installed = false;
 

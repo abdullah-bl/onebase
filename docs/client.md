@@ -46,6 +46,7 @@ stop(); // unsubscribe
 The client uses one WebSocket:
 - It reconnects with backoff and re-subscribes automatically. In a browser it does so at once when the network comes back or the page is shown again.
 - `client.onConnectionChange(state => ...)` reports `"connecting"`, `"open"` or `"closed"`.
+- When a little changes in a large result (4 KB of JSON and up), a live query receives only [what changed](./client-protocol.md#deltas-optional), and nothing after a reconnect if nothing did. A document in it that didn't change is the same object in the next result, so `React.memo` rows and the like skip it. Smaller results arrive whole, as new objects.
 - If the connection drops before a call is answered, the call rejects instead of being retried silently, so you never run a mutation twice by accident.
 
 **Without a bundler:** every onebase server serves the client as an ES module:
@@ -95,6 +96,13 @@ function Tasks() {
 | `useOnebaseAuth()` | `{ isLoading, isAuthenticated, error }` (also exported as `useConvexAuth`) |
 | `useAuthActions()` | `{ signIn, signOut }` for built-in sign-in |
 
+**Going back to a screen** shows its data at once. When the last component using a query is gone, the query stays live for another 10 seconds, so what you see on return is what the server has now, not an old copy. This covers `useQuery` and the first page of a `usePaginatedQuery` list.
+
+- **To change it:** `new OnebaseClient(url, { keepQueriesMs: 30_000 })`, or `0` to end queries right away.
+- **What isn't kept:** a query whose arguments changed in a component that stays on screen (search as you type), one that was open for less than half a second, one that fails, one that changes more than twice meanwhile, and a list after `loadMore`. At most 20 queries and about 1 MB of results are kept, the oldest go first.
+- **Signing in or out** ends all of them at once, and so does a dropped connection.
+- **Subscriptions of your own** (`client.onUpdate`) end when you stop them.
+
 **Porting from Convex:** the aliases `ConvexProvider` and `ConvexReactClient` are exported too, so code written for Convex works after changing the import path.
 
 ## Optimistic updates
@@ -121,7 +129,7 @@ The `store` covers the queries this client is subscribed to:
 | | |
 |---|---|
 | `store.getQuery(ref, args)` | current result, or `undefined` if not subscribed or loading |
-| `store.getAllQueries(ref)` | `[{ args, value }]` for every subscribed instance of the query |
+| `store.getAllQueries(ref)` | `[{ args, value }]` for every subscribed instance of the query, those [kept for a moment](#react) too |
 | `store.setQuery(ref, args, value)` | replaces the result until the mutation finishes; `undefined` shows it as loading |
 
 - **Don't modify results in place.** Build new arrays and objects, as above.

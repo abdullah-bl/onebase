@@ -18,7 +18,7 @@ Postgres and MySQL support are built into Bun, and the libSQL client is pure Jav
 
 ## SQLite
 
-The default needs no setup. onebase uses WAL mode with a separate reader connection, so queries never wait for writes. Back it up to S3 with `--backup` (see [Backups](./backups.md)).
+The default needs no setup. onebase uses WAL mode with a separate reader connection, so queries never wait for writes. What was written is moved from the write-ahead log (`db.sqlite-wal`) into the database file on a thread of its own, so requests don't wait for the disk either. Back it up to S3 with `--backup` (see [Backups](./backups.md)).
 
 The server gives space left by deleted documents back to the filesystem by itself; a database made by an older version needs one [`onebase vacuum`](./cli.md#vacuum) first.
 
@@ -33,6 +33,7 @@ onebase serve --db postgres://onebase:secret@db.internal:5432/app
 - **Tables:** onebase creates its tables on first start: `documents` (with `jsonb`) plus a few system tables.
 - **Indexes:** each schema index becomes a `jsonb` expression index, and Postgres's planner uses it for both `withIndex` and `.filter()`.
 - **Isolation:** queries run in `REPEATABLE READ` read-only transactions, mutations in `SERIALIZABLE`.
+- **Schema changes:** a deploy or a start with a new schema checks the documents and builds new indexes first, while every instance goes on reading and writing. When the deploy reports success, they're complete. An index has to wait for transactions that were open before it. If one stays open for more than 30 seconds, such as a running `pg_dump`, the log says so and the index is created the short way: writes wait until it's built. Postgres before 14.4 always does that.
 
 ## MySQL
 
@@ -41,7 +42,7 @@ onebase serve --db mysql://onebase:secret@db.internal:3306/app
 ```
 
 - **Tables:** `documents` (with a `JSON` column) plus the system tables, created on first start.
-- **Indexes:** MySQL can't index a JSON value, so schema indexes are recorded but not built. `withIndex` and `.filter()` give the same results as on the other databases, but each query reads the table's documents and sorts them. Fine for small and medium tables; use Postgres when tables get large. That makes MySQL a fit for small tables only; for anything larger use Postgres.
+- **Indexes:** MySQL can't index a JSON value, so schema indexes are recorded but not built. `withIndex` and `.filter()` give the same results as on the other databases, but each query reads the table's documents and sorts them. Fine for small and medium tables; use Postgres when tables get large. That makes MySQL a fit for small tables only; for anything larger use Postgres. Reading in creation order (without `withIndex`) is the exception: each page starts at its cursor, however large the table.
 - **Search:** each search index is a `FULLTEXT` side table. MySQL skips words shorter than 3 characters and [stopwords](https://dev.mysql.com/doc/refman/8.4/en/fulltext-stopwords.html) like "the".
 - **Isolation:** queries run in `REPEATABLE READ` read-only snapshots, mutations in `SERIALIZABLE`. Deadlocks are retried automatically.
 - **Live queries** across instances use a small commit log that each instance polls every 200 ms, as with Turso.
@@ -71,7 +72,10 @@ What onebase guarantees:
 
 - **Live queries everywhere.** A commit on any instance updates subscribers on all of them: through `NOTIFY` on Postgres, and through a small commit log on MySQL and Turso that each instance polls every 200 ms.
 - **Scheduled jobs survive an instance.** The instance running a job renews its claim every 30 seconds. If it goes away, the claim runs out after two and a half minutes and another instance runs the job again.
-- **Writes on Postgres.** Each instance runs one mutation at a time by default. Postgres can decide by itself which transactions conflict, so `ONEBASE_WRITE_CONCURRENCY=4` lets an instance run four at once: in our test that took independent 1 KB writes from about 340 to about 800 a second on one instance. The cost is on rows many mutations change at once (a single counter): conflicting mutations are retried up to 8 times, and under heavy contention a few ran out of retries and failed. Leave it at 1 unless your writes mostly touch different documents. Raise `ONEBASE_DB_POOL` (default 10) with it, since reads and live queries share the pool.
+- **Writes on Postgres.** Each instance runs one mutation at a time, in the order they came. The ones that are waiting are saved together, up to 64 in one transaction, so a database that is far away or slow to save holds up many writes about as long as one. One that fails is undone alone. They're answered once all of them are saved. One that takes longer than a quarter of a second is taken out and runs again on its own, so the quick ones before it don't wait for it. If the connection is lost while saving, onebase asks Postgres whether the transaction was saved, and only answers with an error when that can't be told.
+- **Many instances changing the same documents.** On Postgres, mutations that conflict with another instance's are tried again at once, and the instances then take turns for a while, so busy documents make writes slower but rarely make them fail (after 20 tries). Writes on every instance may wait a quarter of a second for a long mutation on one of them. While an instance with an older onebase is writing to the same database, as during a rolling update, and for a minute after, every mutation gets a transaction of its own.
+- **`ONEBASE_WRITE_CONCURRENCY`** (Postgres only) lets an instance run several mutations side by side, each in a transaction of its own. Each of those saves on its own, and Postgres saves transactions that notify other instances one after another. In our test with 64 clients and `8`, inserts were about seven times slower than with the default, and mutations that read a document first, from a database 5 ms away, about five times as fast. On documents that many mutations change, they conflict and run again. Raise `ONEBASE_DB_POOL` (default 10) with it, since reads and live queries share the pool.
+- **`ONEBASE_SHARED_WRITES=off`** (Postgres only) gives every mutation a transaction of its own, one after another. That's slower, and only there in case shared transactions cause you trouble. Set it on every instance: they all write that way while one of them does.
 - **No lost updates.** Mutations are serializable. When two instances conflict, one of them is retried automatically. This is why side effects belong in actions, not mutations.
 - **Each job runs once.** Each scheduled job and cron run is claimed by exactly one instance.
 

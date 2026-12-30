@@ -52,6 +52,16 @@ export function renderHook<T>(hook: () => T, opts: { context?: () => unknown; st
       for (const next of c.queue.splice(0)) c.value = typeof next === "function" ? next(c.value) : next;
       return [c.value, c.set];
     },
+    useSyncExternalStore(subscribe: (onChange: () => void) => () => void, getSnapshot: () => unknown) {
+      const c = cell(() => ({ value: undefined as unknown, getSnapshot }));
+      Object.assign(c, { value: getSnapshot(), getSnapshot });
+      const check = () => void (Object.is(c.value, c.getSnapshot()) || schedule());
+      dispatcher.useEffect(() => {
+        check(); // it may have changed since the render
+        return subscribe(check);
+      }, [subscribe]);
+      return c.value;
+    },
     useEffect(run: Effect["run"], deps?: unknown[]) {
       const c = cell<Effect>(() => ({ deps: undefined, run, due: true }));
       if (changed(c.deps, deps)) Object.assign(c, { run, deps, due: true });

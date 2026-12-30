@@ -42,3 +42,19 @@ export class AsyncLocalStorage<T> {
     }) as R;
   }
 }
+
+/** As much of it as onebase uses. */
+export class AsyncResource {
+  /** `fn`, which is always called with what the storages hold now. */
+  static bind<A extends unknown[], R>(fn: (...args: A) => R): (...args: A) => R {
+    const held = native.context();
+    return (...args) => {
+      const before = native.context(held);
+      try {
+        return fn(...args);
+      } finally {
+        native.context(before);
+      }
+    };
+  }
+}

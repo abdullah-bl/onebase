@@ -32,8 +32,20 @@ export function useQuery<Q extends FunctionReference<"query">>(
   const path = getFunctionName(query);
   const argsKey = skip ? "skip" : JSON.stringify(a ?? {});
 
+  /** Ends what this component still keeps of the query it used before. */
+  const endKept = useRef<(() => void) | undefined>(undefined);
   const subscribe = useCallback(
-    (onChange: () => void) => (skip ? () => {} : client.watch(path, JSON.parse(argsKey), onChange)),
+    (onChange: () => void) => {
+      if (skip) return () => {};
+      const args = JSON.parse(argsKey);
+      const stop = client.watch(path, args, onChange);
+      // With other args, the ones before are over: they'd pile up while someone types or drags.
+      endKept.current?.();
+      return () => {
+        endKept.current = client.keep(path, args);
+        stop();
+      };
+    },
     [client, path, argsKey, skip],
   );
   const getSnapshot = useCallback(
@@ -120,23 +132,34 @@ export function usePaginatedQuery<Q extends FunctionReference<"query">>(
   const path = getFunctionName(query);
   const argsKey = args === "skip" ? "skip" : JSON.stringify(args);
   type Page = { cursor: string | null; numItems: number; endCursor?: string };
-  const [pages, setPages] = useState<Page[]>([]);
-  const [results, setResults] = useState<Record<number, QueryResult>>({});
+  const firstPages = (): Page[] => (argsKey === "skip" ? [] : [{ cursor: null, numItems: options.initialNumItems }]);
+  /** The first page if this client has it live already, so that coming back to a list shows it in the first render. */
+  const firstResults = (): Record<number, QueryResult> => {
+    if (argsKey === "skip") return {};
+    const live = client.localQueryResult(path, { ...JSON.parse(argsKey), paginationOpts: firstPages()[0] });
+    return live?.ok ? { 0: live } : {};
+  };
+  const [pages, setPages] = useState(firstPages);
+  const [results, setResults] = useState(firstResults);
 
   // Reset when the query or its args change.
   useEffect(() => {
-    setPages(argsKey === "skip" ? [] : [{ cursor: null, numItems: options.initialNumItems }]);
-    setResults({});
+    setPages(firstPages());
+    setResults(firstResults());
   }, [path, argsKey]);
 
   /** The open subscription of each page, by its place and what it asks for. */
-  const subs = useRef(new Map<string, () => void>());
+  const subs = useRef(new Map<string, { stop: () => void; keep: () => () => void }>());
+  const endKept = useRef<(() => void) | undefined>(undefined);
 
   // Closes them all when the client, query or args change, and on unmount. Cleanups run before
   // any effect does, so the one below starts from none.
   useEffect(
     () => () => {
-      for (const unsubscribe of subs.current.values()) unsubscribe();
+      // A list starts again with its first page alone, so after a loadMore nothing is worth keeping.
+      const [first, more] = subs.current.values();
+      if (first && !more) endKept.current = first.keep();
+      for (const { stop } of subs.current.values()) stop();
       subs.current.clear();
     },
     [client, path, argsKey],
@@ -148,17 +171,17 @@ export function usePaginatedQuery<Q extends FunctionReference<"query">>(
     if (argsKey === "skip") return;
     const base = JSON.parse(argsKey);
     const keys = pages.map((p, i) => JSON.stringify([i, p]));
-    for (const [key, unsubscribe] of subs.current) {
+    for (const [key, { stop }] of subs.current) {
       if (keys.includes(key)) continue;
-      unsubscribe();
+      stop();
       subs.current.delete(key);
     }
     pages.forEach((p, i) => {
       if (subs.current.has(keys[i]!)) return;
-      const unsubscribe = client.subscribe(path, { ...base, paginationOpts: { numItems: p.numItems, cursor: p.cursor, endCursor: p.endCursor } }, (r) =>
-        setResults((prev) => ({ ...prev, [i]: r })),
-      );
-      subs.current.set(keys[i]!, unsubscribe);
+      const pageArgs = { ...base, paginationOpts: p };
+      const stop = client.subscribe(path, pageArgs, (r) => setResults((prev) => ({ ...prev, [i]: r })));
+      subs.current.set(keys[i]!, { stop, keep: () => client.keep(path, pageArgs) });
+      endKept.current?.(); // of other args
     });
   }, [client, path, argsKey, JSON.stringify(pages)]);
 

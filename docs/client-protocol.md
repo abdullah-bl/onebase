@@ -49,7 +49,8 @@ once per connection, before subscriptions and calls.
 
 Subscribe to a query. `id` is a number the client picks; every update for this subscription
 carries it. Re-sending with the same `id` replaces the subscription. `path` is
-`"<file>:<export>"` of a public query; `args` is the function's arguments object.
+`"<file>:<export>"` of a public query; `args` is the function's arguments object. Two more fields,
+`delta` and `have`, are optional: see [Deltas](#deltas-optional).
 
 ```json
 { "type": "unsub", "id": 1 }
@@ -94,6 +95,58 @@ The answer to a call. Errors carry `error` (and optional `data`) instead of `val
 A mutation's result and the query updates that include its writes, in one message. Apply the
 updates and the result together: that's what lets a client drop an optimistic update at exactly
 the moment the real data arrives, with no flicker.
+
+### Deltas (optional)
+
+A client that says nothing about deltas gets every result whole, as above, and needs nothing from
+this section. One that can put a result together from the last one asks for it in each `sub`:
+
+```json
+{ "type": "sub", "id": 1, "path": "notes:list", "args": {}, "delta": true, "have": "Gz3…" }
+```
+
+`have` is optional: the `tag` of the result this client still holds for that query, from before the
+connection dropped. An update is then one of these, for `update` messages and those in a
+`transition` alike:
+
+```json
+{ "type": "update", "id": 1, "ok": true, "tag": "Gz3…", "value": [ … ] }
+```
+
+The whole result, and the tag that names it. Without a `tag` (a small result, or a server that
+doesn't send deltas) there is nothing to remember. After an error there isn't either.
+
+```json
+{ "type": "update", "id": 1, "ok": true, "same": "Gz3…" }
+```
+
+The result is the one with this tag, which the client has.
+
+```json
+{ "type": "update", "id": 1, "ok": true, "from": "Gz3…", "tag": "p0Q…", "check": 2870177450, "delta": [0, 812, "\"text\":\"Hi\"", 830, 15210] }
+```
+
+The new result is the JSON text of the result `from`, edited: going through `delta`, two numbers
+stand for the characters of the old text from the first up to (not including) the second, and a
+string for itself. Joined together and parsed, that's the new result. Keep its text, under `tag`.
+
+- **The text is the `value` exactly as the server wrote it:** cut it out of the message (it is the
+  last field), or keep whatever your JSON writer makes of it only if that is the same text as
+  JavaScript's `JSON.stringify`. Characters are UTF-16 code units, as in JavaScript.
+- **Never apply a delta to anything but the result `from` names.** If the client doesn't have it, or
+  `check` doesn't match, keep showing the last result and send the `sub` again without `delta` and
+  `have`: the server answers with everything. It should never happen, so do it for every live
+  query, and don't ask for deltas again: onebase's own client doesn't until the page is reloaded.
+- **`check`** is 32 bits, unsigned: start with the text's length, and for every character code `c` do
+  `h = (h XOR c) * 16777619`, modulo 2^32.
+- **Tags are opaque.** Equal tags mean equal results, on every server and after a restart, whoever
+  is signed in.
+
+Deltas are for small changes in large results. The server sends one only when the result has at
+least 4,096 characters and the message is at most a tenth of it, and never one that starts from a
+result sent before the connection's identity changed. Every other result goes whole, and one under
+4,096 characters has no `tag`. `ONEBASE_LIVE_DELTAS=off` on the
+server sends whole results to every client.
 
 ### Semantics a client should keep
 

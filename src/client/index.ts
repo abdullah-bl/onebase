@@ -36,11 +36,18 @@ type Sub = {
   args: unknown;
   /** Sent on the current connection. */
   sent: boolean;
+  /** When it was opened. */
+  since: number;
   listeners: Set<Watcher>;
   /** What the server last sent. */
   server: QueryResult | null;
   /** What callers see: the server result with pending optimistic updates applied. */
   last: QueryResult | null;
+  /**
+   * The server's last result as JSON, which the next delta edits, the tag that names it, and what
+   * callers got for it. The delta needs the text, because an app may have changed the value in place.
+   */
+  base?: { tag: string; text: string; result: QueryResult } | null;
   /** Offline cache for this query, held until the server confirms who is asking. */
   pendingHydration?: { value: unknown; subject: string | null };
 };
@@ -107,6 +114,12 @@ export type ClientOptions = {
    * to keep it in memory only, or any object with getItem / setItem / removeItem.
    */
   authStorage?: AuthStorage | null;
+  /**
+   * How long a query stays live after the last component that used it with useQuery or
+   * usePaginatedQuery is gone, so that going back to a screen shows it at once (default 10,000 ms).
+   * 0 ends it right away.
+   */
+  keepQueriesMs?: number;
   /**
    * Offline support (default off): the newest query results are cached and served stale while
    * disconnected (and after a reload), and mutations made while disconnected are queued and sent
@@ -180,6 +193,72 @@ const sameItems = (a: unknown[], b: unknown[]) => a.length === b.length && a.eve
 
 const subKey = (path: string, args: unknown) => `${path}|${stableStringify(args ?? {})}`;
 
+/** The server's checksum() in src/engine/delta.ts. */
+function checksum(text: string): number {
+  let h = text.length;
+  for (let i = 0; i < text.length; i++) h = Math.imul(h ^ text.charCodeAt(i), 0x01000193);
+  return h >>> 0;
+}
+
+/** The text a delta makes of the last one: two numbers copy the characters between them, a string is added. */
+function edited(text: string, delta: unknown[]): string {
+  let out = "";
+  for (let i = 0; i < delta.length; i++) {
+    const part = delta[i];
+    out += typeof part === "string" ? part : text.slice(part as number, delta[++i] as number);
+  }
+  return out;
+}
+
+/**
+ * `next`, just parsed, with the parts that are exactly the same in `prev` taken from there, so that a
+ * document nobody changed stays the same object from one result to the next (React.memo and the like
+ * go by that). Documents in a list are found by their _id. No part of `prev` is used twice.
+ */
+function reuse(prev: any, next: any): any {
+  if (typeof prev !== "object" || typeof next !== "object" || !prev || !next) return Object.is(prev, next) ? prev : next;
+  // Not the same kind of thing: a list and an object, or something the app put there.
+  if (Object.getPrototypeOf(prev) !== Object.getPrototypeOf(next)) return next;
+  let same: boolean;
+  if (Array.isArray(next)) {
+    same = prev.length === next.length;
+    // From the first document that isn't where it was: all documents from there on, until each is used.
+    let moved: Map<unknown, unknown> | undefined;
+    for (let i = 0; i < next.length; i++) {
+      const id = next[i]?._id;
+      let old = prev[i];
+      if (moved || old?._id !== id) {
+        moved ??= new Map(prev.slice(i).map((d: any) => [d?._id, d]));
+        if (id !== undefined) {
+          old = moved.get(id);
+          moved.delete(id);
+        } else if (old?._id !== undefined) old = undefined;
+      }
+      next[i] = reuse(old, next[i]);
+      if (!Object.is(next[i], prev[i])) same = false;
+    }
+  } else {
+    const keys = Object.keys(next);
+    const before = Object.keys(prev);
+    same = keys.length === before.length;
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i]!;
+      if (Object.prototype.hasOwnProperty.call(prev, k)) next[k] = reuse(prev[k], next[k]);
+      if (k !== before[i] || !Object.is(next[k], prev[k])) same = false;
+    }
+  }
+  return same ? prev : next;
+}
+
+/** Whether a value is exactly what this JSON says. What can't be written as JSON isn't: an app changed it. */
+function isStill(value: unknown, json: string): boolean {
+  try {
+    return JSON.stringify(value) === json;
+  } catch {
+    return false;
+  }
+}
+
 const isRecord = (value: unknown): value is Record<string, any> => typeof value === "object" && value !== null && !Array.isArray(value);
 
 function toError(msg: { error: string; data?: unknown }): Error {
@@ -222,6 +301,32 @@ const ONLINE_SPREAD_MS = 250;
  */
 const ONLINE_SILENCE_MS = 60_000;
 
+/**
+ * What the React hooks may keep live (see keep()). Each kept query costs the server re-runs, the
+ * network new results and the page memory, for something that may never be shown again.
+ */
+const KEEP = {
+  /** This many at most, and results of this size (see roughSize) together. The oldest go first. */
+  count: 20,
+  size: 1_000_000,
+  /** One that was open for less than this isn't kept: search as you type, or rows scrolling past. */
+  openedMs: 500,
+  /** One that changes more often than this while nobody sees it isn't kept any longer. */
+  changes: 2,
+};
+
+/** About how many bytes a result takes, counting only until it's more than `limit`. */
+function roughSize(value: unknown, limit: number): number {
+  const todo = [value];
+  let size = 0;
+  while (todo.length && size <= limit) {
+    const v = todo.pop();
+    size += typeof v === "string" ? v.length : 8;
+    if (v && typeof v === "object") for (const inner of Object.values(v)) todo.push(inner);
+  }
+  return size;
+}
+
 export class OnebaseClient {
   private ws: WebSocket | null = null;
   private subs = new Map<string, Sub>();
@@ -240,6 +345,8 @@ export class OnebaseClient {
    * nothing reaches the server ahead of the auth message and runs as a signed-out user.
    */
   private ready = false;
+  /** A delta didn't fit, which should never happen: this client gets whole results from now on, as if there were no deltas. */
+  private whole = false;
   /** The current connection has an auth token set on the server. */
   private authSent = false;
   private authRun = 0;
@@ -270,6 +377,11 @@ export class OnebaseClient {
   private cacheTimer: ReturnType<typeof setTimeout> | null = null;
   private stateListeners = new Set<(s: ConnectionState) => void>();
   private _state: ConnectionState = "connecting";
+  private readonly keepMs: number;
+  /** Queries kept live for a moment though no component uses them, by key, oldest first. */
+  private readonly kept = new Map<string, { size: number; end: () => void }>();
+  /** Results from before the server's last word on who is asking: perhaps another user's, so never kept. */
+  private readonly earlier = new WeakSet<QueryResult>();
   private readonly url: string;
   private readonly WS: typeof WebSocket;
 
@@ -277,6 +389,7 @@ export class OnebaseClient {
     this.url = syncUrl(address);
     this.httpUrl = httpUrl(address);
     this.WS = opts.webSocketConstructor ?? WebSocket;
+    this.keepMs = opts.keepQueriesMs ?? 10_000;
     this.storage = opts.authStorage !== undefined ? opts.authStorage : defaultStorage();
     this.storageKey = `onebase:auth:${this.httpUrl}`;
     if (opts.offline) {
@@ -331,6 +444,7 @@ export class OnebaseClient {
       this.ws = null;
       this.ready = false;
       this.authConfirmed = false;
+      this.endKept(); // no longer live
       // A call that was sent but not answered may or may not have run; don't silently retry it.
       const lost: Pending[] = [];
       for (const [requestId, p] of this.pending) {
@@ -350,6 +464,12 @@ export class OnebaseClient {
       this.retryTimer = setTimeout(() => this.connect(), this.retryMs);
       this.retryMs = Math.min(this.retryMs * 2, 10_000);
     };
+  }
+
+  /** Asks for deltas, and names the result it still has, so that the server sends only what is different. */
+  private sendSub(sub: Sub) {
+    this.raw({ type: "sub", id: sub.id, path: sub.path, args: sub.args, ...(this.whole ? {} : { delta: true, have: sub.base?.tag }) });
+    sub.sent = true;
   }
 
   /** The network is back: no need to wait out the backoff, up to 10 seconds after a longer outage. */
@@ -397,6 +517,7 @@ export class OnebaseClient {
    */
   private async authenticate() {
     const run = ++this.authRun;
+    this.endKept();
     this.ready = false;
     this.authConfirmed = false;
     let token: string | null = null;
@@ -421,8 +542,7 @@ export class OnebaseClient {
     else if (!this._authState.isAuthenticated) this.updateAuth({ isLoading: true });
     for (const sub of this.subs.values()) {
       if (!sub.sent) {
-        this.raw({ type: "sub", id: sub.id, path: sub.path, args: sub.args });
-        sub.sent = true;
+        this.sendSub(sub);
       }
     }
     for (const p of this.pending.values()) {
@@ -450,14 +570,14 @@ export class OnebaseClient {
     }
     if (!isRecord(msg)) return console.warn("onebase: ignored a message from the server that isn't an object.");
     try {
-      this.handle(msg);
+      this.handle(msg, String(data));
     } catch (err) {
       console.error(`onebase: handling a "${String(msg.type)}" message from the server failed.`, err);
     }
   }
 
-  private handle(msg: Record<string, any>) {
-    if (msg.type === "update") this.apply([msg], []);
+  private handle(msg: Record<string, any>, text: string) {
+    if (msg.type === "update") this.apply([msg], [], text);
     else if (msg.type === "result") this.apply([], [msg]);
     else if (msg.type === "transition") {
       if (!Array.isArray(msg.updates) || !Array.isArray(msg.results)) {
@@ -470,6 +590,8 @@ export class OnebaseClient {
   private onAuthAnswer(msg: { ok: boolean; ended?: boolean; identity?: unknown; error?: string }) {
     if (this.authAcks > 0) this.authAcks--;
     if (this.authAcks > 0) return; // a newer token is on the way
+    this.endKept();
+    for (const sub of this.subs.values()) if (sub.server) this.earlier.add(sub.server);
     if (msg.ok) {
       const subject = ((msg.identity as { subject?: string } | null)?.subject as string | null) ?? null;
       this.authAnswered(subject);
@@ -945,9 +1067,9 @@ export class OnebaseClient {
   /**
    * Applies query updates and call results in one step. The server sends a mutation's result
    * together with the updates that reflect it, so its optimistic update is dropped exactly when
-   * the real data arrives.
+   * the real data arrives. `text` is the message, when it is one update.
    */
-  private apply(updates: unknown[], results: unknown[]) {
+  private apply(updates: unknown[], results: unknown[], text?: string) {
     const settled: [Pending, any][] = [];
     for (const r of results) {
       if (!isRecord(r)) continue;
@@ -966,8 +1088,12 @@ export class OnebaseClient {
         if (!isRecord(u)) continue;
         const sub = this.subsById.get(u.id as number);
         if (!sub) continue;
-        sub.server = u.ok ? { ok: true, value: u.value } : { ok: false, error: toError(u as any) };
-        if (u.ok) this.cacheResult(sub.key, u.value);
+        const result = this.serverResult(sub, u, text);
+        if (!result) continue;
+        if (result.ok) this.cacheResult(sub.key, result.value);
+        this.earlier.delete(result); // the same as before, and now this user's for sure
+        if (result === sub.server) continue;
+        sub.server = result;
         changed.add(sub);
       }
       if (this.layers.length || finished.length) {
@@ -990,8 +1116,57 @@ export class OnebaseClient {
     }
   }
 
+  /**
+   * A query's result after an update, which has all of it or, since this client asks for that, only
+   * what changed: `sub.server` itself if nothing did. Null when the update starts from a result this
+   * client doesn't have: it goes on showing the one it has, and asks for whole results, for every query.
+   */
+  private serverResult(sub: Sub, u: Record<string, any>, message?: string): QueryResult | null {
+    if (!u.ok) {
+      sub.base = null;
+      return { ok: false, error: toError(u as any) };
+    }
+    const last = sub.base;
+    let value = u.value;
+    let text: string | null = null;
+    if (u.same !== undefined || u.delta !== undefined) {
+      text = this.newText(last, u);
+      if (text === null) {
+        sub.base = null;
+        if (this.whole) return null; // asked already
+        console.warn(`onebase: an update of ${sub.path} didn't fit the result this client has; asking for whole results from now on.`);
+        this.whole = true;
+        for (const s of this.subs.values()) if (s.sent) this.sendSub(s);
+        return null;
+      }
+      value = JSON.parse(text);
+    } else if (typeof u.tag === "string" && !this.whole) {
+      // In a message of its own, the value's text is all that follows its name.
+      text = message ? message.slice(message.indexOf('"value":') + 8, -1) : JSON.stringify(value);
+    }
+    let result: QueryResult = { ok: true, value };
+    // Parts are taken from the last result only if it still is what the server sent. If the app
+    // changed it in place, even to what the server says now, everything is new, so everything updates.
+    if (text !== null && last?.result.ok && last.result === sub.server && isStill(last.result.value, last.text)) {
+      const kept = reuse(last.result.value, value);
+      result = Object.is(kept, last.result.value) ? last.result : { ok: true, value: kept };
+    }
+    sub.base = text === null ? null : { tag: u.tag ?? u.same, text, result };
+    return result;
+  }
+
+  /** The JSON of the result a delta (or "same") leads to; null if it isn't about the result this client has. */
+  private newText(base: Sub["base"], u: Record<string, any>): string | null {
+    if (!base || base.tag !== (u.same ?? u.from)) return null;
+    if (u.same !== undefined) return base.text;
+    if (!Array.isArray(u.delta)) return null;
+    const text = edited(base.text, u.delta);
+    return checksum(text) === u.check ? text : null;
+  }
+
   /** Sets a token (or a function returning one) sent with every request; re-runs subscriptions as that user. */
   setAuth(token: string | TokenFetcher | null) {
+    this.endKept();
     this.fetchToken = token === null ? null : typeof token === "function" ? token : () => token;
     this.authSubject = undefined; // unknown until the server answers for this token
     // Not connected yet: the next connection authenticates first anyway.
@@ -1078,7 +1253,7 @@ export class OnebaseClient {
     const key = subKey(path, args);
     let sub = this.subs.get(key);
     if (!sub) {
-      sub = { id: this.nextId++, key, path, args: args ?? {}, sent: false, listeners: new Set(), server: null, last: null };
+      sub = { id: this.nextId++, key, path, args: args ?? {}, sent: false, since: Date.now(), listeners: new Set(), server: null, last: null };
       this.subs.set(key, sub);
       this.subsById.set(sub.id, sub);
       // Offline: the newest cached result shows immediately, then the server's answer replaces it.
@@ -1093,14 +1268,14 @@ export class OnebaseClient {
         }
       }
       if (this.ready) {
-        this.raw({ type: "sub", id: sub.id, path, args: sub.args });
-        sub.sent = true;
+        this.sendSub(sub);
       }
     }
     sub.listeners.add(listener);
     const s = sub;
     // Deliver a cached result asynchronously so callers can hold the unsubscribe function first.
     if (s.last) queueMicrotask(() => s.listeners.has(listener) && s.last && listener(s.last));
+    this.kept.get(key)?.end(); // in use again
     return () => {
       s.listeners.delete(listener);
       if (s.listeners.size === 0) {
@@ -1109,6 +1284,48 @@ export class OnebaseClient {
         if (s.sent) this.raw({ type: "unsub", id: s.id });
       }
     };
+  }
+
+  /**
+   * For the React hooks, just before a component stops using a query: keeps it live a little longer
+   * (`keepQueriesMs`), by watching it in the component's place. Returns a function that ends this
+   * early; so does anything that uses the query again. Does nothing for a query that is loading or
+   * failed, or while the connection or who is asking is in doubt: those end with the component.
+   */
+  keep(query: FunctionLike, args: unknown): () => void {
+    const key = subKey(getFunctionName(query), args);
+    const sub = this.subs.get(key);
+    const no = () => {};
+    if (!(this.keepMs > 0) || !this.ready || this.ws?.readyState !== 1 || this.authAcks > 0) return no;
+    if (!sub?.server?.ok || this.earlier.has(sub.server) || Date.now() - sub.since < KEEP.openedMs) return no;
+    if (sub.listeners.size > 1) return no; // the last one to leave keeps it
+    const size = roughSize(sub.server.value, KEEP.size);
+    if (size > KEEP.size) return no;
+    let told = 0; // the result it has now comes first
+    const stop = this.watch(query, args, (r) => {
+      if ((r && !r.ok) || ++told > KEEP.changes + 1) end();
+    });
+    const end = () => {
+      if (this.kept.get(key) !== entry) return; // ended, and perhaps kept again since
+      this.kept.delete(key);
+      clearTimeout(timer);
+      stop();
+    };
+    const timer = setTimeout(end, this.keepMs);
+    const entry = { size, end };
+    this.kept.set(key, entry);
+    let total = 0;
+    for (const k of this.kept.values()) total += k.size;
+    for (const k of this.kept.values()) {
+      if (this.kept.size <= KEEP.count && total <= KEEP.size) break;
+      total -= k.size;
+      k.end();
+    }
+    return end;
+  }
+
+  private endKept() {
+    for (const { end } of this.kept.values()) end();
   }
 
   /** Latest known result for a subscribed query, if any. */
@@ -1161,6 +1378,7 @@ export class OnebaseClient {
 
   close() {
     this.closed = true;
+    this.endKept();
     clearTimeout(this.silenceTimer);
     browserEvents.removeEventListener?.("online", this.onOnline);
     browserEvents.document?.removeEventListener?.("visibilitychange", this.onVisible);

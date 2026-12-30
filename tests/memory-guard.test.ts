@@ -7,7 +7,7 @@ import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startApp } from "../src/app";
-import { memoryGauge } from "../src/engine/memory";
+import { memoryGauge, memoryStatFile } from "../src/engine/memory";
 import { defineSchema, defineTable, mutation, query } from "../src/server";
 import { v } from "../src/values";
 
@@ -139,4 +139,7 @@ test("the gauge reads the nearest cgroup limit, without the file cache", () => {
   put("system.slice/onebase.service", "max"); // raised while running
   expect(gauge()).toBeNull();
   expect(memoryGauge(cgroup, join(root, "missing"))).toBeNull(); // not Linux
+  expect(memoryStatFile(cgroup, self)).toBe(join(cgroup, "system.slice/onebase.service/memory.stat"));
+  expect(memoryStatFile(join(root, "missing"), self)).toBeNull();
+  expect(memoryStatFile(cgroup, join(root, "missing"))).toBeNull();
 });

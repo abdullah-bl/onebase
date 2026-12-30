@@ -126,28 +126,35 @@ export const MAX_NESTING = 1000;
 export const NESTING_ERROR = `nested more than ${MAX_NESTING.toLocaleString("en-US")} levels deep`;
 
 /** Rejects values that cannot round-trip through JSON, with a hint on how to store them. */
-function checkStorable(value: unknown, path: string, depth = 1): void {
-  if (value === null || typeof value === "string" || typeof value === "boolean") return;
-  if (typeof value === "number") {
-    if (!Number.isFinite(value)) throw new OnebaseError(`${path} is ${value}; only finite numbers can be stored.`);
-    return;
+function checkStorable(value: unknown, path: string): void {
+  const found = unstorable(value, 1);
+  if (found) throw new OnebaseError(found.says(path + found.at));
+}
+type Unstorable = { at: string; says: (path: string) => string };
+const wrong = (says: Unstorable["says"]): Unstorable => ({ at: "", says });
+/** What's wrong with a value, and where in it: that's put together only if something is. */
+function unstorable(value: unknown, depth: number): Unstorable | null {
+  if (value === null || typeof value === "string" || typeof value === "boolean") return null;
+  if (typeof value === "number") return Number.isFinite(value) ? null : wrong((path) => `${path} is ${value}; only finite numbers can be stored.`);
+  if (value instanceof Date) return wrong((path) => `${path} is a Date. Store a timestamp instead: date.getTime() with v.number().`);
+  if (depth > MAX_NESTING) return wrong((path) => `${path.slice(0, 40)}… is ${NESTING_ERROR}, which can't be stored.`);
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) {
+      const inside = i in value ? unstorable(value[i], depth + 1) : null;
+      if (inside) return { at: `[${i}]${inside.at}`, says: inside.says };
+    }
+    return null;
   }
-  if (value instanceof Date) {
-    throw new OnebaseError(`${path} is a Date. Store a timestamp instead: date.getTime() with v.number().`);
-  }
-  if (depth > MAX_NESTING) throw new OnebaseError(`${path.slice(0, 40)}… is ${NESTING_ERROR}, which can't be stored.`);
-  if (Array.isArray(value)) return value.forEach((item, i) => checkStorable(item, `${path}[${i}]`, depth + 1));
   if (isPlainObject(value)) {
     const proto = Object.getPrototypeOf(value);
-    if (proto !== Object.prototype && proto !== null) {
-      throw new OnebaseError(`${path} is a ${proto?.constructor?.name ?? "class instance"}; only plain objects can be stored.`);
+    if (proto !== Object.prototype && proto !== null) return wrong((path) => `${path} is a ${proto?.constructor?.name ?? "class instance"}; only plain objects can be stored.`);
+    for (const k of Object.keys(value)) {
+      const inside = value[k] === undefined ? null : unstorable(value[k], depth + 1);
+      if (inside) return { at: `.${k}${inside.at}`, says: inside.says };
     }
-    for (const [k, item] of Object.entries(value)) {
-      if (item !== undefined) checkStorable(item, `${path}.${k}`, depth + 1);
-    }
-    return;
+    return null;
   }
-  throw new OnebaseError(`${path} is a ${typeof value}, which can't be stored. Use strings, numbers, booleans, null, arrays or objects.`);
+  return wrong((path) => `${path} is a ${typeof value}, which can't be stored. Use strings, numbers, booleans, null, arrays or objects.`);
 }
 
 /**
@@ -160,7 +167,7 @@ function checkStorable(value: unknown, path: string, depth = 1): void {
 const wellFormedJson = (json: string) => (json.includes("\\ud") ? json.replace(/\\\\|\\ud[89a-f][0-9a-f]{2}/g, (m) => (m === "\\\\" ? m : "\ufffd")) : json);
 
 /** A value to compare documents with, made well-formed like the documents are. */
-function wellFormed(value: unknown): unknown {
+export function wellFormed(value: unknown): unknown {
   if (typeof value === "string") return value.toWellFormed();
   if (typeof value !== "object" || value === null) return value;
   const json = JSON.stringify(value);
@@ -302,10 +309,11 @@ function equalityConditions(e: Expr): [string, unknown][] {
   return [];
 }
 
-/** Every document field an expression mentions. */
-function fieldsIn(e: Expr): string[] {
+/** The fields an expression compares in a way an index may look up. Not those in a neq, a not or arithmetic. */
+function comparedFields(e: Expr): string[] {
   if (e.op === "field") return [(e as any).path];
-  return e.op === "lit" ? [] : ((e as any).args as Expr[]).flatMap(fieldsIn);
+  if (["and", "or", "eq", "lt", "lte", "gt", "gte"].includes(e.op)) return ((e as any).args as Expr[]).flatMap(comparedFields);
+  return [];
 }
 
 // ---- Cursors ----
@@ -707,8 +715,11 @@ class QueryImpl {
       params.push(...ranges.flatMap((r) => r.params));
     }
 
-    await this.db.checkPlan(sql, params, this.table, this.filters);
-    const raw = await this.rows(sql, params, opts.limit !== undefined, ranges.length > 0);
+    const index = this.indexToRead(opts.limit !== undefined);
+    // Looked up by a field, the index leaves few documents for the filter: nothing to warn about. Awaited all the same, so
+    // that every read takes as many turns: reads side by side end in the order they began.
+    await this.db.checkPlan(sql, params, this.table, index?.fields.length ? [] : this.filters);
+    const raw = await this.rows(sql, params, index?.name);
     const docs = raw.map((row) => ({ _id: row.id, _creationTime: Number(row.ct), ...d.parseDoc(row.doc) }) as Doc);
     // Only the last row's key is ever needed (for a cursor or the read window), so keys are decoded
     // on demand rather than for every row: a full scan would otherwise build one array per document.
@@ -733,11 +744,11 @@ class QueryImpl {
     return { docs, keyAt };
   }
 
-  /** Runs run()'s SQL, on SQLite reading the index .withIndex() named when that's the better plan. */
-  private async rows(sql: string, params: unknown[], limited: boolean, fromCursor: boolean) {
+  /** Runs run()'s SQL, on SQLite reading the index indexToRead() chose. */
+  private async rows(sql: string, params: unknown[], index: string | undefined) {
     const { dialect: d, tx } = this.db;
-    if (d.indexedBy && this.indexName && this.shouldNameIndex(limited, fromCursor)) {
-      const from = `FROM documents ${d.indexedBy(indexIdent("cl", this.table, this.indexName))}`;
+    if (d.indexedBy && index) {
+      const from = `FROM documents ${d.indexedBy(indexIdent("cl", this.table, index))}`;
       try {
         return await tx.all(sql.replaceAll("FROM documents", () => from), params);
       } catch (err) {
@@ -749,17 +760,38 @@ class QueryImpl {
   }
 
   /**
-   * Without a q.eq(), SQLite's planner takes reading the whole table by creation time and sorting it
-   * for cheaper than reading the named index in order, even for one row. The planner still decides
-   * where it does well, or knows better: after a q.eq(), in creation order, for a filter that
-   * another index may answer, and for a filter over the whole table, which may match very little.
-   * From a cursor on, the named index is the one with the right place to start, also after a q.eq().
+   * The index to name in SQLite's SQL, and which of its fields the conditions look documents up by.
+   * Left alone, SQLite's planner may read the whole table by creation time, even for one document:
+   * without a q.eq(), and with one on a field where many documents share a value. Its statistics come
+   * from about 1,000 entries of each index, and by those a table can seem smaller than one value.
+   * An index whose fields are all pinned by equality, in .withIndex() or .filter(), holds just the
+   * documents that match those, in creation order, so reading it is never more work. The planner
+   * still decides where it does well, or knows better: in creation order, when another index can look
+   * up a field this one can't, and for a filter over the whole table, which may match very little.
    */
-  private shouldNameIndex(limited: boolean, fromCursor: boolean): boolean {
-    if (this.indexFields[0] === "_creationTime" || (!fromCursor && this.rangeConds.some((c) => c.op === "eq"))) return false;
-    if (!this.filters.length) return true;
-    const filtered = this.filters.flatMap(fieldsIn);
-    return (limited || this.rangeConds.length > 0) && !filtered.some((f) => this.db.leadsOtherIndex(this.table, this.indexName!, f));
+  private indexToRead(limited: boolean): { name: string; fields: string[] } | null {
+    if (!this.db.dialect.indexedBy || this.sortField) return null;
+    const filtered = this.filters.flatMap(comparedFields);
+    if (filtered.some((f) => systemKind(f))) return null;
+    const asked = new Set([...filtered, ...this.rangeConds.map((c) => c.field)]);
+    const pinned = new Set([...this.filters.flatMap(equalityConditions).map(([f]) => f), ...this.rangeConds.filter((c) => c.op === "eq").map((c) => c.field)]);
+    // Looked up by: its first fields that are pinned, and the one after them if it has a condition.
+    // Every index ends with the creation time, whether it names it or not.
+    const indexes = this.db.indexesOf(this.table).map(({ name, fields: declared }) => {
+      const fields = declared.at(-1) === "_creationTime" ? declared.slice(0, -1) : declared;
+      const end = fields.findIndex((f) => !pinned.has(f));
+      return { name, whole: fields.length > 0 && end < 0, fields: end < 0 ? fields : fields.slice(0, asked.has(fields[end]!) ? end + 1 : end) };
+    });
+    const best = (index: { fields: string[] }) => indexes.every((i) => i.fields.every((f) => index.fields.includes(f)));
+
+    if (this.indexFields.every((f) => f === "_creationTime" || pinned.has(f))) {
+      const whole = indexes.find((i) => i.whole && best(i));
+      if (whole) return whole;
+    }
+    const own = indexes.find((i) => i.name === this.indexName);
+    if (!own || this.indexFields[0] === "_creationTime") return null;
+    if (!this.filters.length) return own;
+    return (limited || this.rangeConds.length > 0) && best(own) ? own : null;
   }
 
   /** Relevance-ordered search; each row's key is its position, for cursors. */
@@ -898,6 +930,11 @@ export class DatabaseImpl {
     return scope === this.scope ? this : new DatabaseImpl({ ...this.opts, warned: this.warned, scope });
   }
 
+  /** The same database, read set and writes, with its statements sent through `tx`. */
+  withTx(tx: Exec): DatabaseImpl {
+    return new DatabaseImpl({ ...this.opts, warned: this.warned, tx });
+  }
+
   /** Checks a table name this scope uses and returns its stored name. */
   private checkTable(table: unknown): string {
     if (typeof table !== "string") {
@@ -924,11 +961,8 @@ export class DatabaseImpl {
     return index.fields;
   }
 
-  /** Could an index other than `indexName` look documents up by `field`? */
-  leadsOtherIndex(table: string, indexName: string, field: string): boolean {
-    if (systemKind(field)) return true;
-    const indexes = (this.tableDef(table)?.indexes ?? []) as { name: string; fields: string[] }[];
-    return indexes.some((i) => i.name !== indexName && i.fields[0] === field);
+  indexesOf(table: string): { name: string; fields: string[] }[] {
+    return this.tableDef(table)?.indexes ?? [];
   }
 
   private readonly warned: Set<string>;
@@ -1160,9 +1194,18 @@ export class DatabaseImpl {
   // -- DatabaseWriter --
 
   async insert(table: unknown, value: unknown): Promise<string> {
+    return this.prepareInsert(table, value)();
+  }
+
+  /** Checks and serializes a new document now; the function it returns stores it, maybe later. */
+  prepareInsert(table: unknown, value: unknown): () => Promise<string> {
     const t = this.checkTable(table);
     const doc = this.prepareValue(t, value, "insert");
     const json = JSON.stringify(doc);
+    return () => this.store(t, doc, json);
+  }
+
+  private async store(t: string, doc: Record<string, unknown>, json: string): Promise<string> {
     this.budget?.write(t, json);
     const id = newId(t);
     const ct = this.nextCreationTime();
@@ -1198,10 +1241,8 @@ export class DatabaseImpl {
     this.writes?.push({ table, id: before._id, before, after: { _id: before._id, _creationTime: before._creationTime, ...fields } });
   }
 
-  async patch(...args: unknown[]): Promise<void> {
-    const { table: expected, rest } = this.tableFirst(args, 2, "patch");
-    const [id, value] = rest;
-    const { table, doc } = await this.existing(id, "patch", expected);
+  /** The fields that a patch of `doc` stores. */
+  private patched(table: string, doc: Doc, value: unknown) {
     if (!isPlainObject(value)) throw new OnebaseError(`db.patch() needs an object, got ${describeValue(value)}.`);
     const { _id, _creationTime, ...current } = doc;
     for (const sys of ["_id", "_creationTime"] as const) {
@@ -1215,19 +1256,29 @@ export class DatabaseImpl {
       if (v === undefined) delete merged[k];
       else merged[k] = v;
     }
-    await this.writeDoc(table, doc, this.prepareValue(table, merged, "patch"));
+    return this.prepareValue(table, merged, "patch");
   }
 
-  async replace(...args: unknown[]): Promise<void> {
-    const { table: expected, rest } = this.tableFirst(args, 2, "replace");
-    let [id, value] = rest;
-    const { table, doc } = await this.existing(id, "replace", expected);
+  /** The fields that `value` in place of `doc` stores. */
+  private replaced(table: string, doc: Doc, value: unknown) {
     if (isPlainObject(value)) {
       const { _id, _creationTime, ...rest } = value;
       if (_id !== undefined && _id !== doc._id) throw new OnebaseError(`db.replace() can't change "_id".`);
       value = rest;
     }
-    await this.writeDoc(table, doc, this.prepareValue(table, value, "replace"));
+    return this.prepareValue(table, value, "replace");
+  }
+
+  async patch(...args: unknown[]): Promise<void> {
+    const { table: expected, rest } = this.tableFirst(args, 2, "patch");
+    const { table, doc } = await this.existing(rest[0], "patch", expected);
+    await this.writeDoc(table, doc, this.patched(table, doc, rest[1]));
+  }
+
+  async replace(...args: unknown[]): Promise<void> {
+    const { table: expected, rest } = this.tableFirst(args, 2, "replace");
+    const { table, doc } = await this.existing(rest[0], "replace", expected);
+    await this.writeDoc(table, doc, this.replaced(table, doc, rest[1]));
   }
 
   async delete(...args: unknown[]): Promise<void> {
@@ -1286,13 +1337,14 @@ export function readerView(db: DatabaseImpl) {
   };
 }
 
-export function writerView(db: DatabaseImpl) {
+/** What a mutation's ctx.db exposes: `reads` and `db` are the same database, and each write goes through `turn`. */
+export function writerView(reads: DatabaseImpl, db: DatabaseImpl, turn: <T>(write: () => Promise<T>) => Promise<T>) {
   return {
-    ...readerView(db),
-    insert: db.insert.bind(db),
-    patch: db.patch.bind(db),
-    replace: db.replace.bind(db),
-    delete: db.delete.bind(db),
+    ...readerView(reads),
+    insert: async (table: unknown, value: unknown) => turn(db.prepareInsert(table, value)),
+    patch: (...args: unknown[]) => turn(() => db.patch(...args)),
+    replace: (...args: unknown[]) => turn(() => db.replace(...args)),
+    delete: (...args: unknown[]) => turn(() => db.delete(...args)),
   };
 }
 

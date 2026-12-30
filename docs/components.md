@@ -150,16 +150,19 @@ Renaming a mount is like removing one and adding another: the new name starts wi
 
 ## Optional component packages
 
-These live in their own repository, [onebase-components](https://github.com/abdullah-bl/onebase-components), as separate packages: install only the ones your app uses.
+These are separate packages, kept in [`packages/`](https://github.com/abdullah-bl/onebase/tree/main/packages) in the onebase repository: install only the ones your app uses.
 
 | Package | |
 |---|---|
-| [`@onebase/teams`](https://github.com/abdullah-bl/onebase-components/tree/main/packages/teams) | Teams with opt-in roles (`owner`, `admin`, `member` by default) |
-| [`@onebase/app-store`](https://github.com/abdullah-bl/onebase-components/tree/main/packages/app-store) | Apple App Store billing: signed notifications, StoreKit 2 transaction sync, subscription state |
-| [`@onebase/entitlements`](https://github.com/abdullah-bl/onebase-components/tree/main/packages/entitlements) | Plans, limits and usage per user or team, which App Store events can drive |
-| [`@onebase/push`](https://github.com/abdullah-bl/onebase-components/tree/main/packages/push) | Push notifications over APNs and FCM, with a device registry and dead-token cleanup |
-| [`@onebase/email`](https://github.com/abdullah-bl/onebase-components/tree/main/packages/email) | Email over Resend, Postmark or SMTP, and a ready `sendCode` for [password auth](./auth.md) |
-| [`@onebase/notifications`](https://github.com/abdullah-bl/onebase-components/tree/main/packages/notifications) | An in-app notification feed with live queries and an optional email channel |
+| [`@onebase/teams`](https://github.com/abdullah-bl/onebase/tree/main/packages/teams) | Teams with opt-in roles (`owner`, `admin`, `member` by default) |
+| [`@onebase/app-store`](https://github.com/abdullah-bl/onebase/tree/main/packages/app-store) | Apple App Store billing: signed notifications, StoreKit 2 transaction sync, subscription state |
+| [`@onebase/streampay`](https://github.com/abdullah-bl/onebase/tree/main/packages/streampay) | StreamPay payments (Saudi Arabia): checkout links, signed webhooks, payment and subscription state, refunds |
+| [`@onebase/entitlements`](https://github.com/abdullah-bl/onebase/tree/main/packages/entitlements) | Plans, limits and usage per user or team, which App Store events can drive |
+| [`@onebase/push`](https://github.com/abdullah-bl/onebase/tree/main/packages/push) | Push notifications over APNs and FCM, with a device registry and dead-token cleanup |
+| [`@onebase/email`](https://github.com/abdullah-bl/onebase/tree/main/packages/email) | Email over Resend, Postmark, SendGrid, SNDR or SMTP, and a ready `sendCode` for [password auth](./auth.md) |
+| [`@onebase/email-tracking`](https://github.com/abdullah-bl/onebase/tree/main/packages/email-tracking) | Delivery status per email from Resend, SNDR, SendGrid and Postmark webhooks, and a suppression list |
+| [`@onebase/notifications`](https://github.com/abdullah-bl/onebase/tree/main/packages/notifications) | An in-app notification feed with live queries and an optional email channel |
+| [`@onebase/static-hosting`](https://github.com/abdullah-bl/onebase/tree/main/packages/static-hosting) | Host a built frontend from onebase: atomic deploys, rollback, cache headers, and an `onebase-static` deploy command |
 
 To write your own, see [Writing components](./components-authoring.md).
 

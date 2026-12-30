@@ -280,7 +280,7 @@ for (const [backendName, filesUrl] of FILE_BACKENDS) describe(`file storage (${b
     rmSync(dataDir, { recursive: true, force: true });
   });
 
-  const stored = (id: string) => (app.runtime.files.backend.get(id) as Blob & { exists(): Promise<boolean> }).exists();
+  const stored = async (id: string) => (await app.runtime.files.backend.stat(id)) !== null;
 
   const call = async (kind: string, path: string, args: unknown) => {
     const res = (await fetch(`${base}/api/${kind}`, { method: "POST", body: JSON.stringify({ path, args }) }).then((r) => r.json())) as any;

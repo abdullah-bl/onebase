@@ -148,6 +148,8 @@ const image = await fetch("https://example.com/cat.png").then((r) => r.blob());
 const storageId = await ctx.storage.store(image);
 ```
 
+With S3 storage, `ctx.storage.get(id)` reads the whole file into memory, and briefly takes about four times its size while handing it to the action. For very large files, have the client or another service fetch `getUrl(id)` instead.
+
 ## Where files go
 
 | | |

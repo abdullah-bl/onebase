@@ -1,0 +1,83 @@
+namespace onebase.engine
+
+// `say` emits a message with a value; what's under way is told when it's stopped, as in runtime.ts.
+const ECHO: str = "const { emit, wakeAt, now } = onebaseNative;
+let waiting = null;
+async function answer(text) { waiting = text; await null; waiting = null; emit('about ' + text.length, text) }
+function hold() { let all = []; for (;;) all.push(new Array(1000).fill(all.length)) }
+async function spin() { for (;;) { try { for (;;) await null } catch {} finally { continue } } }
+function step({ text }, body) {
+    if (text === 'loop') for (;;) {}
+    if (text === 'spin') return spin();
+    if (text === 'hold') { try { hold() } catch {} return }
+    if (text === 'throw') throw new Error('no');
+    if (text === 'body') return emit('body', body.map((b) => b + 1));
+    if (text === 'soon') return wakeAt(now() + 20);
+    answer(text)
+}
+function idle() { return false }
+function stopped(why) { emit('stopped', why) }"
+
+const LIMITS: Limits = Limits { ms: 200, memory: 50_000_000 }
+
+/// All that was said, as `about=value`.
+priv fn say(e: Engine, text: str, body: [u8]) -> str needs { Js } {
+    let said = e.step("{\"text\":\"$text\"}", body, LIMITS.ms)
+    let out = ""
+    while said.next() is .Some(event) { out.push("${event.about}=${std.bytes.to_str(said.value(event)) ?? "?"};") }
+    out
+}
+
+priv fn echo() -> Engine needs { Js, onebase.sqlite.C } fails { Thrown, onebase.sqlite.Failed } {
+    let db = onebase.sqlite.open(":memory:")?
+    start(ECHO, db, db, LIMITS)?
+}
+
+test "messages and bytes go in and out, after promises have settled" {
+    provide { Js, onebase.sqlite.C } {
+        let e = echo()?
+        assert say(e, "héllo 🩸", b"") == "about 8=\"héllo 🩸\";"
+        assert say(e, "", b"") == "about 0=\"\";"
+        assert say(e, "body", b"\x00abc") == "body=\x01bcd;"
+        let long = "x"
+        for _ in 0..19 { long = "$long$long" }
+        assert say(e, long, b"").len() == 524_288 + 16
+        assert say(e, "still here", b"") == "about 10=\"still here\";"
+    }
+}
+
+test "errors come back as text, and the engine carries on" {
+    provide { Js, onebase.sqlite.C } {
+        let e = echo()?
+        assert e.step("{\"text\":\"throw\"}", b"", 200).ended == Ended.Threw
+        assert e.thrown() == "Error: no"
+        assert say(e, "a", b"") == "about 1=\"a\";"
+        for script in ["let x =", "function step() {}"] {
+            let db = onebase.sqlite.open(":memory:")?
+            let refused = try { let _ = start(script, db, db, LIMITS)?; false } catch { Thrown { .. } => true }
+            assert refused
+        }
+    }
+}
+
+test "a turn that goes over a limit ends, the script is told, and the engine carries on" {
+    provide { Js, onebase.sqlite.C } {
+        let e = echo()?
+        for _ in 0..5 {
+            for (text, why) in [("loop", "2"), ("spin", "2"), ("hold", "3")] {
+                assert say(e, text, b"") == "stopped=$why;"
+                assert say(e, "next", b"") == "about 4=\"next\";"
+            }
+        }
+    }
+}
+
+test "the engine says when it has something to do on its own" {
+    provide { Js, onebase.sqlite.C } {
+        let e = echo()?
+        assert Js.due(e) == -1
+        let _ = say(e, "soon", b"")
+        let ms = Js.due(e)
+        assert ms > 0 && ms <= 20
+    }
+}

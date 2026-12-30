@@ -11,7 +11,8 @@ import { isRegisteredFunction, type RegisteredFunction, type UserIdentity } from
 import { encodeRefs, fromWire, toWire, type CodeSource, type FromThread, type ToThread, type WireFilter } from "./action-wire";
 import { indexCode, lookupRoute, type IndexedCode, type MountCode } from "./code";
 import { OnebaseError } from "./database";
-import { currentFunction } from "./guard";
+import { postableBlob } from "./files";
+import { currentFunction, surviveStrayErrors } from "./guard";
 import type { HttpRouter } from "../server";
 import { serveQueries } from "./query-thread";
 import type { ToQueryThread } from "./query-wire";
@@ -24,6 +25,22 @@ type Job = { name: string; pending: Map<number, Pending>; seq: number; body?: Re
 const post = (message: FromThread, transfer?: Transferable[]) => (self as unknown as Worker).postMessage(message, transfer ?? []);
 
 /**
+ * Gives a Response made from text its type at once, as the standard has it. Bun does that only when
+ * it sends one, and here the main thread sends another, made from the body's pieces.
+ */
+function typeTexts() {
+  const Plain = globalThis.Response;
+  const Typed: typeof Response = new Proxy(Plain, {
+    construct(target, args, newTarget) {
+      const made = Reflect.construct(target, args, newTarget === Typed ? target : newTarget) as Response;
+      if (typeof args[0] === "string" && !made.headers.has("content-type")) made.headers.set("content-type", "text/plain;charset=utf-8");
+      return made;
+    },
+  });
+  globalThis.Response = Typed;
+}
+
+/**
  * Starts answering the main thread. `embedded` is the project built into this worker's entry,
  * for binaries from `onebase build`.
  */
@@ -34,8 +51,9 @@ export function serveActions(embedded?: () => ProjectCode | Promise<ProjectCode>
 
   // A stray error (a promise nobody awaited, a throw in a timer) is logged rather than ending the
   // thread, and with it every other action running on it.
-  process.on("unhandledRejection", (reason) => console.error(reason));
-  process.on("uncaughtException", (err) => console.error(err));
+  surviveStrayErrors((message) => console.error(message));
+
+  typeTexts();
 
   // A function's console output also goes to its call's record on the main thread.
   for (const level of ["log", "info", "warn", "error", "debug"] as const) {
@@ -120,7 +138,10 @@ export function serveActions(embedded?: () => ProjectCode | Promise<ProjectCode>
       : {
           // Passwords and sessions live with the database, on the main thread.
           auth: { getUserIdentity: async () => identity, ...Object.fromEntries(["setPassword", "verifyPassword", "endSessions", "sendEmailChangeCode", "changeEmail"].map((k) => [k, call("auth", k)])) },
-          storage: Object.fromEntries(["getUrl", "getMetadata", "generateUploadUrl", "confirmUpload", "delete", "store", "get"].map((k) => [k, call("storage", k)])),
+          storage: {
+            ...Object.fromEntries(["getUrl", "getMetadata", "generateUploadUrl", "confirmUpload", "delete", "get"].map((k) => [k, call("storage", k)])),
+            store: async (blob: unknown) => request(id, ["storage", "store"], [blob instanceof Blob ? await postableBlob(blob) : blob]),
+          },
           scheduler,
           runQuery,
           runMutation,

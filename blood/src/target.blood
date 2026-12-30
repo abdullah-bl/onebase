@@ -1,0 +1,341 @@
+/// Where the Postgres database is and how to connect to it: what its address says, the `PG*` variables and the password file.
+/// They mean what they mean to libpq, whose settings these are (fe-connect.c). What this doesn't know isn't left out in
+/// silence: then the server doesn't start, and says why.
+namespace onebase.target
+
+/// libpq's sslmode.
+@derive(Copy, Eq)
+pub enum Mode { Disable, Allow, Prefer, Require, VerifyCa, VerifyFull }
+
+/// libpq's channel_binding: whether to tie the password to the encrypted connection. See scram.blood.
+@derive(Copy, Eq)
+pub enum Binding { Disable, Prefer, Require }
+
+/// libpq's target_session_attrs, as far as they're of use to a server that writes.
+@derive(Copy, Eq)
+pub enum Wants { Any, Writable, Primary }
+
+/// One of the servers to try, in this order.
+pub struct Place {
+    /// Its name or address, or the folder of a socket on this machine.
+    pub host: str
+    /// Where that is, if nobody needs to look it up.
+    pub address: str
+    pub port: u16
+    pub password: str
+}
+
+pub struct Target {
+    pub places: Vec<Place>
+    pub user: str
+    pub database: str
+    pub application: str
+    pub options: str
+    pub mode: Mode
+    pub binding: Binding
+    pub wants: Wants
+    /// For engines/tls.c, in the order of tls.h.
+    pub encryption: Vec<str>
+    /// How long one server may take until we're in, in seconds.
+    pub patience: u64
+    pub alive: Alive
+}
+
+/// See ob_pg_tune in engines/postgres.c.
+@derive(Copy, Eq)
+pub struct Alive { pub on: i32 = 1, pub idle: i32 = 30, pub interval: i32 = 0, pub count: i32 = 0, pub patience: i32 = 30_000 }
+
+/// Why an address can't be used. It never has the password in it.
+pub struct Unusable { pub message: str }
+
+priv struct Setting { key: str, value: str }
+
+/// The settings, and the variables they may come from. Those without a variable have none in libpq either.
+const KNOWN: [(str, str); 32] = [
+    ("host", "PGHOST"), ("hostaddr", "PGHOSTADDR"), ("port", "PGPORT"), ("user", "PGUSER"), ("password", "PGPASSWORD"), ("dbname", "PGDATABASE"),
+    ("passfile", "PGPASSFILE"), ("application_name", "PGAPPNAME"), ("fallback_application_name", ""), ("options", "PGOPTIONS"),
+    ("connect_timeout", "PGCONNECT_TIMEOUT"), ("target_session_attrs", "PGTARGETSESSIONATTRS"), ("client_encoding", ""),
+    ("sslmode", "PGSSLMODE"), ("sslrootcert", "PGSSLROOTCERT"), ("sslcert", "PGSSLCERT"), ("sslkey", "PGSSLKEY"), ("sslpassword", ""),
+    ("sslcrl", "PGSSLCRL"), ("sslcrldir", "PGSSLCRLDIR"), ("sslsni", "PGSSLSNI"), ("channel_binding", "PGCHANNELBINDING"),
+    ("ssl_min_protocol_version", "PGSSLMINPROTOCOLVERSION"), ("ssl_max_protocol_version", "PGSSLMAXPROTOCOLVERSION"),
+    ("keepalives", ""), ("keepalives_idle", ""), ("keepalives_interval", ""), ("keepalives_count", ""), ("tcp_user_timeout", ""),
+    ("sslnegotiation", "PGSSLNEGOTIATION"), ("gssencmode", "PGGSSENCMODE"), ("load_balance_hosts", "PGLOADBALANCEHOSTS"),
+]
+/// What libpq would do something about, and this can't. Others, like PGTZ, change nothing for onebase.
+const ELSEWHERE: [str; 7] = ["PGSERVICE", "PGREQUIREAUTH", "PGREQUIREPEER", "PGREQUIRESSL", "PGSSLCERTMODE", "PGMINPROTOCOLVERSION", "PGMAXPROTOCOLVERSION"]
+
+/// Where servers for this machine have their socket: in Debian, and as Postgres is written.
+const FOLDERS: [str; 2] = ["/var/run/postgresql", "/tmp"]
+
+pub fn read(url: str) -> Target needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, onebase.engine.Js } fails { Unusable } {
+    let all: Vec<Setting> = []
+    for (key, name) in KNOWN {
+        if name.is_empty() { continue }
+        let value = (try std.os.env(name)).ok() ?? ""
+        if !value.is_empty() { all.push(Setting { key: key.clone(), value }) }
+    }
+    for name in ELSEWHERE {
+        if !((try std.os.env(name)).ok() ?? "").is_empty() { fail Unusable { message: "the variable $name is set, which this server doesn't know" } }
+    }
+    // What the address says comes last, so it wins.
+    for s in settings_of(url)? { all.push(s.clone()) }
+    let folder = FOLDERS[0]
+    let port = value_of(all, "port") ?? "5432"
+    for one in FOLDERS {
+        if std.sys.Fs.exists("$one/.s.PGSQL.$port") ?? false {
+            folder = one
+            break
+        }
+    }
+    let t = target_of(all, onebase.engine.self_of(0), folder)?
+    let given = false
+    for p in t.places { if !p.password.is_empty() { given = true } }
+    if !given {
+        let file = value_of(all, "passfile") ?? "${onebase.engine.self_of(1)}/.pgpass"
+        if secrets(file) is .Some(lines) {
+            for i in 0..t.places.len() {
+                let p = t.places[i]
+                let host = if p.host == folder { "localhost" } else if p.host.is_empty() { p.address.clone() } else { p.host.clone() }
+                t.places[i].password = password_in(lines, [host, "${p.port}", t.database.clone(), t.user.clone()])
+            }
+        }
+    }
+    t
+}
+
+/// The text of the password file, if there is one that nobody else can read.
+priv fn secrets(path: str) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } {
+    let .Ok(about) = (try std.sys.Fs.stat(path)) else { return .None }
+    if about.kind != .File { return .None }
+    if (about.mode & 0o077) != 0 {
+        std.sys.Stdio.eprintln("Postgres: others can read the password file $path, so it isn't used. It has to be u=rw (0600).")
+        return .None
+    }
+    let text: Option<str> = try std.sys.Fs.read_text(path)
+    text
+}
+
+/// The password for these: a host, a port, a database and a user. Empty if there's none.
+priv fn password_in(text: str, wanted: [str]) -> str {
+    for line in text.split("\n") {
+        if line.starts_with("#") { continue }
+        let bytes = std.bytes.of_str(line)
+        let end = if bytes.len() > 0 && bytes[bytes.len() - 1] == '\r' { bytes.len() - 1 } else { bytes.len() }
+        let at: u64 = 0
+        let fits = true
+        for i in 0..wanted.len() {
+            let (part, any, next) = part_of(bytes.view_of()[0..end], at)
+            if next > end || !(any || std.bytes.eq(part.view_of(), std.bytes.of_str(wanted[i]).view_of())) {
+                fits = false
+                break
+            }
+            at = next
+        }
+        if fits {
+            let (password, _, _) = part_of(bytes.view_of()[0..end], at)
+            return std.bytes.Bytes.into_str_lossy(std.bytes.Bytes.from_vec(move password))
+        }
+    }
+    ""
+}
+/// From `at` to the next colon, without the backslashes; whether it's just a star; and where the next one begins.
+priv fn part_of(line: [u8], from: u64) -> (Vec<u8>, bool, u64) {
+    let out: Vec<u8> = []
+    let at = from
+    while at < line.len() && line[at] != ':' {
+        if line[at] == '\\' && at + 1 < line.len() { at += 1 }
+        out.push(line[at])
+        at += 1
+    }
+    let any = at == from + 1 && line[from] == '*'
+    (out, any, at + 1)
+}
+
+// ---------- The address ----------
+
+/// postgres://user:password@host:port,host:port/database?setting=value&setting=value
+priv fn settings_of(url: str) -> Vec<Setting> fails { Unusable } {
+    let start = std.text.find(url, "://") ?? fail Unusable { message: "it doesn't start with postgres://" }
+    let scheme = std.text.lower(url[0..start])
+    if scheme != "postgres" && scheme != "postgresql" { fail Unusable { message: "it doesn't start with postgres://" } }
+    let all = std.bytes.of_str(url)
+    let end = all.len()
+    let at = start + 3
+    let out: Vec<Setting> = []
+    // Somebody's name comes before an @, if there's one before the database's.
+    let mark = at
+    while mark < end && all[mark] != '@' && all[mark] != '/' { mark += 1 }
+    if mark < end && all[mark] == '@' {
+        let colon = std.text.find_byte_in(url, at, mark, ':')
+        if colon > at { out.push(Setting { key: "user", value: plain(url[at..colon], "user")? }) }
+        if colon + 1 < mark { out.push(Setting { key: "password", value: plain(url[colon + 1..mark], "password")? }) }
+        at = mark + 1
+    }
+    let hosts = ""
+    let ports = ""
+    while true {
+        let from = at
+        if at < end && all[at] == '[' {
+            while at < end && all[at] != ']' { at += 1 }
+            if at == end || at == from + 1 { fail Unusable { message: "an IPv6 address in it isn't complete" } }
+            hosts.push(url[from + 1..at])
+            at += 1
+            if at < end && !(all[at] == ':' || all[at] == '/' || all[at] == '?' || all[at] == ',') { fail Unusable { message: "something follows an IPv6 address in it" } }
+        } else {
+            while at < end && !(all[at] == ':' || all[at] == '/' || all[at] == '?' || all[at] == ',') { at += 1 }
+            hosts.push(url[from..at])
+        }
+        if at < end && all[at] == ':' {
+            let digits = at + 1
+            at += 1
+            while at < end && !(all[at] == '/' || all[at] == '?' || all[at] == ',') { at += 1 }
+            ports.push(url[digits..at])
+        }
+        if at == end || all[at] != ',' { break }
+        hosts.push(",")
+        ports.push(",")
+        at += 1
+    }
+    if !hosts.is_empty() { out.push(Setting { key: "host", value: plain(hosts, "host")? }) }
+    if !std.text.trim_matches(ports, ",").is_empty() { out.push(Setting { key: "port", value: plain(ports, "port")? }) }
+    if at < end && all[at] == '/' {
+        let question = std.text.find_byte_in(url, at, end, '?')
+        if question > at + 1 { out.push(Setting { key: "dbname", value: plain(url[at + 1..question], "database")? }) }
+        at = question
+    }
+    if at >= end { return out }
+    let query = url[at + 1..end].clone()
+    for part in query.split("&") {
+        if part.is_empty() { continue }
+        let equals = std.text.find_byte_in(part, 0, part.len(), '=')
+        let key = plain(part[0..equals], "setting")?
+        let value = plain(if equals < part.len() { part[equals + 1..part.len()] } else { "" }, "setting")?
+        // As libpq reads what's written for Java's driver.
+        if key == "ssl" && value == "true" { out.push(Setting { key: "sslmode", value: "require" }) } else {
+            let known = false
+            for (name, _) in KNOWN { if name == key { known = true } }
+            if !known { fail Unusable { message: "this server doesn't know the setting \"$key\"" } }
+            out.push(Setting { key, value })
+        }
+    }
+    out
+}
+
+priv fn plain(text: str, what: str) -> str fails { Unusable } {
+    let out = ""
+    if (try std.enc.push_percent_decode(mut out, text)) is .Err(_) || out.contains("\0") { fail Unusable { message: "a % in its $what isn't followed by two hexadecimal digits, or by 00. A % itself is written as %25" } }
+    out
+}
+
+/// What was said last.
+priv fn value_of(all: Vec<Setting>, key: str) -> Option<str> {
+    let found: Option<str> = .None
+    for s in all { if s.key == key { found = .Some(s.value.clone()) } }
+    found
+}
+
+priv fn number_of(all: Vec<Setting>, key: str, otherwise: i32) -> i32 fails { Unusable } {
+    let .Some(text) = value_of(all, key) else { return otherwise }
+    let n: Option<i32> = try std.num.parse_i32(text.trim())
+    n ?? fail Unusable { message: "$key=$text isn't a number" }
+}
+
+/// One of these, or it isn't understood.
+priv fn choice(all: Vec<Setting>, key: str, choices: [str]) -> Option<u64> fails { Unusable } {
+    let .Some(text) = value_of(all, key) else { return .None }
+    for i in 0..choices.len() { if choices[i] == text { return .Some(i) } }
+    let known = ""
+    for i in 0..choices.len() {
+        if i > 0 { known.push(", ") }
+        known.push(choices[i])
+    }
+    fail Unusable { message: "$key=$text isn't understood: here it can be $known" }
+}
+
+// ---------- What it all means ----------
+
+/// `me`: who runs this. `folder`: where the socket of a server on this machine is.
+priv fn target_of(all: Vec<Setting>, me: str, folder: str) -> Target fails { Unusable } {
+    let user = value_of(all, "user") ?? ""
+    if user.is_empty() { user = me.clone() }
+    if user.is_empty() { fail Unusable { message: "it doesn't say which user" } }
+    let database = value_of(all, "dbname") ?? ""
+    if database.is_empty() { database = user.clone() }
+    let application = value_of(all, "application_name") ?? ""
+    if application.is_empty() { application = value_of(all, "fallback_application_name") ?? "" }
+    if application.is_empty() { application = "onebase" }
+
+    let system = (value_of(all, "sslrootcert") ?? "") == "system"
+    let modes: [Mode; 6] = [.Disable, .Allow, .Prefer, .Require, .VerifyCa, .VerifyFull]
+    let mode: Mode = if choice(all, "sslmode", ["disable", "allow", "prefer", "require", "verify-ca", "verify-full"])? is .Some(i) { modes[i] } else if system { .VerifyFull } else { .Prefer }
+    // libpq insists on this one with the system's certificates, which so many others have as well.
+    if system && mode != .VerifyFull { fail Unusable { message: "sslrootcert=system needs sslmode=verify-full" } }
+    let bindings: [Binding; 3] = [.Disable, .Prefer, .Require]
+    let binding: Binding = if choice(all, "channel_binding", ["disable", "prefer", "require"])? is .Some(i) { bindings[i] } else { .Prefer }
+    let kinds: [Wants; 3] = [.Any, .Writable, .Primary]
+    let wants: Wants = if choice(all, "target_session_attrs", ["any", "read-write", "primary"])? is .Some(i) { kinds[i] } else { .Any }
+    // These say what's the case anyway.
+    let _ = choice(all, "client_encoding", ["UTF8", "utf8", "UTF-8", "utf-8", "auto"])?
+    let _ = choice(all, "gssencmode", ["disable", "prefer"])?
+    let _ = choice(all, "load_balance_hosts", ["disable"])?
+    let _ = choice(all, "sslnegotiation", ["postgres"])?
+
+    let least = version_of(all, "ssl_min_protocol_version")?
+    let most = version_of(all, "ssl_max_protocol_version")?
+    if most > 0 && least > most { fail Unusable { message: "ssl_min_protocol_version is above ssl_max_protocol_version" } }
+    let names = choice(all, "sslsni", ["0", "1"])? ?? 1
+    let encryption: Vec<str> = []
+    for key in ["sslrootcert", "sslcert", "sslkey", "sslpassword", "sslcrl", "sslcrldir"] { encryption.push(value_of(all, key) ?? "") }
+    for n in [least, most, names] { encryption.push("$n") }
+
+    // As in libpq, 1 is too few, and here it isn't for ever either.
+    let seconds = number_of(all, "connect_timeout", 0)?
+    let patience: u64 = if seconds <= 0 { 10 } else { std.num.min(std.num.max(2, seconds), 3600).to_u64() }
+    let alive = Alive {
+        on: if number_of(all, "keepalives", 1)? == 0 { 0 } else { 1 }
+        idle: number_of(all, "keepalives_idle", 30)?, interval: number_of(all, "keepalives_interval", 0)?, count: number_of(all, "keepalives_count", 0)?
+        patience: number_of(all, "tcp_user_timeout", 30_000)?
+    }
+    let places = places_of(all, folder)?
+    if mode == .VerifyFull { for p in places { if p.host.is_empty() { fail Unusable { message: "sslmode=verify-full needs the server's name in host" } } } }
+    Target { places, user, database, application, options: value_of(all, "options") ?? "", mode, binding, wants, encryption, patience, alive }
+}
+
+/// As OpenSSL numbers them, 0 for none.
+priv fn version_of(all: Vec<Setting>, key: str) -> u64 fails { Unusable } {
+    if (value_of(all, key) ?? "").is_empty() { return 0 }
+    if choice(all, key, ["TLSv1", "TLSv1.1", "TLSv1.2", "TLSv1.3"])? is .Some(i) { 0x0301 + i } else { 0 }
+}
+
+priv fn places_of(all: Vec<Setting>, folder: str) -> Vec<Place> fails { Unusable } {
+    let hosts = (value_of(all, "host") ?? "").split(",")
+    let addresses = (value_of(all, "hostaddr") ?? "").split(",")
+    let named = !(value_of(all, "host") ?? "").is_empty()
+    let addressed = !(value_of(all, "hostaddr") ?? "").is_empty()
+    if named && addressed && hosts.len() != addresses.len() { fail Unusable { message: "it has ${hosts.len()} hosts, but ${addresses.len()} in hostaddr" } }
+    let ports = (value_of(all, "port") ?? "").split(",")
+    let count = if addressed { addresses.len() } else { hosts.len() }
+    if ports.len() != 1 && ports.len() != count { fail Unusable { message: "it has $count hosts, but ${ports.len()} ports" } }
+    let password = value_of(all, "password") ?? ""
+    let out: Vec<Place> = []
+    for i in 0..count {
+        let text = if ports.len() == 1 { ports[0].trim() } else { ports[i].trim() }
+        let port = if text.is_empty() { 5432 } else { std.num.parse_u64(text) ?? 0 }
+        if port == 0 || port > 65_535 { fail Unusable { message: "\"$text\" isn't a port" } }
+        let host = if named { hosts[i].clone() } else { "" }
+        let address = if addressed { addresses[i].clone() } else { "" }
+        if host.is_empty() && address.is_empty() { host = folder.clone() }
+        if !address.is_empty() && (try std.sys.IpAddr.parse(address)) is .Err(_) { fail Unusable { message: "\"$address\" in hostaddr isn't an address" } }
+        out.push(Place { host, address, port: port.to_u16(), password: password.clone() })
+    }
+    out
+}
+
+/// The path of its socket, if it's on this machine.
+pub fn Place.socket(p: Place) -> Option<str> {
+    if p.address.is_empty() && (p.host.starts_with("/") || p.host.starts_with("@")) { .Some("${p.host}/.s.PGSQL.${p.port}") } else { .None }
+}
+/// For messages.
+pub fn Place.name(p: Place) -> str {
+    if p.socket() is .Some(path) { "on socket \"$path\"" } else { "at \"${if p.host.is_empty() { p.address } else { p.host }}\", port ${p.port}" }
+}

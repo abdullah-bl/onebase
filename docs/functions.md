@@ -98,6 +98,10 @@ Inside a mutation you can use:
 - `ctx.scheduler`, whose jobs only happen if the mutation commits.
 - `ctx.storage`.
 
+**A mutation called with `ctx.runMutation` is all or nothing by itself.** If it throws and you catch the error, its writes are undone and yours stay. Nested mutations of one caller run one after another, in the order they were called, even under `Promise.all`; the caller's own reads and writes wait while one runs, so they're never undone with it.
+
+**Await every `ctx` call.** A write or nested mutation that began before the function returned still finishes with it. Anything a function tries after it has returned or thrown is refused with an error, since its transaction has ended. An error nobody handled, such as a rejected promise that wasn't awaited, is logged with the function's name and doesn't stop the server.
+
 ## Actions
 
 Actions are for side effects: calling APIs, sending email, running AI models. They don't have `ctx.db`. Read with `ctx.runQuery` and write with `ctx.runMutation`.

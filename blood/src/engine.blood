@@ -1,0 +1,219 @@
+/// The JavaScript engine: engines/quickjs.c. What this needs from it is small: load a script, pass in a
+/// message, and get back what the script has to say.
+namespace onebase.engine
+
+/// An engine and its script, in C's memory. One thread at a time may use it.
+@repr(transparent)
+@derive(Copy)
+pub struct Engine { priv raw: u64 }
+
+/// Bytes in the engine's memory, until the next call.
+@repr(transparent)
+@derive(Copy)
+pub struct Text { priv raw: u64 }
+
+/// What encrypts one connection, in C's memory.
+@repr(transparent)
+@derive(Copy)
+pub struct Tls { priv raw: u64 }
+
+pub shareable extern service Js {
+    fn create(db: onebase.sqlite.Db, reader: onebase.sqlite.Db, memory: u64) -> Engine = "ob_js_new";
+    fn free(e: Engine) = "ob_js_free";
+    /// Frees one that only answers queries, and closes its connection.
+    fn end(e: Engine) = "ob_js_end";
+    /// What the code of an engine that only answers queries asks for from outside comes to it from now on, and rings `bell`, if
+    /// that's above 0. Below 0: no longer.
+    fn waits(e: Engine, bell: i32) = "ob_js_waits";
+    fn shares(e: Engine, of: i32) = "ob_js_shares";
+    /// Only the time this engine's thread really runs counts for its limit, and this is how much that was, in ms.
+    fn own_time(e: Engine) = "ob_js_own_time";
+    fn time(e: Engine) -> u64 = "ob_js_time";
+    /// For an engine whose connection is a private one: takes a snapshot, or with 0 drops it and what was written. Not 0: it couldn't.
+    fn snapshot(e: Engine, take: i32) -> i32 = "ob_js_snapshot";
+    /// Whatever its queries read from now on is of one state of the database. With 0 no longer.
+    fn together(e: Engine, on: i32) = "ob_js_together";
+    fn load(e: Engine, @ptr script: [u8], len: u64) -> i32 = "ob_js_load";
+    fn ready(e: Engine) -> i32 = "ob_js_ready";
+    fn step(e: Engine, @ptr text: [u8], len: u64, @ptr body: [u8], body_len: u64, ms: u64) -> i32 = "ob_js_step";
+    fn out(e: Engine, mut len: u64) -> Text = "ob_js_out";
+    fn thrown(e: Engine, mut len: u64) -> Option<Text> = "ob_js_thrown";
+    fn due(e: Engine) -> i64 = "ob_js_due";
+    fn memory(e: Engine) -> u64 = "ob_js_memory";
+    fn give_back() = "ob_give_back";
+    fn memory_limit() -> u64 = "ob_memory_limit";
+    fn memory_used(trim_above: i32) -> i32 = "ob_memory_used";
+    fn resident_mb() -> u64 = "ob_resident_mb";
+    fn cores() -> u64 = "ob_cores";
+    fn own_app(mut len: u64) -> Option<Text> = "ob_own_app";
+    fn peer(fd: i32) -> u64 = "ob_peer";
+    fn peer_low() -> u64 = "ob_peer_low";
+    /// Readable when `wake_loop` has been called, until `woken` is.
+    fn loop_fd() -> i32 = "ob_loop_fd";
+    fn wake_loop() = "ob_loop_wake";
+    fn woken() = "ob_loop_woken";
+    /// Says that the event loop is about to wait, or no longer does.
+    fn loop_rests(waits: i32) = "ob_loop_rests";
+    /// 1: it waits, and has a core of its own to go on with as soon as there's something for it.
+    fn loop_idle() -> i32 = "ob_loop_idle";
+    /// So many more calls wait for the first engine, or fewer. It gives them a turn sooner: see `putOff` in runtime.ts.
+    fn calls(n: i32) -> i32 = "ob_calls";
+    /// What a thread with an engine waits on. It's rung when something has finished for the engine, or by whoever has sent a message.
+    fn bell() -> i32 = "ob_bell";
+    fn first_bell() -> i32 = "ob_first_bell";
+    fn ring(bell: i32) = "ob_ring";
+    /// Sleeps until it's rung or `ms` have gone by; below 0, without end.
+    fn rest(bell: i32, ms: i64) = "ob_rest";
+    /// Between two transactions of the first engine: starts a checkpoint, or finishes one, if it's time.
+    fn tend_wal() = "ob_wal_tend";
+    fn say_done(id: i64, fine: i32, @ptr text: [u8], len: u64) = "ob_done_say";
+    /// Postgres instead of SQLite, for every engine: the database's URL, ending in a zero. The rest is for postgres.blood.
+    fn use_postgres() = "ob_pg_use";
+    fn postgres_bell() -> i32 = "ob_pg_bell";
+    fn postgres_take(mut len: u64) -> Text = "ob_pg_take";
+    fn postgres_say(id: i64, fine: i32, @ptr text: [u8], len: u64) = "ob_pg_say";
+    fn postgres_tune(fd: i32, on: i32, idle: i32, interval: i32, count: i32, patience: i32) = "ob_pg_tune";
+    /// A socket that's connected to one of this machine, or an error below 0, which `postgres_error` puts into words.
+    fn postgres_local(@ptr path: [u8]) -> i32 = "ob_pg_local";
+    fn postgres_error(number: i32, mut len: u64) -> Text = "ob_pg_error";
+    fn postgres_self(what: i32, mut len: u64) -> Text = "ob_pg_self";
+    fn postgres_prepared(@ptr password: [u8], mut len: u64) -> Option<Text> = "ob_pg_prepared";
+    fn postgres_stop() = "ob_pg_stop";
+    /// Encryption for postgres.blood: see tls.c. What a call returns or leaves in `state` is one of its OB_TLS_.
+    fn tls_there() -> i32 = "ob_tls_there";
+    fn tls_set(which: i32, @ptr value: [u8]) = "ob_tls_set";
+    fn tls_start(fd: i32, @ptr host: [u8], mode: i32) -> Option<Tls> = "ob_tls_start";
+    fn tls_shake(t: Tls) -> i32 = "ob_tls_shake";
+    /// The hash that the password is tied to, if there is one.
+    fn tls_binding(t: Tls, mut len: u64) -> Option<Text> = "ob_tls_binding";
+    fn tls_read(t: Tls, mut state: i32) -> u64 = "ob_tls_read";
+    fn tls_text() -> Text = "ob_tls_text";
+    fn tls_write(t: Tls, @ptr from: [u8], len: u64, mut state: i32) -> u64 = "ob_tls_write";
+    fn tls_end(t: Tls) = "ob_tls_end";
+    fn tls_why(mut len: u64) -> Text = "ob_tls_why";
+    /// Files on their way to a client. `path` ends in a zero.
+    fn file_open(@ptr path: [u8]) -> i32 = "ob_file_open";
+    fn file_close(fd: i32) = "ob_file_close";
+    /// How much from `at` on can be sent without waiting for the disk. The rest is to be fetched: then the loop is woken, and `file_fetched` tells for whom, or -1.
+    fn file_there(fd: i32, at: i64, most: u64) -> u64 = "ob_file_there";
+    fn file_fetch(id: i64, fd: i32, at: i64, most: u64) = "ob_file_fetch";
+    fn file_fetched() -> i64 = "ob_file_fetched";
+    fn file_send(to: i32, fd: i32, at: i64, most: u64) -> i64 = "ob_file_send";
+    fn send_some(to: i32, @ptr text: [u8], most: u64) -> i64 = "ob_send_some";
+    fn hold_little(listener: i32, most: i32) = "ob_hold_little";
+    fn copy(@ptr mut to: [u8], from: Text, len: u64) -> u64 = "memcpy";
+}
+
+/// Why a script can't be used.
+@derive(Show)
+pub struct Thrown { pub message: str }
+
+/// What one turn may use: 0 turns the time limit off.
+@derive(Copy)
+pub struct Limits { pub ms: u64, pub memory: u64 }
+
+/// How a turn ended. If it went over a limit, the script has been told, and has said so in its own way. `PutOff`: others waited, and
+/// it goes on later.
+@derive(Copy, Eq)
+pub enum Ended { Well, Threw, Late, Full, PutOff, Lost }
+
+/// What a script said in a turn: any number of messages, each with a value that may be anything.
+pub struct Said {
+    priv bytes: std.bytes.Bytes
+    priv at: u64 = 0
+    pub ended: Ended
+}
+
+pub struct Event {
+    /// JSON.
+    pub about: str
+    /// Where the value is in what was said.
+    priv from: u64
+    priv to: u64
+}
+
+/// Who runs this program: 0, the name; 1, the home folder. Empty if nobody knows.
+pub fn self_of(what: i32) -> str needs { Js } {
+    let len: u64 = 0
+    let text = Js.postgres_self(what, mut len)
+    std.bytes.Bytes.into_str_lossy(read(text, len))
+}
+
+/// The app that's inside this program, if there's one: see js/build.ts.
+pub fn own_app() -> Option<str> needs { Js } {
+    let len: u64 = 0
+    match (Js.own_app(mut len)) {
+        .Some(text) => .Some(std.bytes.Bytes.into_str_lossy(read(text, len)))
+        .None => .None
+    }
+}
+
+pub fn read(t: Text, len: u64) -> std.bytes.Bytes needs { Js } {
+    let out = std.bytes.Bytes.with_capacity(len)
+    if len == 0 { return move out }
+    out.resize(len, 0)
+    let _ = Js.copy(mut out.slice_mut(0, len), t, len)
+    out
+}
+
+/// What the script threw last.
+pub fn Engine.thrown(e: Engine) -> str needs { Js } {
+    let len: u64 = 0
+    if Js.thrown(e, mut len) is .Some(t) { return std.bytes.Bytes.into_str_lossy(read(t, len)) }
+    "an error that can't be shown"
+}
+
+/// Starts an engine and loads a script that defines the functions `step`, `idle` and `stopped`: see runtime.ts.
+/// `reader`: a connection that only sees what has been committed.
+pub fn start(script: str, db: onebase.sqlite.Db, reader: onebase.sqlite.Db, limits: Limits) -> Engine needs { Js } fails { Thrown } {
+    let e = Js.create(db, reader, limits.memory)
+    let source = std.bytes.of_str("$script\0")
+    let failed: Option<str> = if Js.load(e, source.view_of(), script.len()) != 0 {
+        .Some(e.thrown())
+    } else if Js.ready(e) == 0 {
+        .Some("The app's bundle has no step(), idle() and stopped().")
+    } else { .None }
+    if move failed is .Some(message) {
+        Js.free(e)
+        fail Thrown { message }
+    }
+    e
+}
+
+/// Passes a message in, which is JSON, and lets the script run until it has nothing left to do in this turn.
+pub fn Engine.step(e: Engine, message: str, body: [u8], ms: u64) -> Said needs { Js } {
+    let input = std.bytes.Bytes.with_capacity(message.len() + 1)
+    input.push_str(message)
+    input.push_byte(0)
+    let ended: Ended = match Js.step(e, input.view_of(), message.len(), body, body.len(), ms) {
+        0 => .Well
+        1 => .Threw
+        2 => .Late
+        3 => .Full
+        5 => .PutOff
+        _ => .Lost
+    }
+    let len: u64 = 0
+    let text = Js.out(e, mut len)
+    Said { bytes: read(text, len), ended }
+}
+
+/// The next thing it said. Before each stand two lengths, of ten digits: of what it's about, and of the value.
+pub fn Said.next(mut s: Said) -> Option<Event> {
+    if s.at + 22 > s.bytes.len() { return .None }
+    let head = s.at + 22
+    let about = number(s.bytes.view_range(s.at, s.at + 10))
+    let value = number(s.bytes.view_range(s.at + 11, s.at + 21))
+    s.at = head + about + value
+    .Some(Event { about: std.bytes.to_str(s.bytes.view_range(head, head + about)) ?? "{}", from: head + about, to: s.at })
+}
+
+pub fn Said.value(s: Said, e: Event) -> [u8] { s.bytes.view_range(e.from, e.to) }
+
+priv fn number(digits: [u8]) -> u64 {
+    let n: u64 = 0
+    for d in digits {
+        if d >= '0' && d <= '9' { n = n * 10 + (d - '0').to_u64() }
+    }
+    n
+}

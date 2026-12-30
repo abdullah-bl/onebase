@@ -35,6 +35,7 @@ jobs:
         with:
           bun-version: 1.5.0
       - run: bun install --frozen-lockfile
+      # Both cover packages/* too: one TypeScript program, one test run.
       - run: bun run typecheck
       - run: bun test
         env:
@@ -46,3 +47,10 @@ jobs:
         run: for d in examples/*/; do echo "== $d"; (cd "$d" && bun ../../src/cli.ts doctor) || exit 1; done
       - name: Site builds
         run: bun site/build.ts
+      # It repeats some of src/'s functions, and says which when they have changed: see REPEATED in build.ts.
+      - name: The Blood server's scripts build
+        run: bun blood/js/build.ts blood/compare/onebase "$RUNNER_TEMP/app.js"
+
+  # The next server: see blood/README.md.
+  blood:
+    uses: ./.github/workflows/blood.yml

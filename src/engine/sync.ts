@@ -79,21 +79,30 @@ type Entry = {
   bytes: number;
 };
 
-/** Hash key for an equality value, matching database.ts sameValue(): null and undefined are equal, objects compare as JSON. */
+/** Long values are filed under their start and length, so keys stay small. */
+const VALUE_KEY_CHARS = 200;
+
+/**
+ * Hash key for an equality value: the same for any two values database.ts sameValue() calls equal
+ * (null and undefined are, objects compare as JSON). Different values may share a key; that only costs a check.
+ */
 function valueKey(v: unknown): string {
-  if (v === null || v === undefined) return "null";
-  return typeof v === "object" ? `o:${JSON.stringify(v)}` : `${typeof v}:${String(v)}`;
+  if (typeof v === "string" && v.length <= VALUE_KEY_CHARS) return `string:${v}`;
+  const json = v === null || v === undefined || typeof v === "object";
+  const text = json ? (JSON.stringify(v ?? null) ?? "") : String(v);
+  return `${json ? "json" : typeof v}:${text.length > VALUE_KEY_CHARS ? `${text.length}:${text.slice(0, VALUE_KEY_CHARS)}` : text}`;
 }
 
 /**
  * Finds the subscriptions a commit could affect without scanning all of them. Each entry is filed
- * under the ids it read and, per range, under its first equality condition (or the whole table when
- * a range has none). A commit looks up only those keys; affected() still makes the exact decision.
+ * under the ids it read and, per range, under all its equality conditions together (or the whole
+ * table when a range has none): thousands of subscriptions can share the first one, an organization
+ * say. A commit looks up only those keys; affected() still makes the exact decision.
  */
 class SubscriptionIndex {
   private byKey = new Map<string, Set<Entry>>();
-  /** Equality paths in use per table, with reference counts. */
-  private paths = new Map<string, Map<string, number>>();
+  /** The sets of equality paths in use per table (by their names, "org,owner"), with reference counts. */
+  private paths = new Map<string, Map<string, { paths: string[]; uses: number }>>();
   /** Entries that must be checked on every commit (no read set yet, or one that reads nothing). */
   readonly always = new Set<Entry>();
 
@@ -107,17 +116,20 @@ class SubscriptionIndex {
     const keys = new Set<string>();
     for (const id of rs.ids) keys.add(`id|${id}`);
     for (const r of rs.ranges) {
-      const first = r.eq[0];
-      if (!first) {
+      if (!r.eq.length) {
         keys.add(`tbl|${r.table}`);
         continue;
       }
-      const key = `eq|${r.table}|${first[0]}|${valueKey(first[1])}`;
+      const fields = r.eq.map(([path]) => path).join(",");
+      let key = `eq|${r.table}|${fields}`;
+      for (const [, value] of r.eq) key += `|${valueKey(value)}`;
       // Count each key once, as remove() does: a query can read the same range twice.
       if (keys.has(key)) continue;
       keys.add(key);
       const paths = this.paths.get(r.table) ?? this.paths.set(r.table, new Map()).get(r.table)!;
-      paths.set(first[0], (paths.get(first[0]) ?? 0) + 1);
+      const used = paths.get(fields);
+      if (used) used.uses++;
+      else paths.set(fields, { paths: r.eq.map(([path]) => path), uses: 1 });
     }
     entry.keys = [...keys];
     for (const k of entry.keys) (this.byKey.get(k) ?? this.byKey.set(k, new Set()).get(k)!).add(entry);
@@ -130,11 +142,10 @@ class SubscriptionIndex {
       set?.delete(entry);
       if (set?.size === 0) this.byKey.delete(k);
       if (k.startsWith("eq|")) {
-        const [, table, path] = k.split("|");
+        const [, table, fields] = k.split("|", 3);
         const paths = this.paths.get(table!);
-        const n = (paths?.get(path!) ?? 1) - 1;
-        if (n <= 0) paths?.delete(path!);
-        else paths!.set(path!, n);
+        const used = paths?.get(fields!);
+        if (used && --used.uses === 0) paths!.delete(fields!);
       }
     }
     entry.keys = [];
@@ -146,8 +157,15 @@ class SubscriptionIndex {
     for (const w of writes) {
       take(`id|${w.id}`);
       take(`tbl|${w.table}`);
-      for (const path of this.paths.get(w.table)?.keys() ?? []) {
-        for (const doc of [w.before, w.after]) if (doc) take(`eq|${w.table}|${path}|${valueKey(getPath(doc, path))}`);
+      const used = this.paths.get(w.table);
+      if (!used) continue;
+      for (const doc of [w.before, w.after]) {
+        if (!doc) continue;
+        for (const [fields, { paths }] of used) {
+          let key = `eq|${w.table}|${fields}`;
+          for (const path of paths) key += `|${valueKey(getPath(doc, path))}`;
+          take(key);
+        }
       }
     }
     return out;
@@ -209,7 +227,7 @@ export class SubscriptionManager {
     // Another instance's commits arrive late, so a cached read could miss a write that was already
     // acknowledged. A single SQLite server sees every commit before the writer gets its answer.
     this.cacheBytes = runtime.driver.shared ? 0 : (opts.cacheBytes ?? (envNumber("ONEBASE_QUERY_CACHE_MB") ?? QUERY_CACHE_MB) * 2 ** 20);
-    runtime.onCommit((event) => this.invalidate(event));
+    runtime.onCommit(Object.assign((event: CommitEvent) => this.invalidate(event), { idle: () => this.idle }));
     runtime.stats.subscriptions = () => this.size;
     runtime.stats.sync = () => ({ ...this.counts, waiting: this.backlog.size });
   }
@@ -483,11 +501,17 @@ export class SubscriptionManager {
     await Promise.all(all.filter((e) => e.listeners.size > 0).map((e) => this.refresh(e)));
   }
 
+  /** Nobody has asked for a query, so no commit concerns this. */
+  private get idle() {
+    return !this.entries.size && !this.executing.size;
+  }
+
   /**
    * Re-runs affected queries. Resolves once the ones `event.settle` asks for have delivered their
    * new results: a caller's own, all of them, or (by default) none. The rest re-run in the background.
    */
   async invalidate(event: CommitEvent): Promise<void> {
+    if (this.idle) return;
     for (const e of this.executing) e.pending.push(event);
     // Large commits from another instance only name tables: check everything, as before.
     const pool = event.tables ? [...this.entries.values()] : this.index.candidates(event.writes);

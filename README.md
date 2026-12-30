@@ -203,6 +203,8 @@ bun run build:assets   # rebuild the embedded browser client and dashboard (src/
 bun run site           # build the website into site/dist
 ```
 
+The next version's server is written in Blood and lives in [`blood/`](blood). It isn't released yet.
+
 ## License
 
 [MIT](LICENSE)

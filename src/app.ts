@@ -1,15 +1,16 @@
 // Starts a server from a loaded (or embedded) project.
 
-import { existsSync, statSync } from "node:fs";
+import { statSync } from "node:fs";
 import { extname, join, resolve, sep } from "node:path";
 import { RateLimiter, serve, type AssetResolver, type RateLimit } from "./engine/http";
 import { startBackups, type BackupOptions } from "./backup";
 import { createDriver } from "./engine/driver";
 import type { MemoryUse } from "./engine/memory";
 import { startWatchdog } from "./engine/watchdog";
+import { surviveStrayErrors } from "./engine/guard";
 import { LocalBlobs, parseS3Url, S3Blobs } from "./engine/files";
 import type { AuthConfig } from "./engine/jwt";
-import { consoleLogger, DEFAULT_TIME_LIMITS, formatMs, jsonLogger, Runtime, type Authenticate, type Modules, type TimeLimits } from "./engine/runtime";
+import { consoleLogger, DEFAULT_TIME_LIMITS, formatMs, jsonLogger, Runtime, type Authenticate, type Logger, type Modules, type TimeLimits } from "./engine/runtime";
 import { DEFAULT_CALL_LIMITS, formatBytes, type CallLimits } from "./engine/limits";
 import type { ComponentsDefinition } from "./components";
 import type { SchemaDefinition } from "./schema";
@@ -18,6 +19,7 @@ import { clientBundle } from "./client/bundle.generated";
 import { dashboardAssets } from "./dashboard/bundle.generated";
 import { createAdmin, loadAdminKey } from "./engine/admin";
 import { serveAsset } from "./engine/deployments";
+import { cacheControlFor, serveStatic } from "./engine/static";
 import { importBundle } from "./project";
 import { processEnvVars, readEnvVars } from "./engine/env-vars";
 import type { CodeSource } from "./engine/action-wire";
@@ -103,27 +105,64 @@ export type AppCode = Pick<AppOptions, "schema" | "modules" | "http" | "auth" | 
 /** Serves files from a directory, falling back to index.html for client-side routes. */
 export function directoryAssets(dirInput: string): AssetResolver {
   const root = resolve(dirInput);
-  return (pathname) => {
+  return (pathname, req) => {
     const decoded = decodeURIComponent(pathname);
     let file = resolve(join(root, decoded));
     if (file !== root && !file.startsWith(root + sep)) return null;
-    if (existsSync(file) && statSync(file).isDirectory()) file = join(file, "index.html");
-    if (existsSync(file)) return new Response(Bun.file(file));
-    if (!extname(decoded) && existsSync(join(root, "index.html"))) return new Response(Bun.file(join(root, "index.html")));
-    return null;
+    let stat = look(file);
+    if (stat?.isDirectory()) stat = look((file = join(file, "index.html")));
+    if (!stat && !extname(decoded)) stat = look((file = join(root, "index.html")));
+    if (!stat) return null;
+    const body = Bun.file(file);
+    if (!stat.isFile()) return new Response(body);
+    return serveStatic(req, {
+      key: file,
+      version: `${stat.size} ${stat.mtimeMs} ${stat.ctimeMs} ${stat.ino}`,
+      // Some file systems keep times in steps of up to 2 seconds.
+      fresh: Math.abs(Date.now() - stat.ctimeMs) < 2_000,
+      body,
+      onDisk: true,
+      type: body.type,
+      cacheControl: cacheControlFor(file.slice(root.length).replaceAll(sep, "/")),
+    });
   };
+}
+
+function look(path: string) {
+  try {
+    return statSync(path);
+  } catch {
+    return null;
+  }
 }
 
 /** Serves files embedded in a compiled binary (pathname → embedded file path). */
 export function embeddedAssets(files: Record<string, string>): AssetResolver {
-  return (pathname) => {
+  return (pathname, req) => {
     const path = pathname.endsWith("/") ? pathname + "index.html" : pathname;
-    const file = files[path] ?? (!extname(path) ? files["/index.html"] : undefined);
-    return file ? new Response(Bun.file(file)) : null;
+    const served = files[path] ? path : !extname(path) ? "/index.html" : "";
+    const file = files[served];
+    if (!file) return null;
+    const body = Bun.file(file);
+    // They have no times, but `bun build` puts a hash of the contents in the embedded path.
+    return serveStatic(req, { key: file, version: file, body, type: body.type, cacheControl: cacheControlFor(served) });
   };
 }
 
 export async function startApp(opts: AppOptions) {
+  // ONEBASE_LOG_FORMAT=json: one JSON object per line instead of coloured text.
+  const log = process.env.ONEBASE_LOG_FORMAT?.trim().toLowerCase() === "json" ? jsonLogger : consoleLogger;
+  // Not when quiet: the process is then somebody else's (a test's), as with the signals below.
+  const stopSurviving = opts.quiet ? null : surviveStrayErrors((message) => log.error(message));
+  try {
+    return await start(opts, log, () => stopSurviving?.());
+  } catch (err) {
+    stopSurviving?.(); // a server that couldn't start ends as usual
+    throw err;
+  }
+}
+
+async function start(opts: AppOptions, log: Logger, closed: () => void) {
   // First: a refused key should stop the server before it has opened the database.
   const adminKey = opts.dashboard === false ? null : loadAdminKey(opts.dataDir, { dev: opts.dev });
   const driver = createDriver(opts.db ?? join(opts.dataDir, "db.sqlite"));
@@ -134,8 +173,7 @@ export async function startApp(opts: AppOptions) {
     processEnvVars().apply(await driver.read(readEnvVars));
     code = await opts.load();
   }
-  // ONEBASE_LOG_FORMAT=json: one JSON object per line instead of coloured text.
-  const json = process.env.ONEBASE_LOG_FORMAT?.trim().toLowerCase() === "json";
+  const json = log === jsonLogger;
   const runtime = new Runtime({
     driver,
     driverReady: Boolean(opts.load),
@@ -148,7 +186,7 @@ export async function startApp(opts: AppOptions) {
     crons: code.crons?.jobs ?? [],
     components: code.components ?? null,
     dev: opts.dev,
-    log: json ? jsonLogger : consoleLogger,
+    log,
     loadCode: opts.deploys === false ? null : importBundle,
     loadTimeoutMs: opts.loadTimeoutMs,
     maxUploadBytes: opts.maxBodyBytes,
@@ -168,7 +206,7 @@ export async function startApp(opts: AppOptions) {
     port: opts.port,
     hostname: opts.hostname,
     // A deployment's own frontend, if it shipped one; otherwise the server's.
-    assets: (path) => (runtime.deployment?.assets ? serveAsset(runtime.deployment.assets, path) : (opts.assets?.(path) ?? null)),
+    assets: (path, req) => (runtime.deployment?.assets ? serveAsset(runtime.deployment.assets, path, req) : (opts.assets?.(path, req) ?? null)),
     clientBundle,
     cors: opts.cors,
     rateLimit: opts.rateLimit,
@@ -247,6 +285,7 @@ export async function startApp(opts: AppOptions) {
     watchdog?.stop();
     await server.stop(true);
     await driver.close();
+    closed();
   };
   if (!opts.quiet) {
     const shutdown = () => void close().finally(() => process.exit(0));

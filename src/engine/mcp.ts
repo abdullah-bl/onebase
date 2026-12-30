@@ -34,8 +34,29 @@ const CODE_TTL = 5 * 60_000;
 const DAY = 86_400_000;
 const NEVER = 8.64e15; // API keys don't expire; this is the largest valid Date.
 const MAX_REDIRECTS = 10;
+/** The largest registration request. Agents send a few hundred bytes; the rest is metadata that isn't kept. */
+const MAX_REGISTRATION_BYTES = 16 * 1024;
+/** The most one registration may store: its name and redirect URIs together, as JSON. */
+const MAX_CLIENT_BYTES = 2048;
+/** The most one approval request may store, as JSON. Nearly all of it is the agent's `state`, usually under 1 KB. */
+const MAX_REQUEST_BYTES = 4096;
+/** How long a registered client may wait for its first approval to start. After that it has to register again. */
+const UNAPPROVED_TTL = DAY;
+/**
+ * How much longer an unapproved client's row is kept. An approval that started just in time takes
+ * at most REQUEST_TTL + CODE_TTL (or a device code's 10 minutes), so the row outlives it.
+ */
+const PURGE_GRACE = 3_600_000;
+/** Marks a client's data once a user has approved it. Quotes inside a name or URI are escaped, so nobody can register it. */
+const APPROVED = '%"approved":true%';
 
 type Tool = { name: string; fn: string; info: McpToolInfo; args?: AnyValidator; returns?: AnyValidator };
+
+type Limited = { message: string; retryMs: number } | null;
+/** What anyone can do without an account that stores a row. */
+export type Anonymous = "register" | "authorize";
+
+type ClientData = { name: string; redirectUris: string[]; approved?: true };
 
 type ConnectionData = {
   clientName: string;
@@ -73,11 +94,11 @@ const MCP_CORS = {
 const json = (body: unknown, status = 200, headers: Record<string, string> = {}) =>
   Response.json(body, { status, headers: { "Cache-Control": "no-store", ...MCP_CORS, ...headers } });
 
-function page(status: number, message: string): Response {
+function page(status: number, message: string, headers: Record<string, string> = {}): Response {
   const text = message.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]!);
   return new Response(`<!doctype html><meta charset="utf-8"><title>Connect an agent</title><p style="font:16px system-ui;margin:3em auto;max-width:32em">${text}</p>`, {
     status,
-    headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" },
+    headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", ...headers },
   });
 }
 
@@ -169,8 +190,11 @@ export class McpService {
     return Object.keys(this.config.scopes ?? {});
   }
 
-  /** Handles /mcp, the OAuth discovery documents and /api/mcp/*; null for anything else. */
-  async handle(req: Request, url: URL, limited: () => { message: string; retryMs: number } | null): Promise<Response | null> {
+  /**
+   * Handles /mcp, the OAuth discovery documents and /api/mcp/*; null for anything else. `limited`
+   * counts a request, and `storing` one that needs no account and stores a row.
+   */
+  async handle(req: Request, url: URL, limited: () => Limited, storing: (what: Anonymous) => Limited): Promise<Response | null> {
     const path = url.pathname;
     const ours =
       path === "/mcp" ||
@@ -180,9 +204,15 @@ export class McpService {
       path.startsWith("/api/mcp/");
     if (!ours) return null;
     if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: MCP_CORS });
-    const counted = req.method === "POST" && path !== "/api/mcp/connections";
-    const limit = counted ? limited() : null;
-    if (limit) return json({ error: "rate_limited", error_description: limit.message }, 429, { "Retry-After": String(Math.ceil(limit.retryMs / 1000)) });
+    const stores: Anonymous | null =
+      req.method === "POST" && path === "/api/mcp/oauth/register" ? "register" : req.method === "GET" && path === "/api/mcp/oauth/authorize" ? "authorize" : null;
+    const counted = stores !== null || (req.method === "POST" && path !== "/api/mcp/connections");
+    const limit = (counted ? limited() : null) ?? (stores ? storing(stores) : null);
+    if (limit) {
+      const headers = { "Retry-After": String(Math.ceil(limit.retryMs / 1000)) };
+      if (stores === "authorize") return page(429, limit.message, headers); // the user's browser is here
+      return json({ error: "rate_limited", error_description: limit.message }, 429, headers);
+    }
     try {
       if (path === "/mcp") return await this.endpoint(req);
       if (path.startsWith("/.well-known/oauth-protected-resource") && req.method === "GET") return json(this.resourceMetadata());
@@ -421,12 +451,42 @@ export class McpService {
 
   static cleanupChance = 0.05;
 
-  /** Drops expired tokens, OAuth connections unused for longer than a refresh token lasts, and clients nobody uses. */
+  /** Drops expired tokens, OAuth connections unused for longer than a refresh token lasts, and clients without a connection. */
   private async cleanup(tx: Exec) {
     const now = Date.now();
     await tx.run("DELETE FROM _mcp_tokens WHERE expires < ?", [now]);
     await this.deleteConnections(tx, "kind = 'oauth' AND last_used < ?", [now - this.refreshMs]);
-    await tx.run("DELETE FROM _mcp_clients WHERE created < ? AND id NOT IN (SELECT client_id FROM _mcp_connections WHERE client_id IS NOT NULL)", [now - this.refreshMs]);
+    await this.cleanupClients(tx);
+  }
+
+  /**
+   * Drops clients without a connection: after a day if nobody ever approved them, after as long as a
+   * refresh token lasts if someone did (the agent may come back with the same client_id).
+   */
+  private async cleanupClients(tx: Exec) {
+    const now = Date.now();
+    const unapproved = UNAPPROVED_TTL + PURGE_GRACE;
+    await tx.run(
+      "DELETE FROM _mcp_clients WHERE (created < ? OR (created < ? AND data NOT LIKE ?)) AND id NOT IN (SELECT client_id FROM _mcp_connections WHERE client_id IS NOT NULL)",
+      [now - Math.max(this.refreshMs, unapproved), now - unapproved, APPROVED],
+    );
+  }
+
+  /** Saves an approved OAuth connection, and marks its client as approved so it's kept. */
+  private async connect(tx: Exec, id: string, clientId: string | null, conn: ConnectionData) {
+    const now = Date.now();
+    await tx.run("INSERT INTO _mcp_connections (id, user_id, client_id, kind, data, created, last_used) VALUES (?, ?, ?, 'oauth', ?, ?, ?)", [
+      id,
+      conn.identity.subject,
+      clientId,
+      JSON.stringify(conn),
+      now,
+      now,
+    ]);
+    const row = clientId ? await tx.get("SELECT data FROM _mcp_clients WHERE id = ?", [clientId]) : null;
+    if (!row) return;
+    const data = JSON.parse(row.data as string) as ClientData;
+    if (!data.approved) await tx.run("UPDATE _mcp_clients SET data = ? WHERE id = ?", [JSON.stringify({ ...data, approved: true }), clientId]);
   }
 
   /** The signed-in user (any sign-in the app accepts, never an MCP token). */
@@ -437,8 +497,23 @@ export class McpService {
     return identity;
   }
 
-  private async body(req: Request): Promise<Record<string, any>> {
-    const text = await req.text();
+  /** The body's text, read only as far as `max` bytes. */
+  private async textUpTo(req: Request, max: number): Promise<string> {
+    const tooLarge = () => new OAuthError("invalid_client_metadata", `A registration can be at most ${max / 1024} KB.`, 413);
+    if (Number(req.headers.get("Content-Length") ?? 0) > max) throw tooLarge();
+    if (!req.body) return "";
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    for await (const chunk of req.body as unknown as AsyncIterable<Uint8Array>) {
+      size += chunk.byteLength;
+      if (size > max) throw tooLarge();
+      chunks.push(chunk);
+    }
+    return Buffer.concat(chunks).toString("utf8");
+  }
+
+  private async body(req: Request, max?: number): Promise<Record<string, any>> {
+    const text = max === undefined ? await req.text() : await this.textUpTo(req, max);
     if (!text) return {};
     if ((req.headers.get("Content-Type") ?? "").includes("application/x-www-form-urlencoded")) return Object.fromEntries(new URLSearchParams(text));
     try {
@@ -458,19 +533,29 @@ export class McpService {
 
   // ---- OAuth: registration ----
 
+  /**
+   * Anyone may call this, and every call stores a row. So the body, the row and the number of
+   * registrations are limited, and rows nobody approves go after a day.
+   */
   private async register(req: Request): Promise<Response> {
-    const body = await this.body(req);
+    const body = await this.body(req, MAX_REGISTRATION_BYTES);
     const uris = body.redirect_uris;
     if (!Array.isArray(uris) || uris.length === 0 || uris.length > MAX_REDIRECTS) {
       throw new OAuthError("invalid_redirect_uri", `redirect_uris must list 1 to ${MAX_REDIRECTS} URIs.`);
     }
     const redirectUris = uris.map(checkRedirect);
     const name = typeof body.client_name === "string" && body.client_name.trim() ? body.client_name.trim().slice(0, 100) : "Unnamed agent";
+    const data = JSON.stringify({ name, redirectUris } satisfies ClientData);
+    if (Buffer.byteLength(data) > MAX_CLIENT_BYTES) {
+      throw new OAuthError("invalid_redirect_uri", `redirect_uris are too long: with the client's name they can take ${MAX_CLIENT_BYTES} bytes in all.`);
+    }
     const id = `mcp_${randomToken().slice(0, 24)}`;
     const created = Date.now();
-    await this.runtime.withWriter((tx) =>
-      tx.run("INSERT INTO _mcp_clients (id, data, created) VALUES (?, ?, ?)", [id, JSON.stringify({ name, redirectUris }), created]),
-    );
+    await this.runtime.withWriter(async (tx) => {
+      await tx.run("INSERT INTO _mcp_clients (id, data, created) VALUES (?, ?, ?)", [id, data, created]);
+      // Here too, not only when tokens are issued: without approvals there are none.
+      if (Math.random() < McpService.cleanupChance) await this.cleanupClients(tx);
+    });
     return json(
       {
         client_id: id,
@@ -485,10 +570,28 @@ export class McpService {
     );
   }
 
-  private async client(id: unknown): Promise<{ id: string; name: string; redirectUris: string[] } | null> {
+  /**
+   * A client that may start an approval. One nobody approved within a day is refused here, before
+   * its row is purged, so no approval is under way when that happens.
+   */
+  private async client(id: unknown): Promise<(ClientData & { id: string }) | null> {
     if (typeof id !== "string" || id.length > 100) return null;
-    const row = await this.runtime.withReader((tx) => tx.get("SELECT data FROM _mcp_clients WHERE id = ?", [id]));
-    return row ? { id, ...(JSON.parse(row.data as string) as { name: string; redirectUris: string[] }) } : null;
+    return this.runtime.withReader(async (tx) => {
+      const row = await tx.get("SELECT data, created FROM _mcp_clients WHERE id = ?", [id]);
+      if (!row) return null;
+      const data = JSON.parse(row.data as string) as ClientData;
+      if (!data.approved && Number(row.created) < Date.now() - UNAPPROVED_TTL) {
+        // Clients approved before approvals were marked have a connection instead.
+        if (!(await tx.get("SELECT id FROM _mcp_connections WHERE client_id = ? LIMIT 1", [id]))) return null;
+        data.approved = true;
+      }
+      return { id, ...data };
+    });
+  }
+
+  /** An approved client starting another approval counts as new, so it isn't purged halfway if its old connection ends. */
+  private async renew(client: ClientData & { id: string }) {
+    if (client.approved) await this.runtime.withWriter((tx) => tx.run("UPDATE _mcp_clients SET created = ? WHERE id = ?", [Date.now(), client.id]));
   }
 
   // ---- OAuth: authorization ----
@@ -515,8 +618,12 @@ export class McpService {
       return back("invalid_target", `This server is ${this.resource}.`);
     }
     if (!this.config.consentUrl) return back("access_denied", "This app only accepts API keys for MCP.");
+    const data = { clientId: client.id, clientName: client.name, redirectUri, challenge, state, scopes: this.grantable(p("scope")) };
+    // Nobody has signed in yet, so what's kept for the consent page has to be small.
+    if (Buffer.byteLength(JSON.stringify(data)) > MAX_REQUEST_BYTES) return back("invalid_request", "The request is too long: send a shorter state.");
     const request = randomToken();
-    await this.saveCode(request, "mcp_request", { clientId: client.id, clientName: client.name, redirectUri, challenge, state, scopes: this.grantable(p("scope")) }, REQUEST_TTL);
+    await this.renew(client);
+    await this.saveCode(request, "mcp_request", data, REQUEST_TTL);
     return Response.redirect(withParams(new URL(this.config.consentUrl, this.site + "/").toString(), { request }), 302);
   }
 
@@ -571,6 +678,7 @@ export class McpService {
     const clientId = typeof body.client_id === "string" ? body.client_id : PUBLIC_DEVICE_CLIENT;
     const client = clientId === PUBLIC_DEVICE_CLIENT ? null : await this.client(clientId);
     if (clientId !== PUBLIC_DEVICE_CLIENT && !client) throw new OAuthError("invalid_client", `Unknown client_id; register first, or use client_id=${PUBLIC_DEVICE_CLIENT}.`, 401);
+    if (client) await this.renew(client);
     const named = typeof body.client_name === "string" && body.client_name.trim() ? body.client_name.trim().slice(0, 100) : null;
     const codes = await this.runtime.device.start({
       kind: "mcp",
@@ -604,16 +712,8 @@ export class McpService {
     const identity = grant.identity;
     const conn: ConnectionData = { clientName: grant.name, scopes: grant.scopes ?? [], identity };
     const id = newId();
-    const now = Date.now();
     return this.runtime.withWriter(async (tx) => {
-      await tx.run("INSERT INTO _mcp_connections (id, user_id, client_id, kind, data, created, last_used) VALUES (?, ?, ?, 'oauth', ?, ?, ?)", [
-        id,
-        identity.subject,
-        grant.clientId ?? null,
-        JSON.stringify(conn),
-        now,
-        now,
-      ]);
+      await this.connect(tx, id, grant.clientId ?? null, conn);
       return this.issue(tx, id, conn.scopes, false);
     });
   }
@@ -627,16 +727,8 @@ export class McpService {
     const identity = data.identity as UserIdentity;
     const conn: ConnectionData = { clientName: data.clientName, scopes: data.scopes, identity };
     const id = newId();
-    const now = Date.now();
     return this.runtime.withWriter(async (tx) => {
-      await tx.run("INSERT INTO _mcp_connections (id, user_id, client_id, kind, data, created, last_used) VALUES (?, ?, ?, 'oauth', ?, ?, ?)", [
-        id,
-        identity.subject,
-        data.clientId,
-        JSON.stringify(conn),
-        now,
-        now,
-      ]);
+      await this.connect(tx, id, data.clientId, conn);
       return this.issue(tx, id, conn.scopes);
     });
   }
@@ -745,9 +837,12 @@ export class McpService {
   // ---- One-time codes (in _auth_codes, shared with built-in auth) ----
 
   private saveCode(code: string, kind: string, data: Record<string, unknown>, ttl: number) {
-    return this.runtime.withWriter((tx) =>
-      tx.run("INSERT INTO _auth_codes (code_hash, kind, data, expires) VALUES (?, ?, ?, ?)", [sha256(code), kind, JSON.stringify(data), Date.now() + ttl]),
-    );
+    const now = Date.now();
+    return this.runtime.withWriter(async (tx) => {
+      await tx.run("INSERT INTO _auth_codes (code_hash, kind, data, expires) VALUES (?, ?, ?, ?)", [sha256(code), kind, JSON.stringify(data), now + ttl]);
+      // Built-in sign-in tidies this table too, but an app may not use it, or be quiet.
+      if (Math.random() < McpService.cleanupChance) await tx.run("DELETE FROM _auth_codes WHERE expires < ?", [now]);
+    });
   }
 
   private async peekCode(code: string, kind: string): Promise<Record<string, any> | null> {

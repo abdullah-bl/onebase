@@ -149,7 +149,18 @@ Agents connected this way get an access token only, with no refresh token, becau
 - **Replay detection:** if a refresh token is used twice, it has probably leaked, so the whole connection ends and the agent has to connect again.
 - **Codes and PKCE:** authorization codes work once, for five minutes, only for the client they were issued to, and only with the right `code_verifier` (S256). Pending requests expire after ten minutes.
 - **Redirect URIs:** must use https, http on `localhost`, `127.0.0.1` or `[::1]` (on any port, per RFC 8252), or an app's own scheme such as `cursor://`. An unregistered redirect gets an error page and is never followed.
-- **Rate limiting:** `--rate-limit` also counts registrations, token requests and `/mcp` calls.
+- **Rate limiting:** `--rate-limit` also counts registrations, approval requests, token requests and `/mcp` calls.
+- **Limits without an account:** registering an agent and starting an approval need no account and store a row, so they're limited with or without `--rate-limit`:
+
+  | | Registering | Starting an approval |
+  |---|---|---|
+  | Size | 16 KB sent, 2 KB kept (name and redirect URIs) | 4 KB kept (mostly the agent's `state`) |
+  | From one address | 60 an hour | 60 in ten minutes |
+  | In all | 600 an hour | 3,000 in ten minutes |
+  | Kept | a day, or longer once approved | ten minutes |
+
+  More get a 429 with `Retry-After`. Each instance counts in memory. Behind a proxy, pass `--trust-proxy`: without it, visitors share the proxy's address, and one on a private network is only held to the total.
+- **Unapproved agents:** an agent has a day to be approved for the first time; after that it has to register again. Approved agents stay while they're connected, and otherwise as long as a refresh token lasts.
 
 ## Not supported yet
 

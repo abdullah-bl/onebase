@@ -1,0 +1,3070 @@
+/// One event loop. Each round reads every ready socket, hands what writes to the first engine's thread, takes in what
+/// that has finished, re-runs the live queries that changed, answers the reads, then sends. Queries run here, on
+/// several cores if there are many; one that takes long moves to a thread of its own.
+namespace onebase.server
+
+const LISTENER: u64 = 0xffff_fffe
+const WAKE: u64 = 0xffff_fffd
+const MAX_HEAD: u64 = 16_384
+/// For calls. Larger bodies go to the script as they arrive, and how large they may be is for onebase's own code to say.
+const MAX_BODY: u64 = 1_048_576
+/// A client this far behind is disconnected.
+const MAX_UNSENT: u64 = 16_777_216
+/// How much of an answer in parts has to arrive before the engine hears of it: less than WINDOW in runtime.ts.
+const SAY: u64 = 65_536
+/// Past this, a client gets only the newest result of each query, once it has caught up.
+const BEHIND: u64 = 262_144
+const IDLE_NS: u64 = 120_000_000_000
+const TELL_NS: u64 = 900_000_000
+const SWEEP_NS: u64 = 5_000_000_000
+/// How often a client's token is checked again, for one that has run out.
+const CHECK_NS: u64 = 60_000_000_000
+/// How often to look how full memory is; and after how many bytes of answers, whatever the time.
+const GAUGE_NS: u64 = 100_000_000
+/// How often the first engine hears what queries have been answered, for the dashboard, and how many of them one by one.
+const LOG_NS: u64 = 250_000_000
+const MOST_LOGGED: u64 = 250
+const GAUGE_BYTES: u64 = 4_194_304
+/// Past this, in percent, new connections and reads are turned away. On a small server that's earlier, so that
+/// HEADROOM is left: what's already being done needs more before it's finished.
+const REFUSE_ABOVE: u64 = 85
+const HEADROOM: u64 = 67_108_864
+/// New sockets are turned away this far below that. With the same limit for both, those that are connected would fill the memory up
+/// to it, and then the server had no room to do anything for them. When very many leave at once that takes some too.
+const SOCKETS_BELOW: i32 = 10
+/// What a connection may take, almost all of it in the system: one that sends requests, when they all do at once, and a socket, which
+/// mostly listens. And what the server itself takes. Requests that wait to be read can't be refused any more, so connections
+/// that wouldn't fit then are turned away when they come.
+const SENDING: u64 = 8192
+const LISTENING: u64 = 4608
+const ITSELF: u64 = 33_554_432
+/// So many more are let in until they've asked for something, for those that want to know how the server is. They have this long
+/// to ask. The rest is told at once, so many in a round.
+const EXTRAS: u64 = 512
+const EXTRA_NS: u64 = 2_000_000_000
+const TOLD: u64 = 1024
+const NO_PLACE: str = "The server has no room for more connections right now."
+/// Then those that haven't sent anything for this long have to make room.
+const UNUSED_NS: u64 = 5_000_000_000
+/// This far below it, clients that don't read what they're sent are disconnected, and results nobody watches forgotten.
+const LET_GO_BELOW: i32 = 10
+/// Past this, in percent, the clients themselves are too many: one in SHED of them is disconnected each time.
+const LAST_RESORT: i32 = 92
+const SHED: u64 = 40
+/// ...and again after this long, or when it's fuller than it was then.
+const SHED_NS: u64 = 1_000_000_000
+/// Freed memory is given back from this far below `refuse_above`.
+const TRIM_BELOW: i32 = 20
+/// Answers of more than this many bytes aren't copied for each client: see texts.blood. Queries that lately gave such results run
+/// after the others.
+const LARGE: u64 = 65_536
+/// Large answers on their way to clients may take one part in this many of the memory, without HEADROOM. Whoever wants another one
+/// waits until there's room, and small requests go on meanwhile.
+const TEXTS_SHARE: u64 = 2
+/// While a query runs, its result takes about so many times its size.
+const WORK: u64 = 3
+/// How much the system may take for each client before it's on its way.
+const UNSENT: u64 = 262_144
+/// How much of a large answer a client gets in one turn, and all of them in one round.
+const TURN: u64 = 262_144
+const TURNS: u64 = 8_388_608
+/// How long to wait for room. And after how long without taking anything a client loses its answer, if others wait.
+const WAIT_NS: u64 = 15_000_000_000
+const TAKE_NS: u64 = 5_000_000_000
+/// An app's own routes may want bodies of more than MAX_BODY whole. So together they may take one part in this many of the memory...
+const LARGE_SHARE: u64 = 6
+/// ...where each counts for this much at most. If its length isn't known, it gets that in steps.
+const COUNTS: u64 = 67_108_864
+const GROWS: u64 = 4_194_304
+/// How much of a body that goes to the script as it arrives may be on its way to the script before the client has to wait: at most, at least, and all of
+/// them together one part in so many of the memory.
+const WINDOW: u64 = 524_288
+const SMALL_WINDOW: u64 = 65_536
+const WINDOWS_SHARE: u64 = 16
+/// How much of a file is sent in one go, before others have their turn.
+const FILE_PART: u64 = 1_048_576
+const UPLOAD: str = "/api/storage/upload"
+/// How much one read from a socket may bring.
+const READ: u64 = 65_536
+/// Sockets looked at in one round: std.sys.Poll doesn't tell of more.
+const EVENTS: u64 = 512
+/// Connections closed in one round, and how many rounds that may wait.
+const CLOSE: u64 = 512
+const READ_FIRST: u64 = 16
+/// A function that took too long for the event loop doesn't run there again for this long.
+const SLOW_NS: u64 = 60_000_000_000
+/// ...unless it turns out to take less than this.
+const FINE_NS: u64 = 20_000_000
+/// How many slow queries may wait.
+const MANY_SLOW: u64 = 200
+/// ...and how many different ones for a Postgres database, for this long.
+const MANY_REMOTE: u64 = 5000
+const PATIENCE_NS: u64 = 10_000_000_000
+/// When it couldn't be reached, live queries are tried again after this long.
+const RETRY_NS: u64 = 5_000_000_000
+/// If an engine for a Postgres database's queries hasn't looked for messages for so long, others get the queries it was sent.
+const STUCK_NS: u64 = 20_000_000
+/// How long queries wait for the first of these engines to start. After that they go to the one that writes.
+const START_NS: u64 = 1_000_000_000
+/// How long somebody may wait for a live query that's running again, before they get what there is.
+const SETTLE_NS: u64 = 2_000_000_000
+/// So many writes are noted for the queries under way before it's looked at which are too old to matter.
+const MANY_WRITTEN: u64 = 4096
+
+@derive(Copy, Eq)
+priv enum Phase { Free, Http, Open }
+
+priv struct Sub {
+    id: str
+    query: u64
+    /// The client hasn't been sent the newest result yet. If it's behind, that waits until it has
+    /// caught up, and it gets only the newest one then.
+    changed: bool = false
+}
+
+/// What comes next of a body in chunks.
+@derive(Copy, Eq)
+priv enum Next { Size, Data, End, Trailer }
+
+/// A call's body that comes in chunks. The request without them is made in the connection's `partial`: see `next_chunk`. Or one that goes
+/// to the script as it arrives, in chunks or not: what's there of it is in `partial` only until the end of the round.
+@derive(Copy)
+priv struct Body {
+    /// How long the request's head is.
+    head: u64
+    next: Next = .Size
+    streams: bool = false
+    /// It's for one of the app's own routes, and this much of it has arrived.
+    routed: bool = false
+    got: u64 = 0
+    /// It isn't in chunks: `left` is all that's still to come.
+    plain: bool = false
+    /// All of it has arrived, but the script hasn't been told yet.
+    over: bool = false
+    /// It has been answered already, so the rest is thrown away.
+    unwanted: bool = false
+    /// How much the script has been given and not taken yet.
+    given: u64 = 0
+    /// How much of this chunk is still to come.
+    left: u64 = 0
+    /// How long it all was, once it's there. The request can be read as any other from then on.
+    whole: Option<u64> = .None
+}
+
+/// A file on its way to a client.
+@derive(Copy)
+priv struct Sending { fd: i32, at: u64, left: u64, disk: Disk = .Unknown }
+
+/// Whether the next part of a file is in memory, or still on its way there from the disk.
+@derive(Copy)
+priv enum Disk { Unknown, Fetching, Fetched }
+
+/// An idle connection keeps no buffers: with thousands of them, that's most of the memory.
+priv struct Conn {
+    /// What has arrived of a request that isn't complete.
+    rx: std.bytes.Bytes
+    tx: std.bytes.Bytes
+    sent: u64 = 0
+    phase: Phase = .Free
+    want_write: bool = false
+    /// Close once everything is sent.
+    closing: bool = false
+    /// Its client wants no more than this one answer.
+    last: bool = false
+    /// Close at the end of this round.
+    dead: bool = false
+    /// The next request has to wait for the answer to the last one, or over a socket, for who it is.
+    busy: bool = false
+    /// It's on `Server.resumed`.
+    resuming: bool = false
+    seen_ns: u64 = 0
+    /// Tells this client apart from one that had the slot before.
+    number: u64 = 0
+    /// Who signed in over this socket, as JSON, and with what. For a request that's `tried` it's the token, as a JSON text.
+    who: str = "null"
+    token: str = ""
+    session: str = ""
+    checked_ns: u64 = 0
+    subs: Vec<Sub>
+    /// A message still arriving in parts, or a request that's `tried`.
+    partial: std.bytes.Bytes
+    /// This round's answers.
+    results: Vec<Reply>
+    /// What goes before `tx`, if there are large answers. `sent` then counts from the first of these, and `took_ns` is when the client
+    /// last took some.
+    ahead: Vec<onebase.texts.Piece>
+    took_ns: u64 = 0
+    /// How much of a refused request's body is still to come. It's thrown away: a client that's sending doesn't
+    /// see an answer if it's cut off.
+    skip: u64 = 0
+    /// The size of the large request it's sending, or waiting for the answer to.
+    holds: u64 = 0
+    /// The request that onebase's own code is answering; 0 if there's none. Whether the answer comes in parts, how much of
+    /// it the engine doesn't know has arrived, and whether the client is too old to know where a part ends.
+    asked: u64 = 0
+    parts: bool = false
+    unsaid: u64 = 0
+    old: bool = false
+    /// A request's body is arriving in chunks: its place in `Server.bodies` plus one, or 0. Few need this, and there may be very many
+    /// connections.
+    chunks: u32 = 0
+    /// The file that comes after what's in `tx`: its place in `Server.files` plus one, or 0.
+    file: u32 = 0
+    /// It isn't read from, until the script has caught up.
+    deaf: bool = false
+    /// ...and the poller knows.
+    unheard: bool = false
+    /// Its address, and for a socket what its calls count for.
+    ip: std.sys.Ipv6Addr = std.sys.Ipv6Addr.UNSPECIFIED
+    client: str = ""
+    /// The request that's arriving has been counted.
+    counted: bool = false
+    /// With Postgres: its query and the session's token went to an engine together. If that doesn't work out, the request comes again,
+    /// and goes the `long` way through onebase's own code.
+    tried: bool = false
+    long: bool = false
+    /// There was no room for it when it came: see EXTRAS.
+    extra: bool = false
+    /// It has left, and was a socket.
+    listens: bool = false
+}
+
+priv fn conn(phase: Phase, now: u64, number: u64) -> Conn {
+    Conn { rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), phase, seen_ns: now, number, subs: [], partial: std.bytes.Bytes.new(), results: [], ahead: [] }
+}
+
+/// An answer over a socket. If it's large, it's only the beginning, and the rest is a text of `Server.texts`.
+priv struct Reply { start: str, text: Option<u64> = .None }
+
+/// How much the client is still to get.
+priv fn unsent(c: Conn) -> u64 {
+    let n = c.tx.len()
+    for p in c.ahead { n += p.size }
+    n - c.sent
+}
+
+/// What a client asked for. The first engine does Mutation, Action, Auth and Request; the rest read.
+@derive(Copy, Eq)
+priv enum What { Cached, Read, Sub, Unsub, Mutation, Action, Auth, Request }
+
+/// Something a client asked for, run in the order it arrived.
+priv struct Job {
+    slot: u64
+    what: What
+    /// It came over a socket, and what the client takes the function for, as JSON.
+    socket: bool = false
+    kind: str = "null"
+    /// The client's number for it, as JSON.
+    id: str = ""
+    /// The function, or for Auth the token.
+    path: str = ""
+    args: str = ""
+    /// For Request: the message, but for its number, and what came with it.
+    request: str = ""
+    body: std.bytes.Bytes
+    /// For Auth: only whether the token is still good.
+    check: bool = false
+    /// It takes too long for the event loop.
+    slow: bool = false
+    /// For Sub: it's one too many for now, for so many milliseconds.
+    wait_ms: u64 = 0
+    /// Since when it has waited for room for a large answer.
+    held_ns: u64 = 0
+}
+
+/// When a function last gave a large result, and how large they've lately been.
+@derive(Copy)
+priv struct Large { at_ns: u64, size: u64 }
+
+/// A subscription that was one too many, and when it's tried again.
+priv struct Refused { job: Job, at_ns: u64 }
+
+/// A job the first engine hasn't answered yet.
+priv struct Pending { slot: u64, number: u64, job: Job }
+
+/// A query whose answer comes in a later round, and who waits for it: it runs in slow.blood, or with a Postgres
+/// database in reader.blood.
+priv struct Slow {
+    number: u64
+    ask: onebase.app.Ask
+    jobs: Vec<Job>
+    /// It's being watched: its place in the hub, and its key there.
+    renews: Option<u64>
+    key: str
+    /// What had been written when it started, and by which code it runs.
+    since: u64
+    version: u64
+    code: u64
+    /// For a Postgres database, only so many run at once. The others wait here, where more can join them.
+    started: bool = true
+    asked_ns: u64 = 0
+    /// Which engine of reader.blood has it, and the how manyeth message to it this was. None: the first engine.
+    reader: Option<u64> = .None
+    place: u64 = 0
+}
+
+/// The answer to a socket's write, which comes after its effect on the client's own live queries, as in onebase.
+priv struct Held {
+    job: Job
+    tail: str
+    /// What had been written by then, and the queries that still have to run again.
+    since: u64
+    queries: Vec<u64>
+    from_ns: u64
+}
+
+/// A subscription to a live query that's running again: it gets the new result.
+priv struct Joining { slot: u64, id: str, query: u64, from_ns: u64 }
+
+/// Who is let in, and how often.
+pub struct Doors {
+    /// How often one client may call functions.
+    pub rate: Option<onebase.limit.Rate>
+    /// How many proxies in front of this server say who the client is.
+    pub hops: u64
+    /// On Fly, its own header says that.
+    pub fly: bool
+}
+
+priv struct Server {
+    /// Allows none at a time, for no limit.
+    limiter: onebase.limit.Limiter
+    doors: Doors
+    refused: Vec<Refused>
+    /// For the engine: whose answer may go on, and who has left.
+    notes: Vec<str>
+    conns: Vec<Conn>
+    free: Vec<u64>
+    hub: onebase.live.Hub
+    people: onebase.people.People
+    app: onebase.app.App
+    /// Engines for the queries of a Postgres database.
+    readers: Vec<onebase.reader.Reader>
+    /// Whether one of these may have queries it hasn't taken yet.
+    readers_wait: bool = false
+    first_bell: i32
+    /// What sockets are read into. A connection borrows it while its data is looked at.
+    buffer: std.bytes.Bytes
+    jobs: Vec<Job>
+    pending: std.SecureMap<u64, Pending>
+    /// Bodies that come in chunks, and which places here are free.
+    bodies: Vec<Body> = []
+    bodies_free: Vec<u32> = []
+    files: Vec<Sending> = []
+    files_free: Vec<u32> = []
+    /// Connections whose body has something for the script, and how many bodies go there as they arrive.
+    arrived: Vec<u64> = []
+    streaming: u64 = 0
+    /// Connections with something to send or to close this round.
+    active: Vec<u64>
+    /// Connections that may have another request waiting, now that the last one is answered.
+    resumed: Vec<u64>
+    /// Connections that are over and still have to be closed.
+    leaving: Vec<u64>
+    /// For `close_some`: which these are, by slot.
+    gone: Vec<bool>
+    /// Rounds since the last ones were closed.
+    unclosed: u64 = 0
+    accepted: u64
+    /// How many connections send requests, how many are sockets, and how many were let in without room for them.
+    sending: u64 = 0
+    listening: u64 = 0
+    extras: u64 = 0
+    /// Somebody was turned away since unused connections were last closed, and when that was.
+    turned: bool = false
+    thinned_ns: u64 = 0
+    /// How full memory is, in percent; below 0 if nothing limits it. And the answers made since that was found out.
+    memory: i32 = -1
+    made: u64 = 0
+    warned: u64 = 0
+    /// When clients were last disconnected because there were too many, and how full memory was.
+    shed_ns: u64 = 0
+    shed_at: i32 = 0
+    /// The most memory there can be, in bytes, and how much of it large requests take.
+    limit: u64
+    refuse_above: i32
+    held: u64 = 0
+    /// The answers made in this round, in bytes.
+    made_now: u64 = 0
+    slow: Vec<Slow>
+    /// Answers given without running anything since the log was last told: how many for each function, and the first ones.
+    known: std.SecureMap<str, u64>
+    known_first: Vec<Known>
+    /// When that was, and how many queries had run here by then.
+    logged_ns: u64 = 0
+    logged: u64 = 0
+    /// When each function last took too long.
+    slow_paths: std.SecureMap<str, u64>
+    /// ...and last gave a result of more than LARGE bytes.
+    large_paths: std.SecureMap<str, Large>
+    texts: onebase.texts.Texts
+    /// Results in the hub that are only kept while they're also there.
+    on_their_way: Vec<u64>
+    /// How much of them has been sent in this round.
+    sent_now: u64 = 0
+    /// While slow queries run: what has been written, by when, counted in `writes`. A result may be older than that.
+    written: std.SecureMap<str, u64>
+    writes: u64 = 0
+    /// How many of `slow` have started, with a Postgres database.
+    running: u64 = 0
+    held_back: Vec<Held>
+    /// Live queries, and their keys, to try again because the database was away; and when that was last done.
+    retry: Vec<(u64, str)>
+    retried: u64 = 0
+    joining: Vec<Joining>
+    /// Goes up when the app's code or the variables it sees change.
+    version: u64 = 0
+    now: u64 = 0
+    /// Subscriptions, and reads with large answers, there wasn't room for. They're tried again shortly.
+    waiting: Vec<Job>
+}
+
+/// Notes `bytes` of answers, and looks how full memory is if that's a lot.
+priv fn note_made(mut s: Server, bytes: u64) needs { onebase.engine.Js } {
+    s.made += bytes
+    s.made_now += bytes
+    if s.made < GAUGE_BYTES { return }
+    s.made = 0
+    s.memory = onebase.engine.Js.memory_used(s.refuse_above - TRIM_BELOW)
+}
+
+priv fn full(s: Server) -> bool { s.memory >= s.refuse_above }
+
+/// Whether there's no room for another connection.
+priv fn crowded(s: Server) -> bool {
+    s.memory >= 0 && s.sending * SENDING + s.listening * LISTENING + ITSELF > s.limit / 100 * s.refuse_above.to_u64()
+}
+
+/// Closes connections that nobody uses, if others want in.
+priv fn make_way(mut s: Server, now: u64) {
+    if s.extras > 0 {
+        for slot in 0..s.conns.len() {
+            if s.conns[slot].extra && s.conns[slot].phase is .Http && !s.conns[slot].busy && now - s.conns[slot].seen_ns > EXTRA_NS { drop_conn(mut s, slot) }
+        }
+    }
+    if !s.turned || now - s.thinned_ns < SHED_NS { return }
+    s.turned = false
+    s.thinned_ns = now
+    for slot in 0..s.conns.len() {
+        if !(s.conns[slot].phase is .Http) || s.conns[slot].busy || s.conns[slot].dead || now - s.conns[slot].seen_ns < UNUSED_NS { continue }
+        if s.conns[slot].rx.len() == 0 && unsent(s.conns[slot]) == 0 && s.conns[slot].skip == 0 && s.conns[slot].chunks == 0 { drop_conn(mut s, slot) }
+    }
+}
+
+/// In percent of `limit` bytes.
+priv fn refuse_above(limit: u64) -> i32 {
+    let room = if limit > HEADROOM { (limit - HEADROOM) * 100 / limit } else { 0 }
+    std.num.min(REFUSE_ABOVE, std.num.max(50, room)).to_i32()
+}
+
+priv fn room_for_texts(s: Server) -> u64 { if s.limit > HEADROOM { (s.limit - HEADROOM) / TEXTS_SHARE } else { 0 } }
+
+/// Those that wait for room go first in the next round.
+priv fn try_waiting(mut s: Server) {
+    let since = std.mem.take(mut s.jobs)
+    s.jobs = std.mem.take(mut s.waiting)
+    Vec.drain_with<Job>(move since) { move j => s.jobs.push(move j) }
+    s.texts.freed = false
+}
+
+/// Disconnects clients that have stopped taking their large answers. Others need the room.
+priv fn let_go_of_stuck(mut s: Server, now: u64) {
+    if s.texts.bytes <= room_for_texts(s) / 2 { return }
+    for slot in 0..s.conns.len() {
+        if !s.conns[slot].ahead.is_empty() && !s.conns[slot].dead && now - s.conns[slot].took_ns > TAKE_NS { drop_conn(mut s, slot) }
+    }
+}
+
+/// Makes room before the system ends the whole server for lack of it.
+priv fn guard_memory(mut s: Server, now: u64) needs { onebase.engine.Js, std.sys.Stdio } {
+    s.made = 0
+    s.memory = onebase.engine.Js.memory_used(s.refuse_above - TRIM_BELOW)
+    if !s.waiting.is_empty() {
+        let reads = false
+        for j in s.waiting {
+            if !(j.what is .Sub) { reads = true }
+        }
+        if reads || !full(s) { try_waiting(mut s) }
+        let_go_of_stuck(mut s, now)
+    }
+    if s.memory < s.refuse_above - LET_GO_BELOW { return }
+    s.hub.clear()
+    // Those that are leaving make room soon. Meanwhile they take more than before: cutting others off would only add to it.
+    if !s.leaving.is_empty() { return }
+    let behind: Vec<u64> = []
+    for slot in 0..s.conns.len() {
+        if s.conns[slot].want_write && (s.conns[slot].phase is .Open || unsent(s.conns[slot]) > MAX_UNSENT) { behind.push(slot) }
+    }
+    // A few at a time, in case that is enough. They connect again and get the newest results.
+    let some = (behind.len() + 3) / 4
+    for i in 0..some { drop_conn(mut s, behind[i]) }
+    // What was theirs isn't free right away.
+    if s.memory >= LAST_RESORT && some == 0 && (s.memory > s.shed_at || now - s.shed_ns > SHED_NS) {
+        s.shed_at = s.memory
+        s.shed_ns = now
+        // The newest first, like those that are turned away.
+        let left = s.conns.len() / SHED + 1
+        let slot = s.conns.len()
+        while slot > 0 && left > 0 {
+            slot -= 1
+            if s.conns[slot].phase is .Open && !s.conns[slot].dead {
+                drop_conn(mut s, slot)
+                left -= 1
+            }
+        }
+    }
+    if s.warned == 0 || now - s.warned > 60_000_000_000 {
+        s.warned = now
+        std.sys.Stdio.eprintln("Memory is running out (${s.memory}% used): new connections and reads are turned away above ${s.refuse_above}%. Give the server more memory, or set ONEBASE_MEMORY_GUARD=off to turn this off.")
+    }
+}
+
+priv fn would_block(e: std.sys.IoError) -> bool { e.kind is std.sys.IoKind.WouldBlock }
+
+/// `bells`: of the engines for a Postgres database's queries. `ready`: what to print once clients can connect. `cache`: how many bytes of results to keep for whoever asks once.
+pub fn serve(address: std.sys.SocketAddr, move app: onebase.app.App, ready: str, cache: u64, move doors: Doors, bells: [i32], lines: onebase.app.Lines)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, onebase.engine.Js, onebase.sqlite.C } fails { std.sys.IoError }
+{
+    let limit = onebase.engine.Js.memory_limit()
+    let readers: Vec<onebase.reader.Reader> = []
+    for bell in bells { readers.push(onebase.reader.Reader { bell }) }
+    let limiter = onebase.limit.Limiter.new(doors.rate ?? onebase.limit.Rate { most: 0, ms: 1000 })?
+    let s = Server {
+        limiter: move limiter, doors: move doors, refused: [], notes: [],
+        conns: [], free: [], hub: onebase.live.Hub.new(cache)?, people: onebase.people.People.new()?, app: move app, readers: move readers, first_bell: onebase.engine.Js.first_bell(), buffer: std.bytes.Bytes.with_capacity(READ), jobs: [],
+        pending: std.SecureMap.new()?, active: [], resumed: [], leaving: [], gone: [], accepted: 0, limit, refuse_above: refuse_above(limit), waiting: [], held_back: [], retry: [], joining: [],
+        slow: [], known: std.SecureMap.new()?, known_first: [], slow_paths: std.SecureMap.new()?, large_paths: std.SecureMap.new()?, texts: onebase.texts.Texts.new(UNSENT), on_their_way: [], written: std.SecureMap.new()?,
+    }
+    let listener = std.sys.Net.listen(address, std.sys.ListenOptions { backlog: 4096 })?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    onebase.engine.Js.hold_little(listener.borrow().raw_fd(), UNSENT.to_i32())
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
+    std.sys.Poll.register(mut poller, onebase.engine.Js.loop_fd(), std.sys.Token { raw: WAKE }, std.sys.Interest.of(.Readable))?
+    std.sys.Stdio.write_out("$ready\n")?
+
+    let fds = Vec.new_linear<Option<std.os.Fd>>()
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(EVENTS)
+    let swept = std.sys.Clock.now()
+    let gauged = swept
+    let told = swept
+    let last = ""
+    let running = true
+    while running {
+        events.clear()
+        if s.texts.freed && !s.waiting.is_empty() { try_waiting(mut s) }
+        let rest = if s.notes.is_empty() && s.jobs.is_empty() && s.resumed.is_empty() && s.leaving.is_empty() { if s.waiting.is_empty() && s.held_back.is_empty() && s.joining.is_empty() && s.refused.is_empty() { 1_000_000_000 } else { GAUGE_NS } } else { 0 }
+        if s.readers_wait { rest = std.num.min(rest, STUCK_NS) }
+        if has_news(s) { rest = std.num.min(rest, LOG_NS) }
+        onebase.engine.Js.loop_rests(1)
+        if (try std.sys.Poll.wait(mut poller, mut events, .Some(rest))) is .Err(e) {
+            std.sys.Stdio.eprintln("Polling failed: ${e.kind}")
+            running = false
+        }
+        onebase.engine.Js.loop_rests(0)
+        let now = std.sys.Clock.now()
+        s.now = now
+        if now - gauged > GAUGE_NS {
+            gauged = now
+            guard_memory(mut s, now)
+            make_way(mut s, now)
+        }
+        if !s.refused.is_empty() { let_in(mut s, now) }
+        let resumed = std.mem.take(mut s.resumed)
+        for slot in resumed {
+            s.conns[slot].resuming = false
+            if !(s.conns[slot].phase is .Free) { look(mut s, slot) }
+        }
+        for i in 0..events.len() {
+            let slot = events[i].token.raw
+            if slot == WAKE {
+                onebase.engine.Js.woken()
+                go_on(mut s)
+                continue
+            }
+            if slot == LISTENER {
+                accept(mut s, mut fds, mut poller, listener, now)
+                continue
+            }
+            if slot >= s.conns.len() || s.conns[slot].phase is .Free { continue }
+            if s.conns[slot].want_write { s.active.push(slot) }
+            if events[i].readable || events[i].hangup || events[i].error { receive(mut s, fds, slot, now) }
+        }
+        round(mut s, lines)
+        let active = std.mem.take(mut s.active)
+        s.sent_now = 0
+        for slot in active {
+            if s.conns[slot].phase is .Free { continue }
+            pack(mut s.conns[slot], mut s.hub, mut s.texts, now)
+            if !s.conns[slot].dead { flush(mut s, fds, mut poller, slot) }
+            if s.conns[slot].dead { leave(mut s, fds, mut poller, slot) }
+        }
+        if !s.leaving.is_empty() {
+            s.unclosed += 1
+            // As long as there's more to read, that goes first.
+            if events.len() < EVENTS || s.unclosed > READ_FIRST {
+                s.unclosed = 0
+                close_some(mut s, mut fds)
+            }
+        }
+        if now - s.logged_ns > LOG_NS && has_news(s) { tell_log(mut s, lines) }
+        // For the dashboard: only this half knows. Most of the time nothing has changed.
+        if now - told > TELL_NS {
+            told = now
+            let open: u64 = 0
+            for c in s.conns {
+                if c.phase is .Open { open += 1 }
+            }
+            let note = "{\"here\":$open,\"subscriptions\":${s.hub.watched},\"mb\":${onebase.engine.Js.resident_mb()}}"
+            if note != last {
+                s.notes.push(note.clone())
+                last = note
+            }
+        }
+        if now - swept > SWEEP_NS {
+            swept = now
+            for slot in 0..s.conns.len() {
+                if s.conns[slot].phase is .Free { continue }
+                // A client that doesn't take its answer has left too.
+                let stuck = (s.conns[slot].parts || s.conns[slot].file > 0) && s.conns[slot].want_write
+                if s.conns[slot].deaf && !stuck { continue }
+                if now - s.conns[slot].seen_ns > IDLE_NS && (stuck || !s.conns[slot].busy) { leave(mut s, fds, mut poller, slot) }
+                else if !s.conns[slot].token.is_empty() && now - s.conns[slot].checked_ns > CHECK_NS {
+                    s.conns[slot].checked_ns = now
+                    s.jobs.push(Job { slot, what: .Auth, socket: true, path: s.conns[slot].token.clone(), body: std.bytes.Bytes.new(), check: true })
+                }
+            }
+        }
+    }
+    Vec.drain_with<Option<std.os.Fd>>(move fds) { move fd =>
+        if move fd is .Some(open) { std.sys.Net.close_quiet(move open) }
+    }
+}
+
+priv fn accept(mut s: Server, mut fds: Vec<Option<std.os.Fd>>, mut poller: std.sys.Poller, listener: std.os.Fd, now: u64)
+    needs { std.sys.Net, std.sys.Poll, onebase.engine.Js }
+{
+    let told: u64 = 0
+    for _ in 0..1024 {
+        let extra = crowded(s)
+        if extra && s.extras >= EXTRAS {
+            s.turned = true
+            if told == TOLD { return }
+            told += 1
+            let fd = match (try std.sys.Net.accept_nonblocking(listener)) {
+                .Ok(fd) => move fd
+                .Err(_) => return
+            }
+            // If its request is here already, it's read first: otherwise the system throws the answer away.
+            s.buffer.clear()
+            let _ = try std.sys.Net.recv_upto(fd, mut s.buffer, READ)
+            s.buffer.clear()
+            s.buffer.push_str("HTTP/1.1 503 Service Unavailable\r\nRetry-After: 2\r\nConnection: close\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: ${NO_PLACE.len() + 36}\r\n\r\n{\"status\":\"error\",\"errorMessage\":\"$NO_PLACE\"}")
+            let _ = try std.sys.Net.send_from(fd, s.buffer, 0)
+            s.buffer.clear()
+            std.sys.Net.close_quiet(move fd)
+            continue
+        }
+        let fd = match (try std.sys.Net.accept_nonblocking(listener)) {
+            .Ok(fd) => move fd
+            .Err(_) => return
+        }
+        s.accepted += 1
+        let fresh = conn(.Http, now, s.accepted)
+        fresh.ip = std.sys.Ipv6Addr { hi: onebase.engine.Js.peer(fd.borrow().raw_fd()), lo: onebase.engine.Js.peer_low() }
+        fresh.extra = extra
+        s.sending += 1
+        if extra { s.extras += 1 }
+        let slot = match (try s.free.pop()) {
+            .Ok(at) => {
+                let old = std.mem.replace<Option<std.os.Fd>>(mut fds[at], .Some(move fd))
+                if move old is .Some(left) { std.sys.Net.close_quiet(move left) }
+                s.conns[at] = move fresh
+                at
+            }
+            .Err(_) => {
+                fds.push_linear(.Some(move fd))
+                s.conns.push(move fresh)
+                s.conns.len() - 1
+            }
+        }
+        let watched = if fds[slot] is .Some(open) {
+            (try std.sys.Poll.register_fd(mut poller, open.borrow(), std.sys.Token { raw: slot }, std.sys.Interest.of(.Readable))) is .Ok(_)
+        } else { false }
+        if !watched { leave(mut s, fds, mut poller, slot) }
+    }
+}
+
+/// It's gone, or has to go. That's noted at once, and the rest is done by `close_some`. When very many leave together the order
+/// matters: until its goodbye has been read, the system keeps 4 KB for each, which is more than for a client that's connected.
+priv fn leave(mut s: Server, fds: Vec<Option<std.os.Fd>>, mut poller: std.sys.Poller, slot: u64) needs { std.sys.Poll } {
+    if fds[slot] is .Some(fd) { let _ = try std.sys.Poll.deregister_fd(mut poller, fd.borrow()) }
+    s.conns[slot].listens = s.conns[slot].phase is .Open
+    if s.conns[slot].extra {
+        s.conns[slot].extra = false
+        s.extras -= 1
+    }
+    // Nothing looks at it any more, and nobody gets its place before it's closed.
+    s.conns[slot].phase = .Free
+    s.leaving.push(slot)
+}
+
+priv fn close_some(mut s: Server, mut fds: Vec<Option<std.os.Fd>>) needs { std.sys.Net, onebase.engine.Js } {
+    while s.gone.len() < s.conns.len() { s.gone.push(false) }
+    let watched: Vec<u64> = []
+    let slots: Vec<u64> = []
+    while slots.len() < CLOSE && !s.leaving.is_empty() {
+        if (try s.leaving.pop()) is .Ok(slot) {
+            s.gone[slot] = true
+            slots.push(slot)
+            for sub in s.conns[slot].subs { watched.push(sub.query) }
+        }
+    }
+    let gone = std.mem.take(mut s.gone)
+    s.jobs.retain { j => !gone[j.slot] }
+    s.waiting.retain { j => !gone[j.slot] }
+    for i in 0..s.slow.len() { s.slow[i].jobs.retain { j => !gone[j.slot] } }
+    s.held_back.retain { h => !gone[h.job.slot] }
+    s.joining.retain { x => !gone[x.slot] }
+    s.refused.retain { r => !gone[r.job.slot] }
+    s.hub.unwatch_all(watched, gone)
+    for slot in slots { gone[slot] = false }
+    s.gone = move gone
+    for slot in slots {
+        s.held -= s.conns[slot].holds
+        drop_chunks(mut s, slot)
+        drop_file(mut s, slot)
+        for p in s.conns[slot].ahead { s.texts.release(p.text) }
+        for r in s.conns[slot].results {
+            if r.text is .Some(at) { s.texts.release(at) }
+        }
+        // Only now is its memory free for others.
+        if s.conns[slot].listens { s.listening -= 1 } else { s.sending -= 1 }
+        if s.conns[slot].asked > 0 { s.notes.push("{\"gone\":${s.conns[slot].asked}}") }
+        let old = std.mem.replace<Option<std.os.Fd>>(mut fds[slot], .None)
+        if move old is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+        s.conns[slot] = conn(.Free, 0, 0)
+        s.free.push(slot)
+    }
+}
+
+priv fn drop_conn(mut s: Server, slot: u64) {
+    s.conns[slot].dead = true
+    s.active.push(slot)
+}
+
+priv fn receive(mut s: Server, fds: Vec<Option<std.os.Fd>>, slot: u64, now: u64) needs { std.sys.Net, onebase.engine.Js } {
+    if s.conns[slot].dead || s.conns[slot].closing { return }
+    // Read into the shared buffer, after what this connection has kept. A large request stays where it is.
+    let large = s.conns[slot].rx.len() > 4 * READ
+    if !large {
+        let kept = std.mem.replace(mut s.conns[slot].rx, std.mem.replace(mut s.buffer, std.bytes.Bytes.new()))
+        s.conns[slot].rx.push_bytes(kept.view_of())
+    }
+    // A few reads per round, so one busy client can't hold up the others.
+    for _ in 0..4 {
+        let got: Result<u64, std.sys.IoError> = if fds[slot] is .Some(fd) { try std.sys.Net.recv_upto(fd, mut s.conns[slot].rx, READ) } else { .Ok(0) }
+        match got {
+            .Ok(n) => {
+                if n == 0 {
+                    drop_conn(mut s, slot)
+                    break
+                }
+                s.conns[slot].seen_ns = now
+                if n < READ || (s.conns[slot].chunks > 0 && s.conns[slot].rx.len() >= window(s)) { break }
+            }
+            .Err(e) => {
+                if !would_block(e) { drop_conn(mut s, slot) }
+                break
+            }
+        }
+    }
+    // What came while the client waits for an answer isn't looked at yet, and past this much the rest has to wait too.
+    if (s.conns[slot].busy || slow_reader(s, slot)) && s.conns[slot].rx.len() > MAX_BODY + MAX_HEAD {
+        if s.conns[slot].phase is .Http {
+            s.conns[slot].deaf = true
+            s.active.push(slot)
+        } else { drop_conn(mut s, slot) }
+    }
+    take_requests(mut s, slot)
+    if s.conns[slot].rx.len() > 4 * READ {
+        if !large { s.buffer = std.bytes.Bytes.with_capacity(READ) }
+        return
+    }
+    // Keep only what's left, and hand the buffer back.
+    let left = std.bytes.Bytes.new()
+    if s.conns[slot].rx.len() > 0 { left.push_bytes(s.conns[slot].rx.view_of()) }
+    s.buffer = std.mem.replace(mut s.conns[slot].rx, move left)
+    s.buffer.clear()
+    // It grew for a big request.
+    if s.buffer.cap() > 4 * READ { s.buffer = std.bytes.Bytes.with_capacity(READ) }
+}
+
+/// Whether it has much of an answer still to read. The next request waits for that.
+priv fn slow_reader(s: Server, slot: u64) -> bool { s.conns[slot].phase is .Http && unsent(s.conns[slot]) > BEHIND }
+
+/// Looks at what has arrived already.
+priv fn look(mut s: Server, slot: u64) needs { onebase.engine.Js } {
+    if s.conns[slot].rx.len() > 0 { take_requests(mut s, slot) }
+    if s.conns[slot].rx.len() == 0 { s.conns[slot].rx = std.bytes.Bytes.new() }
+}
+
+priv fn take_requests(mut s: Server, slot: u64) needs { onebase.engine.Js } {
+    let more = true
+    while more && !s.conns[slot].dead && !s.conns[slot].closing && !s.conns[slot].busy && !slow_reader(s, slot) {
+        if s.conns[slot].skip > 0 {
+            let n = std.num.min(s.conns[slot].skip, s.conns[slot].rx.len())
+            s.conns[slot].rx.consume(n)
+            s.conns[slot].skip -= n
+            if s.conns[slot].skip > 0 { return }
+        }
+        more = if s.conns[slot].chunks > 0 && s.bodies[(s.conns[slot].chunks - 1).to_u64()].whole is .None { next_chunk(mut s, slot) } else if s.conns[slot].phase is .Http { next_request(mut s, slot) } else { next_frame(mut s, slot) }
+    }
+}
+
+/// The client has its answer: its next request may come.
+priv fn free_conn(mut s: Server, slot: u64) {
+    if s.conns[slot].last {
+        s.conns[slot].closing = true
+        s.active.push(slot)
+    }
+    s.conns[slot].busy = false
+    if s.conns[slot].tried {
+        s.conns[slot].tried = false
+        s.conns[slot].partial = std.bytes.Bytes.new()
+    }
+    s.held -= s.conns[slot].holds
+    s.conns[slot].holds = 0
+    if s.conns[slot].deaf && s.conns[slot].chunks == 0 { hears(mut s, slot) }
+    if s.conns[slot].rx.len() == 0 || s.conns[slot].resuming { return }
+    s.conns[slot].resuming = true
+    s.resumed.push(slot)
+}
+
+/// Its request comes again, for onebase's own code.
+priv fn go_long(mut s: Server, slot: u64) {
+    let rx = std.mem.replace(mut s.conns[slot].partial, std.bytes.Bytes.new())
+    rx.push_bytes(s.conns[slot].rx.view_of())
+    s.conns[slot].rx = move rx
+    s.conns[slot].tried = false
+    s.conns[slot].long = true
+    s.conns[slot].counted = true
+    s.conns[slot].busy = false
+    if s.conns[slot].resuming { return }
+    s.conns[slot].resuming = true
+    s.resumed.push(slot)
+}
+
+// ---------- HTTP ----------
+
+const ROOM: str = "The server is short of memory right now. Try again in a moment."
+
+priv fn head_end(data: [u8]) -> Option<u64> {
+    let i: u64 = 3
+    while i < data.len() {
+        if data[i] == '\n' && data[i - 1] == '\r' && data[i - 2] == '\n' && data[i - 3] == '\r' { return .Some(i + 1) }
+        i += 1
+    }
+    .None
+}
+
+priv fn lower(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+
+/// A header's value. `name` is lowercase.
+priv fn header(head: [u8], name: str) -> Option<str> {
+    let at: u64 = 0
+    while at < head.len() {
+        let end = at
+        while end < head.len() && head[end] != '\n' { end += 1 }
+        if end - at > name.len() && head[at + name.len()] == ':' {
+            let same = true
+            for i in 0..name.len() {
+                if lower(head[at + i]) != name.byte(i) {
+                    same = false
+                    break
+                }
+            }
+            if same {
+                let value = std.bytes.to_str(head[at + name.len() + 1..end]) ?? ""
+                return .Some(value.trim().clone())
+            }
+        }
+        at = end + 1
+    }
+    .None
+}
+
+/// Appends a response whose body is `start` and then `rest`.
+priv fn respond(mut c: Conn, status: str, start: str, rest: str) {
+    c.tx.reserve(start.len() + rest.len() + 128)
+    c.tx.push_str("HTTP/1.1 ")
+    c.tx.push_str(status)
+    c.tx.push_str("\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: ")
+    c.tx.push_u64(start.len() + rest.len())
+    c.tx.push_str("\r\n\r\n")
+    c.tx.push_str(start)
+    c.tx.push_str(rest)
+}
+
+/// As `respond`, when the rest is a text of its own from `from` on, which it takes over.
+priv fn respond_large(mut c: Conn, texts: onebase.texts.Texts, at: u64, from: u64, now: u64) {
+    let start = "{\"status\":\"success\",\"value\":"
+    c.tx.push_str("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: ")
+    c.tx.push_u64(start.len() + texts.len(at) - from)
+    c.tx.push_str("\r\n\r\n")
+    c.tx.push_str(start)
+    attach(mut c, texts, at, from, now)
+}
+
+/// Puts a text after what's to be sent already.
+priv fn attach(mut c: Conn, texts: onebase.texts.Texts, at: u64, from: u64, now: u64) {
+    if c.ahead.is_empty() { c.took_ns = now }
+    let before = std.mem.replace(mut c.tx, std.bytes.Bytes.new())
+    let size = before.len() + texts.len(at) - from
+    c.ahead.push(onebase.texts.Piece { before: move before, text: at, start: from, size })
+}
+
+/// Sends the end of an answer, from `"ok"` on, as an HTTP response.
+priv fn respond_tail(mut c: Conn, tail: str) {
+    if tail.starts_with(onebase.app.OK_START) {
+        respond(mut c, "200 OK", "{\"status\":\"success\",\"value\":", tail[onebase.app.OK_START.len()..])
+    } else if tail == onebase.app.NO_ROOM || tail == onebase.app.BUSY {
+        respond(mut c, "503 Service Unavailable\r\nRetry-After: 1", "{\"status\":\"error\",\"errorMessage\":", tail[onebase.app.ERROR_START.len()..])
+    } else {
+        // Over HTTP the rest of an error has another name. A quote inside the message would have a backslash before it.
+        let rest = tail.replace("\",\"data\":", "\",\"errorData\":")
+        respond(mut c, "400 Bad Request", "{\"status\":\"error\",\"errorMessage\":", rest[onebase.app.ERROR_START.len()..])
+    }
+}
+
+priv fn refuse(mut s: Server, slot: u64, status: str, message: str) {
+    let out = std.bytes.Bytes.new()
+    std.json.push_str(mut out, message)
+    out.push_byte('}')
+    respond(mut s.conns[slot], status, "{\"status\":\"error\",\"errorMessage\":", out.to_str() ?? "null}")
+    s.active.push(slot)
+}
+
+/// Turns away a request of `length` bytes that hasn't been acted on, so the client can send it again.
+priv fn no_room(mut s: Server, slot: u64, length: u64, message: str) { turn_away(mut s, slot, length, "503 Service Unavailable\r\nRetry-After: 2", message) }
+
+priv fn turn_away(mut s: Server, slot: u64, length: u64, status: str, message: str) {
+    let come = std.num.min(length, s.conns[slot].rx.len())
+    s.conns[slot].rx.consume(come)
+    s.conns[slot].skip = length - come
+    s.held -= s.conns[slot].holds
+    s.conns[slot].holds = 0
+    refuse(mut s, slot, status, message)
+}
+
+/// Whose request this is: what the calls of everyone on their network are counted under.
+priv fn client_of(s: Server, slot: u64, head: [u8]) -> str {
+    let peer = onebase.limit.network(onebase.limit.address(s.conns[slot].ip))
+    if s.doors.hops == 0 { return peer }
+    let fly = if s.doors.fly { (header(head, "fly-client-ip") ?? "").trim().clone() } else { "" }
+    if !fly.is_empty() { return onebase.limit.network(fly) }
+    if onebase.limit.forwarded(headers(head, "x-forwarded-for"), s.doors.hops) is .Some(ip) { return onebase.limit.network(ip) }
+    let real = (header(head, "x-real-ip") ?? "").trim().clone()
+    if real.is_empty() { peer } else { onebase.limit.network(real) }
+}
+
+/// Every header of this name, as one: a proxy may add a line of its own to the one the client sent.
+priv fn headers(head: [u8], name: str) -> str {
+    let all = ""
+    for line in (std.bytes.to_str(head) ?? "").split("\r\n") {
+        if header(std.bytes.of_str("$line\r\n").view_of(), name) is .Some(value) { all = if all.is_empty() { value.clone() } else { "$all,$value" } }
+    }
+    all
+}
+
+/// Whether there's a limit on calls at all.
+priv fn limits(s: Server) -> bool { s.limiter.rate.most > 0 }
+
+/// Counts a call. Returns 0 if it may go on, otherwise in how many milliseconds it may.
+priv fn count(mut s: Server, client: str) -> u64 {
+    if limits(s) { s.limiter.take(client, s.now) } else { 0 }
+}
+
+
+/// Whether a request counts, as in onebase.
+priv fn counts(method: str, target: str) -> bool {
+    if method != "POST" { return false }
+    let path = target.split("?")[0]
+    if path == "/mcp" || (path.starts_with("/api/mcp/") && path != "/api/mcp/connections") { return true }
+    for name in ["query", "mutation", "action", "run", "storage/upload", "auth/signin", "auth/device/start", "auth/device/approve"] {
+        if path == "/api/$name" { return true }
+    }
+    false
+}
+
+/// Starts the subscriptions that had to wait, now that there may be calls left for them.
+priv fn let_in(mut s: Server, now: u64) {
+    let all = std.mem.take(mut s.refused)
+    Vec.drain_with<Refused>(move all) { move r =>
+        if r.at_ns > now { s.refused.push(move r) } else { subscribe(mut s, move r.job) }
+    }
+}
+
+/// Counts a subscription and passes it on.
+priv fn subscribe(mut s: Server, move j: Job) {
+    let client = s.conns[j.slot].client.clone()
+    j.wait_ms = count(mut s, client)
+    s.jobs.push(move j)
+}
+
+/// Who sends a request with this Authorization header, as JSON. None: it's nobody, or not a session of onebase's, or it's to be prolonged.
+priv fn person_of(mut s: Server, header: str) -> Option<str> needs { onebase.engine.Js } {
+    let .Some(token) = onebase.people.token_in(header) else { return .None }
+    if s.people.find(token, s.now) is .Some(who) { return .Some(who) }
+    let .Some((about, who)) = s.app.whose(token) else { return .None }
+    s.people.note(token, about, who, s.now)
+    .Some(who)
+}
+
+/// The largest request that's kept until its query is answered.
+const TRIED: u64 = 65_536
+
+/// With Postgres, a query goes to an engine together with the session's token: who that is gets looked up where it runs, every time,
+/// since another server may have ended the session. Returns whether it's one.
+priv fn try_query(mut s: Server, slot: u64, end: u64, length: u64, target: str) -> bool {
+    let request = s.conns[slot].rx.view_of()[0..end + length]
+    let .Some(token) = onebase.people.token_in(headers(request[0..end], "authorization")) else { return false }
+    let kind = if target == "/api/run" { "null" } else { "\"${target["/api/".len()..]}\"" }
+    let job = try read_call(s.app, request[end..], slot, false, kind)
+    match move job {
+        .Ok(j) => {
+            if !(j.what is .Read) { return false }
+            let who = std.bytes.Bytes.new()
+            std.json.push_str(mut who, token)
+            s.conns[slot].who = std.bytes.Bytes.into_str_lossy(move who)
+            s.conns[slot].partial = onebase.app.copied(request)
+            s.conns[slot].tried = true
+            s.conns[slot].busy = true
+            s.jobs.push(move j)
+            true
+        }
+        .Err(_) => false
+    }
+}
+
+/// Handles one request, if all of it has arrived. Returns whether to look for another.
+priv fn next_request(mut s: Server, slot: u64) -> bool needs { onebase.engine.Js } {
+    let .Some(end) = head_end(s.conns[slot].rx.view_of()) else {
+        if s.conns[slot].rx.len() > MAX_HEAD { drop_conn(mut s, slot) }
+        return false
+    }
+    let line_end: u64 = 0
+    while s.conns[slot].rx.view_of()[line_end] != '\r' { line_end += 1 }
+    let line = std.bytes.to_str(s.conns[slot].rx.view_of()[0..line_end]) ?? ""
+    let parts = line.split(" ")
+    if end > MAX_HEAD || parts.len() != 3 {
+        drop_conn(mut s, slot)
+        return false
+    }
+    let get = parts[0] == "GET"
+    let target = parts[1].clone()
+    let head = s.conns[slot].rx.view_of()[line_end + 2..end]
+    if header(head, "connection") is .Some(how) { s.conns[slot].last = how.lower() == "close" }
+
+    if s.conns[slot].extra {
+        if !crowded(s) {
+            s.conns[slot].extra = false
+            s.extras -= 1
+        } else {
+            s.conns[slot].closing = true
+            if !(get && target == "/api/health") {
+                s.turned = true
+                refuse(mut s, slot, "503 Service Unavailable\r\nRetry-After: 2\r\nConnection: close", NO_PLACE)
+                return false
+            }
+        }
+    }
+    if get && target == "/api/sync" {
+        if s.memory >= s.refuse_above - SOCKETS_BELOW {
+            no_room(mut s, slot, end, NO_PLACE)
+            return true
+        }
+        let key = header(head, "sec-websocket-key") ?? ""
+        let accept = http.websocket_accept_key(key)
+        if limits(s) { s.conns[slot].client = client_of(s, slot, head) }
+        s.conns[slot].rx.consume(end)
+        if accept.is_empty() {
+            refuse(mut s, slot, "400 Bad Request", "Expected a WebSocket upgrade.")
+            return true
+        }
+        s.conns[slot].tx.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\n\r\n")
+        s.conns[slot].phase = .Open
+        s.conns[slot].who = "null"
+        s.sending -= 1
+        s.listening += 1
+        s.active.push(slot)
+        return true
+    }
+
+    let call = !get && parts[0] == "POST" && (target == "/api/query" || target == "/api/mutation" || target == "/api/action" || target == "/api/run")
+    // Who that is, is for onebase's own code to find out, unless `person_of` can tell.
+    let plain = (call && header(head, "authorization") is .None) || (get && target == "/api/health")
+    let upload = !get && parts[0] == "POST" && target.split("?")[0] == UPLOAD
+    let whole: Option<u64> = if s.conns[slot].chunks > 0 { s.bodies[(s.conns[slot].chunks - 1).to_u64()].whole } else { .None }
+    let chunked = whole is .None && header(head, "transfer-encoding") is .Some(_)
+    // With a length too, a proxy in front might take another part of this for the next request.
+    if chunked && ((header(head, "transfer-encoding") ?? "").lower() != "chunked" || header(head, "content-length") is .Some(_) || parts[2] == "HTTP/1.0") {
+        hang_up(mut s, slot, "400 Bad Request", "The body must be sent with Content-Length, or in chunks.")
+        return false
+    }
+    let length = whole ?? std.num.parse_u64(header(head, "content-length") ?? "0") ?? std.u64.MAX
+    if length > (if plain { MAX_BODY } else { std.u64.MAX - MAX_HEAD }) {
+        // What follows can't be told apart from the next request.
+        hang_up(mut s, slot, "413 Payload Too Large", "The body must be at most 1 MB.")
+        return false
+    }
+    if whole is .Some(_) {
+        s.bodies_free.push(s.conns[slot].chunks - 1)
+        s.conns[slot].chunks = 0
+    }
+    if full(s) && target != "/api/health" {
+        if chunked { hang_up(mut s, slot, "503 Service Unavailable\r\nRetry-After: 2", ROOM) } else { no_room(mut s, slot, end + length, ROOM) }
+        return !chunked
+    }
+    if limits(s) && !s.conns[slot].counted && counts(parts[0], target) {
+        let client = client_of(s, slot, head)
+        let wait = count(mut s, client)
+        if wait > 0 {
+            let message = s.limiter.why(wait)
+            let status = "429 Too Many Requests\r\nRetry-After: ${onebase.limit.seconds(wait)}"
+            if chunked { hang_up(mut s, slot, status, message) } else { turn_away(mut s, slot, end + length, status, message) }
+            return !chunked
+        }
+        s.conns[slot].counted = true
+    }
+    if chunked || length > MAX_BODY {
+        if !plain && !upload && !chunked {
+            // One is always let in.
+            let share = std.num.min(length, COUNTS)
+            if s.held > 0 && s.held + share > s.limit / LARGE_SHARE {
+                no_room(mut s, slot, end + length, ROOM)
+                return true
+            }
+            s.conns[slot].holds = share
+            s.held += share
+        }
+        if s.conns[slot].rx.len() == end && header(head, "expect") is .Some(_) {
+            s.conns[slot].tx.push_str("HTTP/1.1 100 Continue\r\n\r\n")
+            s.active.push(slot)
+        }
+        let body = Body { head: end, streams: !plain, routed: !plain && !upload, plain: !chunked, next: if chunked { .Size } else { .Data }, left: if chunked { 0 } else { length } }
+        if !plain {
+            let host = header(head, "host") ?? "localhost"
+            let request = ",\"arrives\":1${request_message(parts[0], "http://$host$target", onebase.limit.address(s.conns[slot].ip), head)}"
+            s.conns[slot].counted = false
+            s.conns[slot].old = parts[2] == "HTTP/1.0"
+            s.jobs.push(Job { slot, what: .Request, request: move request, body: std.bytes.Bytes.new() })
+            s.streaming += 1
+        } else {
+            s.conns[slot].partial = onebase.app.copied(s.conns[slot].rx.view_of()[0..end])
+        }
+        s.conns[slot].rx.consume(end)
+        if (try s.bodies_free.pop()) is .Ok(at) {
+            s.bodies[at.to_u64()] = body
+            s.conns[slot].chunks = at + 1
+        } else {
+            s.bodies.push(body)
+            s.conns[slot].chunks = s.bodies.len().to_u32()
+        }
+        return true
+    }
+    if s.conns[slot].rx.len() < end + length {
+        // curl asks before it sends a large body.
+        if s.conns[slot].rx.len() == end && header(head, "expect") is .Some(_) {
+            s.conns[slot].tx.push_str("HTTP/1.1 100 Continue\r\n\r\n")
+            s.active.push(slot)
+        }
+        return false
+    }
+    s.conns[slot].counted = false
+    let long = std.mem.replace(mut s.conns[slot].long, false)
+    if call && !plain && !long && whole is .None && end + length <= TRIED && s.app.remote is .Some(_) && try_query(mut s, slot, end, length, target) {
+        s.conns[slot].rx.consume(end + length)
+        return true
+    }
+    let head = s.conns[slot].rx.view_of()[line_end + 2..end]
+    let known: Option<str> = if call && !plain { person_of(mut s, headers(head, "authorization")) } else { .None }
+    if !plain && known is .None {
+        let host = header(head, "host") ?? "localhost"
+        let request = request_message(parts[0], "http://$host$target", onebase.limit.address(s.conns[slot].ip), head)
+        s.conns[slot].busy = true
+        s.conns[slot].old = parts[2] == "HTTP/1.0"
+        s.jobs.push(Job { slot, what: .Request, request: move request, body: onebase.app.copied(s.conns[slot].rx.view_of()[end..end + length]) })
+    } else if get {
+        let functions = s.app.count()
+        let deployment = if s.app.deployment is .Some(id) { "\"$id\"" } else { "null" }
+        let body = "{\"ok\":true,\"functions\":$functions,\"subscriptions\":${s.hub.watched},\"deployment\":$deployment}"
+        respond(mut s.conns[slot], "200 OK", body, "")
+        s.conns[slot].closing = s.conns[slot].closing || s.conns[slot].last
+        s.active.push(slot)
+    } else {
+        let who = known ?? "null"
+        if s.conns[slot].who != who { s.conns[slot].who = who }
+        let kind = if target == "/api/run" { "null" } else { "\"${target["/api/".len()..]}\"" }
+        let job = try read_call(s.app, s.conns[slot].rx.view_of()[end..end + length], slot, target == "/api/query", kind)
+        match move job {
+            .Ok(j) => {
+                s.jobs.push(move j)
+                s.conns[slot].busy = true
+            }
+            .Err(_) => refuse(mut s, slot, "400 Bad Request", "Body must be JSON: { \"path\": \"messages:list\", \"args\": {} }")
+        }
+    }
+    s.conns[slot].rx.consume(end + length)
+    true
+}
+
+/// Refuses a request that isn't all here, and doesn't wait for the rest.
+priv fn hang_up(mut s: Server, slot: u64, status: str, message: str) {
+    s.conns[slot].rx.clear()
+    if s.conns[slot].parts {
+        // It's in the middle of an answer already, which has to look cut off.
+        drop_conn(mut s, slot)
+        return
+    }
+    s.conns[slot].partial = std.bytes.Bytes.new()
+    drop_chunks(mut s, slot)
+    refuse(mut s, slot, "$status\r\nConnection: close", message)
+    s.conns[slot].closing = true
+}
+
+priv fn drop_chunks(mut s: Server, slot: u64) {
+    if s.conns[slot].chunks > 0 {
+        let body = s.conns[slot].chunks - 1
+        if s.bodies[body.to_u64()].streams { s.streaming -= 1 }
+        s.bodies_free.push(body)
+    }
+    s.conns[slot].chunks = 0
+    s.conns[slot].deaf = false
+}
+
+/// How much of a body the script may have to take, with so many of them.
+priv fn window(s: Server) -> u64 {
+    std.num.max(SMALL_WINDOW, std.num.min(WINDOW, s.limit / WINDOWS_SHARE / (s.streaming + 1)))
+}
+
+/// Gives the script what has arrived of the bodies it gets bit by bit.
+priv fn hand_over(mut s: Server, lines: onebase.app.Lines) -> bool {
+    let handed = false
+    for slot in std.mem.take(mut s.arrived) {
+        if s.conns[slot].phase is .Free || s.conns[slot].chunks == 0 { continue }
+        let at = (s.conns[slot].chunks - 1).to_u64()
+        let bytes = std.mem.replace(mut s.conns[slot].partial, std.bytes.Bytes.new())
+        if !s.bodies[at].streams || s.bodies[at].unwanted || s.conns[slot].asked == 0 { continue }
+        let last = if s.bodies[at].over { ",\"last\":1" } else { "" }
+        s.bodies[at].over = false
+        s.bodies[at].given += bytes.len()
+        if s.bodies[at].given >= window(s) && last.is_empty() {
+            s.conns[slot].deaf = true
+            s.active.push(slot)
+        }
+        // Writes go first.
+        let _ = lines.to_writer.try_send(onebase.writer.Message.Step { text: "{\"piece\":${s.conns[slot].asked}$last}", body: move bytes, patient: true })
+        handed = true
+    }
+    handed
+}
+
+/// The script has taken some of a body.
+priv fn taken(mut s: Server, slot: u64, bytes: u64) {
+    if s.conns[slot].chunks == 0 { return }
+    let at = (s.conns[slot].chunks - 1).to_u64()
+    s.bodies[at].given -= std.num.min(bytes, s.bodies[at].given)
+    if s.conns[slot].deaf && s.bodies[at].given <= window(s) / 2 { hears(mut s, slot) }
+}
+
+priv fn hears(mut s: Server, slot: u64) {
+    s.conns[slot].deaf = false
+    s.conns[slot].seen_ns = s.now
+    s.active.push(slot)
+}
+
+/// All of a body has arrived. The next request waits for the answer.
+priv fn all_here(mut s: Server, slot: u64) {
+    let at = (s.conns[slot].chunks - 1).to_u64()
+    if s.bodies[at].unwanted {
+        s.conns[slot].partial = std.bytes.Bytes.new()
+        drop_chunks(mut s, slot)
+        return
+    }
+    s.bodies[at].over = true
+    s.arrived.push(slot)
+    s.conns[slot].busy = true
+}
+
+/// Its answer is here. If the rest of it isn't, that's thrown away: the client doesn't look for an answer before it has sent everything.
+priv fn body_answered(mut s: Server, slot: u64) {
+    if s.conns[slot].busy {
+        drop_chunks(mut s, slot)
+        return
+    }
+    s.bodies[(s.conns[slot].chunks - 1).to_u64()].unwanted = true
+    s.conns[slot].partial = std.bytes.Bytes.new()
+    if s.conns[slot].deaf { hears(mut s, slot) }
+}
+
+/// Sends a file after what's in `tx`. `about`: what the script said.
+priv fn send_file(mut s: Server, slot: u64, about: str) needs { onebase.engine.Js } {
+    let fd = onebase.engine.Js.file_open(std.bytes.of_str("${onebase.app.text_of(about, "file")}\0").view_of())
+    if fd < 0 {
+        // Somebody has just deleted it.
+        s.conns[slot].tx.push_str("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+        return
+    }
+    respond_with(mut s.conns[slot], about, b"", false)
+    let file = Sending { fd, at: std.num.parse_u64(onebase.app.raw_of(about, "from")) ?? 0, left: std.num.parse_u64(onebase.app.raw_of(about, "length")) ?? 0 }
+    if (try s.files_free.pop()) is .Ok(at) {
+        s.files[at.to_u64()] = file
+        s.conns[slot].file = at + 1
+    } else {
+        s.files.push(file)
+        s.conns[slot].file = s.files.len().to_u32()
+    }
+}
+
+priv fn drop_file(mut s: Server, slot: u64) needs { onebase.engine.Js } {
+    if s.conns[slot].file == 0 { return }
+    let at = s.conns[slot].file - 1
+    onebase.engine.Js.file_close(s.files[at.to_u64()].fd)
+    s.files_free.push(at)
+    s.conns[slot].file = 0
+}
+
+/// Takes the next piece of a body that comes in chunks. When it's all there, the request goes back to where it would be if it had come
+/// with its length. Returns whether there may be more to look at.
+priv fn next_chunk(mut s: Server, slot: u64) -> bool {
+    let bad = "The body's chunks can't be read."
+    let body = (s.conns[slot].chunks - 1).to_u64()
+    if s.bodies[body].next is .Data {
+        let n = std.num.min(s.bodies[body].left, s.conns[slot].rx.len())
+        if n == 0 { return false }
+        if s.bodies[body].streams {
+            s.bodies[body].got += n
+            let made = s.bodies[body].got
+            if s.bodies[body].routed && !s.bodies[body].unwanted && made > MAX_BODY && made > s.conns[slot].holds && s.conns[slot].holds < COUNTS {
+                let share = std.num.min(made + GROWS, COUNTS)
+                let more = share - s.conns[slot].holds
+                if s.held > s.conns[slot].holds && s.held + more > s.limit / LARGE_SHARE {
+                    hang_up(mut s, slot, "503 Service Unavailable\r\nRetry-After: 2", ROOM)
+                    return false
+                }
+                s.conns[slot].holds = share
+                s.held += more
+            }
+            let rx = std.mem.take(mut s.conns[slot].rx)
+            if !s.bodies[body].unwanted {
+                if s.conns[slot].partial.len() == 0 { s.arrived.push(slot) }
+                s.conns[slot].partial.push_bytes(rx.view_of()[0..n])
+            }
+            rx.consume(n)
+            s.conns[slot].rx = move rx
+            s.bodies[body].left -= n
+            if s.bodies[body].left == 0 {
+                if s.bodies[body].plain { all_here(mut s, slot) } else { s.bodies[body].next = .End }
+            }
+            return true
+        }
+        let rx = std.mem.take(mut s.conns[slot].rx)
+        s.conns[slot].partial.push_bytes(rx.view_of()[0..n])
+        rx.consume(n)
+        s.conns[slot].rx = move rx
+        s.bodies[body].left -= n
+        if s.bodies[body].left == 0 { s.bodies[body].next = .End }
+        return true
+    }
+    // Everything else is a line.
+    let at: u64 = 0
+    let there = s.conns[slot].rx.len()
+    while at < there && s.conns[slot].rx.view_of()[at] != '\n' { at += 1 }
+    if at >= there {
+        if there > (if s.bodies[body].next is .Trailer { MAX_HEAD } else { 256 }) { hang_up(mut s, slot, "400 Bad Request", bad) }
+        return false
+    }
+    if at == 0 || s.conns[slot].rx.view_of()[at - 1] != '\r' {
+        hang_up(mut s, slot, "400 Bad Request", bad)
+        return false
+    }
+    let empty = at == 1
+    let size = if s.bodies[body].next is .Size { chunk_size(s.conns[slot].rx.view_of()[0..at - 1]) } else { Option.Some(0u64) }
+    s.conns[slot].rx.consume(at + 1)
+    match s.bodies[body].next {
+        .Size => {
+            let .Some(n) = size else {
+                hang_up(mut s, slot, "400 Bad Request", bad)
+                return false
+            }
+            if !s.bodies[body].streams && s.conns[slot].partial.len() - s.bodies[body].head + n > MAX_BODY {
+                hang_up(mut s, slot, "413 Payload Too Large", "The body must be at most 1 MB.")
+                return false
+            }
+            s.bodies[body].left = n
+            s.bodies[body].next = if n == 0 { .Trailer } else { .Data }
+        }
+        .End => {
+            if !empty {
+                hang_up(mut s, slot, "400 Bad Request", bad)
+                return false
+            }
+            s.bodies[body].next = .Size
+        }
+        _ => {
+            if !empty {
+                // Nobody asked for what's after the body, but there's an end to it.
+                s.bodies[body].left += at
+                if s.bodies[body].left > MAX_HEAD {
+                    hang_up(mut s, slot, "400 Bad Request", bad)
+                    return false
+                }
+                return true
+            }
+            if s.bodies[body].streams {
+                all_here(mut s, slot)
+                return true
+            }
+            s.bodies[body].whole = .Some(s.conns[slot].partial.len() - s.bodies[body].head)
+            let whole = std.mem.replace(mut s.conns[slot].partial, std.bytes.Bytes.new())
+            whole.push_bytes(s.conns[slot].rx.view_of())
+            s.conns[slot].rx = move whole
+        }
+    }
+    true
+}
+
+/// The number at the start of a chunk, in base 16. What may follow a semicolon doesn't matter.
+priv fn chunk_size(line: [u8]) -> Option<u64> {
+    let n: u64 = 0
+    let digits: u64 = 0
+    for i in 0..line.len() {
+        let c = lower(line[i])
+        let value = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if digits > 0 && (c == ';' || c == ' ' || c == '\t') { break } else { return .None }
+        digits += 1
+        if digits > 8 { return .None }
+        n = n * 16 + value.to_u64()
+    }
+    if digits == 0 { .None } else { .Some(n) }
+}
+
+/// The start of the message for a request that onebase's own code answers: `,"method":…}`.
+priv fn request_message(method: str, url: str, ip: str, head: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(head.len() + 200)
+    out.push_str(",\"method\":")
+    std.json.push_str(mut out, method)
+    out.push_str(",\"url\":")
+    std.json.push_str(mut out, url)
+    out.push_str(",\"ip\":\"$ip\",\"headers\":")
+    // As `Headers.received` in js/web.ts takes them, or in pairs if something is wrong with one: then the script says so.
+    let lines = std.bytes.Bytes.with_capacity(head.len() + 1)
+    let usual = true
+    let text = from_latin(head)
+    for line in text.split("\r\n") {
+        let colon: u64 = 0
+        while colon < line.len() && line.byte(colon) != ':' { colon += 1 }
+        if colon == 0 || colon == line.len() { continue }
+        lines.push_byte('\n')
+        for i in 0..colon {
+            usual = usual && is_token(line.byte(i))
+            lines.push_byte(lower(line.byte(i)))
+        }
+        lines.push_byte(':')
+        let value = line[colon + 1..].trim()
+        for i in 0..value.len() {
+            let c = value.byte(i)
+            usual = usual && c != 0 && c != '\n' && c != '\r'
+        }
+        lines.push_str(value)
+    }
+    if usual {
+        std.json.push_str(mut out, std.bytes.to_str(lines.view_of()) ?? "")
+        out.push_byte('}')
+        return std.bytes.Bytes.into_str_lossy(move out)
+    }
+    out.push_byte('[')
+    let first = true
+    for line in text.split("\r\n") {
+        let colon: u64 = 0
+        while colon < line.len() && line.byte(colon) != ':' { colon += 1 }
+        if colon == 0 || colon == line.len() { continue }
+        if !first { out.push_byte(',') }
+        first = false
+        out.push_byte('[')
+        std.json.push_str(mut out, line[0..colon])
+        out.push_byte(',')
+        std.json.push_str(mut out, line[colon + 1..].trim())
+        out.push_byte(']')
+    }
+    out.push_str("]}")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// In headers each byte is a character: ISO 8859-1, of which ASCII is a part.
+priv fn from_latin(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    for i in 0..bytes.len() {
+        let c = bytes[i]
+        if c < 128 { out.push_byte(c) } else {
+            out.push_byte(192 | (c >> 6))
+            out.push_byte(128 | (c & 63))
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+/// The other way. What isn't in it goes as UTF-8.
+priv fn push_latin(mut out: std.bytes.Bytes, text: str) {
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if (c == 194 || c == 195) && i + 1 < text.len() {
+            out.push_byte(((c & 3) << 6) | (text.byte(i + 1) & 63))
+            i += 2
+        } else {
+            out.push_byte(c)
+            i += 1
+        }
+    }
+}
+
+/// Whether a header's name may have this in it.
+priv fn is_token(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '!' || c == '#' || c == '$' || c == '%' || c == '&' || c == 39 || c == '*' || c == '+' || c == '^' || c == '`' || c == '|' || c == '~'
+}
+
+/// What to do with a call to a function. One that's named wrongly is refused with the reads.
+priv fn what_of(app: onebase.app.App, path: str, kind: str) -> What {
+    let any = kind == "null"
+    if app.is_mutation(path) && (any || kind == "\"mutation\"") { .Mutation }
+    else if app.is_action(path) && (any || kind == "\"action\"") { .Action }
+    else { .Read }
+}
+
+priv fn read_call(app: onebase.app.App, body: [u8], slot: u64, cached: bool, kind: str) -> Job fails { std.json.Bad } {
+    let c = std.json.Cursor.new(body)
+    let path = c.field("path")?.as_str()?
+    let args = raw_or(c, "args", "{}")?
+    Job { slot, what: if cached { .Cached } else { what_of(app, path, kind) }, kind: kind.clone(), path, args, body: std.bytes.Bytes.new() }
+}
+
+/// A field's JSON as it was sent. With `opt_field` in place of the first two lines, every call takes 1.5 us longer.
+priv fn raw_or(c: std.json.Cursor, key: str, fallback: str) -> str fails { std.json.Bad } {
+    let .Some(value) = c.get_field(key)? else { return fallback.clone() }
+    if value.kind()? is .Null { return fallback.clone() }
+    std.bytes.to_str(value.raw()?) ?? fallback.clone()
+}
+
+// ---------- WebSocket ----------
+
+/// Handles one frame, if all of it has arrived. Returns whether to look for another.
+priv fn next_frame(mut s: Server, slot: u64) -> bool {
+    match http.ws_decode_frame(s.conns[slot].rx.view_of(), MAX_BODY) {
+        http.WsDecoded.Incomplete => false
+        http.WsDecoded.TooLarge { .. } | http.WsDecoded.Malformed => {
+            drop_conn(mut s, slot)
+            false
+        }
+        http.WsDecoded.Frame { frame, consumed } => {
+            s.conns[slot].rx.consume(consumed)
+            if !frame.masked {
+                drop_conn(mut s, slot)
+                return false
+            }
+            if frame.opcode == http.WS_OPCODE_PING {
+                http.ws_encode_frame_into(mut s.conns[slot].tx, true, http.WS_OPCODE_PONG, frame.payload, .None)
+                s.active.push(slot)
+            } else if frame.opcode == http.WS_OPCODE_CLOSE {
+                http.ws_encode_frame_into(mut s.conns[slot].tx, true, http.WS_OPCODE_CLOSE, b"\x03\xe8", .None)
+                s.conns[slot].closing = true
+                s.active.push(slot)
+            } else if frame.opcode != http.WS_OPCODE_PONG {
+                if s.conns[slot].partial.len() + frame.payload.len() > MAX_BODY {
+                    drop_conn(mut s, slot)
+                    return false
+                }
+                if frame.fin && s.conns[slot].partial.len() == 0 {
+                    message(mut s, slot, frame.payload)
+                } else {
+                    s.conns[slot].partial.push_bytes(frame.payload)
+                    if frame.fin {
+                        let whole = std.mem.replace(mut s.conns[slot].partial, std.bytes.Bytes.new())
+                        message(mut s, slot, whole.view_of())
+                    }
+                }
+            }
+            true
+        }
+    }
+}
+
+priv fn message(mut s: Server, slot: u64, bytes: [u8]) {
+    // Like onebase, ignore what isn't a message this server knows.
+    if (try read_message(s.app, bytes, slot)) is .Ok(job) {
+        if limits(s) && !(job.what is .Unsub) {
+            if job.what is .Sub {
+                subscribe(mut s, move job)
+                return
+            }
+            // Signing out always goes through.
+            let client = s.conns[slot].client.clone()
+            let wait = if job.what is .Auth && job.path.is_empty() { 0 } else { count(mut s, client) }
+            if wait > 0 {
+                let message = s.limiter.why(wait)
+                if job.what is .Auth { refuse_auth(mut s, slot, false, message) } else { deliver(mut s, job, onebase.app.failure(message, .None)) }
+                s.active.push(slot)
+                return
+            }
+        }
+        // Whatever comes next is meant to be done as whoever this is.
+        if job.what is .Auth { s.conns[slot].busy = true }
+        s.jobs.push(move job)
+    }
+}
+
+priv fn read_message(app: onebase.app.App, bytes: [u8], slot: u64) -> Job fails { std.json.Bad } {
+    let c = std.json.Cursor.new(bytes)
+    let type = c.field("type")?.as_str()?
+    let body = std.bytes.Bytes.new()
+    if type == "auth" {
+        let token = c.field("token")?
+        return Job { slot, what: .Auth, socket: true, path: if token.kind()? == std.json.Kind.Str { token.as_str()? } else { "" }, body: move body }
+    }
+    if type == "sub" {
+        return Job { slot, what: .Sub, socket: true, id: raw_or(c, "id", "null")?, path: c.field("path")?.as_str()?, args: raw_or(c, "args", "{}")?, body: move body }
+    }
+    if type == "unsub" { return Job { slot, what: .Unsub, socket: true, id: raw_or(c, "id", "null")?, body: move body } }
+    if type == "call" {
+        let named = c.field("kind")?.as_str()?
+        let kind = if named == "query" || named == "mutation" { "\"$named\"" } else { "\"action\"" }
+        let path = c.field("path")?.as_str()?
+        return Job { slot, what: what_of(app, path, kind), socket: true, kind, id: raw_or(c, "requestId", "null")?, path, args: raw_or(c, "args", "{}")?, body: move body }
+    }
+    fail std.json.Bad { at: 0, expected: "a message type", found: .End }
+}
+
+// ---------- Running ----------
+
+/// A job with an answer, for when everyone gets theirs.
+priv struct Answered { job: Job, tail: str }
+
+/// Does what has arrived, and what has been finished meanwhile: first what was written and the live queries that
+/// changed, then the reads.
+priv fn round(mut s: Server, lines: onebase.app.Lines) needs { std.sys.Clock, onebase.engine.Js, onebase.sqlite.C, std.tasks.Tasks } {
+    let jobs = std.mem.take(mut s.jobs)
+    let reads: Vec<Job> = []
+    let answered: Vec<Answered> = []
+    s.hub.next_round()
+    if !s.on_their_way.is_empty() {
+        for q in std.mem.take(mut s.on_their_way) { let_go(mut s, q) }
+    }
+    s.made_now = 0
+    let handed = false
+    Vec.drain_with<Job>(move jobs) { move j =>
+        if s.conns[j.slot].phase is .Free { return }
+        if j.what is .Mutation || j.what is .Action || j.what is .Auth || j.what is .Request {
+            begin(mut s, move j, lines)
+            handed = true
+        } else {
+            reads.push(move j)
+        }
+    }
+    for note in std.mem.take(mut s.notes) {
+        let _ = lines.to_writer.try_send(onebase.writer.Message.Step { text: note.clone(), body: std.bytes.Bytes.new() })
+        handed = true
+    }
+    if hand_over(mut s, lines) { handed = true }
+    if handed { onebase.engine.Js.ring(s.first_bell) }
+
+    let news: Vec<onebase.writer.News> = []
+    let _ = lines.from_writer.drain(mut news)
+    let wrote: Vec<str> = []
+    let revoked: Vec<str> = []
+    let renewed = false
+    let code = s.app.code
+    let found_there: Vec<onebase.slow.Found> = []
+    Vec.drain_with<onebase.writer.News>(move news) { move n =>
+        finish_done(mut s, move n.done, mut answered, mut found_there)
+        for key in n.wrote { wrote.push(key.clone()) }
+        for id in n.revoked { revoked.push(id.clone()) }
+        if n.functions is .Some(about) {
+            s.app.renew(about, lines)
+            renewed = true
+        }
+        for number in n.unused { s.app.drop_tried(number, lines) }
+        if n.reader is .Some(r) {
+            // Unless it has been told to start with yet other code since.
+            if s.readers[r.reader].told is .Some(code) && code == r.code {
+                s.readers[r.reader].ready = r.fine
+                if !r.fine {
+                    s.readers[r.reader].told = .None
+                    s.readers[r.reader].failed_ns = s.now
+                }
+            }
+        }
+    }
+    if !wrote.is_empty() && s.slow.len() > 0 {
+        s.writes += 1
+        for key in wrote { let _ = s.written.put(key.clone(), s.writes) }
+    }
+    s.people.wrote(wrote)
+    for id in revoked { s.people.over(id) }
+    if renewed {
+        s.people.forget_all()
+        s.version += 1
+        if s.app.code != code {
+            with_new_code(mut s, mut reads)
+            replace_readers(mut s)
+        }
+        let all = s.hub.stale_all()
+        renew(mut s, all, lines)
+    } else if !wrote.is_empty() {
+        let changed = s.hub.stale(wrote)
+        renew(mut s, changed, lines)
+    }
+    if !revoked.is_empty() {
+        for slot in 0..s.conns.len() {
+            if !s.conns[slot].session.is_empty() && revoked.contains(s.conns[slot].session) { sign_out(mut s, slot, "You were signed out.") }
+        }
+    }
+    take_slow(mut s, move found_there, lines)
+    use_cache(mut s, mut reads)
+    take_turns(mut s, mut reads)
+    small_first(s, mut reads)
+    let found = look_up(mut s, mut reads, lines)
+    let next: u64 = 0
+    for a in answered {
+        if !hold_back(mut s, a) { deliver(mut s, a.job, a.tail) }
+    }
+    let spent: Vec<u64> = []
+    // Many large ones: each is forgotten as soon as everyone has it.
+    let counting = s.made_now > GAUGE_BYTES
+    if counting {
+        for j in reads {
+            if j.what is .Cached {
+                if s.hub.find(ask_of(s, j)) is .Some(q) { s.hub.queries[q].wanted += 1 }
+            }
+        }
+    }
+    // As in `look_up`: what everyone wants is copied for each.
+    let postponed = false
+    let copied: u64 = 0
+    for j in reads {
+        if copied > GAUGE_BYTES * 2 && j.what is .Cached && !full(s) {
+            s.jobs.push(j.clone())
+            postponed = true
+            continue
+        }
+        if j.slow {
+            park(mut s, j, lines)
+        } else if j.what is .Read {
+            let tail = std.mem.take(mut found[next].tail)
+            deliver(mut s, j, if full(s) { onebase.app.NO_ROOM } else { tail })
+            if tail.len() <= LARGE { note_made(mut s, tail.len()) }
+            next += 1
+        } else {
+            let before = s.made_now
+            read(mut s, j, mut spent, lines)
+            if j.what is .Cached { copied += s.made_now - before }
+        }
+    }
+    // Those that are left still want these.
+    let held: Vec<u64> = []
+    if postponed {
+        for j in s.jobs {
+            if j.what is .Cached {
+                if s.hub.find(ask_of(s, j)) is .Some(q) {
+                    s.hub.queries[q].wanted = 0
+                    held.push(q)
+                }
+            }
+        }
+    }
+    for q in spent {
+        if held.contains(q) { continue }
+        s.hub.queries[q].wanted = 0
+        let_go(mut s, q)
+    }
+    // One connection is kept for writes: see may_have in postgres.c.
+    if s.app.remote is .Some(most) { run_remote(mut s, most - 1, lines) }
+}
+
+/// How long the old functions took, and what they were, says nothing about the new ones.
+priv fn with_new_code(mut s: Server, mut reads: Vec<Job>) {
+    s.slow_paths.clear()
+    s.large_paths.clear()
+    // Those that wait for room are from before, too.
+    let all = std.mem.take(mut s.waiting)
+    Vec.drain_with<Job>(std.mem.take(mut reads)) { move j => all.push(move j) }
+    Vec.drain_with<Job>(move all) { move j =>
+        // Without a kind it may only have been found out that it's a query.
+        let what = if j.what is .Read || (j.what is .Cached && j.kind == "null") { what_of(s.app, j.path, j.kind) } else { j.what }
+        if what is .Mutation || what is .Action {
+            j.what = what
+            s.jobs.push(move j)
+        } else {
+            reads.push(move j)
+        }
+    }
+}
+
+/// Finds out which of the calls may have the result of one before them. None with a Postgres database: other servers write too.
+/// A result that's here is right: a commit removes what it changed before whoever wrote hears of it.
+priv fn use_cache(mut s: Server, mut reads: Vec<Job>) {
+    if s.app.remote is .Some(_) { return }
+    for i in 0..reads.len() {
+        if reads[i].what is .Cached && s.hub.is_impure(reads[i].path) {
+            reads[i].what = .Read
+            reads[i].kind = "\"query\""
+        } else if reads[i].what is .Read && (reads[i].kind == "null" || reads[i].kind == "\"query\"") && s.app.is_query(reads[i].path) && s.hub.worth(reads[i].path, reads[i].args) {
+            reads[i].what = .Cached
+        }
+    }
+}
+
+/// Hands a job to the first engine. The answer may come at once, or in a later round.
+priv fn begin(mut s: Server, move j: Job, lines: onebase.app.Lines) needs { onebase.engine.Js } {
+    let id = s.app.number()
+    let out = std.bytes.Bytes.with_capacity(j.path.len() + j.args.len() + j.request.len() + 100)
+    out.push_str("{\"id\":")
+    out.push_u64(id)
+    if j.what is .Request {
+        out.push_str(j.request)
+    } else if j.what is .Auth {
+        if j.path.is_empty() {
+            // Nobody in particular from now on.
+            signed(mut s, j, "{\"session\":null,\"subject\":null}", "null")
+            return
+        }
+        out.push_str(",\"token\":")
+        std.json.push_str(mut out, j.path)
+        out.push_byte('}')
+    } else {
+        out.push_str(",\"call\":")
+        std.json.push_str(mut out, j.path)
+        out.push_str(if j.what is .Action { ",\"kind\":\"action\"" } else { ",\"kind\":\"mutation\"" })
+        out.push_str(if j.socket { ",\"from\":\"client\",\"who\":" } else { ",\"from\":\"http\",\"who\":" })
+        out.push_str(s.conns[j.slot].who)
+        out.push_str(",\"args\":")
+        out.push_str(j.args)
+        out.push_byte('}')
+    }
+    let body = std.mem.take(mut j.body)
+    let number = s.conns[j.slot].number
+    if j.what is .Request { s.conns[j.slot].asked = id }
+    let patient = j.what is .Action
+    s.pending.insert(id, Pending { slot: j.slot, number, job: move j })
+    let _ = onebase.engine.Js.calls(1)
+    let _ = lines.to_writer.try_send(onebase.writer.Message.Step { text: std.bytes.Bytes.into_str_lossy(move out), body: move body, patient })
+}
+
+/// Takes what the first engine has finished. Calls are answered at the end of the round, with the updates they led to.
+/// `found`: queries it answered.
+priv fn finish_done(mut s: Server, move done: Vec<onebase.writer.Done>, mut answered: Vec<Answered>, mut found: Vec<onebase.slow.Found>) needs { onebase.engine.Js } {
+    Vec.drain_with<onebase.writer.Done>(move done) { move d =>
+        if take_part(mut s, d) { return }
+        if s.pending.remove(d.id) is .Some(p) {
+            let (slot, number) = (p.slot, p.number)
+            // The client may be gone, and another in its place.
+            if s.conns[slot].number != number { return }
+            match p.job.what {
+                .Auth => {
+                    if onebase.app.has(d.about, "failed") { refused(mut s, p.job, d.about) } else { signed(mut s, p.job, d.about, std.bytes.to_str(d.value.view_of()) ?? "null") }
+                }
+                .Request => {
+                    s.conns[slot].asked = 0
+                    if s.conns[slot].chunks > 0 { body_answered(mut s, slot) }
+                    if s.conns[slot].parts {
+                        // Cut off, if it failed on the way.
+                        s.conns[slot].closing = s.conns[slot].old || onebase.app.has(d.about, "failed")
+                        if !s.conns[slot].closing { s.conns[slot].tx.push_str("0\r\n\r\n") }
+                        s.conns[slot].parts = false
+                        s.conns[slot].unsaid = 0
+                        s.active.push(slot)
+                        free_conn(mut s, slot)
+                        return
+                    }
+                    if onebase.app.has(d.about, "file") {
+                        send_file(mut s, slot, d.about)
+                        s.active.push(slot)
+                        if s.conns[slot].file == 0 { free_conn(mut s, slot) }
+                        return
+                    }
+                    respond_with(mut s.conns[slot], d.about, d.value.view_of(), p.job.request.starts_with(",\"method\":\"HEAD\""))
+                    s.active.push(slot)
+                    free_conn(mut s, slot)
+                }
+                _ => answered.push(Answered { job: move p.job, tail: onebase.app.tail_of(d.about, d.value.view_of()) })
+            }
+        } else if s.app.remote is .Some(_) {
+            let answer = onebase.app.Answer { tail: onebase.app.tail_of(d.about, d.value.view_of()), reads: onebase.app.texts_of(d.about, "reads"), lost: onebase.app.has(d.about, "lost"), again: onebase.app.has(d.about, "again") }
+            found.push(onebase.slow.Found { number: d.id, answer: move answer, ns: 0 })
+        }
+    }
+}
+
+priv fn reason(status: u64) -> str {
+    match status {
+        200 => "OK"
+        201 => "Created"
+        204 => "No Content"
+        206 => "Partial Content"
+        301 => "Moved Permanently"
+        302 => "Found"
+        303 => "See Other"
+        304 => "Not Modified"
+        307 => "Temporary Redirect"
+        308 => "Permanent Redirect"
+        400 => "Bad Request"
+        401 => "Unauthorized"
+        403 => "Forbidden"
+        404 => "Not Found"
+        405 => "Method Not Allowed"
+        409 => "Conflict"
+        413 => "Payload Too Large"
+        429 => "Too Many Requests"
+        500 => "Internal Server Error"
+        502 => "Bad Gateway"
+        503 => "Service Unavailable"
+        _ => ""
+    }
+}
+
+/// Whether this is a part of an answer, but for the last. If so it's sent.
+priv fn take_part(mut s: Server, d: onebase.writer.Done) -> bool {
+    let to: Option<(u64, u64)> = if s.pending.get_view(d.id) is .Some(p) && p.job.what is .Request { .Some((p.slot, p.number)) } else { .None }
+    let .Some((slot, number)) = to else { return false }
+    let part = onebase.app.text_of(d.about, "part")
+    if part != "head" && part != "more" && part != "took" { return false }
+    // The client may be gone, and another in its place.
+    if s.conns[slot].number != number { return true }
+    if part == "took" {
+        taken(mut s, slot, std.num.parse_u64(onebase.app.raw_of(d.about, "bytes")) ?? 0)
+        return true
+    }
+    if part == "head" { respond_with(mut s.conns[slot], d.about, b"", false) } else { push_part(mut s.conns[slot], d.value.view_of()) }
+    s.active.push(slot)
+    true
+}
+
+priv fn push_part(mut c: Conn, bytes: [u8]) {
+    if bytes.is_empty() { return }
+    c.unsaid += bytes.len()
+    if !c.old { c.tx.push_str("${hex(bytes.len())}\r\n") }
+    c.tx.push_bytes(bytes)
+    if !c.old { c.tx.push_str("\r\n") }
+}
+
+priv fn hex(n: u64) -> str {
+    let digits = "0123456789abcdef"
+    let shift: u64 = 60
+    while shift > 0 && (n >> shift) == 0 { shift -= 4 }
+    let out = ""
+    for i in 0..shift / 4 + 1 {
+        let d = (n >> (shift - i * 4)) & 15
+        out.push(digits[d..d + 1].clone())
+    }
+    out
+}
+
+/// Sends what onebase's own code answered a request with. If it comes in parts, only the head.
+priv fn respond_with(mut c: Conn, about: str, body: [u8], head_only: bool) {
+    if onebase.app.has(about, "failed") {
+        respond_tail(mut c, onebase.app.tail_of(about, body))
+        return
+    }
+    let read = try {
+        let cursor = std.json.Cursor.new(about)
+        let status = cursor.field("status")?.as_u64()?
+        c.tx.push_str("HTTP/1.1 $status ${reason(status)}\r\n")
+        let length = if onebase.app.has(about, "file") { onebase.app.raw_of(about, "length").clone() } else { "${body.len()}" }
+        let list = cursor.field("headers")?
+        let more = true
+        while more {
+            if list.next_elem()? is .Some(pair) {
+                let p = pair
+                let name = if p.next_elem()? is .Some(t) { t.as_str()? } else { "" }
+                let value = if p.next_elem()? is .Some(t) { t.as_str()? } else { "" }
+                // How it's sent is this server's business.
+                if name == "content-length" {
+                    if head_only { length = value }
+                } else if name != "connection" && name != "transfer-encoding" && !value.contains("\r") && !value.contains("\n") {
+                    c.tx.push_str("$name: ")
+                    push_latin(mut c.tx, value)
+                    c.tx.push_str("\r\n")
+                }
+            } else {
+                more = false
+            }
+        }
+        if onebase.app.has(about, "part") {
+            c.parts = true
+            c.tx.push_str(if c.old { "Connection: close\r\n" } else { "Transfer-Encoding: chunked\r\n" })
+        } else if status != 204 && status != 304 { c.tx.push_str("Content-Length: $length\r\n") }
+        c.tx.push_str("\r\n")
+        if !head_only && status != 204 && status != 304 { c.tx.push_bytes(body) }
+        true
+    } catch { std.json.Bad { .. } => false }
+    if !read { c.dead = true }
+}
+
+// ---------- Who is calling ----------
+
+/// A socket's client has shown who it is, or that it's nobody in particular.
+priv fn signed(mut s: Server, j: Job, about: str, who: str) {
+    let slot = j.slot
+    s.conns[slot].session = onebase.app.text_of(about, "session")
+    s.conns[slot].token = j.path.clone()
+    if !j.check {
+        let subject = onebase.app.raw_of(about, "subject")
+        s.conns[slot].results.push(Reply { start: if subject == "null" { "{\"type\":\"auth\",\"ok\":true,\"identity\":null}" } else { "{\"type\":\"auth\",\"ok\":true,\"identity\":{\"subject\":$subject}}" } })
+    }
+    become(mut s, slot, who)
+    if !j.check { free_conn(mut s, slot) }
+}
+
+/// Its token isn't good.
+priv fn refused(mut s: Server, j: Job, about: str) {
+    let ended = onebase.app.raw_of(about, "ended") == "true"
+    let message = onebase.app.text_of(about, "failed")
+    if j.check {
+        // That the keys can't be fetched right now is no reason to sign anyone out.
+        if ended && s.conns[j.slot].token == j.path { sign_out(mut s, j.slot, message) }
+        return
+    }
+    refuse_auth(mut s, j.slot, ended, message)
+    s.conns[j.slot].token = ""
+    s.conns[j.slot].session = ""
+    become(mut s, j.slot, "null")
+    free_conn(mut s, j.slot)
+}
+
+priv fn sign_out(mut s: Server, slot: u64, why: str) {
+    refuse_auth(mut s, slot, true, why)
+    s.conns[slot].token = ""
+    s.conns[slot].session = ""
+    become(mut s, slot, "null")
+}
+
+priv fn refuse_auth(mut s: Server, slot: u64, ended: bool, message: str) {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"type\":\"auth\",\"ok\":false,\"ended\":$ended,\"error\":")
+    std.json.push_str(mut out, message)
+    out.push_byte('}')
+    s.conns[slot].results.push(Reply { start: std.bytes.Bytes.into_str_lossy(move out) })
+    s.active.push(slot)
+}
+
+/// From now on the client is `who`: its queries run again as them.
+priv fn become(mut s: Server, slot: u64, who: str) {
+    s.active.push(slot)
+    if s.conns[slot].who == who { return }
+    s.conns[slot].who = who.clone()
+    let subs = std.mem.take(mut s.conns[slot].subs)
+    for sub in subs {
+        let ask = s.hub.call_of(sub.query)
+        s.hub.unwatch(sub.query, slot, sub.id)
+        s.jobs.push(Job { slot, what: .Sub, socket: true, id: sub.id.clone(), path: ask.path, args: ask.args, body: std.bytes.Bytes.new() })
+    }
+    // Those that had to wait start with the rest, as in onebase.
+    let all = std.mem.take(mut s.refused)
+    Vec.drain_with<Refused>(move all) { move r =>
+        if r.job.slot == slot {
+            r.job.wait_ms = 0
+            s.jobs.push(move r.job)
+        } else { s.refused.push(move r) }
+    }
+}
+
+// ---------- Reading ----------
+
+/// Runs watched queries again, and marks those with another result for everyone who watches them.
+priv fn renew(mut s: Server, queries: Vec<u64>, lines: onebase.app.Lines) needs { onebase.engine.Js, std.tasks.Tasks } {
+    let asks: Vec<onebase.app.Ask> = []
+    let places: Vec<u64> = []
+    for q in queries {
+        let ask = s.hub.call_of(q)
+        if is_slow(s, ask.path) {
+            renew_slowly(mut s, q, lines)
+        } else {
+            asks.push(move ask)
+            places.push(q)
+        }
+    }
+    let i: u64 = 0
+    while i < asks.len() {
+        if is_slow(s, asks[i].path) {
+            renew_slowly(mut s, places[i], lines)
+            i += 1
+            continue
+        }
+        let answers = s.app.run_all(asks[i..], lines)
+        for answer in answers {
+            if answer.late {
+                too_slow(mut s, asks[i].path)
+                renew_slowly(mut s, places[i], lines)
+            } else {
+                renewed(mut s, places[i], answer)
+            }
+            i += 1
+        }
+    }
+}
+
+/// Takes the new answer to a watched query.
+priv fn renewed(mut s: Server, q: u64, answer: onebase.app.Answer) {
+    let strangers: Vec<(onebase.live.Watcher, onebase.app.Ask)> = []
+    if s.hub.renew(q, answer, mut strangers) { mark_changed(mut s, q) }
+    // They need results of their own.
+    for (w, ask) in strangers {
+        for i in 0..s.conns[w.slot].subs.len() {
+            if s.conns[w.slot].subs[i].id == w.id {
+                let _ = try s.conns[w.slot].subs.remove(i)
+                break
+            }
+        }
+        s.jobs.push(Job { slot: w.slot, what: .Sub, socket: true, id: w.id.clone(), path: ask.path.clone(), args: ask.args.clone(), body: std.bytes.Bytes.new() })
+    }
+}
+
+priv fn ask_of(s: Server, j: Job) -> onebase.app.Ask {
+    let kept = !(j.what is .Read)
+    onebase.app.Ask { path: j.path.clone(), kind: if kept { "\"query\"" } else { j.kind.clone() }, args: j.args.clone(), who: s.conns[j.slot].who.clone(), from: if j.what is .Sub { .Subscription } else if j.socket { .Client } else { .Http } }
+}
+
+/// Leaves the reads from `at` on for the next round.
+priv fn postpone(mut s: Server, mut reads: Vec<Job>, at: u64) {
+    let later: Vec<Job> = []
+    for i in at..reads.len() {
+        reads[i].slow = false
+        later.push(reads[i].clone())
+    }
+    while reads.len() > at { let _ = try reads.pop() }
+    let new = std.mem.replace(mut s.jobs, move later)
+    Vec.drain_with<Job>(move new) { move j => s.jobs.push(move j) }
+}
+
+/// Runs what the reads need, side by side. Returns the answers to those that aren't kept, in order, but for the ones
+/// it marks as slow. After many large answers or a slow one, it leaves the rest for the next round. What's made has to be
+/// sent before there's more of it: while that happens it takes twice the memory.
+priv fn look_up(mut s: Server, mut reads: Vec<Job>, lines: onebase.app.Lines) -> Vec<onebase.app.Answer> needs { onebase.engine.Js, std.tasks.Tasks } {
+    let out: Vec<onebase.app.Answer> = []
+    if reads.is_empty() { return move out }
+    let asks: Vec<onebase.app.Ask> = []
+    let kept: Vec<bool> = []
+    let from: Vec<u64> = []
+    // Many clients may want the same: it runs once.
+    let wanted = std.Set.new<str>()
+    for n in 0..reads.len() {
+        let keep = !(reads[n].what is .Read)
+        if reads[n].what is .Unsub || reads[n].wait_ms > 0 || (keep && full(s)) { continue }
+        if is_slow(s, reads[n].path) {
+            // The kept ones may have an answer already: see `read`.
+            if !keep || (s.app.remote is .Some(_) && reads[n].what is .Cached) { reads[n].slow = true }
+            continue
+        }
+        let ask = ask_of(s, reads[n])
+        if keep {
+            if s.hub.find(ask) is .Some(_) { continue }
+            if !wanted.insert(s.hub.key(ask)) { continue }
+        }
+        kept.push(keep)
+        from.push(n)
+        asks.push(move ask)
+    }
+    if asks.is_empty() { return move out }
+    let i: u64 = 0
+    while i < asks.len() {
+        if i > 0 && !full(s) {
+            postpone(mut s, mut reads, from[i])
+            return move out
+        }
+        if full(s) {
+            if !kept[i] { out.push(onebase.app.Answer { tail: onebase.app.NO_ROOM, reads: [] }) }
+            i += 1
+            continue
+        }
+        let made: u64 = 0
+        Vec.drain_with<onebase.app.Answer>(s.app.run_all(asks[i..], lines)) { move answer =>
+            made += answer.tail.len()
+            note_size(mut s, asks[i].path, answer.tail.len())
+            if answer.late {
+                too_slow(mut s, asks[i].path)
+                if !kept[i] { reads[from[i]].slow = true }
+            } else if kept[i] {
+                let _ = s.hub.learn(asks[i], move answer)
+            } else {
+                out.push(move answer)
+            }
+            i += 1
+        }
+        note_made(mut s, made)
+    }
+    out
+}
+
+// ---------- Slow queries ----------
+
+/// With a Postgres database all are: the event loop never waits for it. Nothing is kept there but what's being watched,
+/// as in onebase: other servers write too.
+priv fn is_slow(s: Server, path: str) -> bool {
+    if s.app.remote is .Some(_) { return true }
+    if s.slow_paths.is_empty() { return false }
+    let at: Option<u64> = s.slow_paths.get_cloned_str(path)
+    if at is .Some(since) { s.now - since < SLOW_NS } else { false }
+}
+
+priv fn note_size(mut s: Server, path: str, size: u64) {
+    if size <= LARGE { return }
+    let before = lately(s, path) ?? 0
+    let _ = s.large_paths.put(path.clone(), Large { at_ns: s.now, size: std.num.max(size, before) })
+}
+
+/// How large this function's results have lately been, if some were large.
+priv fn lately(s: Server, path: str) -> Option<u64> {
+    let known: Option<Large> = s.large_paths.get_cloned_str(path)
+    if known is .Some(l) { if s.now - l.at_ns < SLOW_NS { return .Some(l.size) } }
+    .None
+}
+
+/// Lets in only as many reads with large answers as there's room for. The others wait, in their order.
+priv fn take_turns(mut s: Server, mut reads: Vec<Job>) {
+    // Without room for anything, they're turned away.
+    if s.large_paths.is_empty() || full(s) { return }
+    let room = room_for_texts(s)
+    let taken = s.texts.bytes
+    for x in s.slow {
+        if x.renews is .None { taken += lately(s, x.ask.path) ?? 0 }
+    }
+    // Those that want the same get it from one run.
+    let same = std.Set.new<str>()
+    let stop = false
+    let all = std.mem.take(mut reads)
+    Vec.drain_with<Job>(move all) { move j =>
+        let size: Option<u64> = if j.what is .Unsub || j.wait_ms > 0 { .None } else { lately(s, j.path) }
+        let .Some(size) = size else {
+            reads.push(move j)
+            return
+        }
+        let need = s.texts.in_system
+        if j.what is .Read { need += size * WORK } else {
+            let ask = ask_of(s, j)
+            if s.hub.find(ask) is .None && same.insert(s.hub.key(ask)) { need += size * WORK }
+        }
+        if !stop && (taken == 0 || taken + need <= room) {
+            taken += need
+            reads.push(move j)
+            return
+        }
+        stop = true
+        if j.held_ns == 0 { j.held_ns = s.now }
+        if j.what is .Sub || s.now - j.held_ns < WAIT_NS { s.waiting.push(move j) } else { deliver(mut s, j, onebase.app.NO_ROOM) }
+    }
+}
+
+/// Puts the reads with large results last. Only those that ask once: the order of the others matters.
+priv fn small_first(s: Server, mut reads: Vec<Job>) {
+    if s.large_paths.is_empty() || reads.len() < 2 { return }
+    let all = std.mem.take(mut reads)
+    let large: Vec<Job> = []
+    Vec.drain_with<Job>(move all) { move j =>
+        if (j.what is .Read || j.what is .Cached) && lately(s, j.path) is .Some(_) { large.push(move j) } else { reads.push(move j) }
+    }
+    Vec.drain_with<Job>(move large) { move j => reads.push(move j) }
+}
+
+priv fn too_slow(mut s: Server, path: str) { let _ = s.slow_paths.put(path.clone(), s.now) }
+
+priv fn start_slow(mut s: Server, ask: onebase.app.Ask, jobs: Vec<Job>, renews: Option<u64>, key: str, lines: onebase.app.Lines) {
+    let number = s.app.number()
+    if s.app.remote is .Some(_) {
+        s.slow.push(Slow { number, ask: ask.clone(), jobs: jobs.clone(), renews, key: key.clone(), since: 0, version: 0, code: 0, started: false, asked_ns: s.now })
+        return
+    }
+    s.slow.push(Slow { number, ask: ask.clone(), jobs: jobs.clone(), renews, key: key.clone(), since: s.writes, version: s.version, code: s.app.code })
+    let _ = lines.slow.try_send(onebase.slow.Asked { number, ask: ask.clone(), version: s.version, deployment: s.app.deployment.clone() })
+}
+
+/// Has a read answered by an engine that has the time.
+priv fn park(mut s: Server, j: Job, lines: onebase.app.Lines) {
+    let ask = ask_of(s, j)
+    let key = "${ask.kind}|${ask.path}|${ask.args}|${ask.who}"
+    let remote = s.app.remote is .Some(_)
+    // Whoever wants the same waits for the same, if nothing has been written since it started. Another server may have
+    // written to a Postgres database, so there only if it hasn't started.
+    for i in 0..s.slow.len() {
+        let joins = if remote { !s.slow[i].started } else { s.slow[i].since == s.writes && s.slow[i].version == s.version }
+        if joins && s.slow[i].renews is .None && s.slow[i].key == key {
+            s.slow[i].jobs.push(j.clone())
+            return
+        }
+    }
+    if s.slow.len() >= if remote { MANY_REMOTE } else { MANY_SLOW } {
+        if j.what is .Sub { s.waiting.push(j.clone()) } else { deliver(mut s, j, onebase.app.BUSY) }
+        return
+    }
+    start_slow(mut s, ask, [j.clone()], .None, key, lines)
+}
+
+priv fn renew_slowly(mut s: Server, q: u64, lines: onebase.app.Lines) {
+    // If it's running already, it will be seen then that this has been written since.
+    for x in s.slow {
+        if x.renews is .Some(at) && at == q && x.key == s.hub.queries[q].key { return }
+    }
+    start_slow(mut s, s.hub.call_of(q), [], .Some(q), s.hub.queries[q].key.clone(), lines)
+}
+
+/// The engines for a Postgres database's queries have old code: they're started again when they're next needed, and what runs in
+/// them starts from the beginning. That does no harm, as they change nothing.
+priv fn replace_readers(mut s: Server) {
+    for at in 0..s.readers.len() {
+        s.readers[at].told = .None
+        s.readers[at].ready = false
+        s.readers[at].running = 0
+        s.readers[at].failed_ns = 0
+        s.readers[at].stuck = false
+    }
+    for i in 0..s.slow.len() {
+        if !s.slow[i].started || s.slow[i].reader is .None { continue }
+        s.slow[i].started = false
+        s.slow[i].reader = .None
+        // The old engine may still answer.
+        s.slow[i].number = s.app.number()
+        s.running -= 1
+    }
+}
+
+/// Sends a message to one of the engines for queries. Returns how many that makes.
+priv fn send_reader(mut s: Server, at: u64, move message: onebase.reader.Message, lines: onebase.app.Lines) -> u64 {
+    let r = s.readers[at]
+    // It had nothing to take until now.
+    if r.sent == r.taken { s.readers[at].took_ns = s.now }
+    let _ = lines.to_readers[at].try_send(move message)
+    s.readers[at].sent += 1
+    r.sent + 1
+}
+
+/// Takes back the queries that an engine hasn't got to, because one of them computes and computes. Others can have them.
+priv fn relieve_readers(mut s: Server, lines: onebase.app.Lines) needs { onebase.engine.Js } {
+    s.readers_wait = false
+    for at in 0..s.readers.len() {
+        let r = s.readers[at]
+        if !r.ready { continue }
+        let waiting = lines.to_readers[at].len()
+        let taken = r.sent - waiting
+        if taken != r.taken {
+            s.readers[at].taken = taken
+            s.readers[at].took_ns = s.now
+        }
+        if waiting == 0 {
+            s.readers[at].stuck = false
+            continue
+        }
+        if r.stuck { continue }
+        if taken != r.taken || s.now - r.took_ns < STUCK_NS {
+            s.readers_wait = true
+            continue
+        }
+        let back: Vec<onebase.reader.Message> = []
+        let _ = lines.to_readers[at].drain(mut back)
+        if back.is_empty() { continue }
+        // The last ones.
+        s.readers[at].sent = r.sent - back.len()
+        s.readers[at].taken = r.sent - back.len()
+        for i in 0..s.slow.len() {
+            if s.slow[i].reader is .Some(of) && of == at && s.slow[i].place > s.readers[at].sent {
+                s.slow[i].started = false
+                s.slow[i].reader = .None
+                s.running -= 1
+                s.readers[at].running -= 1
+            }
+        }
+        let _ = send_reader(mut s, at, onebase.reader.Message.Here, lines)
+        s.readers[at].stuck = true
+        onebase.engine.Js.ring(r.bell)
+    }
+}
+
+/// Whether an engine is starting. One does at a time: each needs a connection of its own for a moment, besides those of the pool.
+/// One that still computes with old code doesn't count, or the others would have to wait for it.
+priv fn is_starting(s: Server, lines: onebase.app.Lines) -> bool {
+    for at in 0..s.readers.len() {
+        let r = s.readers[at]
+        if r.told is .Some(_) && !r.ready && (lines.to_readers[at].len() == 0 || s.now - r.took_ns < STUCK_NS) { return true }
+    }
+    false
+}
+
+/// Where a query goes.
+priv enum Place { First, Reader(u64), Nowhere }
+
+/// The engine that has the fewest queries. If all are stuck or the first is still starting, the query has to wait. If none can
+/// start, it's the first engine: there, one that never ends would hold up all writes.
+/// `wanted`: how many queries there are; for each there may be an engine.
+priv fn reader_for(mut s: Server, wanted: u64, lines: onebase.app.Lines) -> Place needs { onebase.engine.Js } {
+    let best: Option<u64> = .None
+    let stuck = false
+    for at in 0..s.readers.len() {
+        let r = s.readers[at]
+        if r.ready {
+            if r.stuck {
+                stuck = true
+                continue
+            }
+            if best is .Some(b) && s.readers[b].running <= r.running { continue }
+            best = .Some(at)
+        } else if r.told is .None && at < wanted && (r.failed_ns == 0 || s.now - r.failed_ns > RETRY_NS) && !is_starting(s, lines) {
+            s.readers[at].told = .Some(s.app.code)
+            let _ = send_reader(mut s, at, onebase.reader.Message.Start { code: s.app.code, deployment: s.app.deployment.clone() }, lines)
+            onebase.engine.Js.ring(r.bell)
+        }
+    }
+    match best {
+        .Some(at) => .Reader(at)
+        .None => {
+            for r in s.readers {
+                if r.told is .Some(_) && !r.ready && s.now - r.took_ns < START_NS { stuck = true }
+            }
+            if stuck { s.readers_wait = true }
+            if stuck { .Nowhere } else { .First }
+        }
+    }
+}
+
+/// Starts the queries for a Postgres database whose turn it is, after everything this round has brought.
+priv fn run_remote(mut s: Server, most: u64, lines: onebase.app.Lines) needs { onebase.engine.Js } {
+    let first = false
+    let handed: Vec<u64> = []
+    if s.running > 0 { relieve_readers(mut s, lines) }
+    if s.slow.len() > s.running {
+        s.slow.retain { x => x.started || x.renews is .Some(_) || !x.jobs.is_empty() }
+        for i in 0..s.slow.len() {
+            if s.running >= most { break }
+            if s.slow[i].started { continue }
+            s.slow[i].started = true
+            s.slow[i].since = s.writes
+            s.slow[i].version = s.version
+            s.slow[i].code = s.app.code
+            let to = reader_for(mut s, s.slow.len(), lines)
+            if to is .Nowhere {
+                s.slow[i].started = false
+                break
+            }
+            s.running += 1
+            let text = onebase.app.query_message(s.slow[i].number, s.slow[i].ask, true)
+            if to is .Reader(at) {
+                s.readers[at].running += 1
+                s.slow[i].reader = .Some(at)
+                s.slow[i].place = send_reader(mut s, at, onebase.reader.Message.Ask(move text), lines)
+                s.readers_wait = true
+                if !handed.contains(at) { handed.push(at) }
+            } else {
+                let _ = onebase.engine.Js.calls(1)
+                let _ = lines.to_writer.try_send(onebase.writer.Message.Step { text: move text, body: std.bytes.Bytes.new() })
+                first = true
+            }
+        }
+    }
+    if first { onebase.engine.Js.ring(s.first_bell) }
+    for at in handed { onebase.engine.Js.ring(s.readers[at].bell) }
+    if s.written.len() > MANY_WRITTEN {
+        let oldest = s.writes
+        for x in s.slow {
+            if x.started && x.since < oldest { oldest = x.since }
+        }
+        s.written.retain { _, at => at > oldest }
+    }
+    let i: u64 = 0
+    while i < s.held_back.len() {
+        let left: Vec<u64> = []
+        for q in s.held_back[i].queries {
+            if is_renewing(s, q) && s.now < s.held_back[i].from_ns + SETTLE_NS { left.push(q) }
+        }
+        if left.is_empty() {
+            let .Ok(h) = (try s.held_back.remove(i)) else { return }
+            deliver(mut s, h.job, h.tail)
+        } else {
+            s.held_back[i].queries = move left
+            i += 1
+        }
+    }
+    if s.joining.is_empty() { return }
+    let still: Vec<Joining> = []
+    Vec.drain_with<Joining>(std.mem.take(mut s.joining)) { move x =>
+        if is_renewing(s, x.query) && s.now < x.from_ns + SETTLE_NS {
+            still.push(move x)
+            return
+        }
+        for i in 0..s.conns[x.slot].subs.len() {
+            if s.conns[x.slot].subs[i].id == x.id && s.conns[x.slot].subs[i].query == x.query {
+                s.conns[x.slot].subs[i].changed = true
+                s.active.push(x.slot)
+            }
+        }
+    }
+    s.joining = move still
+}
+
+priv fn is_renewing(s: Server, q: u64) -> bool {
+    for x in s.slow {
+        if x.renews is .Some(at) && at == q { return true }
+    }
+    false
+}
+
+/// Keeps the answer to a socket's write until the client's live queries have run again. Returns whether it has to.
+priv fn hold_back(mut s: Server, a: Answered) -> bool {
+    if s.app.remote is .None || !a.job.socket || !(a.job.what is .Mutation) { return false }
+    let queries: Vec<u64> = []
+    for x in s.slow {
+        if x.renews is .Some(q) {
+            for sub in s.conns[a.job.slot].subs {
+                if sub.query == q && !queries.contains(q) { queries.push(q) }
+            }
+        }
+    }
+    if queries.is_empty() { return false }
+    s.held_back.push(Held { job: a.job.clone(), tail: a.tail.clone(), since: s.writes, queries: move queries, from_ns: s.now })
+    true
+}
+
+/// Asks again for what the database couldn't answer, and gives up on what has waited too long for its turn there.
+priv fn look_after_remote(mut s: Server, mut all: Vec<onebase.slow.Found>, lines: onebase.app.Lines) needs { onebase.engine.Js, std.tasks.Tasks } {
+    if !s.retry.is_empty() && s.now - s.retried > RETRY_NS {
+        s.retried = s.now
+        let queries: Vec<u64> = []
+        for (q, key) in std.mem.take(mut s.retry) {
+            if s.hub.queries[q].key == key && !s.hub.queries[q].watchers.is_empty() { queries.push(q) }
+        }
+        renew(mut s, queries, lines)
+    }
+    for x in s.slow {
+        if !x.started && s.now > x.asked_ns + PATIENCE_NS {
+            all.push(onebase.slow.Found { number: x.number, answer: onebase.app.Answer { tail: onebase.app.NO_ANSWER, reads: [], lost: true }, ns: 0 })
+        }
+    }
+}
+
+/// The database was away when this live query ran.
+priv fn try_again(mut s: Server, q: u64) {
+    if s.retry.is_empty() { s.retried = s.now }
+    for (at, _) in s.retry {
+        if at == q { return }
+    }
+    s.retry.push((q, s.hub.queries[q].key.clone()))
+}
+
+/// `all`: the answers from the first engine.
+priv fn take_slow(mut s: Server, move all: Vec<onebase.slow.Found>, lines: onebase.app.Lines) needs { onebase.engine.Js, std.tasks.Tasks } {
+    let remote = s.app.remote is .Some(_)
+    if remote { look_after_remote(mut s, mut all, lines) } else { let _ = lines.from_slow.drain(mut all) }
+    if all.is_empty() { return }
+    Vec.drain_with<onebase.slow.Found>(move all) { move f =>
+        let place: Option<u64> = .None
+        for i in 0..s.slow.len() {
+            if s.slow[i].number == f.number { place = .Some(i) }
+        }
+        let .Some(at) = place else { return }
+        let .Ok(x) = (try s.slow.remove(at)) else { return }
+        let replaced = x.started && x.code != s.app.code
+        if remote {
+            if x.started { s.running -= 1 }
+            if x.reader is .Some(at) { s.readers[at].running -= 1 }
+            // With other code, what was a query may not be one.
+            if (f.answer.again || replaced) && x.renews is .None && x.ask.who.starts_with("\"") {
+                for j in x.jobs { go_long(mut s, j.slot) }
+                return
+            }
+        } else if replaced {} else if f.ns < FINE_NS && !f.answer.late { let _ = s.slow_paths.remove(x.ask.path) } else { too_slow(mut s, x.ask.path) }
+        if replaced {
+            // By now there's other code, and nobody gets what the old one said.
+            if x.renews is .Some(q) {
+                if s.hub.queries[q].key == x.key && !s.hub.queries[q].watchers.is_empty() { renew(mut s, [q], lines) }
+                return
+            }
+            for j in x.jobs {
+                let again = j.clone()
+                if again.what is .Read { again.what = what_of(s.app, j.path, j.kind) }
+                again.slow = false
+                s.jobs.push(move again)
+            }
+            return
+        }
+        note_made(mut s, f.answer.tail.len())
+        note_size(mut s, x.ask.path, f.answer.tail.len())
+        let old = x.version != s.version
+        for r in f.answer.reads {
+            let at: Option<u64> = s.written.get_cloned_str(r)
+            if (at ?? 0) > x.since { old = true }
+        }
+        if x.renews is .Some(q) {
+            for i in 0..s.held_back.len() {
+                if f.answer.lost || x.since >= s.held_back[i].since { s.held_back[i].queries.retain { at => at != q } }
+            }
+            if s.hub.queries[q].key != x.key || s.hub.queries[q].watchers.is_empty() { return }
+            if f.answer.lost {
+                // What everyone has is the newest there is.
+                try_again(mut s, q)
+                return
+            }
+            renewed(mut s, q, f.answer)
+            if old && s.hub.queries[q].key == x.key && !s.hub.queries[q].watchers.is_empty() { renew(mut s, [q], lines) }
+            return
+        }
+        let again: Option<u64> = .None
+        let place = onebase.texts.Place {}
+        // It ran for the first of them.
+        for i in 1..x.jobs.len() {
+            if !(x.jobs[i].what is .Sub) && s.conns[x.jobs[i].slot].who == x.ask.who { note_known(mut s, x.jobs[i]) }
+        }
+        for j in x.jobs {
+            if s.conns[j.slot].who != x.ask.who {
+                // It has become somebody else.
+                s.jobs.push(j.clone())
+            } else if j.what is .Sub {
+                let q = s.hub.find(x.ask) ?? s.hub.learn(x.ask, f.answer.clone())
+                watch(mut s, j, q)
+                if f.answer.lost { try_again(mut s, q) }
+                if old { again = .Some(q) }
+            } else {
+                if full(s) { deliver(mut s, j, onebase.app.NO_ROOM) } else { deliver_shared(mut s, j, f.answer.tail, mut place) }
+            }
+        }
+        if again is .Some(q) { renew(mut s, [q], lines) }
+    }
+    if s.slow.is_empty() { s.written.clear() }
+}
+
+// ---------- The call log ----------
+
+/// A query that was answered with what was there.
+priv struct Known { path: str, socket: bool, at_ns: u64 }
+
+priv fn note_known(mut s: Server, j: Job) {
+    let n: Option<u64> = s.known.get_cloned_str(j.path)
+    let _ = s.known.put(j.path.clone(), (n ?? 0) + 1)
+    if s.known_first.len() < MOST_LOGGED { s.known_first.push(Known { path: j.path.clone(), socket: j.socket, at_ns: s.now }) }
+}
+
+priv fn has_news(s: Server) -> bool { s.app.ran() != s.logged || !s.known.is_empty() }
+
+/// Tells the first engine, which has the log: see log.ts.
+priv fn tell_log(mut s: Server, lines: onebase.app.Lines) needs { onebase.engine.Js } {
+    s.logged_ns = s.now
+    if s.app.ran() != s.logged {
+        s.app.tell_log(lines)
+        s.logged = s.app.ran()
+    }
+    if s.known.is_empty() { return }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"known\":[")
+    let first = true
+    s.known.for_each { path, n =>
+        out.push_str(if first { "[" } else { ",[" })
+        std.json.push_str(mut out, path)
+        out.push_str(",$n]")
+        first = false
+    }
+    out.push_str("],\"records\":[")
+    first = true
+    for k in s.known_first {
+        out.push_str(if first { "[" } else { ",[" })
+        std.json.push_str(mut out, k.path)
+        out.push_str(",${if k.socket { "\"client\"" } else { "\"http\"" }},${(s.now - k.at_ns) / 1_000_000}]")
+        first = false
+    }
+    out.push_str("]}")
+    s.known.clear()
+    s.known_first.clear()
+    onebase.app.log(move out, lines)
+}
+
+/// Answers one job whose result is kept. `spent`: results this round may be done with.
+priv fn read(mut s: Server, j: Job, mut spent: Vec<u64>, lines: onebase.app.Lines) needs { onebase.engine.Js } {
+    if j.what is .Unsub {
+        unsubscribe(mut s, j)
+        return
+    }
+    // The same number again replaces the subscription.
+    if j.what is .Sub {
+        unsubscribe(mut s, j)
+        if j.wait_ms > 0 {
+            let update = "{\"type\":\"update\",\"id\":${j.id},${onebase.app.failure(s.limiter.why(j.wait_ms), .None)}"
+            start_frame(mut s.conns[j.slot].tx, update.len())
+            s.conns[j.slot].tx.push_str(update)
+            s.active.push(j.slot)
+            s.refused.push(Refused { job: j.clone(), at_ns: s.now + j.wait_ms * 1_000_000 })
+            return
+        }
+    }
+    let ask = ask_of(s, j)
+    let known = s.hub.find(ask)
+    if full(s) && (known is .None || j.what is .Cached) {
+        // A subscription waits until there's room.
+        if j.what is .Sub { s.waiting.push(j.clone()) } else { deliver(mut s, j, onebase.app.NO_ROOM) }
+        return
+    }
+    if known is .None && is_slow(s, ask.path) {
+        park(mut s, j, lines)
+        return
+    }
+    let q = known ?? {
+        // Somebody else asked for it this round, and the result turned out to be only for them; or it was just forgotten.
+        let answer = s.app.run_one(ask)
+        if answer.late {
+            too_slow(mut s, ask.path)
+            park(mut s, j, lines)
+            return
+        }
+        s.hub.learn(ask, move answer)
+    }
+    if j.what is .Sub {
+        watch(mut s, j, q)
+        if s.app.remote is .Some(_) && is_renewing(s, q) {
+            // Whoever has just written must find that here.
+            let last = s.conns[j.slot].subs.len() - 1
+            s.conns[j.slot].subs[last].changed = false
+            s.joining.push(Joining { slot: j.slot, id: j.id.clone(), query: q, from_ns: s.now })
+        }
+    } else {
+        if is_large(s.hub.queries[q].tail) {
+            let at = text_of(mut s.hub, mut s.texts, q)
+            hand_text(mut s, j, at)
+        } else {
+            deliver(mut s, j, s.hub.queries[q].tail)
+            note_made(mut s, s.hub.queries[q].tail.len())
+        }
+        if s.hub.hand_out(q) { note_known(mut s, j) }
+        if s.hub.queries[q].wanted == 1 {
+            s.hub.queries[q].wanted = 0
+            let_go(mut s, q)
+        } else {
+            if s.hub.queries[q].wanted > 1 { s.hub.queries[q].wanted -= 1 }
+            spent.push(q)
+        }
+    }
+}
+
+priv fn watch(mut s: Server, j: Job, q: u64) {
+    s.hub.watch(q, j.slot, j.id, s.conns[j.slot].who)
+    s.conns[j.slot].subs.push(Sub { id: j.id.clone(), query: q, changed: true })
+    s.active.push(j.slot)
+}
+
+priv fn unsubscribe(mut s: Server, j: Job) {
+    for i in 0..s.slow.len() { s.slow[i].jobs.retain { w => w.slot != j.slot || w.id != j.id || !(w.what is .Sub) } }
+    s.waiting.retain { w => w.slot != j.slot || w.id != j.id }
+    s.refused.retain { r => r.job.slot != j.slot || r.job.id != j.id }
+    for i in 0..s.conns[j.slot].subs.len() {
+        if s.conns[j.slot].subs[i].id == j.id {
+            let q = s.conns[j.slot].subs[i].query
+            s.hub.unwatch(q, j.slot, j.id)
+            let _ = try s.conns[j.slot].subs.remove(i)
+            return
+        }
+    }
+}
+
+/// Forgets a result that isn't kept, but not while it's on its way to somebody: it's there anyway, for whoever asks next.
+priv fn let_go(mut s: Server, q: u64) {
+    if s.texts.has(s.hub.queries[q].place) && s.hub.holds(q) {
+        if !s.on_their_way.contains(q) { s.on_their_way.push(q) }
+    } else { s.hub.let_go(q) }
+}
+
+/// Whether it isn't copied for each client. Errors are, as over HTTP they're put in other words.
+priv fn is_large(tail: str) -> bool { tail.len() > LARGE && tail.starts_with(onebase.app.OK_START) }
+
+/// The text of a watched or kept query's result, for one more who gets it.
+priv fn text_of(mut hub: onebase.live.Hub, mut texts: onebase.texts.Texts, q: u64) -> u64 {
+    if texts.again(hub.queries[q].place) is .Some(at) { return at }
+    let at = texts.add(hub.queries[q].tail, true)
+    hub.queries[q].place = texts.place(at)
+    at
+}
+
+/// As `deliver`, for one of several who get the same. `place`: where it is, once somebody has it.
+priv fn deliver_shared(mut s: Server, j: Job, tail: str, mut place: onebase.texts.Place) {
+    if !is_large(tail) {
+        deliver(mut s, j, tail)
+        return
+    }
+    let at = s.texts.again(place) ?? s.texts.add(tail, false)
+    place = s.texts.place(at)
+    hand_text(mut s, j, at)
+}
+
+/// Answers a job with a text that's held for it.
+priv fn hand_text(mut s: Server, j: Job, at: u64) {
+    if j.socket {
+        s.conns[j.slot].results.push(Reply { start: "{\"type\":\"result\",\"requestId\":${j.id},", text: .Some(at) })
+    } else {
+        respond_large(mut s.conns[j.slot], s.texts, at, onebase.app.OK_START.len(), s.now)
+        free_conn(mut s, j.slot)
+    }
+    s.active.push(j.slot)
+}
+
+priv fn deliver(mut s: Server, j: Job, tail: str) {
+    if is_large(tail) {
+        let at = s.texts.add(tail, false)
+        hand_text(mut s, j, at)
+        return
+    }
+    if j.socket {
+        s.conns[j.slot].results.push(Reply { start: "{\"type\":\"result\",\"requestId\":${j.id},$tail" })
+    } else {
+        respond_tail(mut s.conns[j.slot], tail)
+        free_conn(mut s, j.slot)
+    }
+    s.active.push(j.slot)
+}
+
+/// Marks a query's new result for everyone watching it.
+priv fn mark_changed(mut s: Server, q: u64) {
+    for w in 0..s.hub.queries[q].watchers.len() {
+        let slot = s.hub.queries[q].watchers[w].slot
+        for i in 0..s.conns[slot].subs.len() {
+            if s.conns[slot].subs[i].query == q { s.conns[slot].subs[i].changed = true }
+        }
+        s.active.push(slot)
+    }
+}
+
+// ---------- Sending ----------
+
+const UPDATE_START: str = "{\"type\":\"update\",\"id\":"
+const TRANSITION_START: str = "{\"type\":\"transition\",\"updates\":["
+const TRANSITION_RESULTS: str = "],\"results\":["
+
+/// Starts a text message of `n` bytes. What a server sends isn't masked.
+priv fn start_frame(mut tx: std.bytes.Bytes, n: u64) {
+    // What's large isn't put there.
+    tx.reserve(std.num.min(n, LARGE) + 10)
+    tx.push_byte(0x81)
+    if n < 126 {
+        tx.push_byte(n.to_u8())
+    } else if n < 65_536 {
+        tx.push_byte(126)
+        tx.push_u16_be(n.to_u16())
+    } else {
+        tx.push_byte(127)
+        tx.push_u64_be(n)
+    }
+}
+
+priv fn update_len(sub: Sub, tail: str) -> u64 { UPDATE_START.len() + sub.id.len() + 1 + tail.len() }
+
+priv fn push_update(mut c: Conn, sub: Sub, mut hub: onebase.live.Hub, mut texts: onebase.texts.Texts, now: u64) {
+    c.tx.push_str(UPDATE_START)
+    c.tx.push_str(sub.id)
+    c.tx.push_byte(',')
+    if is_large(hub.queries[sub.query].tail) {
+        let at = text_of(mut hub, mut texts, sub.query)
+        attach(mut c, texts, at, 0, now)
+    } else { c.tx.push_str(hub.queries[sub.query].tail) }
+}
+
+priv fn reply_len(r: Reply, texts: onebase.texts.Texts) -> u64 { r.start.len() + if r.text is .Some(at) { texts.len(at) } else { 0 } }
+
+priv fn push_reply(mut c: Conn, r: Reply, texts: onebase.texts.Texts, now: u64) {
+    c.tx.push_str(r.start)
+    if r.text is .Some(at) { attach(mut c, texts, at, 0, now) }
+}
+
+/// Turns this round's answers and changed queries into messages. An answer and the updates it caused go
+/// out as one.
+priv fn pack(mut c: Conn, mut hub: onebase.live.Hub, mut texts: onebase.texts.Texts, now: u64) {
+    let results = std.mem.take(mut c.results)
+    let changed: u64 = 0
+    // A client that's behind gets its updates once it has caught up.
+    if unsent(c) <= BEHIND {
+        for sub in c.subs {
+            if sub.changed { changed += 1 }
+        }
+    }
+    if changed == 0 || results.is_empty() || results[0].start.starts_with("{\"type\":\"auth\"") {
+        for r in results {
+            start_frame(mut c.tx, reply_len(r, texts))
+            push_reply(mut c, r, texts, now)
+        }
+        if changed > 0 { push_updates(mut c, mut hub, mut texts, now) }
+        return
+    }
+    let n = TRANSITION_START.len() + TRANSITION_RESULTS.len() + 2 + (changed - 1) + (results.len() - 1)
+    for sub in c.subs {
+        if sub.changed { n += update_len(sub, hub.queries[sub.query].tail) }
+    }
+    for r in results { n += reply_len(r, texts) }
+    start_frame(mut c.tx, n)
+    c.tx.push_str(TRANSITION_START)
+    let first = true
+    for i in 0..c.subs.len() {
+        if !c.subs[i].changed { continue }
+        c.subs[i].changed = false
+        if !first { c.tx.push_byte(',') }
+        first = false
+        let sub = c.subs[i].clone()
+        push_update(mut c, sub, mut hub, mut texts, now)
+    }
+    c.tx.push_str(TRANSITION_RESULTS)
+    for i in 0..results.len() {
+        if i > 0 { c.tx.push_byte(',') }
+        push_reply(mut c, results[i], texts, now)
+    }
+    c.tx.push_str("]}")
+}
+
+/// Sends every changed query as a message of its own.
+priv fn push_updates(mut c: Conn, mut hub: onebase.live.Hub, mut texts: onebase.texts.Texts, now: u64) {
+    for i in 0..c.subs.len() {
+        if !c.subs[i].changed { continue }
+        c.subs[i].changed = false
+        let sub = c.subs[i].clone()
+        start_frame(mut c.tx, update_len(sub, hub.queries[sub.query].tail))
+        push_update(mut c, sub, mut hub, mut texts, now)
+    }
+}
+
+/// Sends a part of the file. What the client doesn't take now, it gets when it's ready for more.
+/// Parts of files have come from the disk.
+priv fn go_on(mut s: Server) needs { onebase.engine.Js } {
+    let id = onebase.engine.Js.file_fetched()
+    while id >= 0 {
+        let slot = id.to_u64()
+        // Should it be somebody else by now, that one may have to wait for the disk this once.
+        if s.conns[slot].file > 0 {
+            s.files[(s.conns[slot].file - 1).to_u64()].disk = .Fetched
+            s.active.push(slot)
+        }
+        id = onebase.engine.Js.file_fetched()
+    }
+}
+
+priv fn flush_file(mut s: Server, fds: Vec<Option<std.os.Fd>>, slot: u64) needs { onebase.engine.Js } {
+    let at = (s.conns[slot].file - 1).to_u64()
+    let file = s.files[at]
+    if file.disk is .Fetching { return }
+    if file.left > 0 {
+        let most = std.num.min(file.left, FILE_PART)
+        // Everybody else would wait for the disk with us.
+        if file.disk is .Unknown { most = onebase.engine.Js.file_there(file.fd, file.at.to_i64(), most) }
+        if most == 0 {
+            s.files[at].disk = .Fetching
+            onebase.engine.Js.file_fetch(slot.to_i64(), file.fd, file.at.to_i64(), std.num.min(file.left, FILE_PART))
+            return
+        }
+        s.files[at].disk = .Unknown
+        let n: i64 = if fds[slot] is .Some(to) { onebase.engine.Js.file_send(to.borrow().raw_fd(), file.fd, file.at.to_i64(), most) } else { -1 }
+        if n < 0 {
+            s.conns[slot].dead = true
+            return
+        }
+        if n > 0 { s.conns[slot].seen_ns = s.now }
+        s.files[at].at += n.to_u64()
+        s.files[at].left -= n.to_u64()
+        if s.files[at].left > 0 { return }
+    }
+    drop_file(mut s, slot)
+    free_conn(mut s, slot)
+}
+
+priv fn flush(mut s: Server, fds: Vec<Option<std.os.Fd>>, mut poller: std.sys.Poller, slot: u64) needs { std.sys.Net, std.sys.Poll, onebase.engine.Js } {
+    // What's large goes in turns, or everybody else would wait for all of it.
+    let blocked = false
+    let turn: u64 = 0
+    while !blocked && !s.conns[slot].ahead.is_empty() {
+        if turn >= TURN || s.sent_now >= TURNS {
+            blocked = true
+            break
+        }
+        let at = s.conns[slot].sent
+        let before = s.conns[slot].ahead[0].before.len()
+        let .Some(fd) = fds[slot] else { return }
+        let to = fd.borrow().raw_fd()
+        let n = if at < before { onebase.engine.Js.send_some(to, s.conns[slot].ahead[0].before.view_range(at, before), before - at) }
+            else { s.texts.send(to, s.conns[slot].ahead[0].text, s.conns[slot].ahead[0].start + at - before, TURN) }
+        if n < 0 {
+            s.conns[slot].dead = true
+            return
+        }
+        if n == 0 {
+            blocked = true
+            break
+        }
+        turn += n.to_u64()
+        s.sent_now += n.to_u64()
+        s.conns[slot].sent += n.to_u64()
+        s.conns[slot].took_ns = s.now
+        if s.conns[slot].phase is .Http { s.conns[slot].seen_ns = s.now }
+        if s.conns[slot].sent == s.conns[slot].ahead[0].size {
+            s.texts.release(s.conns[slot].ahead[0].text)
+            let _ = try s.conns[slot].ahead.remove(0)
+            s.conns[slot].sent = 0
+        }
+    }
+    while !blocked && s.conns[slot].sent < s.conns[slot].tx.len() {
+        let sent = if fds[slot] is .Some(fd) { try std.sys.Net.send_from(fd, s.conns[slot].tx, s.conns[slot].sent) } else { return }
+        match sent {
+            .Ok(n) => {
+                s.conns[slot].sent += n
+                if s.conns[slot].phase is .Http { s.conns[slot].seen_ns = s.now }
+            }
+            .Err(e) => {
+                if !would_block(e) {
+                    s.conns[slot].dead = true
+                    return
+                }
+                break
+            }
+        }
+    }
+    let left = unsent(s.conns[slot])
+    // Little by little, so that short messages don't lead to one each.
+    if s.conns[slot].parts && s.conns[slot].unsaid >= SAY && left < SAY {
+        s.notes.push("{\"more\":${s.conns[slot].asked},\"bytes\":${s.conns[slot].unsaid}}")
+        s.conns[slot].unsaid = 0
+    }
+    if left == 0 {
+        s.conns[slot].tx = std.bytes.Bytes.new()
+        s.conns[slot].sent = 0
+        // It has caught up: send what it missed.
+        push_updates(mut s.conns[slot], mut s.hub, mut s.texts, s.now)
+        if unsent(s.conns[slot]) > 0 {
+            flush(mut s, fds, mut poller, slot)
+            return
+        }
+        if s.conns[slot].file > 0 {
+            flush_file(mut s, fds, slot)
+            if s.conns[slot].dead { return }
+        }
+        if s.conns[slot].phase is .Http && s.conns[slot].file == 0 && !s.conns[slot].busy && s.conns[slot].rx.len() > 0 && !s.conns[slot].resuming {
+            if s.conns[slot].deaf && s.conns[slot].chunks == 0 { hears(mut s, slot) }
+            s.conns[slot].resuming = true
+            s.resumed.push(slot)
+        }
+        if s.conns[slot].closing && s.conns[slot].file == 0 {
+            s.conns[slot].dead = true
+            return
+        }
+    } else if left > MAX_UNSENT && !(s.conns[slot].phase is .Http) {
+        s.conns[slot].dead = true
+        return
+    }
+    let want = left > 0 || (s.conns[slot].file > 0 && !(s.files[(s.conns[slot].file - 1).to_u64()].disk is .Fetching))
+    // The poller always asks for something, so a connection that's only waiting isn't there.
+    let out = s.conns[slot].deaf && !want
+    if want == s.conns[slot].want_write && s.conns[slot].deaf == s.conns[slot].unheard { return }
+    let was_out = s.conns[slot].unheard && !s.conns[slot].want_write
+    s.conns[slot].want_write = want
+    s.conns[slot].unheard = s.conns[slot].deaf
+    let interest: std.sys.Interest = if s.conns[slot].deaf { std.sys.Interest.of(.Writable) } else if want { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }
+    if fds[slot] is .Some(fd) {
+        let done = if out { try std.sys.Poll.deregister_fd(mut poller, fd.borrow()) }
+            else if was_out { try std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: slot }, interest) }
+            else { try std.sys.Poll.modify_fd(mut poller, fd.borrow(), std.sys.Token { raw: slot }, interest) }
+        if done is .Err(_) { s.conns[slot].dead = true }
+    }
+}

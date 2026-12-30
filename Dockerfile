@@ -3,6 +3,9 @@
 FROM oven/bun:1.5.0 AS build
 WORKDIR /src
 COPY package.json bun.lock tsconfig.json ./
+# The lockfile covers the workspaces, so a frozen install needs their manifests (.dockerignore
+# leaves out the rest of packages/).
+COPY packages ./packages
 RUN bun install --frozen-lockfile
 COPY src ./src
 COPY scripts ./scripts

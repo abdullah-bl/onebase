@@ -38,5 +38,5 @@ onebase_data
 .onebase
 conv_data
 
-# site build: checkout of github.com/abdullah-bl/onebase-components
+# an old checkout of onebase-components, from before the packages moved to packages/
 site/.components

@@ -6,7 +6,7 @@ import { mkdirSync, statSync } from "node:fs";
 import { dirname } from "node:path";
 import { describeFullDisk, diskRoom, StorageFullError } from "./disk";
 import { mysqlDialect, newId, postgresDialect, sqliteDialect, vector32, vectorDistanceCos, type Dialect } from "./dialect";
-import { unguardedFetch } from "./guard";
+import { alreadyFinished, unguardedFetch } from "./guard";
 import { VectorCache, withVectorCache } from "./vectors";
 
 export type Row = Record<string, any>;
@@ -33,8 +33,12 @@ export interface Driver {
   init(): Promise<void>;
   /** Runs `fn` on a consistent read-only snapshot. */
   read<T>(fn: (tx: Exec) => Promise<T>): Promise<T>;
-  /** Runs `fn` in a serializable read-write transaction. It may be retried on conflicts. */
-  write<T>(fn: (tx: Exec) => Promise<T>): Promise<T>;
+  /**
+   * Runs `fn` in a serializable read-write transaction. It may be retried on conflicts.
+   * `committed` (pipelined drivers only) is called once it has committed, before the next write
+   * starts; if it throws, so does the write, which stays committed.
+   */
+  write<T>(fn: (tx: Exec) => Promise<T>, committed?: (result: T) => void): Promise<T>;
   /** Sends a message to other instances once the transaction commits. */
   publish?(tx: Exec, message: string): Promise<void>;
   /** Receives messages published by any instance (including this one). */
@@ -55,6 +59,10 @@ export class SerialQueue {
     this.tail = result.catch(() => {});
     return result;
   }
+  /** As Semaphore's: here nothing ever runs at the same time. */
+  runAlone<T>(fn: () => Promise<T>): Promise<T> {
+    return this.run(fn);
+  }
 }
 
 /** Runs at most `limit` tasks at once; the rest wait in order. */
@@ -65,21 +73,61 @@ export class Semaphore {
   constructor(readonly limit: number) {}
 
   async run<T>(fn: () => Promise<T>): Promise<T> {
-    if (this.active < this.limit) this.active++;
-    else await new Promise<void>((resolve) => this.waiting.push(resolve));
+    await this.acquire();
     try {
       return await fn();
     } finally {
-      // Hand the slot straight to the next waiter, so a new caller can't take it first.
-      const next = this.waiting.shift();
-      if (next) next();
-      else this.active--;
+      this.release();
     }
+  }
+
+  /** Runs `fn` with nothing else running: after what was asked for before it, and before the rest. */
+  async runAlone<T>(fn: () => Promise<T>): Promise<T> {
+    // Every slot, asked for at once: they come in order, so two of these can't each hold half.
+    await Promise.all(Array.from({ length: this.limit }, () => this.acquire()));
+    try {
+      return await fn();
+    } finally {
+      for (let i = 0; i < this.limit; i++) this.release();
+    }
+  }
+
+  private async acquire(): Promise<void> {
+    if (this.active < this.limit) this.active++;
+    else await new Promise<void>((resolve) => this.waiting.push(resolve));
+  }
+
+  private release() {
+    // Hand the slot straight to the next waiter, so a new caller can't take it first.
+    const next = this.waiting.shift();
+    if (next) next();
+    else this.active--;
   }
 }
 
-/** Runs `fn` in a savepoint: its writes are undone if it throws. Works on every driver. */
-export async function savepoint<T>(tx: Exec, fn: () => Promise<T>): Promise<T> {
+/**
+ * Runs `fn` with a `tx` that refuses every statement once `fn` is done. A call nobody awaited can
+ * come that late, and would run outside of any transaction, or in somebody else's.
+ */
+export async function whileOpen<T>(tx: Exec, fn: (tx: Exec) => Promise<T>): Promise<T> {
+  let open = true;
+  try {
+    return await fn({
+      all: (sql, params) => (open ? tx.all(sql, params) : Promise.reject(alreadyFinished())),
+      get: (sql, params) => (open ? tx.get(sql, params) : Promise.reject(alreadyFinished())),
+      run: (sql, params) => (open ? tx.run(sql, params) : Promise.reject(alreadyFinished())),
+    });
+  } finally {
+    open = false;
+  }
+}
+
+/**
+ * Runs `fn` in a savepoint: its writes are undone if it throws. Works on every driver. Savepoints
+ * are a stack, so two of them must never overlap (see turns.ts). `lost` is called if the writes
+ * couldn't be undone, because the database has ended the transaction: it mustn't commit then.
+ */
+export async function savepoint<T>(tx: Exec, fn: () => Promise<T>, lost: (err: unknown) => void): Promise<T> {
   const name = `sp_${newId()}`;
   await tx.run(`SAVEPOINT ${name}`);
   try {
@@ -87,8 +135,12 @@ export async function savepoint<T>(tx: Exec, fn: () => Promise<T>): Promise<T> {
     await tx.run(`RELEASE SAVEPOINT ${name}`);
     return result;
   } catch (err) {
-    await tx.run(`ROLLBACK TO SAVEPOINT ${name}`);
-    await tx.run(`RELEASE SAVEPOINT ${name}`);
+    try {
+      await tx.run(`ROLLBACK TO SAVEPOINT ${name}`);
+      await tx.run(`RELEASE SAVEPOINT ${name}`);
+    } catch {
+      lost(err);
+    }
     throw err;
   }
 }
@@ -447,13 +499,13 @@ export class SqliteDriver implements Driver {
     if (this.reader === this.writer) {
       return this.writes.run(() => {
         this.commitGroup();
-        return fn(this.exec(this.writer));
+        return whileOpen(this.exec(this.writer), fn);
       });
     }
     return this.reads.run(async () => {
       this.reader.run("BEGIN");
       try {
-        return await fn(this.exec(this.reader));
+        return await whileOpen(this.exec(this.reader), fn);
       } finally {
         this.reader.run("COMMIT");
       }
@@ -464,8 +516,9 @@ export class SqliteDriver implements Driver {
    * Group commit: writes queued behind each other share one transaction, each in a savepoint so
    * a failing one is undone alone. The group commits a turn after no write is waiting (or once
    * it's grown big or old), and only then are its callers answered, so N writes cost one fsync.
+   * A write with something to do once it's committed closes its group itself.
    */
-  write<T>(fn: (tx: Exec) => Promise<T>): Promise<T> {
+  write<T>(fn: (tx: Exec) => Promise<T>, onCommitted?: (result: T) => void): Promise<T> {
     this.waitingWrites++;
     const done = this.writes.run(async () => {
       this.waitingWrites--;
@@ -480,7 +533,7 @@ export class SqliteDriver implements Driver {
       let result: T;
       const own: { lost?: unknown } = {};
       try {
-        result = await fn(this.exec(this.writer, own));
+        result = await whileOpen(this.exec(this.writer, own), fn);
         if (own.lost) throw own.lost;
         this.writer.run("RELEASE onebase_write");
       } catch (caught) {
@@ -496,7 +549,8 @@ export class SqliteDriver implements Driver {
         throw err;
       }
       const committed = new Promise<void>((resolve, reject) => this.group.push({ resolve, reject }));
-      this.endGroupIfDone();
+      if (!onCommitted) this.endGroupIfDone();
+      else if (this.commitGroup()) onCommitted(result);
       return { result, committed };
     });
     return done.then(async ({ result, committed }) => {
@@ -526,18 +580,18 @@ export class SqliteDriver implements Driver {
     });
   }
 
-  /** Commits the open group, if any, and answers its writes. Runs on the write queue. */
-  private commitGroup() {
+  /** Commits the open group, if any, and answers its writes. False if it failed. Runs on the write queue. */
+  private commitGroup(): boolean {
     if (this.groupTurn) {
       clearImmediate(this.groupTurn);
       this.groupTurn = null;
     }
-    if (!this.writer.inTransaction) return;
+    if (!this.writer.inTransaction) return true;
     try {
       this.writer.run("COMMIT");
     } catch (err) {
       this.failGroup(this.explained(err));
-      return;
+      return false;
     }
     const group = this.group;
     this.group = [];
@@ -547,6 +601,7 @@ export class SqliteDriver implements Driver {
     if (Math.floor(before / OPTIMIZE_EVERY_WRITES) !== Math.floor(this.writeCount / OPTIMIZE_EVERY_WRITES)) {
       void this.optimize().catch(() => {}); // queued behind the writes waiting now
     }
+    return true;
   }
 
   private failGroup(err: unknown) {
@@ -593,10 +648,16 @@ export class SqliteDriver implements Driver {
 
 const CHANNEL = "onebase_commits";
 
+const converted = new Map<string, string>();
 /** Converts `?` placeholders to $1, $2... (our SQL never has `?` inside literals). */
-function numbered(sql: string): string {
+export function numbered(sql: string): string {
+  const known = converted.get(sql);
+  if (known !== undefined) return known;
   let i = 0;
-  return sql.replace(/\?/g, () => `$${++i}`);
+  const made = sql.replace(/\?/g, () => `$${++i}`);
+  // The same few come again and again. Those without a placeholder may have a name of their own in them.
+  if (i && converted.size < 1000) converted.set(sql, made);
+  return made;
 }
 
 export class PostgresDriver implements Driver {
@@ -634,7 +695,7 @@ export class PostgresDriver implements Driver {
   read<T>(fn: (tx: Exec) => Promise<T>): Promise<T> {
     return this.sql.begin(async (tx: any) => {
       await tx.unsafe("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY");
-      return fn(this.exec(tx));
+      return whileOpen(this.exec(tx), fn);
     }) as Promise<T>;
   }
 
@@ -644,7 +705,7 @@ export class PostgresDriver implements Driver {
       () =>
         this.sql.begin(async (tx: any) => {
           await tx.unsafe("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE");
-          return fn(this.exec(tx));
+          return whileOpen(this.exec(tx), fn);
         }) as Promise<T>,
       (err: any) => err?.errno === "40001" || err?.errno === "40P01",
     );
@@ -757,16 +818,15 @@ export class LibsqlDriver implements Driver {
     const { createClient } = await import("@libsql/client/web");
     // Queries run inside mutations, where user code may not call fetch().
     this.client = createClient({ url: this.url, authToken: this.authToken, fetch: unguardedFetch });
-    await this.client.batch(
-      [...this.dialect.ddl, "CREATE TABLE IF NOT EXISTS _commits (id TEXT PRIMARY KEY, at REAL NOT NULL, payload TEXT NOT NULL)"],
-      "write",
-    );
+    const ddl = [...this.dialect.ddl, "CREATE TABLE IF NOT EXISTS _commits (id TEXT PRIMARY KEY, at REAL NOT NULL, payload TEXT NOT NULL)"];
+    // Another server may be writing while this one starts.
+    await retrying(() => this.client.batch(ddl, "write"), libsqlRetryable);
   }
 
   private async transaction<T>(mode: "read" | "write", fn: (tx: Exec) => Promise<T>): Promise<T> {
     const tx = await this.client.transaction(mode);
     try {
-      const result = await fn(this.exec(tx));
+      const result = await whileOpen(this.exec(tx), fn);
       await tx.commit();
       return result;
     } catch (err) {
@@ -821,9 +881,11 @@ function onDuplicateKey(sql: string): string {
   );
 }
 
+const MYSQL_DEADLOCK = 1213;
+
 /** Deadlocks and lock wait timeouts: MySQL rolled the transaction back (or can be retried). */
 function mysqlRetryable(err: any): boolean {
-  return err?.errno === 1213 || err?.errno === 1205;
+  return err?.errno === MYSQL_DEADLOCK || err?.errno === 1205;
 }
 
 /**
@@ -851,8 +913,21 @@ export class MysqlDriver implements Driver {
     return `mysql://${u.host}${u.pathname}`;
   }
 
-  private exec(conn: any): Exec {
-    const run = async (sql: string, params: unknown[] = []) => conn.unsafe(onDuplicateKey(sql), params);
+  /**
+   * `own`: one transaction's own state. A deadlock makes MySQL undo the whole transaction, and a
+   * handler that caught it would go on writing outside of any. So from then on everything it tries
+   * fails with that same error.
+   */
+  private exec(conn: any, own: { lost?: unknown } = {}): Exec {
+    const run = async (sql: string, params: unknown[] = []) => {
+      if (own.lost) throw own.lost;
+      try {
+        return await conn.unsafe(onDuplicateKey(sql), params);
+      } catch (err) {
+        if ((err as any)?.errno === MYSQL_DEADLOCK) own.lost = err;
+        throw err;
+      }
+    };
     return {
       all: async (sql, params) => [...(await run(sql, params))],
       get: async (sql, params) => (await run(sql, params))[0] ?? null,
@@ -866,7 +941,9 @@ export class MysqlDriver implements Driver {
       await conn.unsafe(`SET SESSION sql_mode = '${MYSQL_MODE}', SESSION time_zone = '+00:00', SESSION transaction_isolation = '${isolation}'`);
       await conn.unsafe(start);
       try {
-        const result = await fn(this.exec(conn));
+        const own: { lost?: unknown } = {};
+        const result = await whileOpen(this.exec(conn, own), fn);
+        if (own.lost) throw own.lost;
         await conn.unsafe("COMMIT");
         return result;
       } catch (err) {

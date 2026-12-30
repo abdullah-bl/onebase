@@ -20,6 +20,7 @@ import { BACKFILL_BATCH, backfilled, coalesce, hookState, readProgress, writePro
 import { StorageFullError } from "./disk";
 import { applySchema, DatabaseImpl, OnebaseError, readerView, writerView, type ReadSet, type VectorSearchQuery, type Write } from "./database";
 import { isIdForTable, newId } from "./dialect";
+import { Turns } from "./turns";
 import { envNumber, savepoint, Semaphore, SerialQueue, SqliteDriver, type Driver, type Exec, type Row } from "./driver";
 import {
   CONFIRMED,
@@ -49,7 +50,6 @@ import { secretKey } from "./secrets";
 import {
   activeDeployment,
   activeDeploymentId,
-  forgetModule,
   getDeployment,
   previousDeployment,
   releaseModules,
@@ -289,6 +289,9 @@ const MAX_PRECHECK_WRITES = 100_000;
 /** What changed in a commit: exact writes, or (when too large to broadcast) just the tables. */
 export type CommitEvent = ({ writes: Write[]; tables?: undefined } | { tables: string[]; writes?: undefined }) & { settle?: Settle };
 
+/** `idle`: whether it has nothing to do about any commit at the moment. */
+export type CommitListener = ((event: CommitEvent) => Promise<void>) & { idle?: () => boolean };
+
 /**
  * Which live queries a write waits for before it returns: the ones subscribed by an owner (a
  * connection, so its client gets the result and its updates together), "all", or none.
@@ -325,6 +328,10 @@ export class FunctionError extends Error {
 type TxState = {
   tx: Exec;
   db: DatabaseImpl;
+  /** Whose turn it is to use the transaction, for the function it was opened for. */
+  turns: Turns;
+  /** Set when a nested mutation's writes couldn't be undone: the transaction must not commit. */
+  lost?: { error: unknown };
   writes: Write[];
   scheduled: boolean;
   afterCommit: (() => Promise<void> | void)[];
@@ -406,10 +413,10 @@ export class Runtime {
   codeGeneration = 0;
   private schedulerStarted = false;
   /** Mutations from this process run one at a time; other instances are handled by the driver. */
-  private readonly mutations: { run<T>(fn: () => Promise<T>): Promise<T> };
+  private readonly mutations: SerialQueue | Semaphore;
   /** Deploys and rollbacks, one at a time, so the code running is always the one recorded. */
   private readonly deploys = new SerialQueue();
-  private commitListeners: ((event: CommitEvent) => Promise<void>)[] = [];
+  private commitListeners: CommitListener[] = [];
   /** Scheduled jobs: the timer, claims, leases and recovery (scheduler.ts). */
   private readonly scheduler = new Scheduler(this);
   private uploadSweeper: ReturnType<typeof setInterval> | null = null;
@@ -842,8 +849,13 @@ export class Runtime {
   }
 
   /** Swaps in new code, restarts crons, and lets the HTTP layer re-run live queries. */
-  private async install(prepared: PreparedCode, deployment: Deployment | null) {
+  private install(prepared: PreparedCode, deployment: Deployment | null): Promise<void> {
     this.setCode(prepared, deployment);
+    return this.installed(deployment);
+  }
+
+  /** What follows setCode(). It writes (crons, hooks), so never call it while holding the writer. */
+  private async installed(deployment: Deployment | null) {
     // The replaced deployment's module is dropped from the module cache, so its memory can be
     // freed once the calls already running with it finish.
     releaseModules(deployment?.id ?? null);
@@ -1002,6 +1014,7 @@ export class Runtime {
         ? `The onebase CLI that pushed this didn't send its version, so it's older than this server (${VERSION}). Update it, so a version mismatch can be caught.`
         : versionWarning(builtWith);
     const schema = opts.dryRun ? this.dryRunSchema(opts.schema) : prepared!.catalog;
+    const deployment = toDeployment(stored);
     // The long part of a schema change, done before the transaction (and, for a dry run, instead of a long read).
     const prechecked = await this.precheckDocuments(schema);
     const apply = async (tx: Exec) => {
@@ -1013,11 +1026,12 @@ export class Runtime {
       if (this.driver.shared && this.driver.publish) await this.driver.publish(tx, JSON.stringify({ o: this.instanceId, d: stored.id }));
       return { indexes, warnings };
     };
-    // Queued with this process's mutations, so none of them runs between the check and the swap.
-    const { indexes, warnings } = await (opts.dryRun ? this.driver.read(apply) : this.withWriter(apply)).finally(() => this.endPrecheck());
-    const deployment = toDeployment(stored);
+    // The code is swapped before the writer moves on, so no mutation runs between the check and the
+    // swap: the old code would write to indexes that are gone, or not to the new ones.
+    const swap = () => this.setCode(prepared!, deployment);
+    const { indexes, warnings } = await (opts.dryRun ? this.driver.read(apply) : this.withWriterAlone(apply, swap)).finally(() => this.endPrecheck());
     if (!opts.dryRun) {
-      await this.install(prepared!, deployment);
+      await this.installed(deployment);
       this.log.info(`Deployment ${stored.id} is live: ${prepared!.functions.size} function(s).`);
     }
     if (!opts.dryRun && indexes.created.length) await this.driver.optimize?.();
@@ -1105,8 +1119,7 @@ export class Runtime {
         try {
           const stored = await this.driver.read((tx) => getDeployment(tx, running.id));
           if (!stored) throw new OnebaseError(`deployment ${running.id} is no longer stored`);
-          forgetModule(running.id); // so loading it runs its top level again
-          await this.install(await this.load(stored), toDeployment(stored));
+          await this.install(await this.load(stored), toDeployment(stored)); // runs its top level again
           this.log.info(`Environment variables changed: deployment ${running.id} reloaded.`);
           return { reload: "deployment" as const };
         } catch (err) {
@@ -1130,10 +1143,31 @@ export class Runtime {
 
   /** Runs `fn` in a write transaction, queued behind this process's mutations. */
   withWriter<T>(fn: (tx: Exec) => Promise<T>): Promise<T> {
+    const timed = this.timedWrite(fn);
     // A pipelined driver keeps the order itself, and lets queued writes share a commit.
+    if (this.driver.pipelined) return this.driver.write(timed);
+    return this.mutations.run(() => this.driver.write(timed));
+  }
+
+  /**
+   * withWriter() with no other write of this process running meanwhile, and `committed` called
+   * after the commit but before the next one starts. It must not write: the writer is still taken.
+   */
+  private withWriterAlone<T>(fn: (tx: Exec) => Promise<T>, committed: () => void): Promise<T> {
+    const timed = this.timedWrite(fn);
+    if (this.driver.pipelined) return this.driver.write(timed, committed);
+    return this.mutations.runAlone(async () => {
+      const result = await this.driver.write(timed);
+      committed();
+      return result;
+    });
+  }
+
+  /** `fn`, counting the write and how long it was queued from now. */
+  private timedWrite<T>(fn: (tx: Exec) => Promise<T>): (tx: Exec) => Promise<T> {
     const asked = performance.now();
     let counted = false;
-    const timed = (tx: Exec) => {
+    return (tx: Exec) => {
       // Once per write: a retry after a conflict isn't more time in the queue.
       if (!counted) {
         counted = true;
@@ -1142,8 +1176,6 @@ export class Runtime {
       }
       return fn(tx);
     };
-    if (this.driver.pipelined) return this.driver.write(timed);
-    return this.mutations.run(() => this.driver.write(timed));
   }
 
   withReader<T>(fn: (tx: Exec) => Promise<T>): Promise<T> {
@@ -1151,7 +1183,7 @@ export class Runtime {
   }
 
   /** Calls `listener` after every commit (local or from another instance); returns an unsubscribe function. */
-  onCommit(listener: (event: CommitEvent) => Promise<void>): () => void {
+  onCommit(listener: CommitListener): () => void {
     this.commitListeners.push(listener);
     return () => {
       this.commitListeners = this.commitListeners.filter((l) => l !== listener);
@@ -1352,7 +1384,7 @@ export class Runtime {
    * What ctx.auth has in the app's own mutations besides who is calling: signing a user out
    * everywhere, in the mutation's transaction, so it commits with the mutation's writes.
    */
-  private authInMutation(state: TxState) {
+  private authInMutation(state: TxState, turns: Turns) {
     const actionsOnly = (call: string) => async () => {
       throw new OnebaseError(`ctx.auth.${call} hashes a password, which is too slow for a mutation. Call it from an action.`);
     };
@@ -1360,7 +1392,10 @@ export class Runtime {
       throw new OnebaseError(`ctx.auth.${call} sends or checks an emailed code, which a mutation can't do. Call it from an action.`);
     };
     return {
-      endSessions: async (userId: string) => this.builtInAuth("endSessions").endSessions(userId, { tx: state.tx, revoke: (ids) => void state.revoked.push(...ids) }),
+      endSessions: async (userId: string) => {
+        const auth = this.builtInAuth("endSessions");
+        return turns.write(() => auth.endSessions(userId, { tx: state.tx, revoke: (ids) => void state.revoked.push(...ids) }));
+      },
       setPassword: actionsOnly("setPassword"),
       verifyPassword: actionsOnly("verifyPassword"),
       sendEmailChangeCode: emailOnly("sendEmailChangeCode"),
@@ -1397,15 +1432,19 @@ export class Runtime {
     });
   }
 
-  private schedulerFor(state: TxState | null, caller: MountRuntime | null = null) {
+  /** `within`: the mutation scheduling, if it is one. */
+  private schedulerFor(within: { state: TxState; turns: Turns } | null, caller: MountRuntime | null = null) {
     const schedule = async (runAt: number, ref: FunctionLike, args: unknown) => {
       const { name } = this.resolve(ref, null, true, caller);
       const id = newId();
-      const insert = (tx: Exec) =>
-        tx.run("INSERT INTO _scheduled (id, fn, args, run_at, state) VALUES (?, ?, ?, ?, 'pending')", [id, name, JSON.stringify(args ?? {}), runAt]);
-      if (state) {
-        await insert(state.tx);
-        state.scheduled = true;
+      const json = JSON.stringify(args ?? {});
+      const insert = (tx: Exec) => tx.run("INSERT INTO _scheduled (id, fn, args, run_at, state) VALUES (?, ?, ?, ?, 'pending')", [id, name, json, runAt]);
+      if (within) {
+        const { state, turns } = within;
+        await turns.write(async () => {
+          await insert(state.tx);
+          state.scheduled = true;
+        });
       } else {
         await this.withWriter(insert);
         this.pokeScheduler();
@@ -1425,7 +1464,7 @@ export class Runtime {
           }
           await tx.run("UPDATE _scheduled SET state = 'canceled' WHERE id = ? AND state = 'pending'", [id]);
         };
-        if (state) await cancel(state.tx);
+        if (within) await within.turns.write(() => cancel(within.state.tx));
         else await this.withWriter(cancel);
       },
     };
@@ -1599,12 +1638,12 @@ export class Runtime {
     }
   }
 
-  private storageWriter(state: TxState) {
+  private storageWriter(state: TxState, turns: Turns, reads: Exec) {
     return {
-      ...this.storageReader(state.tx),
-      generateUploadUrl: (opts?: unknown) => this.uploadUrl(state.tx, opts),
-      confirmUpload: (id: unknown, opts?: unknown) => this.confirmUpload(state, id, opts),
-      delete: (id: string) => this.removeFile(state, id),
+      ...this.storageReader(reads),
+      generateUploadUrl: (opts?: unknown) => turns.write(() => this.uploadUrl(state.tx, opts)),
+      confirmUpload: (id: unknown, opts?: unknown) => turns.write(() => this.confirmUpload(state, id, opts)),
+      delete: (id: string) => turns.write(() => this.removeFile(state, id)),
     };
   }
 
@@ -1629,7 +1668,10 @@ export class Runtime {
         return meta._id;
       },
       /** Returns the file as a Blob, or null. */
-      get: async (id: string) => ((await read((tx) => this.files.metadata(tx, id))) ? this.files.backend.get(id) : null),
+      get: async (id: string) => {
+        const meta = await read((tx) => this.files.metadata(tx, id));
+        return meta ? this.files.backend.get(id, meta.contentType) : null;
+      },
     };
   }
 
@@ -1677,41 +1719,53 @@ export class Runtime {
   }
 
   /**
-   * `state` is set for a query run inside a mutation: before the app calls into a component, the
+   * `within` is set for a query run inside a mutation: before the app calls into a component, the
    * component's table hooks get the mutation's writes so far, so it reads its own data up to date.
    */
-  private queryCtx(db: DatabaseImpl, identity: UserIdentity | null, mount: MountRuntime | null = null, state: TxState | null = null): any {
+  private queryCtx(db: DatabaseImpl, identity: UserIdentity | null, mount: MountRuntime | null = null, within: { state: TxState; turns: Turns } | null = null): any {
     const id = this.identityFor(mount, identity);
     // Nested queries read in the same snapshot and into the same read set, so they stay reactive.
     const runQuery = async (ref: FunctionLike, args?: unknown) => {
       const { name, fn, mount: target } = this.resolve(ref, "query", true, mount);
-      if (state && target && target !== mount) await this.flushHooks(state, target);
-      return this.invoke(name, fn, this.queryCtx(db, id, target, state), args, db.readSet);
+      if (within && target && target !== mount) await this.catchUp(within.state, within.turns, target);
+      return this.invoke(name, fn, this.queryCtx(db, id, target, within), args, db.readSet);
     };
     const scoped = readerView(db.withScope(mount?.scope ?? TableScope.app));
     if (mount) return { db: scoped, ...this.componentBase(mount, id, db.tx, db.readSet), runQuery };
     return { db: scoped, auth: this.authFor(id, db.readSet), storage: this.storageReader(db.tx, db.readSet), runQuery, components: this.componentsProxy("query", { runQuery }) };
   }
 
-  private mutationCtx(state: TxState, identity: UserIdentity | null, mount: MountRuntime | null = null): any {
+  /** Everything in it waits its turn (see turns.ts), so that nested mutations never overlap with each other or with this one's own calls. */
+  private mutationCtx(state: TxState, turns: Turns, identity: UserIdentity | null, mount: MountRuntime | null = null): any {
     const id = this.identityFor(mount, identity);
+    const { tx } = state;
+    const reads: Exec = {
+      all: (sql, params) => turns.read(() => tx.all(sql, params)),
+      get: (sql, params) => turns.read(() => tx.get(sql, params)),
+      run: (sql, params) => turns.write(() => tx.run(sql, params)),
+    };
+    const reader = state.db.withTx(reads);
+    const within = { state, turns };
     const runQuery = async (ref: FunctionLike, args?: unknown) => {
       const { name, fn, mount: target } = this.resolve(ref, "query", true, mount);
-      if (target && target !== mount) await this.flushHooks(state, target);
-      return this.invoke(name, fn, this.queryCtx(state.db, id, target, state), args);
+      if (target && target !== mount) await this.catchUp(state, turns, target);
+      return this.invoke(name, fn, this.queryCtx(reader, id, target, within), args);
     };
     const runMutation = async (ref: FunctionLike, args?: unknown) => {
       const { name, fn, mount: target } = this.resolve(ref, "mutation", true, mount);
-      if (target && target !== mount) await this.flushHooks(state, target);
-      return this.nestedMutation(state, name, fn, id, target, args);
+      return turns.nest(async () => {
+        if (target && target !== mount) await this.flushHooks(state, turns, target);
+        return this.nestedMutation(state, turns, name, fn, id, target, args);
+      });
     };
-    const db = writerView(state.db.withScope(mount?.scope ?? TableScope.app));
-    const scheduler = this.schedulerFor(state, mount);
-    if (mount) return { db, ...this.componentBase(mount, id, state.tx), scheduler, runQuery, runMutation };
+    const scope = mount?.scope ?? TableScope.app;
+    const db = writerView(reader.withScope(scope), state.db.withScope(scope), (write) => turns.write(write));
+    const scheduler = this.schedulerFor(within, mount);
+    if (mount) return { db, ...this.componentBase(mount, id, reads), scheduler, runQuery, runMutation };
     return {
       db,
-      auth: { ...this.authFor(id), ...this.authInMutation(state) },
-      storage: this.storageWriter(state),
+      auth: { ...this.authFor(id), ...this.authInMutation(state, turns) },
+      storage: this.storageWriter(state, turns, reads),
       scheduler,
       runQuery,
       runMutation,
@@ -1719,29 +1773,58 @@ export class Runtime {
     };
   }
 
-  /** Nested mutations share the transaction; a savepoint rolls back just this call on error. */
-  private async nestedMutation(state: TxState, name: string, fn: RegisteredFunction, identity: UserIdentity | null, mount: MountRuntime | null, args: unknown) {
+  /**
+   * Nested mutations share the transaction; a savepoint rolls back just this call on error. It has
+   * its caller's turn (`outer`), so nothing but this call writes, or adds to the lists cut back
+   * here, until it's done.
+   */
+  private async nestedMutation(state: TxState, outer: Turns, name: string, fn: RegisteredFunction, identity: UserIdentity | null, mount: MountRuntime | null, args: unknown) {
     const mark = state.writes.length;
     const commitMark = state.afterCommit.length;
     const revokedMark = state.revoked.length;
+    const scheduled = state.scheduled;
+    const cursors = new Map(state.hookCursors);
+    const turns = outer.begin();
+    const run = async () => {
+      try {
+        const value = await this.invoke(name, fn, this.mutationCtx(state, turns, identity, mount), args);
+        await turns.close();
+        return value;
+      } catch (err) {
+        turns.abort();
+        await turns.close(); // what it still had running is over before its writes are undone
+        throw err;
+      }
+    };
+    const lost = (error: unknown) => {
+      state.lost ??= { error };
+      state.turns.abort(error);
+    };
     try {
-      return await savepoint(state.tx, () => this.invoke(name, fn, this.mutationCtx(state, identity, mount), args));
+      return await savepoint(state.tx, run, lost);
     } catch (err) {
       state.writes.length = mark;
       state.afterCommit.length = commitMark;
       state.revoked.length = revokedMark; // those sessions are back, so nobody is signed out
-      // Hooks that saw writes now rolled back saw them inside this savepoint, so their own writes went too.
-      for (const [key, cursor] of state.hookCursors) if (cursor > mark) state.hookCursors.set(key, mark);
+      state.scheduled = scheduled;
+      // What table hooks wrote inside this savepoint went too, also about writes from before it: they get those again.
+      state.hookCursors = cursors;
       throw err;
     }
+  }
+
+  /** Gives a component's table hooks what they haven't seen, before a query of the component runs. */
+  private async catchUp(state: TxState, turns: Turns, mount: MountRuntime) {
+    if (mount.hooks.length) await turns.nest(() => this.flushHooks(state, turns, mount));
   }
 
   /**
    * Gives table hooks the writes they haven't seen, coalesced per document, in a savepoint of the
    * writing transaction (`only`: just one mount's). Documents the backfill hasn't reached yet are
-   * left out: it will read their current state. A hook that throws fails the call.
+   * left out: it will read their current state. A hook that throws fails the call. The hooks run as
+   * mutations nested in the one `turns` belongs to, which must have given this its turn.
    */
-  private async flushHooks(state: TxState, only?: MountRuntime) {
+  private async flushHooks(state: TxState, turns: Turns, only?: MountRuntime) {
     for (const mount of only ? [only] : this.mounts.values()) {
       for (const hook of mount.hooks) {
         const from = state.hookCursors.get(hook.key) ?? 0;
@@ -1754,7 +1837,7 @@ export class Runtime {
         const changes = coalesce(writes).filter((c) => backfilled(progress, hook.fingerprint, c));
         if (!changes.length) continue;
         try {
-          await this.nestedMutation(state, hook.onChange.name, hook.onChange.fn, null, mount, { changes });
+          await this.nestedMutation(state, turns, hook.onChange.name, hook.onChange.fn, null, mount, { changes });
         } catch (err) {
           state.hookCursors.set(hook.key, from);
           throw err;
@@ -1997,18 +2080,30 @@ export class Runtime {
       settle?: object | "all" | "none";
     } = {},
   ): Promise<unknown> {
-    const { name, fn, mount } = this.resolve(ref, "mutation", opts.allowInternal ?? false, this.callerOf(opts));
+    const generation = this.codeGeneration;
+    const called = this.resolve(ref, "mutation", opts.allowInternal ?? false, this.callerOf(opts));
+    const { name } = called;
     return this.calls.track(name, "mutation", opts.source ?? "function", () =>
       this.transact(
         async (state) => {
-          const value = await this.invoke(name, fn, this.mutationCtx(state, opts.identity ?? null, mount), args);
+          // A deploy went first while this was queued: the new code runs on the new tables.
+          const { fn, mount } = generation === this.codeGeneration ? called : this.resolveAgain(ref, name, opts);
+          const value = await this.invoke(name, fn, this.mutationCtx(state, state.turns, opts.identity ?? null, mount), args);
+          await state.turns.close();
           await opts.inTransaction?.(state.tx);
           return value;
         },
         { beforeCommit: opts.beforeCommit, limit: name, settle: opts.settle === "none" ? undefined : (opts.settle ?? "all") },
       ),
-      fn.expectedMs,
+      called.fn.expectedMs,
     );
+  }
+
+  /** The mutation resolve() found before the code was replaced, in the code running now. */
+  private resolveAgain(ref: FunctionLike, name: string, opts: CallOptions) {
+    // A component may call it: that was checked already, against the mount it had in the old code.
+    const caller = this.callerOf(opts) && "system";
+    return this.resolve(isFunctionHandle(ref) ? ref : name, "mutation", opts.allowInternal ?? false, caller);
   }
 
   /**
@@ -2028,13 +2123,20 @@ export class Runtime {
     const { beforeCommit, scope = TableScope.app, limit } = opts;
     // The driver may run this more than once if another instance conflicts; each attempt starts fresh.
     const attempt = async (tx: Exec) => {
-      const state: TxState = { tx, db: undefined as any, writes: [], scheduled: false, afterCommit: [], revoked: [], hookCursors: new Map() };
+      const state: TxState = { tx, db: undefined as any, turns: new Turns(), writes: [], scheduled: false, afterCommit: [], revoked: [], hookCursors: new Map() };
       // The system's own writes (dashboard, auth) have no budget; a function's count from scratch on each attempt.
       const budget = limit ? new CallBudget(limit, "mutation", this.callLimits) : undefined;
       state.db = this.newDb(tx, { writes: state.writes, budget, revokeSessions: (ids) => void state.revoked.push(...ids) }, scope);
-      const value = await body(state);
-      // Nothing commits before every table hook has seen every write.
-      await this.flushHooks(state);
+      let value: T;
+      try {
+        value = await body(state);
+        // Nothing commits before every table hook has seen every write.
+        await this.flushHooks(state, state.turns);
+      } catch (err) {
+        state.turns.abort();
+        throw state.lost ? state.lost.error : err;
+      }
+      if (state.lost) throw state.lost.error;
       budget?.check(); // a limit error the function caught still rolls the mutation back
       // Before the commit, in the writer: a deploy's transaction, queued behind this one, sees every id.
       const precheck = this.precheck;
@@ -2162,7 +2264,7 @@ export class Runtime {
       progress = { fingerprint: hook.fingerprint, state: hook.reset ? "resetting" : "backfilling", cursor: null };
     }
     if (progress.state === "resetting") {
-      const result = (await this.nestedMutation(state, hook.reset!.name, hook.reset!.fn, null, mount, {})) as { done?: boolean } | null;
+      const result = (await this.nestedMutation(state, state.turns, hook.reset!.name, hook.reset!.fn, null, mount, {})) as { done?: boolean } | null;
       if (result?.done) progress = { ...progress, state: "backfilling" };
       await writeProgress(state.tx, hook.key, progress);
       return false;
@@ -2178,7 +2280,7 @@ export class Runtime {
       before: null,
       after: { _id: row.id, _creationTime: Number(row.ct), ...d.parseDoc(row.doc) },
     }));
-    if (changes.length) await this.nestedMutation(state, hook.onChange.name, hook.onChange.fn, null, mount, { changes });
+    if (changes.length) await this.nestedMutation(state, state.turns, hook.onChange.name, hook.onChange.fn, null, mount, { changes });
     const last = rows[rows.length - 1];
     const next: HookProgress = {
       fingerprint: hook.fingerprint,
@@ -2195,11 +2297,13 @@ export class Runtime {
     // On each heartbeat (shared databases), also catch up on a deploy whose broadcast was missed (say, while reconnecting).
     await this.scheduler.start(() => void this.syncDeployment());
     this.schedulerStarted = true;
-    // Unconfirmed direct uploads: at startup, then every 10 minutes. Never fails startup.
-    const sweep = () =>
+    // Old jobs and unconfirmed direct uploads: at startup, then every 10 minutes. Never fails startup.
+    const sweep = () => {
+      void this.scheduler.forgetOld();
       void this.sweepUploads()
         .then((n) => n && this.log.info(`Uploads: deleted ${n} unconfirmed upload(s).`))
         .catch((err) => this.log.error(`Uploads: ${err instanceof Error ? err.message : String(err)}`));
+    };
     sweep();
     this.uploadSweeper = setInterval(sweep, SWEEP_INTERVAL_MS);
     this.uploadSweeper.unref?.();

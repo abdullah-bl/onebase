@@ -45,12 +45,19 @@ export function fakeS3() {
       }
       const found = objects.get(key);
       if (!found) return xml(`<Error><Code>NoSuchKey</Code><Message>No such key</Message></Error>`, 404);
+      const range = /^bytes=(\d+)-(\d*)$/.exec(req.headers.get("Range") ?? "");
+      if (range && req.method === "GET") {
+        const part = found.slice(Number(range[1]), range[2] ? Number(range[2]) + 1 : undefined);
+        const from = Number(range[1]);
+        return new Response(part as BodyInit, { status: 206, headers: { "Content-Range": `bytes ${from}-${from + part.byteLength - 1}/${found.byteLength}` } });
+      }
       const headers = { "Content-Length": String(found.byteLength), ETag: '"x"', "Last-Modified": new Date().toUTCString() };
       return new Response(req.method === "HEAD" ? null : (found as BodyInit), { headers });
     },
   });
   return {
     objects,
+    port: server.port!,
     /** An s3:// URL for `prefix` in this server's one bucket. */
     url: (prefix: string) => `s3://bucket/${prefix}?endpoint=http://127.0.0.1:${server.port}&accessKeyId=test&secretAccessKey=test&region=us-east-1`,
     stop: () => server.stop(true),

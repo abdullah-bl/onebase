@@ -9,4 +9,6 @@ examples
 site
 tests
 docs
+packages/*/*
+!packages/*/package.json
 .env*

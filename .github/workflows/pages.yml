@@ -1,18 +1,11 @@
-# Builds site/ (landing page + docs/*.md) and publishes it to GitHub Pages.
+# Builds site/ (landing page, docs/*.md and the pages for packages/*) and publishes it to GitHub Pages.
 name: Pages
 
 on:
   push:
     branches: [main]
-    paths: ["site/**", "docs/**", "package.json", ".github/workflows/pages.yml"]
+    paths: ["site/**", "docs/**", "packages/**", "package.json", ".github/workflows/pages.yml"]
   workflow_dispatch:
-  # Component pages come from github.com/abdullah-bl/onebase-components, so rebuild daily to
-  # pick up its changes. That repository can also trigger a rebuild right away with a
-  # repository_dispatch event of type "components-updated".
-  schedule:
-    - cron: "17 4 * * *"
-  repository_dispatch:
-    types: [components-updated]
 
 permissions:
   contents: read
@@ -28,11 +21,6 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Check out the component packages, whose docs the site includes
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: abdullah-bl/onebase-components
-          path: site/.components
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: 1.5.0

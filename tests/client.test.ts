@@ -68,6 +68,15 @@ describe("auth tokens reach the server before anything that depends on them", ()
     client.close();
   });
 
+  test("the server answers the client's question whether it's still there", async () => {
+    const ws = new WebSocket(`${url.replace("http", "ws")}/api/sync`);
+    await new Promise((resolve) => (ws.onopen = resolve));
+    const answer = new Promise<any>((resolve) => (ws.onmessage = (e) => resolve(JSON.parse(String(e.data)))));
+    ws.send(JSON.stringify({ type: "sub", id: 0, path: "" }));
+    expect(await answer).toMatchObject({ type: "update", id: 0, ok: false });
+    ws.close();
+  });
+
   test("changed after connecting: the next calls run as the new user", async () => {
     const client = new OnebaseClient(url);
     const seen: unknown[] = [];
@@ -152,5 +161,240 @@ describe("frames the client doesn't understand never strand a call", () => {
       expect(await Promise.race([done, Bun.sleep(200).then(() => "STILL PENDING")])).toBe("saved");
       client.close();
     });
+  });
+});
+
+describe("a connection that dropped comes back", () => {
+  /** A server the test plays: sockets open only while `up`, and it answers only when told to. */
+  const network = () => {
+    const sockets: Socket[] = [];
+    class Socket {
+      readyState = 0;
+      sent: any[] = [];
+      onopen: (() => void) | null = null;
+      onmessage: ((e: { data: string }) => void) | null = null;
+      onclose: (() => void) | null = null;
+      constructor(_url: string) {
+        sockets.push(this);
+        setTimeout(() => (net.up ? ((this.readyState = 1), this.onopen?.()) : this.drop()), 1);
+      }
+      send(text: string) {
+        this.sent.push(JSON.parse(text));
+      }
+      close() {
+        this.drop();
+      }
+      drop() {
+        if (this.readyState === 3) return;
+        this.readyState = 3;
+        this.onclose?.();
+      }
+      answer(frame: unknown) {
+        this.onmessage?.({ data: JSON.stringify(frame) });
+      }
+    }
+    const net = { up: true, sockets, WS: Socket as any, last: () => sockets.at(-1)! };
+    return net;
+  };
+  const until = async (ok: () => boolean) => {
+    for (let i = 0; i < 400 && !ok(); i++) await Bun.sleep(5);
+    expect(ok()).toBe(true);
+  };
+  /** The page's document, for as long as `fn` runs. */
+  const withDocument = async (fn: (page: EventTarget & { visibilityState: string }) => Promise<void>) => {
+    const page = Object.assign(new EventTarget(), { visibilityState: "visible" });
+    (globalThis as any).document = page;
+    try {
+      await fn(page);
+    } finally {
+      delete (globalThis as any).document;
+    }
+  };
+  /** setTimeout as the client sees it: delays of `ms` and more are kept for the test to run. */
+  const holdTimers = (ms: number) => {
+    const real = globalThis.setTimeout;
+    const held: { fn: () => void; delay: number; cleared: boolean }[] = [];
+    const realClear = globalThis.clearTimeout;
+    globalThis.setTimeout = ((fn: () => void, delay = 0, ...rest: any[]) => {
+      if (delay < ms) return real(fn, delay, ...rest);
+      const timer = { fn, delay, cleared: false };
+      held.push(timer);
+      return timer;
+    }) as any;
+    globalThis.clearTimeout = ((t: any) => (held.includes(t) ? void (t.cleared = true) : realClear(t))) as any;
+    return { waiting: () => held.filter((t) => !t.cleared), restore: () => Object.assign(globalThis, { setTimeout: real, clearTimeout: realClear }) };
+  };
+  const isProbe = (m: any) => m.type === "sub" && m.id === 0;
+
+  test("dropped before the auth answer: the next connection's answer counts", async () => {
+    const net = network();
+    const client = new OnebaseClient("http://onebase.test", { webSocketConstructor: net.WS, authStorage: null });
+    client.setAuth("token");
+    await until(() => client.connectionState === "open");
+    for (let i = 1; i <= 3; i++) {
+      net.last().drop(); // the answer to its auth message never comes
+      await until(() => net.sockets.length === i + 1 && client.connectionState === "open");
+    }
+    expect(client.authState.isLoading).toBe(true);
+    net.last().answer({ type: "auth", ok: true, identity: { subject: "alice" } });
+    expect(client.authState).toEqual({ isLoading: false, isAuthenticated: true, error: null });
+    client.close();
+  });
+
+  test("dropped before the auth answer: mutations queued offline are still sent", async () => {
+    const net = network();
+    const client = new OnebaseClient("http://onebase.test", { webSocketConstructor: net.WS, authStorage: null, offline: { storage: { getItem: () => null, setItem() {}, removeItem() {} } } });
+    await until(() => client.connectionState === "open");
+    net.last().drop();
+    const done = client.mutation("notes:add", { text: "queued" } as any);
+    await until(() => net.sockets.length === 2 && client.connectionState === "open");
+    net.last().answer({ type: "auth", ok: true, identity: null });
+    const call = net.last().sent.find((m) => m.type === "call");
+    expect(call?.args).toEqual({ text: "queued" });
+    net.last().answer({ type: "result", requestId: call.requestId, ok: true, value: "saved" });
+    expect(await done).toBe("saved");
+    client.close();
+  });
+
+  test("the network coming back, or the page, ends the wait between two attempts", async () => {
+    await withDocument(async (page) => {
+      const timers = holdTimers(400); // the backoff stops here: only an event brings the client back
+      const net = network();
+      net.up = false;
+      const client = new OnebaseClient("http://onebase.test", { webSocketConstructor: net.WS });
+      try {
+        for (const back of [() => dispatchEvent(new Event("online")), () => page.dispatchEvent(new Event("visibilitychange"))]) {
+          net.up = false;
+          net.last().drop();
+          await until(() => timers.waiting().length === 1);
+          const before = net.sockets.length;
+          page.visibilityState = "hidden";
+          page.dispatchEvent(new Event("visibilitychange"));
+          await Bun.sleep(20);
+          expect(net.sockets.length).toBe(before); // hiding the page changes nothing
+          page.visibilityState = "visible";
+          net.up = true;
+          back();
+          back(); // several events make one connection
+          await until(() => client.connectionState === "open");
+          expect(net.sockets.length).toBe(before + 1);
+          expect(timers.waiting()).toEqual([]); // and the old wait is over, not still to come
+        }
+      } finally {
+        timers.restore();
+        client.close();
+      }
+    });
+  });
+
+  test("an attempt that fails after the network came back is followed by another within a second", async () => {
+    const timers = holdTimers(400);
+    const net = network();
+    net.up = false;
+    const client = new OnebaseClient("http://onebase.test", { webSocketConstructor: net.WS });
+    try {
+      for (let i = 0; i < 8; i++) {
+        await until(() => timers.waiting().length === 1);
+        const [timer] = timers.waiting();
+        timer!.cleared = true;
+        timer!.fn();
+      }
+      await until(() => timers.waiting().length === 1);
+      expect(timers.waiting()[0]!.delay).toBe(10_000);
+      dispatchEvent(new Event("online"));
+      await until(() => timers.waiting()[0]?.delay === 1000);
+
+      // Also when the event finds an attempt under way, begun before the network was back.
+      for (let i = 0; i < 4; i++) {
+        const [timer] = timers.waiting();
+        timer!.cleared = true;
+        timer!.fn();
+        if (i === 3) dispatchEvent(new Event("online"));
+        await until(() => timers.waiting().length === 1);
+        expect(timers.waiting()[0]!.delay).toBe([2000, 4000, 8000, 1000][i]!);
+      }
+    } finally {
+      timers.restore();
+      client.close();
+    }
+  });
+
+  test("a connection that looks open is asked, kept if anything comes, and replaced if nothing does", async () => {
+    await withDocument(async (page) => {
+      const timers = holdTimers(10_000);
+      const net = network();
+      const client = new OnebaseClient("http://onebase.test", { webSocketConstructor: net.WS });
+      try {
+        const seen: unknown[] = [];
+        client.onUpdate("notes:list", {}, (v) => seen.push(v));
+        await until(() => client.connectionState === "open");
+        const first = net.last();
+        const sub = first.sent.find((m) => m.type === "sub");
+
+        // Shown again: asked, which is enough for the browser to notice a connection the server let go of. No limit.
+        page.dispatchEvent(new Event("visibilitychange"));
+        expect(first.sent.filter(isProbe)).toHaveLength(1);
+        expect(timers.waiting()).toEqual([]);
+
+        // Back online: any message shows it's alive, a large result that was on its way included.
+        dispatchEvent(new Event("online"));
+        dispatchEvent(new Event("online"));
+        expect(first.sent.filter(isProbe)).toHaveLength(3);
+        expect(timers.waiting().map((t) => t.delay)).toEqual([60_000]);
+        first.answer({ type: "update", id: sub.id, ok: true, value: "large" });
+        expect(timers.waiting()).toEqual([]);
+        first.answer({ type: "update", id: 0, ok: false, error: 'Function ":default" not found.' }); // the answer itself is nobody's
+        expect(seen).toEqual(["large"]);
+        expect(net.sockets).toHaveLength(1);
+
+        // Nothing for that long: a new connection, and a call nobody answered is rejected, not repeated.
+        const lost = client.mutation("notes:add", {}).then(
+          () => "resolved",
+          (err: Error) => err.message,
+        );
+        dispatchEvent(new Event("online"));
+        timers.waiting()[0]!.fn();
+        expect(await lost).toContain("Connection lost");
+        await until(() => net.sockets.length === 2 && client.connectionState === "open");
+        first.answer({ type: "update", id: sub.id, ok: true, value: "late, from the old connection" });
+        expect(net.last().sent.filter((m) => m.type === "sub" && m.path === "notes:list")).toHaveLength(1);
+        expect(net.last().sent.filter((m) => m.type === "call")).toEqual([]);
+        expect(seen).toEqual(["large"]);
+      } finally {
+        timers.restore();
+        client.close();
+      }
+    });
+  });
+
+  test("a closed client no longer listens", async () => {
+    await withDocument(async (page) => {
+      const net = network();
+      const client = new OnebaseClient("http://onebase.test", { webSocketConstructor: net.WS });
+      await until(() => client.connectionState === "open");
+      client.close();
+      const sent = net.last().sent.length;
+      dispatchEvent(new Event("online"));
+      page.dispatchEvent(new Event("visibilitychange"));
+      await Bun.sleep(300);
+      expect(net.sockets).toHaveLength(1);
+      expect(net.last().sent).toHaveLength(sent);
+      expect(client.connectionState).toBe("closed");
+    });
+  });
+
+  test("without such events (Node, React Native) it works as before", async () => {
+    const { addEventListener: add, removeEventListener: remove } = globalThis;
+    Object.assign(globalThis, { addEventListener: undefined, removeEventListener: undefined });
+    try {
+      const net = network();
+      const client = new OnebaseClient("http://onebase.test", { webSocketConstructor: net.WS });
+      await until(() => client.connectionState === "open");
+      net.last().drop();
+      await until(() => net.sockets.length === 2 && client.connectionState === "open");
+      client.close();
+    } finally {
+      Object.assign(globalThis, { addEventListener: add, removeEventListener: remove });
+    }
   });
 });

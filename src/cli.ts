@@ -383,7 +383,9 @@ async function devCommand(opts: ReturnType<typeof options>, argv: string[]) {
   const childEnv = COMPILED ? { ...process.env } : withoutBunEnv(process.env);
   let child: ReturnType<typeof Bun.spawn> | null = null;
 
+  let restarts = 0;
   const restart = async (reason?: string) => {
+    const turn = ++restarts;
     try {
       const changed = await codegen(dir);
       if (changed.length) console.log(`\x1b[2mcodegen: updated ${changed.map((f) => relative(process.cwd(), f)).join(", ")}\x1b[0m`);
@@ -394,6 +396,7 @@ async function devCommand(opts: ReturnType<typeof options>, argv: string[]) {
       child.kill();
       await child.exited;
     }
+    if (turn !== restarts) return; // saved again meanwhile: that restart starts the server, once
     if (reason) console.log(`\x1b[2m${reason} changed, restarting…\x1b[0m`);
     child = Bun.spawn([...selfCommand(), ...childArgs], { stdio: ["inherit", "inherit", "inherit"], env: childEnv });
   };

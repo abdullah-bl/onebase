@@ -4,6 +4,7 @@
 
 import type { VectorIndexDef } from "../schema";
 import type { Exec } from "./driver";
+import type { VectorScan } from "./vector-scan";
 
 export const IDENT = /^[A-Za-z_][A-Za-z0-9_]*$/;
 export const FIELD_PATH = /^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$/;
@@ -42,6 +43,10 @@ export interface Dialect {
   docPlaceholder: string;
   /** Schema for system tables. */
   ddl: string[];
+  /** Each function with pending scheduled jobs and when its first one is due, without reading all of the jobs. */
+  pendingFunctions(tx: Exec): Promise<PendingFunction[]>;
+  /** Condition for pending jobs in a query for one function's. */
+  pendingByFn: string;
   createIndex(name: string, table: string, columns: string[]): string;
   /**
    * Follows a table's name in FROM to make the planner read the index `name` (SQLite only, whose
@@ -54,6 +59,11 @@ export interface Dialect {
   searchIndex(name: string, table: string, field: string): { def: string; create: string[] };
   /** SQL for a search query: what to select from, the match condition and the relevance order. */
   searchSql(name: string, field: string): { from: string; match: string; rank: string; rankTakesQuery: boolean };
+  /**
+   * An index of the values a search can be filtered by, for tables whose documents are slow to read them from
+   * (SQLite only). It's read when a query names it with indexedBy() and has `condition`, and never otherwise.
+   */
+  searchFilters?: { condition: string; index(name: string, table: string, fields: string[]): string };
   /** Search terms in the database's query syntax: any term matches, the last one also as a prefix. */
   searchQuery(terms: string[]): string;
   /** Updates search indexes after a document write (SQLite keeps them in separate FTS5 tables). */
@@ -72,12 +82,20 @@ export interface Dialect {
   vectorSetup?(tx: Exec, limit: number): Promise<void>;
   /** Updates vector indexes after a document write (SQLite keeps them in separate tables). */
   syncVector?(tx: Exec, docId: string, entries: { name: string; vector: number[] | null }[]): Promise<void>;
-  /** Ranks a vector search without vectorSql(), or returns null to leave it to vectorSql(). `results` may finish after `tx` has ended. */
-  rankVectors?(tx: Exec, name: string, index: VectorIndexDef, vector: number[], limit: number, filter: VectorMatch | null): Promise<{ results: Promise<VectorHit[]> } | null>;
+  /** Ranks a vector search without vectorSql(), or returns null to leave it to vectorSql(). With `now`, it doesn't ask to wait. */
+  rankVectors?(tx: Exec, name: string, index: VectorIndexDef, vector: number[], limit: number, filter: VectorMatch | null, now?: boolean): Promise<RankedVectors | null>;
+  /** Runs vectorSql() apart from the server's thread, or returns null when it should run here. */
+  scanVectors?(tx: Exec, scan: VectorScan): Promise<RankedVectors | null>;
 }
 
 /** A vector search result: `_score` is the cosine similarity, from -1 to 1. */
 export type VectorHit = { _id: string; _score: number };
+
+/**
+ * `results` may finish after the transaction has ended; null means that the index changed meanwhile,
+ * so search again. `waiting`: search again, in a new transaction, once this has settled.
+ */
+export type RankedVectors = { results: Promise<VectorHit[] | null> } | { waiting: Promise<void> };
 
 /** A vector search filter: a field equal to a value, or any of several filters. */
 export type VectorMatch = { op: "eq"; field: string; value: unknown } | { op: "or"; args: VectorMatch[] };
@@ -111,6 +129,30 @@ function sqliteEncode(value: unknown): unknown {
   if (typeof value === "object" && value !== null) return JSON.stringify(value);
   return value;
 }
+
+export type PendingFunction = { fn: string; at: number };
+
+/**
+ * After SELECT or UPDATE, makes MySQL find jobs in the index by time, by function or by id. Left to choose, it reads
+ * and sorts all of them when its statistics are older than the jobs. To the other databases, and to a MySQL
+ * without that index, it's a comment.
+ */
+export const BY_TIME = "/*+ INDEX(_scheduled _scheduled_pending) */";
+export const BY_FUNCTION = "/*+ INDEX(_scheduled _scheduled_by_fn) */";
+export const BY_ID = "/*+ INDEX(_scheduled PRIMARY) */";
+
+/**
+ * The condition of the index _scheduled_by_fn, for queries by function. It isn't `state = 'pending'` so that no
+ * query can use the wrong one of the two indexes: planners do when their statistics are older than the jobs,
+ * and then read every pending job.
+ */
+const PENDING_BY_FN = "state || '' = 'pending'";
+
+/** Goes from one function's name to the next in that index: a GROUP BY would read every pending job. */
+const PENDING_FUNCTIONS =
+  `WITH RECURSIVE f(fn) AS (SELECT MIN(fn) FROM _scheduled WHERE ${PENDING_BY_FN} ` +
+  `UNION ALL SELECT (SELECT MIN(s.fn) FROM _scheduled s WHERE ${PENDING_BY_FN} AND s.fn > f.fn) FROM f WHERE f.fn IS NOT NULL) ` +
+  `SELECT fn, (SELECT MIN(s.run_at) FROM _scheduled s WHERE ${PENDING_BY_FN} AND s.fn = f.fn) AS at FROM f WHERE fn IS NOT NULL`;
 
 /** System tables for built-in auth (credentials, sessions, one-time codes, failed attempts). */
 const authDdl = (time: string) => [
@@ -210,6 +252,7 @@ export const sqliteDialect: Dialect = {
     "CREATE TABLE IF NOT EXISTS _indexes (name TEXT PRIMARY KEY, def TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS _scheduled (id TEXT PRIMARY KEY, fn TEXT NOT NULL, args TEXT NOT NULL, run_at REAL NOT NULL, state TEXT NOT NULL, error TEXT)",
     "CREATE INDEX IF NOT EXISTS _scheduled_pending ON _scheduled(state, run_at)",
+    `CREATE INDEX IF NOT EXISTS _scheduled_by_fn ON _scheduled(fn, run_at) WHERE ${PENDING_BY_FN}`,
     "CREATE TABLE IF NOT EXISTS _crons (name TEXT PRIMARY KEY, spec TEXT NOT NULL, next_run REAL NOT NULL, last_run REAL, last_error TEXT)",
     "CREATE TABLE IF NOT EXISTS _storage (id TEXT PRIMARY KEY, ct REAL NOT NULL, sha256 TEXT NOT NULL, size INTEGER NOT NULL, content_type TEXT)",
     "CREATE TABLE IF NOT EXISTS _upload_tokens (token TEXT PRIMARY KEY, expires REAL NOT NULL)",
@@ -220,6 +263,8 @@ export const sqliteDialect: Dialect = {
     "CREATE TABLE IF NOT EXISTS _search_ids (rid INTEGER PRIMARY KEY, doc_id TEXT NOT NULL UNIQUE)",
     ...authDdl("REAL"),
   ],
+  pendingFunctions: (tx) => tx.all(PENDING_FUNCTIONS) as Promise<PendingFunction[]>,
+  pendingByFn: PENDING_BY_FN,
   createIndex: (name, table, columns) =>
     `CREATE INDEX "${name}" ON documents(${columns.join(", ")}) WHERE tbl = ${tableLiteral(table)}`,
   indexedBy: (name) => `INDEXED BY "${name}"`,
@@ -241,6 +286,12 @@ export const sqliteDialect: Dialect = {
     rank: `"${name}".rank`, // bm25: lower is better
     rankTakesQuery: false,
   }),
+  searchFilters: {
+    // True of every document, and nothing .filter() can say, so the planner can't pick this index for other queries.
+    condition: "length(documents.id) > 0",
+    index: (name, table, fields) =>
+      `CREATE INDEX "${name}" ON documents(id, ${fields.map((f) => sqliteDialect.field(f)).join(", ")}, ct) WHERE tbl = ${tableLiteral(table)} AND length(id) > 0`,
+  },
   searchQuery: (terms) => terms.map((t, i) => `"${t}"${i === terms.length - 1 ? "*" : ""}`).join(" OR "),
   async syncSearch(tx, docId, entries) {
     // Taking a text out and putting it back splits both into words, which takes milliseconds for a long one, and most
@@ -363,6 +414,7 @@ export const postgresDialect: Dialect = {
     "CREATE TABLE IF NOT EXISTS _indexes (name TEXT PRIMARY KEY, def TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS _scheduled (id TEXT PRIMARY KEY, fn TEXT NOT NULL, args TEXT NOT NULL, run_at DOUBLE PRECISION NOT NULL, state TEXT NOT NULL, error TEXT)",
     "CREATE INDEX IF NOT EXISTS _scheduled_pending ON _scheduled(state, run_at)",
+    `CREATE INDEX IF NOT EXISTS _scheduled_by_fn ON _scheduled(fn, run_at) WHERE ${PENDING_BY_FN}`,
     "CREATE TABLE IF NOT EXISTS _crons (name TEXT PRIMARY KEY, spec TEXT NOT NULL, next_run DOUBLE PRECISION NOT NULL, last_run DOUBLE PRECISION, last_error TEXT)",
     "CREATE TABLE IF NOT EXISTS _storage (id TEXT PRIMARY KEY, ct DOUBLE PRECISION NOT NULL, sha256 TEXT NOT NULL, size BIGINT NOT NULL, content_type TEXT)",
     "CREATE TABLE IF NOT EXISTS _upload_tokens (token TEXT PRIMARY KEY, expires DOUBLE PRECISION NOT NULL)",
@@ -371,6 +423,8 @@ export const postgresDialect: Dialect = {
     "CREATE TABLE IF NOT EXISTS _deployments (id TEXT PRIMARY KEY, created DOUBLE PRECISION NOT NULL, code TEXT NOT NULL, assets TEXT)",
     ...authDdl("DOUBLE PRECISION"),
   ],
+  pendingFunctions: (tx) => tx.all(PENDING_FUNCTIONS) as Promise<PendingFunction[]>,
+  pendingByFn: PENDING_BY_FN,
   createIndex: (name, table, columns) =>
     `CREATE INDEX "${name}" ON documents(${columns.join(", ")}) WHERE tbl = ${tableLiteral(table)}`,
   dropIndex: (name) => `DROP INDEX IF EXISTS "${name}"`,
@@ -434,6 +488,7 @@ const MY_KEY = "VARCHAR(255)";
 
 /** Indexes added after their table was: MySQL has no CREATE INDEX IF NOT EXISTS, so the driver looks which are missing. */
 export const MYSQL_ADDED_INDEXES = [
+  { table: "_scheduled", name: "_scheduled_by_fn", columns: "state, fn, run_at" },
   { table: "_auth_sessions", name: "_auth_sessions_expires", columns: "expires" },
   { table: "_auth_codes", name: "_auth_codes_kind", columns: "kind, expires" },
   { table: "_auth_codes", name: "_auth_codes_expires", columns: "expires" },
@@ -463,7 +518,7 @@ export const mysqlDialect: Dialect = {
   ddl: [
     `CREATE TABLE IF NOT EXISTS documents (id ${MY_KEY} PRIMARY KEY, tbl ${MY_KEY} NOT NULL, ct DOUBLE NOT NULL, doc JSON NOT NULL, KEY documents_by_creation_time (tbl, ct, id)) ${MY_TABLE}`,
     `CREATE TABLE IF NOT EXISTS _indexes (name ${MY_KEY} PRIMARY KEY, def TEXT NOT NULL) ${MY_TABLE}`,
-    `CREATE TABLE IF NOT EXISTS _scheduled (id ${MY_KEY} PRIMARY KEY, fn ${MY_KEY} NOT NULL, args LONGTEXT NOT NULL, run_at DOUBLE NOT NULL, state VARCHAR(32) NOT NULL, error TEXT, KEY _scheduled_pending (state, run_at)) ${MY_TABLE}`,
+    `CREATE TABLE IF NOT EXISTS _scheduled (id ${MY_KEY} PRIMARY KEY, fn ${MY_KEY} NOT NULL, args LONGTEXT NOT NULL, run_at DOUBLE NOT NULL, state VARCHAR(32) NOT NULL, error TEXT, KEY _scheduled_pending (state, run_at), KEY _scheduled_by_fn (state, fn, run_at)) ${MY_TABLE}`,
     `CREATE TABLE IF NOT EXISTS _crons (name ${MY_KEY} PRIMARY KEY, spec TEXT NOT NULL, next_run DOUBLE NOT NULL, last_run DOUBLE, last_error TEXT) ${MY_TABLE}`,
     `CREATE TABLE IF NOT EXISTS _storage (id ${MY_KEY} PRIMARY KEY, ct DOUBLE NOT NULL, sha256 VARCHAR(64) NOT NULL, size BIGINT NOT NULL, content_type ${MY_KEY}) ${MY_TABLE}`,
     `CREATE TABLE IF NOT EXISTS _upload_tokens (token ${MY_KEY} PRIMARY KEY, expires DOUBLE NOT NULL) ${MY_TABLE}`,
@@ -480,6 +535,20 @@ export const mysqlDialect: Dialect = {
     `CREATE TABLE IF NOT EXISTS _commits (id ${MY_KEY} PRIMARY KEY, at DOUBLE NOT NULL, payload LONGTEXT NOT NULL, KEY _commits_at (at)) ${MY_TABLE}`,
     `CREATE TABLE IF NOT EXISTS _env (name ${MY_KEY} PRIMARY KEY, value MEDIUMTEXT NOT NULL, updated DOUBLE NOT NULL) ${MY_TABLE}`,
   ],
+  pendingByFn: "state = 'pending'",
+  // A query for each name. MySQL always finds a MIN() with one step in the index; for anything that gets all names
+  // at once, or the next one with ORDER BY, it may read every pending job when its statistics are older than the jobs.
+  async pendingFunctions(tx) {
+    const found: PendingFunction[] = [];
+    const sql =
+      `SELECT ${BY_FUNCTION} fn, run_at AS at FROM _scheduled WHERE state = 'pending' ` +
+      "AND fn = (SELECT MIN(fn) FROM _scheduled WHERE state = 'pending' AND fn > ?) ORDER BY run_at LIMIT 1";
+    for (let after = ""; ; after = found.at(-1)!.fn) {
+      const next = await tx.get(sql, [after]);
+      if (!next) return found;
+      found.push(next as PendingFunction);
+    }
+  },
   // Nothing to build (see above); DO 0 is MySQL's no-op statement.
   createIndex: () => "DO 0",
   dropIndex: (name) => (/^[sv]x_/.test(name) ? `DROP TABLE IF EXISTS "${name}"` : "DO 0"),

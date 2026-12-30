@@ -41,7 +41,7 @@ A query that reads the clock or a random source (`Date.now()`, `new Date()`, `Ma
 
 ### Live queries on worker threads
 
-After a write, every live query it affects runs again. The write only waits for its own client's queries. The rest re-run in the background, but on the main thread. With many per-user subscriptions to one query, say 2,000 users each watching their own feed, that can be tens of milliseconds of main-thread work per write.
+After a write, every live query it affects runs again (after a deploy, every live query there is). The write only waits for its own client's queries. The rest re-run in the background, but on the main thread. With many per-user subscriptions to one query, say 2,000 users each watching their own feed, that can be tens of milliseconds of main-thread work per write.
 
 On SQLite, a large fan-out moves to worker threads. A round of background re-runs starts on the main thread; if it is still going after 4 milliseconds, the rest of it is sent to query workers. So a write that a handful of queries depend on is handled exactly as before, with no thread in between and no worker started, while one that thousands depend on stops taking the main thread's time. The first worker starts the first time a round runs that long, and the main thread carries on until it has loaded your code.
 
@@ -50,7 +50,6 @@ Each worker loads its own copy of your code and opens its own read-only connecti
 - a subscription's first result
 - the queries a write waits for
 - one-off reads
-- re-runs after a deploy
 
 `ONEBASE_QUERY_WORKERS` sets how many workers there may be. The default is 2, or 1 on a machine with two cores and none with one. `0` keeps every query on the main thread. More than 2 gets a very large fan-out to its subscribers sooner, but takes little more off the main thread.
 

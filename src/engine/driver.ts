@@ -16,8 +16,11 @@ export type Row = Record<string, any>;
 /** What a slow statement has taken, and the index SQLite's planner reads for it, if it's just one. */
 type Slow = { ms: number; index: string | null };
 
-/** Finds the rows of a statement that has been slow by running others, in one go. Null: run that one again. */
-export type Choose = (query: (sql: string, params: unknown[]) => Row[], slow: Slow) => Row[] | null;
+/**
+ * Finds the rows of a statement that has been slow by running others, in one go. Null: run that one again. `usual` if it
+ * read what that one would have, and no more.
+ */
+export type Choose = (query: (sql: string, params: unknown[]) => Row[], slow: Slow) => { rows: Row[]; usual?: boolean } | null;
 
 /** A connection inside a transaction. All SQL uses `?` placeholders. */
 export interface Exec {
@@ -118,12 +121,15 @@ const choiceSetting = process.env.ONEBASE_INDEX_CHOICE_MS?.trim() || "1";
 /** From how many milliseconds on a statement is slow, not counting 5 µs for each row it finds. 0: all are. */
 export const indexChoice = { fromMs: /^(off|false|no)$/i.test(choiceSetting) ? Infinity : Number(choiceSetting) >= 0 ? Number(choiceSetting) : 1 };
 
-/** The slow statements of each connection. Without STAT4, SQLite's plan for one doesn't depend on its parameters. */
-const slowOnes = new WeakMap<Database, Map<string, Slow>>();
+/**
+ * The slow statements of each connection, and whether they were so more than once: the first time may be for a cold cache.
+ * Without STAT4, SQLite's plan for one doesn't depend on its parameters.
+ */
+const slowOnes = new WeakMap<Database, Map<string, Slow & { again: boolean }>>();
 const MAX_SLOW = 1000;
 
 /**
- * Exec.all() of a SQLite connection. A statement runs as it is until it has once been slow. From then on `choose` goes
+ * Exec.all() of a SQLite connection. A statement runs as it is until it has been slow twice. From then on `choose` goes
  * first, and may spend a part of the time it took on looking for a shorter way.
  */
 export function allNow(db: Database, sql: string, params: unknown[], choose?: Choose): Row[] {
@@ -132,24 +138,30 @@ export function allNow(db: Database, sql: string, params: unknown[], choose?: Ch
   if (!choose || fromMs === Infinity) return query(sql, params);
   let slow = slowOnes.get(db);
   if (!slow) slowOnes.set(db, (slow = new Map()));
-  const note = (ms: number, index = plannedIndex(db, sql, params)) => {
-    if (slow.size >= MAX_SLOW) slow.clear();
-    const known = { ms, index };
-    slow.set(sql, known);
-    return known;
-  };
-  const known = slow.get(sql) ?? (fromMs === 0 ? note(Infinity) : undefined);
-  const rows = known && choose(query, known);
-  if (rows) return rows;
+  let known = slow.get(sql);
+  if (!known && fromMs === 0) slow.set(sql, (known = { ms: Infinity, index: plannedIndex(db, sql, params), again: true }));
+  const chosen = known?.again && choose(query, known);
+  if (chosen) {
+    if (chosen.usual) fade(slow, sql, known!, fromMs);
+    return chosen.rows;
+  }
   const started = unguardedNow();
   const found = query(sql, params);
   const took = unguardedNow() - started - found.length * 0.005;
-  // One that was slow for other values, or by chance, is forgotten little by little.
   if (known) {
-    known.ms = Math.max(took, known.ms * 0.9);
-    if (known.ms < fromMs) slow.delete(sql);
-  } else if (took >= fromMs) note(took);
+    if (took >= fromMs && !known.again) Object.assign(known, { index: plannedIndex(db, sql, params), again: true });
+    fade(slow, sql, known, fromMs, took);
+  } else if (took >= fromMs) {
+    if (slow.size >= MAX_SLOW) slow.clear();
+    slow.set(sql, { ms: took, index: null, again: false });
+  }
   return found;
+}
+
+/** One that was slow for other values, or by chance, is forgotten little by little. */
+function fade(slow: Map<string, Slow>, sql: string, known: Slow, fromMs: number, took = 0) {
+  known.ms = Math.max(took, known.ms * 0.98);
+  if (known.ms < fromMs) slow.delete(sql);
 }
 
 function plannedIndex(db: Database, sql: string, params: unknown[]): string | null {

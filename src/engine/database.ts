@@ -595,12 +595,12 @@ function shorterWay(d: Dialect, waysToRead: () => Ways | null, sql: string, para
         const ahead = Math.min(worthwhile, skip ? Math.ceil(most * Math.max(1, AHEAD / ways.length)) : most);
         let short = inOrder && gained * 3 >= inOrder.limit - found.length ? undefined : inTurn.find((w) => ends(w, ahead));
         if (short && usual && short !== usual && ends(usual, 2 * ahead)) short = usual;
-        if (short && !(skip && short === own)) return short === usual ? null : query(sql.replace("FROM documents", () => from(short)), params);
+        if (short && !(skip && short === own)) return short === usual ? null : { rows: query(sql.replace("FROM documents", () => from(short)), params) };
         if (!sure || (!inOrder && ahead === worthwhile)) return null;
         if (inOrder && most >= inOrder.limit) {
           const rows = inOrder.within(query, skip, short ? -1 : most - skip, inOrder.limit - found.length);
           found.push(...rows);
-          if (short || found.length >= inOrder.limit) return found;
+          if (short || found.length >= inOrder.limit) return { rows: found, usual: own === usual };
           gained = rows.length;
           skip = most;
         }

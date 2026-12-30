@@ -289,9 +289,9 @@ describe("sqlite plans where many documents share a value", () => {
             if (sql.includes("FROM documents")) sent.push(own);
             return tx.all(sql, params, choose && ((query: any, slow: any) => {
               sent.splice(sent.indexOf(own), 1);
-              const rows = choose((sql, params) => (sent.push({ sql, params }), query(sql, params)), slow);
-              if (!rows) sent.push(own);
-              return rows;
+              const chosen = choose((sql, params) => (sent.push({ sql, params }), query(sql, params)), slow);
+              if (!chosen) sent.push(own);
+              return chosen;
             }));
           };
           return fn({ ...tx, all });
@@ -591,7 +591,7 @@ test("random queries over several indexes find what a plain array does, chosen o
   await driver.close();
 });
 
-test("a statement runs as it is until it has been slow, and then others may answer for it", () => {
+test("a statement runs as it is until it has been slow twice, and then others may answer for it", () => {
   indexChoice.fromMs = 5;
   const ran: string[] = [];
   let takes = 0;
@@ -606,34 +606,44 @@ test("a statement runs as it is until it has been slow, and then others may answ
     }),
   } as any;
   const asked: { ms: number; index: string | null }[] = [];
-  let answers = false;
+  let answers: null | "shorter" | "usual" = null;
   const read = (sql: string) => {
     ran.length = 0;
-    const rows = allNow(db, sql, [], (query, slow) => (asked.push({ ...slow }), answers ? query("other", []) : null));
+    const rows = allNow(db, sql, [], (query, slow) => (asked.push({ ...slow }), answers && { rows: query("other", []), usual: answers === "usual" }));
     return [rows[0]!.sql, ran.length];
   };
   for (let i = 0; i < 3; i++) expect(read("fast")).toEqual(["fast", 1]);
   expect(asked).toEqual([]);
 
   takes = 20;
-  expect(read("slow")).toEqual(["slow", 1]); // the first time, nobody knows
+  for (let i = 0; i < 2; i++) expect(read("slow")).toEqual(["slow", 1]); // the first time may be for a cold cache
   expect(asked).toEqual([]);
   takes = 0;
-  answers = true;
+  answers = "shorter";
   expect(read("slow")).toEqual(["other", 1]);
   expect(asked[0]!.index).toBe("cl_jobs__by_status");
   expect(asked[0]!.ms).toBeGreaterThan(19);
   expect(read("fast")).toEqual(["fast", 1]); // another statement isn't
 
   // Slow only by chance: forgotten after a while.
-  answers = false;
-  for (let i = 0; i < 100; i++) read("slow");
-  asked.length = 0;
-  expect(read("slow")).toEqual(["slow", 1]);
-  expect(asked).toEqual([]);
+  for (const way of [null, "usual"] as const) {
+    takes = 20;
+    answers = null;
+    for (let i = 0; i < 2; i++) read(`slow ${way}`);
+    takes = 0;
+    answers = way;
+    for (let i = 0; i < 400; i++) read(`slow ${way}`);
+    asked.length = 0;
+    expect(read(`slow ${way}`)).toEqual([`slow ${way}`, 1]);
+    expect(asked).toEqual([]);
+  }
+  answers = "shorter";
+  for (let i = 0; i < 400; i++) read("slow");
+  expect(read("slow")).toEqual(["other", 1]); // while a shorter way is found, it stays
 
   indexChoice.fromMs = Infinity; // turned off
+  asked.length = 0;
   takes = 20;
-  for (let i = 0; i < 2; i++) expect(read("off")).toEqual(["off", 1]);
+  for (let i = 0; i < 3; i++) expect(read("off")).toEqual(["off", 1]);
   expect(asked).toEqual([]);
 });

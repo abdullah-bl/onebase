@@ -9,7 +9,8 @@ import type { SchemaDefinition } from "../schema";
 import { isRegisteredFunction, type CronJob, type HttpAction, type HttpRouter, type RegisteredFunction, type UserIdentity } from "../server";
 import { OneBaseError, describeValue, isPlainObject, validate, type AnyValidator } from "../values";
 import { ActionPool, defaultActionWorkers, defaultWorkerEntry } from "./action-pool";
-import { defaultQueryWorkers, QUERY_WORKERS_AFTER_MS, QueryPool } from "./query-pool";
+import { documentsPage, readsWholeTable, type DocumentsArgs } from "./admin-documents";
+import { defaultQueryWorkers, QUERY_WORKERS_AFTER_MS, QueryPool, type QueryOutcome } from "./query-pool";
 import type { CodeSource } from "./action-wire";
 import { checkArgs, checkReturn, indexCode, lookupFunction, lookupRoute, type MountCode } from "./code";
 import { buildCatalog, covers, TableScope, tableMount, validatesTable, type Catalog } from "./catalog";
@@ -316,6 +317,8 @@ const MAX_PRECHECK_WRITES = 100_000;
 const MAX_WRITES_BEFORE_RECHECK = 500;
 /** This many or fewer are left to the deploy's transaction. */
 const FEW_WRITES = 500;
+/** From this many documents on (about 10 ms to scan), the dashboard's scans of a table run on a query worker. */
+const LARGE_TABLE = 20_000;
 
 /** What changed in a commit: exact writes, or (when too large to broadcast) just the tables. */
 export type CommitEvent = ({ writes: Write[]; tables?: undefined } | { tables: string[]; writes?: undefined }) & { settle?: Settle };
@@ -2447,6 +2450,48 @@ export class Runtime {
   /** Dashboard reads: a snapshot `db` that can read any table, including ones no longer in schema.ts. */
   adminRead<T>(body: (db: DatabaseImpl, tx: Exec) => Promise<T>): Promise<T> {
     return this.driver.read((tx) => body(this.newDb(tx, {}, TableScope.admin), tx));
+  }
+
+  /**
+   * A page of a table for the dashboard. One that may read all of a large table is read on a query
+   * worker, if there are any, so the app isn't held up meanwhile.
+   */
+  async adminDocuments(args: DocumentsArgs): Promise<unknown> {
+    if (this.queryPool && readsWholeTable(args) && (await this.isLarge(args.table))) {
+      const outcome = await this.scan(args);
+      if (outcome?.ok) return JSON.parse(outcome.json);
+      if (outcome && "error" in outcome) throw outcome.error;
+    }
+    return this.adminRead((db) => documentsPage(db, args));
+  }
+
+  private isLarge(table: string): Promise<boolean> {
+    return this.adminRead(async (_db, tx) => {
+      const row = await tx.get(`SELECT COUNT(*) AS n FROM (SELECT 1 FROM documents WHERE tbl = ? LIMIT ${LARGE_TABLE})`, [table]);
+      return Number(row?.n) === LARGE_TABLE;
+    });
+  }
+
+  /** The dashboard's scan in progress, and those after it by what they read. */
+  private scanning: Promise<unknown> = Promise.resolve();
+  private readonly scansWaiting = new Map<string, Promise<QueryOutcome | undefined>>();
+
+  /**
+   * Reads a page on a query worker, one at a time however many dashboards are open. Equal pages that
+   * haven't started are read once: they'll see every commit made before they were asked for.
+   */
+  private scan(args: DocumentsArgs): Promise<QueryOutcome | undefined> {
+    const key = JSON.stringify(args);
+    let scan = this.scansWaiting.get(key);
+    if (!scan) {
+      scan = this.scanning.then(() => {
+        this.scansWaiting.delete(key);
+        return this.queryPool?.run({ name: "The dashboard's page", args, identity: null, documents: true }, 0);
+      });
+      this.scansWaiting.set(key, scan);
+      this.scanning = scan.catch(() => {});
+    }
+    return scan;
   }
 
   private broadcastMessages(state: TxState): string[] {

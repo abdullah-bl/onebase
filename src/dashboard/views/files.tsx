@@ -1,7 +1,7 @@
 /** @jsxImportSource preact */
 import { useEffect, useRef, useState } from "preact/hooks";
 import { call, on } from "../api";
-import { Empty, Icon, ago, bytes, confirmAction, errorText, fullTime, throttle, toast } from "../ui";
+import { Empty, Icon, ago, bytes, confirmAction, errorText, fullTime, refresher, toast } from "../ui";
 
 type File = { id: string; createdAt: number; size: number; contentType: string | null; sha256: string | null };
 
@@ -24,7 +24,7 @@ export function FilesView() {
 
   useEffect(() => {
     void load();
-    const refresh = throttle(() => void load(), 2000);
+    const refresh = refresher(load, 2000);
     const off = on("call", (r) => {
       if (r.type === "mutation" || r.type === "action" || r.type === "http") refresh();
     });

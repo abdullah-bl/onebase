@@ -7,7 +7,7 @@
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import { call, on } from "../api";
-import { Empty, errorText, shortcut, throttle, typeText, useLatest } from "../ui";
+import { Empty, errorText, refresher, shortcut, typeText, useLatest } from "../ui";
 import { CARD_W, frameOf, hookRoute, layout, route, union, type Box, type Pt, type Size } from "./schema-layout";
 
 type V = { kind: string; isOptional?: boolean; tableName?: string; element?: V; fields?: Record<string, V>; values?: V; members?: V[]; value?: unknown } | null;
@@ -131,7 +131,7 @@ export function SchemaView({ focus: initial, go }: { focus?: string; go: (route:
       }, (e) => setError(errorText(e)));
     void load();
     // A deploy changes the schema; commits can add tables outside it and move hooks along.
-    const refresh = throttle(() => void load(), 5000);
+    const refresh = refresher(load, 5000);
     const off = on("commit", refresh);
     return () => {
       off();

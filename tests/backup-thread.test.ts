@@ -117,15 +117,15 @@ test("while the database is copied its log is left to the thread, which empties 
   expect(pragma(driver.writer, "wal_autocheckpoint")).toBe(0);
   while (copying) await write();
   await copied;
-  // As before, for the commits that follow.
-  expect(pragma(driver.writer, "wal_autocheckpoint")).toBe(1000);
+  // From here on the server's own thread looks after it again (see checkpoint.test.ts).
   await write();
+  while ((driver as any).checkpointing) await sleep(1);
   const left = driver.writer.query("PRAGMA wal_checkpoint(PASSIVE)").get() as { log: number; checkpointed: number };
   expect(left.checkpointed).toBe(left.log);
 
   // Also when the copy fails.
   await expect(driver.snapshot(join(dir, "no such folder", "copy.sqlite"))).rejects.toThrow();
-  expect(pragma(driver.writer, "wal_autocheckpoint")).toBe(1000);
+  expect((driver as any).copying).toBe(0);
 });
 
 test("the log is emptied but for the last bit, and not waited for when a read holds it", () => {

@@ -1,6 +1,6 @@
 // Starts a server from a loaded (or embedded) project.
 
-import { existsSync, statSync } from "node:fs";
+import { statSync } from "node:fs";
 import { extname, join, resolve, sep } from "node:path";
 import { RateLimiter, serve, type AssetResolver, type RateLimit } from "./engine/http";
 import { startBackups, type BackupOptions } from "./backup";
@@ -19,6 +19,7 @@ import { clientBundle } from "./client/bundle.generated";
 import { dashboardAssets } from "./dashboard/bundle.generated";
 import { createAdmin, loadAdminKey } from "./engine/admin";
 import { serveAsset } from "./engine/deployments";
+import { cacheControlFor, serveStatic } from "./engine/static";
 import { importBundle } from "./project";
 import { processEnvVars, readEnvVars } from "./engine/env-vars";
 import type { CodeSource } from "./engine/action-wire";
@@ -104,25 +105,52 @@ export type AppCode = Pick<AppOptions, "schema" | "modules" | "http" | "auth" | 
 /** Serves files from a directory, falling back to index.html for client-side routes. */
 export function directoryAssets(dirInput: string): AssetResolver {
   const root = resolve(dirInput);
-  return (pathname) => {
+  return (pathname, req) => {
     const decoded = decodeURIComponent(pathname);
     let file = resolve(join(root, decoded));
     if (file !== root && !file.startsWith(root + sep)) return null;
-    if (existsSync(file) && statSync(file).isDirectory()) file = join(file, "index.html");
-    if (existsSync(file)) return new Response(Bun.file(file));
-    if (!extname(decoded) && existsSync(join(root, "index.html"))) return new Response(Bun.file(join(root, "index.html")));
-    return null;
+    let stat = look(file);
+    if (stat?.isDirectory()) stat = look((file = join(file, "index.html")));
+    if (!stat && !extname(decoded)) stat = look((file = join(root, "index.html")));
+    if (!stat) return null;
+    const body = Bun.file(file);
+    if (!stat.isFile()) return new Response(body);
+    return serveStatic(req, {
+      key: file,
+      version: `${stat.size} ${stat.mtimeMs} ${stat.ctimeMs} ${stat.ino}`,
+      // Some file systems keep times in steps of up to 2 seconds.
+      fresh: Math.abs(Date.now() - stat.ctimeMs) < 2_000,
+      body,
+      onDisk: true,
+      type: body.type,
+      cacheControl: cacheControlFor(file.slice(root.length).replaceAll(sep, "/")),
+    });
   };
+}
+
+function look(path: string) {
+  try {
+    return statSync(path);
+  } catch {
+    return null;
+  }
 }
 
 /** Serves files embedded in a compiled binary (pathname → embedded file path). */
 export function embeddedAssets(files: Record<string, string>): AssetResolver {
-  return (pathname) => {
+  return (pathname, req) => {
     const path = pathname.endsWith("/") ? pathname + "index.html" : pathname;
-    const file = files[path] ?? (!extname(path) ? files["/index.html"] : undefined);
-    return file ? new Response(Bun.file(file)) : null;
+    const served = files[path] ? path : !extname(path) ? "/index.html" : "";
+    const file = files[served];
+    if (!file) return null;
+    const body = Bun.file(file);
+    // They have no times, but `bun build` puts a hash of the contents in the embedded path.
+    return serveStatic(req, { key: file, version: file, body, type: body.type, cacheControl: cacheControlFor(served) });
   };
 }
+
+/** How long `onebase dev` lets running actions and queries go on when it restarts; mutations get the usual time. */
+const DEV_GRACE_MS = 250;
 
 export async function startApp(opts: AppOptions) {
   // ONEBASE_LOG_FORMAT=json: one JSON object per line instead of coloured text.
@@ -181,7 +209,7 @@ async function start(opts: AppOptions, log: Logger, closed: () => void) {
     port: opts.port,
     hostname: opts.hostname,
     // A deployment's own frontend, if it shipped one; otherwise the server's.
-    assets: (path) => (runtime.deployment?.assets ? serveAsset(runtime.deployment.assets, path) : (opts.assets?.(path) ?? null)),
+    assets: (path, req) => (runtime.deployment?.assets ? serveAsset(runtime.deployment.assets, path, req) : (opts.assets?.(path, req) ?? null)),
     clientBundle,
     cors: opts.cors,
     rateLimit: opts.rateLimit,
@@ -247,14 +275,15 @@ async function start(opts: AppOptions, log: Logger, closed: () => void) {
 
   /**
    * Stops taking new connections, gives the calls and jobs already running up to `graceMs` to
-   * finish, then closes everything. Whatever is still running after that is cut off.
+   * finish (all but mutations: `othersMs`), then closes everything. Whatever is still running
+   * after that is cut off.
    */
-  const close = async (graceMs = 10_000) => {
+  const close = async (graceMs = 10_000, othersMs = graceMs) => {
     backups?.stop();
     updates?.stop();
     void server.stop();
-    if (!(await runtime.drain(graceMs))) {
-      runtime.log.warn(`Shutting down with ${runtime.calls.active} call(s) still running after ${formatMs(graceMs)}.`);
+    if (!(await runtime.drain(graceMs, othersMs))) {
+      runtime.log.warn(`Shutting down with ${runtime.calls.active} call(s) still running after ${formatMs(runtime.calls.mutating ? graceMs : othersMs)}.`);
     }
     runtime.stop();
     watchdog?.stop();
@@ -263,7 +292,8 @@ async function start(opts: AppOptions, log: Logger, closed: () => void) {
     closed();
   };
   if (!opts.quiet) {
-    const shutdown = () => void close().finally(() => process.exit(0));
+    // In dev this is mostly a saved file: the new code doesn't wait for an AI call to end.
+    const shutdown = () => void close(undefined, opts.dev ? DEV_GRACE_MS : undefined).finally(() => process.exit(0));
     process.once("SIGINT", shutdown);
     process.once("SIGTERM", shutdown);
   }

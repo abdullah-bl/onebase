@@ -6,6 +6,7 @@ import { mkdirSync, statSync } from "node:fs";
 import { dirname } from "node:path";
 import { describeFullDisk, diskRoom, StorageFullError } from "./disk";
 import { mysqlDialect, newId, postgresDialect, sqliteDialect, vector32, vectorDistanceCos, type Dialect } from "./dialect";
+import { WriteGroups, type GroupDatabase, type GroupTransaction } from "./write-groups";
 import { alreadyFinished, unguardedFetch } from "./guard";
 import { VectorCache, withVectorCache } from "./vectors";
 
@@ -765,6 +766,24 @@ async function pollCommits(rows: Exec, onMessage: (message: string) => void): Pr
   return setInterval(poll, COMMIT_POLL_MS);
 }
 
+/** A message to nobody. It takes an id in the commit log, so nothing else can be saved with it. */
+const NOBODY = '{"o":"nobody"}';
+/** How long to go on asking. Well within COMMIT_RETENTION_MS, after which the id may be gone. */
+const SAVED_MS = 20_000;
+
+/** See GroupDatabase.saved. If the id isn't in the log this puts it there, so the transaction can't be saved any more if it's still on its way. */
+async function savedWith(id: string, rows: Exec): Promise<boolean | null> {
+  const until = performance.now() + SAVED_MS;
+  for (let i = 0; performance.now() < until; i++) {
+    // Fails if the id is there. If that was this very call, whose answer got lost, the message says so.
+    await rows.run("INSERT INTO _commits (id, at, payload) VALUES (?, ?, ?)", [id, Date.now(), NOBODY]).catch(() => {});
+    const row = await rows.get("SELECT payload FROM _commits WHERE id = ?", [id]).catch(() => null);
+    if (row) return row.payload !== NOBODY;
+    await Bun.sleep(Math.min(1000, 20 * 2 ** i));
+  }
+  return null;
+}
+
 // ---------- Turso / libSQL ----------
 // sqld answers HTTP 429 once more than --max-concurrent-requests (128 by default) are in
 // flight, and Turso rate-limits too. An open transaction sends one request at a time, so
@@ -782,15 +801,117 @@ function libsqlRetryable(err: any): boolean {
   return false;
 }
 
+/** Not a LibsqlError, so it isn't retried: the same work would run out of time again. */
+class TransactionTooLong extends Error {
+  constructor(cause: unknown) {
+    super(
+      "The libSQL server ended this transaction because it stayed open too long (sqld and Turso allow about 5 seconds). " +
+        "Every read and write in a function is a round trip to the server, so do less in one mutation: write in several smaller ones, or schedule the rest.",
+      { cause },
+    );
+  }
+}
+
+/** See GroupDatabase.why. */
+function libsqlWhy(err: any) {
+  if (libsqlRetryable(err)) return "conflict";
+  if (err instanceof TransactionTooLong) return "late";
+  // Only what the server answered about a statement has one of these.
+  return err?.name === "LibsqlBatchError" || /^SQLITE/.test(err?.code) ? "failed" : "lost";
+}
+
+const libsqlRows = (rs: any): Row[] => rs.rows.map((row: any) => Object.fromEntries(rs.columns.map((c: string, i: number) => [c, row[i]])));
+
+type LibsqlStatement = { sql: string; args: unknown[]; write: number };
+
+/** What nobody waits for is sent together with the next statement that somebody does, or with COMMIT. */
+class LibsqlTransaction implements GroupTransaction {
+  write = 0;
+  unsure = false;
+  broken: { err: unknown } | null = null;
+  readonly failed = new Set<number>();
+  private waiting: LibsqlStatement[] = [];
+  private tx: Promise<any> | null = null;
+  private last: Promise<unknown> = Promise.resolve();
+
+  constructor(private readonly client: any) {}
+
+  tell(sql: string, args: unknown[] = []) {
+    this.waiting.push({ sql, args, write: this.write });
+  }
+
+  sent() {
+    return this.last;
+  }
+
+  async ask(sql: string, args: unknown[] = []) {
+    if (this.broken) throw this.broken.err;
+    if (this.failed.size) throw new Error("Something before this failed.");
+    const rs = await this.send([...this.waiting.splice(0), { sql, args, write: this.write }]);
+    return { rows: libsqlRows(rs), changes: rs.rowsAffected };
+  }
+
+  /** Runs these in one trip, each if the one before it worked, and returns the result of the last. */
+  private send(stmts: LibsqlStatement[]): Promise<any> {
+    this.tx ??= this.client.transaction("write") as Promise<any>;
+    const result = this.tx
+      .then((tx) => tx.batch(stmts))
+      .then(
+        (all) => all.at(-1),
+        (err) => {
+          const at = libsqlWhy(err) === "failed" && /^SQLITE/.test(err.code) ? err.statementIndex : undefined;
+          if (at === undefined) this.broken ??= { err: err?.code === "TRANSACTION_TIMEOUT" ? new TransactionTooLong(err) : err };
+          else if (at < stmts.length - 1) this.failed.add(stmts[at]!.write);
+          throw this.broken?.err ?? err;
+        },
+      );
+    this.last = Promise.all([this.last, result.catch(() => {})]);
+    return result;
+  }
+
+  async undo(point: string) {
+    const at = this.waiting.findIndex((s) => s.sql === `SAVEPOINT ${point}`);
+    this.waiting.length = Math.max(0, at);
+    if (at < 0) await this.send([{ sql: `ROLLBACK TO SAVEPOINT ${point}`, args: [], write: this.write }]).catch((err) => (this.broken ??= { err }));
+  }
+
+  async commit() {
+    await this.last;
+    if (this.broken) throw this.broken.err;
+    if (this.failed.size) throw new Error("Something before this failed.");
+    if (!this.tx && !this.waiting.length) return;
+    try {
+      await this.send([...this.waiting.splice(0), { sql: "COMMIT", args: [], write: this.write }]);
+    } catch (err) {
+      if (!this.failed.size) this.broken ??= { err };
+      this.unsure = libsqlWhy(err) === "lost";
+      throw err;
+    }
+    (await this.tx).close();
+  }
+
+  async rollback() {
+    this.waiting.length = 0;
+    const tx = await this.tx?.catch(() => null);
+    this.tx = null;
+    await tx?.rollback().catch(() => {});
+    tx?.close();
+  }
+}
+
 /**
  * Remote libSQL (Turso, sqld). Other instances learn about commits by polling a small
  * _commits log written inside each mutation's transaction.
  */
-export class LibsqlDriver implements Driver {
+export class LibsqlDriver implements Driver, GroupDatabase {
   readonly dialect = sqliteDialect;
   readonly kind = "libsql";
   readonly shared = true;
+  readonly pipelined = true;
   private client: any;
+  private readonly writes = new WriteGroups(this);
+  /** One transaction at a time writes. */
+  readonly locksRows = false;
   private polling: ReturnType<typeof setInterval> | null = null;
   private readonly open = new Semaphore(MAX_TRANSACTIONS);
 
@@ -805,11 +926,9 @@ export class LibsqlDriver implements Driver {
   }
 
   private exec(tx: any): Exec {
-    const toRows = (rs: any): Row[] =>
-      rs.rows.map((row: any) => Object.fromEntries(rs.columns.map((c: string, i: number) => [c, row[i]])));
     return {
-      all: async (sql, args = []) => toRows(await tx.execute({ sql, args })),
-      get: async (sql, args = []) => toRows(await tx.execute({ sql, args }))[0] ?? null,
+      all: async (sql, args = []) => libsqlRows(await tx.execute({ sql, args })),
+      get: async (sql, args = []) => libsqlRows(await tx.execute({ sql, args }))[0] ?? null,
       run: async (sql, args = []) => ({ changes: (await tx.execute({ sql, args })).rowsAffected }),
     };
   }
@@ -823,35 +942,43 @@ export class LibsqlDriver implements Driver {
     await retrying(() => this.client.batch(ddl, "write"), libsqlRetryable);
   }
 
-  private async transaction<T>(mode: "read" | "write", fn: (tx: Exec) => Promise<T>): Promise<T> {
-    const tx = await this.client.transaction(mode);
+  // A retry gives up its slot while it backs off.
+  read<T>(fn: (tx: Exec) => Promise<T>): Promise<T> {
+    return retrying(() => this.open.run(() => this.snapshot(fn)), libsqlRetryable);
+  }
+
+  private async snapshot<T>(fn: (tx: Exec) => Promise<T>): Promise<T> {
+    const tx = await this.client.transaction("read");
     try {
       const result = await whileOpen(this.exec(tx), fn);
       await tx.commit();
       return result;
     } catch (err) {
       await tx.rollback().catch(() => {});
-      if ((err as any)?.code === "TRANSACTION_TIMEOUT") {
-        // Not a LibsqlError, so it isn't retried: the same work would run out of time again.
-        throw new Error(
-          "The libSQL server ended this transaction because it stayed open too long (sqld and Turso allow about 5 seconds). " +
-            "Every read and write in a function is a round trip to the server, so do less in one mutation: write in several smaller ones, or schedule the rest.",
-          { cause: err },
-        );
-      }
-      throw err;
+      throw (err as any)?.code === "TRANSACTION_TIMEOUT" ? new TransactionTooLong(err) : err;
     } finally {
       tx.close();
     }
   }
 
-  // A retry gives up its slot while it backs off.
-  read<T>(fn: (tx: Exec) => Promise<T>): Promise<T> {
-    return retrying(() => this.open.run(() => this.transaction("read", fn)), libsqlRetryable);
+  write<T>(fn: (tx: Exec) => Promise<T>, committed?: (result: T) => void): Promise<T> {
+    return this.writes.add(fn, committed);
   }
 
-  write<T>(fn: (tx: Exec) => Promise<T>): Promise<T> {
-    return retrying(() => this.open.run(() => this.transaction("write", fn)), libsqlRetryable);
+  async begin() {
+    return new LibsqlTransaction(this.client);
+  }
+
+  why(err: unknown) {
+    return libsqlWhy(err);
+  }
+
+  undoable() {
+    return true;
+  }
+
+  saved(id: string) {
+    return savedWith(id, this.exec(this.client));
   }
 
   async publish(tx: Exec, message: string) {
@@ -881,6 +1008,9 @@ function onDuplicateKey(sql: string): string {
   );
 }
 
+const mysqlSession = (isolation: string) =>
+  `SET SESSION sql_mode = '${MYSQL_MODE}', SESSION time_zone = '+00:00', SESSION transaction_isolation = '${isolation}'`;
+
 const MYSQL_DEADLOCK = 1213;
 
 /** Deadlocks and lock wait timeouts: MySQL rolled the transaction back (or can be retried). */
@@ -889,15 +1019,102 @@ function mysqlRetryable(err: any): boolean {
 }
 
 /**
- * MySQL 8.0.21+. Each transaction runs on a connection of its own (session settings stick to a
- * connection), mutations at SERIALIZABLE, which in InnoDB makes every read lock what it read.
+ * On a connection with autocommit off. After a deadlock MySQL has undone the whole transaction, and
+ * what was sent since then is in a new one: with autocommit it would be saved by itself.
+ */
+class MysqlTransaction implements GroupTransaction {
+  write = 0;
+  unsure = false;
+  broken: { err: unknown } | null = null;
+  readonly failed = new Set<number>();
+  private open = false;
+  private last: Promise<unknown> = Promise.resolve();
+
+  /** `drop`: called if the connection can't be used any more. */
+  constructor(
+    private readonly conn: any,
+    private readonly drop: () => void,
+  ) {}
+
+  /** `told`: the write it belongs to, if nobody looks at the answer. */
+  private send(sql: string, params: unknown[] = [], told?: number): Promise<any> {
+    this.open = true;
+    const result = this.conn.unsafe(onDuplicateKey(sql), params).execute() as Promise<any>;
+    const noted = result.catch((err) => {
+      if (mysqlWhy(err) !== "failed") this.broken ??= { err };
+      else if (told !== undefined) this.failed.add(told);
+    });
+    this.last = Promise.all([this.last, noted]);
+    return result;
+  }
+
+  tell(sql: string, params?: unknown[]) {
+    if (!this.broken && !this.failed.size) void this.send(sql, params, this.write);
+  }
+
+  sent() {
+    return this.last;
+  }
+
+  async ask(sql: string, params?: unknown[]) {
+    // A handler that caught a deadlock would go on writing outside of the transaction it was in.
+    if (this.broken) throw this.broken.err;
+    if (this.failed.size) throw new Error("Something before this failed.");
+    const rows = await this.send(sql, params);
+    return { rows: [...rows], changes: rows.affectedRows ?? 0 };
+  }
+
+  async undo(point: string) {
+    await this.send(`ROLLBACK TO SAVEPOINT ${point}`).catch((err) => (this.broken ??= { err }));
+  }
+
+  async commit() {
+    await this.last;
+    if (this.broken) throw this.broken.err;
+    if (this.failed.size) throw new Error("Something before this failed.");
+    if (!this.open) return;
+    try {
+      await this.send("COMMIT");
+    } catch (err) {
+      this.broken ??= { err };
+      this.unsure = true;
+      throw err;
+    }
+    this.open = false;
+  }
+
+  async rollback() {
+    if (!this.open) return;
+    this.open = false;
+    await this.conn.unsafe("ROLLBACK").catch((err: unknown) => {
+      this.broken ??= { err };
+      this.drop();
+    });
+  }
+}
+
+/** See GroupDatabase.why. */
+function mysqlWhy(err: any) {
+  if (mysqlRetryable(err)) return "conflict";
+  return typeof err?.errno === "number" ? "failed" : "lost";
+}
+
+/**
+ * MySQL 8.0.21+. Each read runs on a connection of its own (session settings stick to a connection),
+ * and mutations share one, at SERIALIZABLE, which in InnoDB makes every read lock what it read.
  * Other instances learn about commits by polling the _commits log, as with libSQL.
  */
-export class MysqlDriver implements Driver {
+export class MysqlDriver implements Driver, GroupDatabase {
   readonly dialect = mysqlDialect;
   readonly kind = "mysql";
   readonly shared = true;
+  readonly pipelined = true;
   private readonly sql: InstanceType<typeof Bun.SQL>;
+  /** The one connection that writes, and how it's reserved: it keeps its settings, so they aren't sent again each time. */
+  private readonly writer: InstanceType<typeof Bun.SQL>;
+  private writing: Promise<any> | null = null;
+  private readonly writes = new WriteGroups(this);
+  readonly locksRows = true;
   private polling: ReturnType<typeof setInterval> | null = null;
 
   constructor(private readonly url: string) {
@@ -905,7 +1122,9 @@ export class MysqlDriver implements Driver {
     // Bun reads most options from the URL, but not this one; it's needed for caching_sha2_password without TLS.
     const allowPublicKeyRetrieval = u.searchParams.get("allowPublicKeyRetrieval") === "true";
     u.searchParams.delete("allowPublicKeyRetrieval");
-    this.sql = new Bun.SQL(u.toString(), { adapter: "mysql", max: 10, foundRows: true, allowPublicKeyRetrieval } as any);
+    const connect = (max: number) => new Bun.SQL(u.toString(), { adapter: "mysql", max, foundRows: true, allowPublicKeyRetrieval } as any);
+    this.sql = connect(9);
+    this.writer = connect(1);
   }
 
   get description() {
@@ -913,21 +1132,8 @@ export class MysqlDriver implements Driver {
     return `mysql://${u.host}${u.pathname}`;
   }
 
-  /**
-   * `own`: one transaction's own state. A deadlock makes MySQL undo the whole transaction, and a
-   * handler that caught it would go on writing outside of any. So from then on everything it tries
-   * fails with that same error.
-   */
-  private exec(conn: any, own: { lost?: unknown } = {}): Exec {
-    const run = async (sql: string, params: unknown[] = []) => {
-      if (own.lost) throw own.lost;
-      try {
-        return await conn.unsafe(onDuplicateKey(sql), params);
-      } catch (err) {
-        if ((err as any)?.errno === MYSQL_DEADLOCK) own.lost = err;
-        throw err;
-      }
-    };
+  private exec(conn: any): Exec {
+    const run = (sql: string, params: unknown[] = []) => conn.unsafe(onDuplicateKey(sql), params);
     return {
       all: async (sql, params) => [...(await run(sql, params))],
       get: async (sql, params) => (await run(sql, params))[0] ?? null,
@@ -938,12 +1144,10 @@ export class MysqlDriver implements Driver {
   private async transaction<T>(isolation: string, start: string, fn: (tx: Exec) => Promise<T>): Promise<T> {
     const conn = await this.sql.reserve();
     try {
-      await conn.unsafe(`SET SESSION sql_mode = '${MYSQL_MODE}', SESSION time_zone = '+00:00', SESSION transaction_isolation = '${isolation}'`);
+      await conn.unsafe(mysqlSession(isolation));
       await conn.unsafe(start);
       try {
-        const own: { lost?: unknown } = {};
-        const result = await whileOpen(this.exec(conn, own), fn);
-        if (own.lost) throw own.lost;
+        const result = await whileOpen(this.exec(conn), fn);
         await conn.unsafe("COMMIT");
         return result;
       } catch (err) {
@@ -983,8 +1187,49 @@ export class MysqlDriver implements Driver {
     return this.transaction("REPEATABLE-READ", "START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY", fn);
   }
 
-  write<T>(fn: (tx: Exec) => Promise<T>): Promise<T> {
-    return retrying(() => this.transaction("SERIALIZABLE", "START TRANSACTION", fn), mysqlRetryable);
+  write<T>(fn: (tx: Exec) => Promise<T>, committed?: (result: T) => void): Promise<T> {
+    return this.writes.add(fn, committed);
+  }
+
+  async begin() {
+    const writing = (this.writing ??= this.reserveWriter());
+    const drop = () => {
+      if (this.writing !== writing) return;
+      this.writing = null;
+      void writing.then((conn) => conn.release()).catch(() => {});
+    };
+    try {
+      return new MysqlTransaction(await writing, drop);
+    } catch (err) {
+      drop();
+      throw err;
+    }
+  }
+
+  private async reserveWriter() {
+    const conn = await this.writer.reserve();
+    try {
+      // If it was used before, there may be something unfinished in it, which mustn't be saved.
+      await conn.unsafe("ROLLBACK");
+      await conn.unsafe(`${mysqlSession("SERIALIZABLE")}, SESSION autocommit = 0`);
+      return conn;
+    } catch (err) {
+      conn.release();
+      throw err;
+    }
+  }
+
+  why(err: unknown) {
+    return mysqlWhy(err);
+  }
+
+  /** Other statements, such as CREATE TABLE, save what came before them. */
+  undoable(sql: string) {
+    return /^\s*(SELECT|INSERT|UPDATE|DELETE|WITH|DO|SAVEPOINT|RELEASE|ROLLBACK TO)\b/i.test(sql);
+  }
+
+  saved(id: string) {
+    return savedWith(id, this.exec(this.sql));
   }
 
   async publish(tx: Exec, message: string) {
@@ -997,7 +1242,8 @@ export class MysqlDriver implements Driver {
 
   async close() {
     if (this.polling) clearInterval(this.polling);
-    await this.sql.close();
+    await this.writing?.then((conn) => conn.release()).catch(() => {});
+    await Promise.all([this.sql.close(), this.writer.close()]);
   }
 }
 

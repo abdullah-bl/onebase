@@ -350,6 +350,7 @@ for (const D of DRIVERS) describe(D.name, () => {
 // error used to go on in no transaction at all, each write of its own committed.
 test.if(Boolean(process.env.TEST_MYSQL_URL))("mysql: nothing runs after a deadlock undid the transaction, and it's tried again", async () => {
   const driver = new MysqlDriver(process.env.TEST_MYSQL_URL!);
+  const another = new MysqlDriver(process.env.TEST_MYSQL_URL!); // one server's writes run one after another
   try {
     await driver.init();
     const set = (tx: Parameters<Parameters<Driver["write"]>[0]>[0], key: string, value: string) =>
@@ -362,7 +363,7 @@ test.if(Boolean(process.env.TEST_MYSQL_URL))("mysql: nothing runs after a deadlo
     const deadlocks: unknown[] = [];
     // Each locks one row, then wants the other's.
     const one = (i: 0 | 1) =>
-      driver.write(async (tx) => {
+      (i ? another : driver).write(async (tx) => {
         const first = ++attempts[i]! === 1;
         await set(tx, i ? "dl:b" : "dl:a", `${i}`);
         locked[i]!.resolve();
@@ -380,6 +381,7 @@ test.if(Boolean(process.env.TEST_MYSQL_URL))("mysql: nothing runs after a deadlo
   } finally {
     await driver.write((tx) => tx.run(`DELETE FROM _meta WHERE "key" LIKE 'dl:%'`));
     await driver.close();
+    await another.close();
   }
 }, 30_000);
 

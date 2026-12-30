@@ -44,6 +44,7 @@ onebase serve --db mysql://onebase:secret@db.internal:3306/app
 - **Indexes:** MySQL can't index a JSON value, so schema indexes are recorded but not built. `withIndex` and `.filter()` give the same results as on the other databases, but each query reads the table's documents and sorts them. Fine for small and medium tables; use Postgres when tables get large. That makes MySQL a fit for small tables only; for anything larger use Postgres.
 - **Search:** each search index is a `FULLTEXT` side table. MySQL skips words shorter than 3 characters and [stopwords](https://dev.mysql.com/doc/refman/8.4/en/fulltext-stopwords.html) like "the".
 - **Isolation:** queries run in `REPEATABLE READ` read-only snapshots, mutations in `SERIALIZABLE`. Deadlocks are retried automatically.
+- **Writes:** each instance runs one mutation at a time, in the order they came. The ones that are waiting share a transaction, up to 64 of them, so many writes at once take about as long to save as one. One that fails is undone alone. They're answered once all of them are saved, so a quick mutation that shares a transaction with a slow one waits for it.
 - **Live queries** across instances use a small commit log that each instance polls every 200 ms, as with Turso.
 - **Connecting:** with MySQL 8's default `caching_sha2_password` and no TLS, add `?allowPublicKeyRetrieval=true` to the URL, or connect over TLS.
 
@@ -56,7 +57,7 @@ export TURSO_AUTH_TOKEN=...
 onebase serve --db libsql://my-app-myorg.turso.io
 ```
 
-The schema and indexes are the same as with local SQLite. Each `ctx.db` call is a round trip to Turso, so put your server in the same region as the database.
+The schema and indexes are the same as with local SQLite. Each read is a round trip to Turso, so put your server in the same region as the database. What a mutation changes is sent together with its next read, or when it's saved, but `patch`, `replace` and `delete` read the document first. Mutations that wait for each other share a transaction, [as on MySQL](#mysql).
 
 ## Running several instances
 

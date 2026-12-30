@@ -132,7 +132,8 @@ async function between(url: string) {
       if (state.cutAt && bytes.includes(state.cutAt)) cut = true;
     });
     db.on("data", (bytes) => {
-      if (cut) {
+      // Saved, says the database.
+      if (cut && bytes.includes("COMMIT\0")) {
         state.cutAt = null;
         state.cuts++;
         return end();
@@ -302,8 +303,8 @@ describe.skipIf(!URL_)("postgres: writes share transactions", () => {
       const write = (n: number) =>
         driver.write(async (tx: Exec) => {
           await tx.get("SELECT 1");
-          if (n === 2 && !tries++) proxy.state.cutAt = "COMMIT";
-          await tx.run("INSERT INTO documents (id, tbl, ct, doc) VALUES (?, ?, ?, ?::text::jsonb)", [crypto.randomUUID(), "notes", n, JSON.stringify({ text: "saved", n })]);
+          if (n === 2 && !tries++) proxy.state.cutAt = "the last one";
+          await tx.run("INSERT INTO documents (id, tbl, ct, doc) VALUES (?, ?, ?, ?::text::jsonb)", [crypto.randomUUID(), "notes", n, JSON.stringify({ text: n === 2 ? "the last one" : "beside", n })]);
           return n;
         });
       expect(await Promise.all([write(0), write(1), write(2)])).toEqual([0, 1, 2]);

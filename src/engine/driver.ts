@@ -737,6 +737,8 @@ const PG_OLDER_MS = 60_000;
 const PG_TAKES_TURNS = " ";
 /** How often a write is tried on its own. */
 const PG_ATTEMPTS = 20;
+/** After this many of them it waits a little before each. */
+const PG_AT_ONCE = 3;
 /** A write that takes longer than this doesn't keep the ones before it waiting: they are saved without it. */
 const PG_SLOW_MS = 100;
 /** How long to go on asking whether a transaction was saved, when the connection was lost while saving it. */
@@ -869,6 +871,8 @@ class PgWrites {
           this.turns = 1; // it keeps losing
         }
         if (only && ++only.conflicts >= PG_ATTEMPTS) return only.answer({ err });
+        // Without turns, many that try again at once would keep losing to each other.
+        if (only && !inTurn && only.conflicts > PG_AT_ONCE) await Bun.sleep(Math.random() * 10 * 2 ** Math.min(6, only.conflicts - PG_AT_ONCE));
       } else if (only) {
         if (only.careful) return only.answer({ err });
         only.careful = true;
@@ -941,7 +945,13 @@ class PgWrites {
       let running = group[0]!;
       let began = 0;
       const exec = this.exec(conn, running.careful, failed, () => {
-        if (!outcomes.length || performance.now() - began < PG_SLOW_MS) return;
+        const took = performance.now() - began;
+        if (inTurn && !outcomes.length && took > PG_TURN_MS && running.conflicts < PG_ATTEMPTS / 2) {
+          // The others have waited enough. It goes on next to them, until it has lost too often.
+          failed({ errno: PG_LOCK_TIMEOUT });
+          throw new Error("This write runs again, next to those of other servers.");
+        }
+        if (!outcomes.length || took < PG_SLOW_MS) return;
         running.slow = true;
         throw new Error("This write runs again, in a transaction of its own.");
       });

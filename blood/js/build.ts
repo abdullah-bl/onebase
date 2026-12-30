@@ -147,7 +147,7 @@ const REPEATED: Record<string, Record<string, string>> = {
     identifySession: "4cd3edc3", identityFor: "7306faa9",
   },
   "engine/calllog.ts": {
-    track: "e95f0e4", "CallLog.add": "dc6585f4", "CallLog.measure": "7b559ef6", "TimeRing.add": "d7c24531", SLOW_MS: "4d759c4d",
+    track: "6b72ffe4", "CallLog.add": "dc6585f4", "CallLog.measure": "7b559ef6", "TimeRing.add": "d7c24531", SLOW_MS: "4d759c4d",
   },
   "engine/catalog.ts": {
     tableMount: "3b176c04", validatesTable: "3bcf870d", "TableScope.table": "ef89e4fb", "TableScope.owns": "cc13be7", indexIdent: "d543f943",

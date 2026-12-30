@@ -20,6 +20,7 @@ import { BACKFILL_BATCH, backfilled, coalesce, hookState, readProgress, writePro
 import { StorageFullError } from "./disk";
 import { applySchema, DatabaseImpl, newestCreationTime, OnebaseError, readerView, writerView, type ReadSet, type VectorSearchQuery, type Write } from "./database";
 import { besideCreation, isIdForTable, newId } from "./dialect";
+import { IndexBuilds } from "./index-build";
 import { Turns } from "./turns";
 import { envNumber, savepoint, Semaphore, SerialQueue, SqliteDriver, type Driver, type Exec, type Row } from "./driver";
 import {
@@ -288,6 +289,8 @@ type InvalidDocuments = { invalid: number; examples: string[] };
 type PrecheckedDocuments = { fingerprint: string; touched: Set<string>; overflowed: boolean };
 /** Past this many documents written during a precheck, the deploy checks everything again in its transaction. */
 const MAX_PRECHECK_WRITES = 100_000;
+/** Past this many written while a deploy built its indexes, they're all checked again before its transaction. */
+const MAX_WRITES_BEFORE_RECHECK = 500;
 
 /** What changed in a commit: exact writes, or (when too large to broadcast) just the tables. */
 export type CommitEvent = ({ writes: Write[]; tables?: undefined } | { tables: string[]; writes?: undefined }) & { settle?: Settle };
@@ -431,6 +434,8 @@ export class Runtime {
   private stopped = false;
   /** A deploy's document check in progress: every write adds the ids it touched (see precheckDocuments). */
   private precheck: PrecheckedDocuments | null = null;
+  /** Fills the indexes a deploy adds, before its transaction. Only for a SQLite file. */
+  private readonly indexBuilds: IndexBuilds | null;
   /** Set by the server: told which function starts, to name it if the thread gets stuck (watchdog.ts). */
   watchdog: Watchdog | null = null;
   private draining = false;
@@ -446,6 +451,7 @@ export class Runtime {
   constructor(opts: RuntimeOptions) {
     installGuards();
     this.driver = opts.driver;
+    this.indexBuilds = opts.driver instanceof SqliteDriver && opts.driver.path !== ":memory:" ? new IndexBuilds(opts.driver, () => this.log, () => this.shuttingDown) : null;
     // Postgres decides which transactions conflict (and those are retried), so this process's
     // mutations needn't queue behind each other there: $ONEBASE_WRITE_CONCURRENCY run at once.
     const writers = this.driver.kind === "postgres" ? Math.max(1, Math.floor(envNumber("ONEBASE_WRITE_CONCURRENCY") ?? 1)) : 1;
@@ -500,6 +506,7 @@ export class Runtime {
     if (storage.previous && compareVersions(storage.previous, VERSION) > 0) {
       this.log.warn(`This database was last opened by onebase ${storage.previous}, newer than this ${VERSION}. It runs, but go back to ${storage.previous} when you can.`);
     }
+    await this.indexBuilds?.removeLeftovers();
     this.handleKey = await this.loadHandleKey();
     // Values saved before $ONEBASE_SECRET_KEY was set are encrypted now.
     if (secretKey()) {
@@ -1017,11 +1024,12 @@ export class Runtime {
     const schema = opts.dryRun ? this.dryRunSchema(opts.schema) : prepared!.catalog;
     const deployment = toDeployment(stored);
     // The long part of a schema change, done before the transaction (and, for a dry run, instead of a long read).
-    const prechecked = await this.precheckDocuments(schema);
+    let prechecked = await this.precheckDocuments(schema);
+    if (this.indexBuilds && !opts.dryRun) prechecked = await this.buildIndexes(this.indexBuilds, schema, prechecked);
     const apply = async (tx: Exec) => {
       const warnings = await this.checkDocuments(tx, schema, !opts.dryRun, prechecked);
       if (opts.dryRun) return { indexes: { created: [], dropped: [] }, warnings };
-      const indexes = await applySchema(tx, this.driver.dialect, schema);
+      const indexes = await applySchema(tx, this.driver.dialect, schema, this.indexBuilds?.current);
       if (opts.save) await saveDeployment(tx, stored);
       await setActiveDeployment(tx, stored.id, opts.save ? "deploy" : "rollback");
       if (this.driver.shared && this.driver.publish) await this.driver.publish(tx, JSON.stringify({ o: this.instanceId, d: stored.id }));
@@ -1029,8 +1037,14 @@ export class Runtime {
     };
     // The code is swapped before the writer moves on, so no mutation runs between the check and the
     // swap: the old code would write to indexes that are gone, or not to the new ones.
-    const swap = () => this.setCode(prepared!, deployment);
-    const { indexes, warnings } = await (opts.dryRun ? this.driver.read(apply) : this.withWriterAlone(apply, swap)).finally(() => this.endPrecheck());
+    const swap = () => {
+      this.indexBuilds?.finished();
+      this.setCode(prepared!, deployment);
+    };
+    const { indexes, warnings } = await (opts.dryRun ? this.driver.read(apply) : this.withWriterAlone(apply, swap)).finally(() => {
+      this.endPrecheck();
+      return this.indexBuilds?.abandon();
+    });
     if (!opts.dryRun) {
       await this.installed(deployment);
       this.log.info(`Deployment ${stored.id} is live: ${prepared!.functions.size} function(s).`);
@@ -1047,6 +1061,24 @@ export class Runtime {
       warnings,
       dryRun: opts.dryRun,
     };
+  }
+
+  /**
+   * Fills the search and vector indexes that `schema` adds (see index-build.ts). That can take
+   * minutes. The deploy's transaction would have to look again at everything written meanwhile, so
+   * if that's much, the documents are checked again now.
+   */
+  private async buildIndexes(builds: IndexBuilds, schema: Catalog | null, prechecked: PrecheckedDocuments | null): Promise<PrecheckedDocuments | null> {
+    try {
+      if (!(await builds.build(schema)) || !prechecked) return prechecked;
+      if (!prechecked.overflowed && prechecked.touched.size <= MAX_WRITES_BEFORE_RECHECK) return prechecked;
+      this.endPrecheck();
+      return await this.precheckDocuments(schema);
+    } catch (err) {
+      this.endPrecheck();
+      await builds.abandon();
+      throw err;
+    }
   }
 
   /** Another instance pushed a deployment: it already checked and stored it, so just run it. */
@@ -1429,6 +1461,7 @@ export class Runtime {
       onWarning: this.dev ? this.warn : undefined,
       explain: this.driver.explain?.bind(this.driver),
       warned: this.warnedQueries,
+      building: this.indexBuilds?.current,
       ...extra,
     });
   }

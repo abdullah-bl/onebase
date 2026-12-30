@@ -2,12 +2,13 @@ import type { FunctionLike } from "../api";
 import type { UserIdentity } from "../server";
 import type { CallSource } from "./calllog";
 import { getPath, MAX_NESTING, NESTING_ERROR, OnebaseError, writeAffects, type ReadSet } from "./database";
+import { LiveResult } from "./delta";
 import { envNumber } from "./driver";
 import type { CommitEvent, Runtime } from "./runtime";
 
 export type QueryUpdate = { ok: true; value: unknown } | { ok: false; error: string; data?: unknown };
-/** `json` is a successful update's value as JSON, already made, so each connection needn't make it again. */
-type Listener = (update: QueryUpdate, json?: string) => void;
+/** `result` is a successful update's value as JSON, already made, so each connection needn't make it again. */
+type Listener = (update: QueryUpdate, result?: LiveResult) => void;
 /** One subscription: who asked, on whose behalf (a connection, say), and the entry serving it now. */
 type Sub = { identity: UserIdentity | null; owner: object | undefined; entry: Entry };
 
@@ -64,6 +65,8 @@ type Entry = {
   last: QueryUpdate | null;
   /** The latest value as JSON, or the error as JSON when the latest run failed. */
   lastJson: string | null;
+  /** The same as subscribers get it, while there are any and the latest run succeeded. */
+  result: LiveResult | null;
   /** Whether the latest run succeeded. */
   ok: boolean;
   running: Promise<void> | null;
@@ -233,7 +236,7 @@ export class SubscriptionManager {
   private create(key: string, name: string, args: unknown, identity: UserIdentity | null, source: CallSource) {
     const entry: Entry = {
       key, name, args, identity, shared: this.anonymous.has(name), source, listeners: new Map(), owners: new Map(), stale: false,
-      readSet: null, last: null, lastJson: null, ok: false, running: null, dirty: false, urgent: false, execution: null, pending: [], keys: [], bytes: 0,
+      readSet: null, last: null, lastJson: null, result: null, ok: false, running: null, dirty: false, urgent: false, execution: null, pending: [], keys: [], bytes: 0,
     };
     this.entries.set(key, entry);
     this.index.add(entry);
@@ -263,7 +266,7 @@ export class SubscriptionManager {
       this.uncache(entry);
       entry.source = "subscription";
       if (!entry.last && entry.ok) entry.last = { ok: true, value: JSON.parse(entry.lastJson!) };
-      if (entry.last) listener(entry.last, entry.last.ok ? (entry.lastJson ?? undefined) : undefined);
+      if (entry.last) listener(entry.last, entry.last.ok ? (entry.result ??= new LiveResult(entry.lastJson!)) : undefined);
     }
     if (entry.listeners.size === 0) this.subscribed++;
     entry.listeners.set(listener, sub);
@@ -334,6 +337,7 @@ export class SubscriptionManager {
     // Too big means pushing out most of the cache for one result.
     if (!entry.ok || entry.dirty || entry.stale || this.impure.has(entry.name) || bytes > this.cacheBytes / 4) return this.discard(entry);
     entry.last = null;
+    entry.result = null;
     entry.bytes = bytes;
     this.cache.set(entry.key, entry);
     this.cacheUsed += bytes;
@@ -460,7 +464,9 @@ export class SubscriptionManager {
     if (json === entry.lastJson && update.ok === entry.last?.ok) return;
     entry.last = update;
     entry.lastJson = json;
-    for (const listener of entry.listeners.keys()) listener(update, update.ok ? json : undefined);
+    const result = (entry.result = update.ok ? new LiveResult(json) : null);
+    for (const listener of entry.listeners.keys()) listener(update, result ?? undefined);
+    result?.forget();
   }
 
   private affected(entry: Entry, event: CommitEvent): boolean {

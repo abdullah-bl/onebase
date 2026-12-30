@@ -4,7 +4,7 @@
 
 import { useEffect, useState } from "preact/hooks";
 import { call, on, type Cron } from "../api";
-import { Badge, Empty, Icon, JsonView, SideList, ago, errorText, fullTime, rowLink, throttle } from "../ui";
+import { Badge, Empty, Icon, JsonView, SideList, ago, errorText, fullTime, refresher, rowLink } from "../ui";
 
 type Mount = {
   name: string;
@@ -43,7 +43,7 @@ export function ComponentsView({ name, go }: { name?: string; go: (route: string
       );
     void load();
     // Commits change counts and move hooks along; a deploy changes the mounts.
-    const refresh = throttle(() => void load(), 3000);
+    const refresh = refresher(load, 3000);
     const off = on("commit", refresh);
     return () => {
       off();

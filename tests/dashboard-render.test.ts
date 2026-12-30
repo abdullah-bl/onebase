@@ -101,8 +101,9 @@ beforeAll(async () => {
     location: { hash: "", pathname: "/", search: "" },
     history: { replaceState() {} },
     document: {
-      hidden: true,
+      hidden: false,
       addEventListener() {},
+      removeEventListener() {},
       createElement: create,
       createElementNS: (_: string, name: string) => create(name),
       createTextNode: (data: string) => Object.assign(new Node("#text"), { data }),

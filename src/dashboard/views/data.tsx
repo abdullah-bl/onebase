@@ -1,7 +1,7 @@
 /** @jsxImportSource preact */
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { call, on } from "../api";
-import { Empty, Icon, Menu, Modal, SideList, ago, confirmAction, errorText, fullTime, preview, rowLink, sample, shortcut, throttle, toast, typeText } from "../ui";
+import { Empty, Icon, Menu, Modal, SideList, ago, confirmAction, errorText, fullTime, preview, refresher, rowLink, sample, shortcut, toast, typeText, useLatest } from "../ui";
 import { CellEditor, cellKind } from "./cell-edit";
 
 type Table = {
@@ -24,7 +24,7 @@ const PAGE = 50;
 const MAX_COLUMNS = 12;
 const SORTABLE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
-function Editor({ table, doc, onClose }: { table: Table; doc: Doc | "new"; onClose: () => void }) {
+function Editor({ table, doc, onClose }: { table: Table; doc: Doc | "new"; onClose: (changed?: boolean) => void }) {
   const isNew = doc === "new";
   // Read once: a refresh of the page behind mustn't replace what's being typed.
   const [initial] = useState(() => {
@@ -67,7 +67,7 @@ function Editor({ table, doc, onClose }: { table: Table; doc: Doc | "new"; onClo
         await call("replace", { id: doc._id, doc: value });
         toast("Saved");
       }
-      onClose();
+      onClose(true);
     } catch (e) {
       setError(errorText(e));
     } finally {
@@ -81,7 +81,7 @@ function Editor({ table, doc, onClose }: { table: Table; doc: Doc | "new"; onClo
     try {
       await call("delete", { ids: [doc._id] });
       toast("Deleted");
-      onClose();
+      onClose(true);
     } catch (e) {
       setError(errorText(e));
       setBusy(false);
@@ -150,7 +150,7 @@ export function DataView({ table: selected, doc, go }: { table?: string; doc?: s
   useEffect(() => {
     void loadTables();
     // On a busy server this keeps one open tab from running a scan per commit.
-    const refresh = throttle(() => void loadTables(), 5000);
+    const refresh = refresher(loadTables, 5000);
     const off = on("commit", refresh);
     return () => {
       off();
@@ -230,6 +230,9 @@ function Documents({ table, tables, doc, go, reloadTables }: { table: Table; tab
   const [error, setError] = useState<string | null>(null);
   const [editing, setEditing] = useState<Doc | "new" | null>(null);
   const [flash, setFlash] = useState(false);
+  const flashing = useRef<ReturnType<typeof setTimeout> | null>(null);
+  /** Seconds between refreshes, which a slow sort or filter stretches. */
+  const [every, setEvery] = useState(0);
   const [picked, setPicked] = useState<Set<string>>(new Set());
   /** The cell being edited in place. */
   const [cellEdit, setCellEdit] = useState<{ id: string; field: string } | null>(null);
@@ -266,25 +269,27 @@ function Documents({ table, tables, doc, go, reloadTables }: { table: Table; tab
     }
   };
 
+  const loadRef = useLatest(load);
+  const [refresh] = useState(() => refresher(() => loadRef.current(), 500, (every) => setEvery(Math.round(every / 1000))));
+
   useEffect(() => {
     if (!doc) opened.current = null;
     loaded.current = PAGE;
     setPicked(new Set());
     setCellEdit(null);
-    void load();
+    void refresh.now();
   }, [sort, find, doc]);
 
   // Refresh when this table changes, whoever changed it.
-  const loadRef = useRef(load);
-  loadRef.current = load;
   useEffect(() => {
-    const refresh = throttle(() => {
-      void loadRef.current();
-      setFlash(true);
-      setTimeout(() => setFlash(false), 700);
-    }, 500);
     const off = on("commit", ({ tables: changed }) => {
-      if (changed.includes(table.name)) refresh();
+      if (!changed.includes(table.name)) return;
+      refresh();
+      setFlash(true);
+      flashing.current ??= setTimeout(() => {
+        flashing.current = null;
+        setFlash(false);
+      }, 700);
     });
     return () => {
       off();
@@ -364,6 +369,7 @@ function Documents({ table, tables, doc, go, reloadTables }: { table: Table; tab
       setRows((list) => list?.map((r) => (r._id === row._id ? { ...r, [name]: value } : r)) ?? null);
       setCellEdit((open) => (open?.id === row._id && open.field === name ? null : open));
       toast(`Saved ${name}`);
+      void refresh.now();
       return true;
     } catch (e) {
       toast(errorText(e), "error");
@@ -379,6 +385,11 @@ function Documents({ table, tables, doc, go, reloadTables }: { table: Table; tab
     saving.current = null;
     const fresh = await call<Page>("documents", { table: table.name, id: r._id }).catch(() => null);
     setEditing(fresh?.page[0] ?? r);
+  };
+
+  const closeEditor = (changed = false) => {
+    setEditing(null);
+    if (changed) void refresh.now();
   };
 
   const list = rows ?? [];
@@ -401,7 +412,7 @@ function Documents({ table, tables, doc, go, reloadTables }: { table: Table; tab
       await call("delete", { ids });
       toast(`Deleted ${what}`);
       setPicked(new Set());
-      void load();
+      void refresh.now();
       reloadTables();
     } catch (e) {
       setError(errorText(e));
@@ -424,7 +435,7 @@ function Documents({ table, tables, doc, go, reloadTables }: { table: Table; tab
     try {
       await call("clearTable", { table: table.name });
       reloadTables();
-      void load();
+      void refresh.now();
     } catch (e) {
       setError(errorText(e));
     }
@@ -587,12 +598,13 @@ function Documents({ table, tables, doc, go, reloadTables }: { table: Table; tab
               : find.filter
                 ? `${list.length.toLocaleString()} ${done ? "matching" : "matching loaded"}`
                 : `${list.length.toLocaleString()} of ${count(Math.max(table.count, list.length), "document")}`}
+            {every >= 2 && ` · refreshes every ${every} s`}
           </span>
-          {!done && <button class="btn small" onClick={() => void load(true)}>{find.search ? "Search further" : "Load more"}</button>}
+          {!done && <button class="btn small" onClick={() => void refresh.now(() => load(true))}>{find.search ? "Search further" : "Load more"}</button>}
         </div>
       )}
 
-      {editing && <Editor key={editing === "new" ? "new" : editing._id} table={table} doc={editing} onClose={() => setEditing(null)} />}
+      {editing && <Editor key={editing === "new" ? "new" : editing._id} table={table} doc={editing} onClose={closeEditor} />}
     </section>
   );
 }

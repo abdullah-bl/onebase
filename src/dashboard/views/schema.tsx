@@ -63,8 +63,16 @@ function nestedObject(v: V): { fields: Record<string, V>; array: boolean } | nul
   return null;
 }
 
+const NOTHING_FOUND = { needle: "", matches: null as Set<string> | null };
+const number = new Intl.NumberFormat(); // toLocaleString() makes one for every call
 const clamp = (k: number) => Math.min(MAX_K, Math.max(MIN_K, k));
 const fieldsOf = (t: Table) => (t.validator?.kind === "object" ? Object.entries(t.validator.fields ?? {}) : []);
+
+/** Every field name in a validator, however deep: what a search can mark, some of it only once expanded. */
+function fieldNames(v: V, out = new Set<string>()): Set<string> {
+  for (const [name, f] of Object.entries(nestedObject(v)?.fields ?? {})) fieldNames(f, out.add(name));
+  return out;
+}
 
 /** A first guess at a card's size, used until it has been rendered and measured. */
 function estimate(t: Table): Measure {
@@ -134,7 +142,7 @@ export function SchemaView({ focus: initial, go }: { focus?: string; go: (route:
 
   // ---------- what's drawn ----------
 
-  const { groups, byName, links, hookLinks } = useMemo(() => {
+  const { groups, byName, links, linksOf, hookLinks } = useMemo(() => {
     const list = (tables ?? []).filter((t) => t.inSchema || t.count > 0);
     const names = new Set(list.map((t) => t.name));
     const links: Link[] = [];
@@ -164,7 +172,10 @@ export function SchemaView({ focus: initial, go }: { focus?: string; go: (route:
     }
     const byName = new Map(groups.flatMap((g) => g.tables.map((t) => [t.name, t] as const)));
     const hookLinks = showComponents ? mounts.flatMap((m) => m.follows.filter((f) => byName.has(f.table)).map((f) => ({ mount: `mount:${m.name}`, table: f.table }))) : [];
-    return { groups, byName, links: links.filter((l) => byName.has(l.from) && byName.has(l.to)), hookLinks };
+    const drawnLinks = links.filter((l) => byName.has(l.from) && byName.has(l.to));
+    const linksOf = new Map<string, Link[]>([...byName.keys()].map((n) => [n, []]));
+    for (const l of drawnLinks) linksOf.get(l.from)!.push(l);
+    return { groups, byName, links: drawnLinks, linksOf, hookLinks };
   }, [tables, mounts, showComponents]);
   const drawn = groups.length > 0;
 
@@ -237,13 +248,32 @@ export function SchemaView({ focus: initial, go }: { focus?: string; go: (route:
   }, [focus, links, hookLinks, byName]);
 
   const needle = search.trim().toLowerCase();
-  const matches = useMemo(() => {
-    if (!needle) return null;
-    return new Set([...byName.values()].filter((t) => t.name.toLowerCase().includes(needle) || fieldsOf(t).some(([f]) => f.toLowerCase().includes(needle))).map((t) => t.name));
+  const found = useMemo(() => {
+    if (!needle) return NOTHING_FOUND;
+    return { needle, matches: new Set([...byName.values()].filter((t) => t.name.toLowerCase().includes(needle) || fieldsOf(t).some(([f]) => f.toLowerCase().includes(needle))).map((t) => t.name)) };
   }, [needle, byName]);
+  // Marking what was found can take long in a large schema, so the key you typed is painted first. If the last
+  // marks took long to draw, the next ones also wait that long for another key, so they don't hold up your typing.
+  const [marked, setMarked] = useState(found);
+  const took = useRef<number | null>(null);
+  useLayoutEffect(() => {
+    if (found === marked) return;
+    let timer: ReturnType<typeof setTimeout>;
+    const mark = () => {
+      const start = performance.now();
+      setMarked(found);
+      requestAnimationFrame(() => requestAnimationFrame(() => (took.current = performance.now() - start)));
+    };
+    const cost = took.current ?? 2 * byName.size; // a guess until the first ones are drawn
+    const frame = requestAnimationFrame(() => (timer = setTimeout(mark, cost > 50 ? Math.min(cost, 300) : 0)));
+    return () => {
+      cancelAnimationFrame(frame);
+      clearTimeout(timer);
+    };
+  }, [found]);
 
   // A focused table's links win over the search, so what a found table is linked to stays readable.
-  const dimmed = (id: string) => (related ? !related.has(id) : matches !== null && boxes.has(id) && !matches.has(id));
+  const dimmed = (id: string) => (related ? !related.has(id) : marked.matches !== null && boxes.has(id) && !marked.matches.has(id));
 
   const lines = useMemo(() => {
     const out: Line[] = [];
@@ -442,10 +472,10 @@ export function SchemaView({ focus: initial, go }: { focus?: string; go: (route:
 
   const onSearchKey = (e: KeyboardEvent) => {
     if (e.key === "Escape") setSearch("");
-    if (e.key !== "Enter" || !matches?.size) return;
+    if (e.key !== "Enter" || !found.matches?.size) return;
     // Tables with a matching name before ones with a matching field, the closest name first.
     const byField = (n: string) => Number(!n.toLowerCase().includes(needle));
-    const first = [...matches].sort((a, b) => byField(a) - byField(b) || a.length - b.length || a.localeCompare(b))[0]!;
+    const first = [...found.matches].sort((a, b) => byField(a) - byField(b) || a.length - b.length || a.localeCompare(b))[0]!;
     setPinned(first);
     centerOn(first);
   };
@@ -515,7 +545,7 @@ export function SchemaView({ focus: initial, go }: { focus?: string; go: (route:
           {lines.map((l) => (
             <path
               d={l.d}
-              class={`schema-line ${l.kind} ${l.optional ? "optional" : ""} ${l.active ? "active" : related || (matches && !l.ends.some((e) => matches.has(e))) ? "dim" : ""}`}
+              class={`schema-line ${l.kind} ${l.optional ? "optional" : ""} ${l.active ? "active" : related || (marked.matches && !l.ends.some((e) => marked.matches!.has(e))) ? "dim" : ""}`}
               marker-end="url(#schema-arrow)"
             />
           ))}
@@ -526,10 +556,10 @@ export function SchemaView({ focus: initial, go }: { focus?: string; go: (route:
               key={t.name}
               table={t}
               at={boxes.get(t.name)!}
-              links={links}
+              links={linksOf.get(t.name)!}
               focus={focus}
               dim={dimmed(t.name)}
-              needle={needle}
+              needle={marked.needle}
               open={open}
               onToggle={toggle}
               onHover={over}
@@ -541,7 +571,7 @@ export function SchemaView({ focus: initial, go }: { focus?: string; go: (route:
         )}
       </>
     );
-  }, [groups, boxes, frames, lines, links, focus, related, matches, needle, open, vp]);
+  }, [groups, boxes, frames, lines, linksOf, focus, related, marked, open, vp]);
 
   // The dot grid moves and scales with the canvas, but never gets denser than every 9px on screen.
   let grid = 18 * view.k;
@@ -617,7 +647,7 @@ export function SchemaView({ focus: initial, go }: { focus?: string; go: (route:
               boxes={boxes}
               frames={[...frames].filter(([id]) => id !== "app").map(([, f]) => f)}
               focus={focus}
-              matches={matches}
+              matches={marked.matches}
               view={view}
               vp={vp}
               onMove={(x, y) => setView((v) => ({ ...v, x: vp.w / 2 - x * v.k, y: vp.h / 2 - y * v.k }))}
@@ -630,7 +660,7 @@ export function SchemaView({ focus: initial, go }: { focus?: string; go: (route:
           {links.length} link{links.length === 1 ? "" : "s"}
           {links.some((l) => l.optional) && " (dotted: optional)"}
           {hookLinks.length > 0 && ` · ${hookLinks.length} table hook${hookLinks.length === 1 ? "" : "s"}`}
-          {matches && ` · ${matches.size} match${matches.size === 1 ? "" : "es"}`}
+          {marked.matches && ` · ${marked.matches.size} match${marked.matches.size === 1 ? "" : "es"}`}
         </p>
       )}
     </div>
@@ -692,10 +722,62 @@ function TableCard(props: {
   onBlur: () => void;
   onOpen: () => void;
 }) {
-  const { table: t, at, focus, dim, needle, open, onToggle, onHover, onFocus, onBlur, onOpen } = props;
-  const links = props.links.filter((l) => l.from === t.name);
-  const shortName = t.component ? t.name.slice(t.component.length + 1) : t.name;
-  const indexes = t.indexes.filter((i) => i.name !== "by_creation_time");
+  const { table: t, at, links, focus, dim, needle, open, onToggle, onHover, onFocus, onBlur, onOpen } = props;
+  const names = useMemo(() => [...fieldNames(t.validator)], [t]);
+  const found = needle ? JSON.stringify(names.filter((n) => n.toLowerCase().includes(needle))) : "[]";
+  const linked = focus === t.name || links.some((l) => l.to === focus) ? focus : null;
+  // What's in a card is drawn again only if it changed: a key in the search, or pointing at a table, changes few cards.
+  const inside = useMemo(() => {
+    const shortName = t.component ? t.name.slice(t.component.length + 1) : t.name;
+    const indexes = t.indexes.filter((i) => i.name !== "by_creation_time");
+    const hits = new Set<string>(JSON.parse(found));
+    return (
+      <>
+        <header class="schema-head" title="Drag to move">
+          <button class="schema-name" onClick={onOpen} title={`Browse ${t.name}`}>{shortName}</button>
+          <span class={`muted ${t.count === 0 ? "schema-empty" : ""}`} title={`${number.format(t.count)} documents`}>{number.format(t.count)}</span>
+        </header>
+        {!t.inSchema && <p class="schema-note">Not in the schema</p>}
+        <ul class="schema-fields">
+          <li class="schema-field system"><span>_id</span><code>Id&lt;"{shortName}"&gt;</code></li>
+          {fieldsOf(t).map(([name, v]) => {
+            const to = links.filter((l) => l.field === name).map((l) => l.to);
+            return (
+              <Field
+                id={`${t.name}.${name}`}
+                name={name}
+                v={v}
+                depth={0}
+                row={name}
+                linked={to.length > 0}
+                hot={linked !== null && to.length > 0 && (linked === t.name || to.includes(linked))}
+                hits={hits}
+                open={open}
+                onToggle={onToggle}
+              />
+            );
+          })}
+          {t.validator && t.validator.kind !== "object" && (
+            <li class="schema-field"><span>document</span><code>{typeText(t.validator)}</code></li>
+          )}
+          <li class="schema-field system"><span>_creationTime</span><code>number</code></li>
+        </ul>
+        {(indexes.length > 0 || t.searchIndexes.length > 0 || (t.vectorIndexes?.length ?? 0) > 0) && (
+          <ul class="schema-indexes">
+            {indexes.map((i) => (
+              <li title="index"><span class="schema-kind">idx</span><code>{i.name}</code><span class="muted">{i.fields.join(", ")}</span></li>
+            ))}
+            {t.searchIndexes.map((i) => (
+              <li title="search index"><span class="schema-kind">search</span><code>{i.name}</code><span class="muted">{i.searchField}</span></li>
+            ))}
+            {(t.vectorIndexes ?? []).map((i) => (
+              <li title="vector index"><span class="schema-kind">vector</span><code>{i.name}</code><span class="muted">{i.vectorField} · {i.dimensions}d</span></li>
+            ))}
+          </ul>
+        )}
+      </>
+    );
+  }, [t, links, linked, found, open]);
   return (
     <section
       class={`schema-table ${t.inSchema ? "" : "orphan"} ${dim ? "dim" : ""} ${t.name === focus ? "focus" : ""}`}
@@ -706,60 +788,19 @@ function TableCard(props: {
       onFocusCapture={(e) => onFocus(t.name, e.target as HTMLElement)}
       onBlurCapture={onBlur}
     >
-      <header class="schema-head" title="Drag to move">
-        <button class="schema-name" onClick={onOpen} title={`Browse ${t.name}`}>{shortName}</button>
-        <span class={`muted ${t.count === 0 ? "schema-empty" : ""}`} title={`${t.count.toLocaleString()} documents`}>{t.count.toLocaleString()}</span>
-      </header>
-      {!t.inSchema && <p class="schema-note">Not in the schema</p>}
-      <ul class="schema-fields">
-        <li class="schema-field system"><span>_id</span><code>Id&lt;"{shortName}"&gt;</code></li>
-        {fieldsOf(t).map(([name, v]) => {
-          const to = links.filter((l) => l.field === name).map((l) => l.to);
-          return (
-            <Field
-              id={`${t.name}.${name}`}
-              name={name}
-              v={v}
-              depth={0}
-              row={name}
-              linked={to.length > 0}
-              hot={focus !== null && to.length > 0 && (focus === t.name || to.includes(focus))}
-              needle={needle}
-              open={open}
-              onToggle={onToggle}
-            />
-          );
-        })}
-        {t.validator && t.validator.kind !== "object" && (
-          <li class="schema-field"><span>document</span><code>{typeText(t.validator)}</code></li>
-        )}
-        <li class="schema-field system"><span>_creationTime</span><code>number</code></li>
-      </ul>
-      {(indexes.length > 0 || t.searchIndexes.length > 0 || (t.vectorIndexes?.length ?? 0) > 0) && (
-        <ul class="schema-indexes">
-          {indexes.map((i) => (
-            <li title="index"><span class="schema-kind">idx</span><code>{i.name}</code><span class="muted">{i.fields.join(", ")}</span></li>
-          ))}
-          {t.searchIndexes.map((i) => (
-            <li title="search index"><span class="schema-kind">search</span><code>{i.name}</code><span class="muted">{i.searchField}</span></li>
-          ))}
-          {(t.vectorIndexes ?? []).map((i) => (
-            <li title="vector index"><span class="schema-kind">vector</span><code>{i.name}</code><span class="muted">{i.vectorField} · {i.dimensions}d</span></li>
-          ))}
-        </ul>
-      )}
+      {inside}
     </section>
   );
 }
 
 /** One field, with its nested fields when it holds an object (click to expand). */
-function Field(props: { id: string; name: string; v: V; depth: number; row?: string; linked?: boolean; hot?: boolean; needle: string; open: Set<string>; onToggle: (id: string) => void }) {
-  const { id, name, v, depth, row, linked, hot, needle, open, onToggle } = props;
+function Field(props: { id: string; name: string; v: V; depth: number; row?: string; linked?: boolean; hot?: boolean; hits: Set<string>; open: Set<string>; onToggle: (id: string) => void }) {
+  const { id, name, v, depth, row, linked, hot, hits, open, onToggle } = props;
   const nested = nestedObject(v);
   const expanded = nested !== null && open.has(id);
   const storage = referencedTables(v).has("_storage");
   const type = nested ? `{ ${Object.keys(nested.fields).length} field${Object.keys(nested.fields).length === 1 ? "" : "s"} }${nested.array ? "[]" : ""}` : typeText(v);
-  const hit = needle !== "" && name.toLowerCase().includes(needle);
+  const hit = hits.has(name);
   const content = (
     <>
       <span>
@@ -782,7 +823,7 @@ function Field(props: { id: string; name: string; v: V; depth: number; row?: str
       </li>
       {expanded &&
         Object.entries(nested!.fields).map(([n, fv]) => (
-          <Field id={`${id}.${n}`} name={n} v={fv} depth={depth + 1} needle={needle} open={open} onToggle={onToggle} />
+          <Field id={`${id}.${n}`} name={n} v={fv} depth={depth + 1} hits={hits} open={open} onToggle={onToggle} />
         ))}
     </>
   );

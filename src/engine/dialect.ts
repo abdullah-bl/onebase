@@ -233,12 +233,18 @@ export const sqliteDialect: Dialect = {
   }),
   searchQuery: (terms) => terms.map((t, i) => `"${t}"${i === terms.length - 1 ? "*" : ""}`).join(" OR "),
   async syncSearch(tx, docId, entries) {
-    const row = await tx.get("SELECT rid FROM _search_ids WHERE doc_id = ?", [docId]);
-    const indexed = entries.some((e) => e.text !== null);
+    // Taking a text out and putting it back splits both into words, which takes milliseconds for a long one, and most
+    // writes change something else. So each index is asked first what it holds: 1 is this text, 0 another, NULL nothing.
+    const held = entries.map((e, i) => `, (SELECT ${e.text === null ? "0" : "text = ?"} FROM "${e.name}" WHERE rowid = _search_ids.rid) AS held${i}`);
+    const texts = entries.flatMap((e) => (e.text === null ? [] : [e.text]));
+    const row = await tx.get(`SELECT rid${held.join("")} FROM _search_ids WHERE doc_id = ?`, [...texts, docId]);
+    const indexed = texts.length > 0;
     if (!row && !indexed) return;
     const rid = row?.rid ?? (await tx.get("INSERT INTO _search_ids (doc_id) VALUES (?) RETURNING rid", [docId]))!.rid;
-    for (const e of entries) {
-      if (row) await tx.run(`DELETE FROM "${e.name}" WHERE rowid = ?`, [rid]);
+    for (const [i, e] of entries.entries()) {
+      const same = row?.[`held${i}`] ?? null;
+      if (same === 1) continue;
+      if (same !== null) await tx.run(`DELETE FROM "${e.name}" WHERE rowid = ?`, [rid]);
       if (e.text !== null) await tx.run(`INSERT INTO "${e.name}" (rowid, text) VALUES (?, ?)`, [rid, e.text]);
     }
     if (!indexed) await tx.run("DELETE FROM _search_ids WHERE rid = ?", [rid]);

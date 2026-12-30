@@ -5,6 +5,7 @@ import { besideCreation, cosineDistance, FIELD_PATH, isIdForTable, newId, system
 import type { Exec } from "./driver";
 import { indexIdent, TableScope, tableMount, validatesTable, type Catalog } from "./catalog";
 import type { CallBudget } from "./limits";
+import { changesCovered, type Cover, type ItemChange } from "./totals";
 
 export type Doc = Record<string, unknown> & { _id: string; _creationTime: number };
 
@@ -17,6 +18,8 @@ export type ReadRange = {
   bounds?: { field: string; op: "gt" | "gte" | "lt" | "lte"; value: unknown }[];
   /** The slice of index order that was scanned: keys after `after`, up to and including `until`. */
   window?: { keys: string[]; order: "asc" | "desc"; after?: unknown[]; until?: unknown[] };
+  /** The documents hold totals, and the result depends only on these items in them (see totals.ts). */
+  cover?: Cover;
 };
 export type ReadSet = {
   ids: Set<string>;
@@ -26,7 +29,14 @@ export type ReadSet = {
   /** The query asked who is calling, so its result belongs to that identity alone. */
   identity?: boolean;
 };
-export type Write = { table: string; id: string; before: Doc | null; after: Doc | null };
+export type Write = {
+  table: string;
+  id: string;
+  before: Doc | null;
+  after: Doc | null;
+  /** The document holds totals: which item came and went, for a `cover`. */
+  items?: ItemChange;
+};
 
 export type DbOptions = {
   tx: Exec;
@@ -118,6 +128,7 @@ function inRange(range: ReadRange, doc: Doc | null, d: Dialect): boolean {
 /** Does this write possibly change the result of a query that read `range`? */
 export function writeAffects(range: ReadRange, write: Write, dialect: Dialect): boolean {
   if (range.table !== write.table) return false;
+  if (range.cover && write.items && !changesCovered(range.cover, write.items)) return false;
   return inRange(range, write.before, dialect) || inRange(range, write.after, dialect);
 }
 
@@ -995,6 +1006,11 @@ export class DatabaseImpl {
     return new DatabaseImpl({ ...this.opts, warned: this.warned, tx });
   }
 
+  /** The same transaction, with what it reads filed elsewhere. */
+  withReadSet(readSet: ReadSet): DatabaseImpl {
+    return new DatabaseImpl({ ...this.opts, warned: this.warned, readSet });
+  }
+
   /** Checks a table name this scope uses and returns its stored name. */
   private checkTable(table: unknown): string {
     if (typeof table !== "string") {
@@ -1337,6 +1353,13 @@ export class DatabaseImpl {
     const { table: expected, rest } = this.tableFirst(args, 2, "patch");
     const { table, doc } = await this.existing(rest[0], "patch", expected);
     await this.writeDoc(table, doc, this.patched(table, doc, rest[1]));
+  }
+
+  /** patch() of a document that holds totals, saying which item came and went (see totals.ts). */
+  async patchTotals(id: string, value: unknown, items: ItemChange): Promise<void> {
+    await this.patch(id, value);
+    const write = this.writes?.findLast((w) => w.id === id);
+    if (write) write.items = items;
   }
 
   async replace(...args: unknown[]): Promise<void> {

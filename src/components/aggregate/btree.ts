@@ -45,6 +45,15 @@ export function compareItems(a: { k: unknown; id: string }, b: { k: unknown; id:
   return compareKeys(a.k, b.k) || (a.id === b.id ? 0 : a.id < b.id ? -1 : 1);
 }
 
+/** A place between items: just before all items with a key (or just that item, with `id`), or just after. */
+export type Edge = { k: unknown; id?: string; after: boolean };
+
+/** Whether an item comes before an edge. */
+export const before = (edge: Edge) => (x: { k: unknown; id: string }): boolean => {
+  const c = edge.id === undefined ? compareKeys(x.k, edge.k) : compareItems(x, edge as { k: unknown; id: string });
+  return edge.after ? c <= 0 : c < 0;
+};
+
 type Totals = { count: number; sum: number; first: Item };
 const leafTotals = (items: Item[]): Totals => ({ count: items.length, sum: items.reduce((n, x) => n + x.s, 0), first: items[0]! });
 const childTotals = (children: Child[]): Totals => ({

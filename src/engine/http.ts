@@ -7,9 +7,10 @@ import { type LiveResult, Sent } from "./delta";
 import type { Anonymous } from "./mcp";
 import { memoryGauge, type MemoryUse } from "./memory";
 import type { Runtime } from "./runtime";
+import { serveStatic, type StaticFile } from "./static";
 import { stableStringify, SubscriptionManager } from "./sync";
 
-export type AssetResolver = (pathname: string) => Promise<Response | null> | Response | null;
+export type AssetResolver = (pathname: string, req: Request) => Promise<Response | null> | Response | null;
 
 export type ServeOptions = {
   runtime: Runtime;
@@ -480,7 +481,7 @@ export function serve(opts: ServeOptions): Server<SocketData> {
     let waiting = newest.get(ws);
     if (!waiting) newest.set(ws, (waiting = new Map()));
     waiting.delete(update.id); // so that it goes to the end
-    waiting.set(update.id, update);
+    waiting.set(update.id, update.result ? { ...update, update: {} } : update); // the JSON is enough: the value would take several times its memory
   };
 
   const reply = (ws: ServerWebSocket<SocketData>, msg: { requestId: number }) => {
@@ -692,6 +693,10 @@ export function serve(opts: ServeOptions): Server<SocketData> {
     }
   };
 
+  const clientFile: StaticFile | null = opts.clientBundle
+    ? { key: "client.js", version: String(Bun.hash(opts.clientBundle)), body: new Blob([opts.clientBundle]), type: "text/javascript; charset=utf-8", cacheControl: "no-cache" }
+    : null;
+
   return Bun.serve<SocketData>({
     port: opts.port ?? 8090,
     hostname: opts.hostname ?? "0.0.0.0",
@@ -798,9 +803,7 @@ export function serve(opts: ServeOptions): Server<SocketData> {
         if (req.method === "POST" && ["query", "mutation", "action", "run"].includes(kind)) return handleHttpApi(req, kind);
         return json(req, { status: "error", errorMessage: `Unknown endpoint ${req.method} ${path}` }, 404);
       }
-      if (path === "/_onebase/client.js" && opts.clientBundle) {
-        return new Response(opts.clientBundle, { headers: { "Content-Type": "text/javascript; charset=utf-8", ...cors(req) } });
-      }
+      if (path === "/_onebase/client.js" && clientFile) return serveStatic(req, clientFile, cors(req));
       if (opts.admin && (path === "/_admin" || path.startsWith("/_admin/"))) {
         // On any other host there is no dashboard at all: the path falls through to the app, like any unknown one.
         if (!adminHost || url.host.toLowerCase() === adminHost || url.hostname.toLowerCase() === adminHost) return opts.admin(req, url, clientIp(req, server));
@@ -820,7 +823,7 @@ export function serve(opts: ServeOptions): Server<SocketData> {
         }
       }
 
-      const asset = await opts.assets?.(path);
+      const asset = await opts.assets?.(path, req);
       if (asset) return asset;
       return new Response("Not found", { status: 404 });
     },

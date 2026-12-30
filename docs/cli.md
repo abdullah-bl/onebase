@@ -12,7 +12,7 @@ onebase <command> [flags]
 | Command | |
 |---|---|
 | `serve` | Run the server |
-| `dev` | Run the server, regenerate `_generated/` and restart when files change; full error messages and index warnings |
+| `dev` | Run the server, regenerate `_generated/` and restart when files change; full error messages and index warnings. A restart lets running mutations finish, but gives actions only 250 ms: the client gets an error, and a scheduled one runs again |
 | `codegen` | Write `onebase/_generated/` (`api.ts`, `server.ts`, `dataModel.ts`) |
 | `doctor` | Check the schema, functions, crons and imports for common mistakes; exits 1 on errors |
 | `deploy` | Push functions (and `public/`) to a running server with no restart; `--dry-run` checks only, `--rollback` goes back one (see [Deployment](./deployment.md#onebase-deploy)) |

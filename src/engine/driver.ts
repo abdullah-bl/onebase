@@ -3,13 +3,16 @@
 
 import { Database } from "bun:sqlite";
 import { mkdirSync, statSync } from "node:fs";
+import os from "node:os";
 import { dirname } from "node:path";
 import { describeFullDisk, diskRoom, StorageFullError } from "./disk";
 import { MYSQL_ADDED_INDEXES, mysqlDialect, newId, postgresDialect, sqliteDialect, vector32, vectorDistanceCos, type Dialect } from "./dialect";
 import { alreadyFinished, unguardedFetch } from "./guard";
+import { memoryGauge } from "./memory";
 import type { Logger } from "./runtime";
 import { copyDatabase, findDamage, LogBudget, snapshotOnThread } from "./snapshot";
-import { VectorCache, withVectorCache } from "./vectors";
+import { VectorScanner, type VectorScan } from "./vector-scan";
+import { AT_ONCE, VectorCache, withVectorCache } from "./vectors";
 
 export type Row = Record<string, any>;
 
@@ -19,6 +22,9 @@ export interface Exec {
   get(sql: string, params?: unknown[]): Promise<Row | null>;
   run(sql: string, params?: unknown[]): Promise<{ changes: number }>;
 }
+
+/** A connection of its own, outside any transaction (PostgresDriver.connect). */
+export type Connection = Exec & { close(): Promise<void> };
 
 export interface Driver {
   readonly dialect: Dialect;
@@ -49,6 +55,10 @@ export interface Driver {
   explain?(tx: Exec, sql: string, params: unknown[]): Promise<string[]>;
   /** Refreshes the planner's statistics (SQLite only); called after indexes are created. */
   optimize?(): Promise<void>;
+  /** Remembers this moment, for writtenSince() (Postgres only). */
+  moment?(): Promise<string>;
+  /** Ids of the documents that any instance wrote since then, `limit` at most, with maybe some from just before. */
+  writtenSince?(tx: Exec, moment: string, limit: number): Promise<string[]>;
   /** Why new data can't be stored right now, or null when it can (SQLite only). */
   storageFull?(): string | null;
   close(): Promise<void>;
@@ -189,8 +199,16 @@ const COPY_LOG_CHECK_MS = 20;
 /** A group commit closes after this many writes or this long, even while more are waiting. */
 const GROUP_MAX_WRITES = 512;
 const GROUP_MAX_MS = 20;
-/** How much memory vector indexes may use, unless ONEBASE_VECTOR_MEMORY_MB says otherwise (0: none, SQL ranks them). */
+/** How much memory vector indexes may use, unless ONEBASE_VECTOR_MEMORY_MB says otherwise (0: none, they're searched in the file). */
 const VECTOR_MEMORY_MB = 2048;
+/** On a small server they leave this much for everything else: a server that runs out of memory is killed. */
+const OTHER_MEMORY_MB = 192;
+
+/** The default, in MB: `limit` is the machine's memory in bytes, or less where a limit is set on the server. */
+export function defaultVectorMemory(limit = Math.min(os.totalmem(), memoryGauge()?.()?.limit ?? Infinity)): number {
+  const mb = limit / 2 ** 20;
+  return Math.min(VECTOR_MEMORY_MB, Math.max(mb - OTHER_MEMORY_MB, mb / 4));
+}
 
 /** A number from the environment, or null when it isn't set to one. */
 export function envNumber(name: string): number | null {
@@ -258,6 +276,8 @@ export function worthVacuuming(space: SqliteSpace): boolean {
 export class SqliteDriver implements Driver {
   readonly dialect: Dialect;
   readonly vectors: VectorCache | null;
+  /** Searches the vector indexes that aren't in memory. Null without workers, and for a database that's in memory itself: only this connection can read it. */
+  readonly scanner: VectorScanner | null;
   readonly kind = "sqlite";
   readonly shared = false;
   readonly pipelined = true;
@@ -290,9 +310,14 @@ export class SqliteDriver implements Driver {
   private closed = false;
 
   constructor(readonly path: string) {
-    const vectorMb = envNumber("ONEBASE_VECTOR_MEMORY_MB") ?? VECTOR_MEMORY_MB;
-    this.vectors = vectorMb > 0 ? new VectorCache(vectorMb * 2 ** 20, envNumber("ONEBASE_VECTOR_WORKERS") ?? undefined) : null;
-    this.dialect = this.vectors ? withVectorCache(this.vectors) : sqliteDialect;
+    const vectorMb = envNumber("ONEBASE_VECTOR_MEMORY_MB") ?? defaultVectorMemory();
+    const vectorWorkers = envNumber("ONEBASE_VECTOR_WORKERS") ?? undefined;
+    this.vectors = vectorMb > 0 ? new VectorCache(vectorMb * 2 ** 20, vectorWorkers) : null;
+    this.scanner = path === ":memory:" || vectorWorkers === 0 ? null : new VectorScanner(path, mmapSize(), () => this.checkpoint());
+    this.dialect = {
+      ...(this.vectors ? withVectorCache(this.vectors) : sqliteDialect),
+      scanVectors: (tx, scan) => this.scanVectors(tx, scan),
+    };
     if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
     this.writer = new Database(path, { create: true, strict: true });
     // Only takes effect before the first table exists; `onebase vacuum` turns it on for older files.
@@ -324,7 +349,40 @@ export class SqliteDriver implements Driver {
       this.reader = this.writer;
     } else {
       this.reader = this.openReader();
+      if (this.vectors) this.vectors.apart = (fn) => this.readApart(fn);
     }
+  }
+
+  /** Reads on a connection of its own, so that other reads don't wait for it. */
+  private async readApart<T>(fn: (tx: Exec) => Promise<T>): Promise<T> {
+    const own = this.openReader();
+    try {
+      own.run("BEGIN");
+      const result = await whileOpen(this.exec(own), fn);
+      own.run("COMMIT");
+      return result;
+    } finally {
+      own.close();
+    }
+  }
+
+  /** A search of a vector index that isn't in memory, on a worker. Null for one so small that it's quicker right here. */
+  private async scanVectors(tx: Exec, scan: VectorScan) {
+    if (!this.scanner?.usable || !(await tx.get(`SELECT 1 FROM "${scan.name}" LIMIT 1 OFFSET ${AT_ONCE}`))) return null;
+    const results = this.scanner.run(scan).then((found) => {
+      if (found?.read != null) this.vectors?.counted(scan.name, found.read);
+      return found && found.hits;
+    });
+    return { results };
+  }
+
+  /** Moves what it can of the log into the file, so that the next write starts the log over unless someone still reads from it. */
+  private async checkpoint() {
+    await this.writes.run(async () => {
+      this.commitGroup();
+      if (this.copying) return; // a backup's thread looks after the log (see snapshot.ts)
+      this.writer.run("PRAGMA wal_checkpoint(PASSIVE)");
+    });
   }
 
   private openReader(): Database {
@@ -708,7 +766,7 @@ export class SqliteDriver implements Driver {
     try {
       await this.optimize();
     } catch {}
-    await this.vectors?.close();
+    await Promise.all([this.vectors?.close(), this.scanner?.close()]);
     if (this.reader !== this.writer) this.reader.close();
     this.closed = true;
     this.writer.close();
@@ -759,9 +817,29 @@ export class PostgresDriver implements Driver {
     await this.sql.begin(async (tx: any) => {
       // Serialize schema setup when several instances start at once.
       await tx.unsafe("SELECT pg_advisory_xact_lock(7302461)");
-      for (const ddl of this.dialect.ddl) await tx.unsafe(ddl);
+      for (const ddl of this.dialect.ddl) {
+        // Even with IF NOT EXISTS, this locks the table first. It would wait for an index that another
+        // instance is building there (postgres-indexes.ts), and everybody's writes would wait for it.
+        const index = /^CREATE INDEX IF NOT EXISTS (\w+)/.exec(ddl)?.[1];
+        if (index && (await tx.unsafe("SELECT to_regclass($1::text)::text AS name", [index]))[0]?.name) continue;
+        await tx.unsafe(ddl);
+      }
     });
   }
+
+  /** For what can't run in a transaction, or may take minutes: it isn't one of the pool's. */
+  readonly connect?: () => Promise<Connection> = async () => {
+    const sql = new Bun.SQL(this.url, { max: 1 });
+    // At once, whatever is still running on it. Without the timeout, Bun waits for a reserved connection forever.
+    const close = () => sql.close({ timeout: 0 }).catch(() => {});
+    try {
+      // Reserved, so nothing goes on on another connection if this one is lost.
+      return { ...this.exec(await sql.reserve()), close };
+    } catch (err) {
+      await close();
+      throw err;
+    }
+  };
 
   /**
    * Nothing waits for the answer to BEGIN, which comes with the first statement's, or to COMMIT,
@@ -812,6 +890,22 @@ export class PostgresDriver implements Driver {
         }) as Promise<T>,
       (err: any) => err?.errno === "40001" || err?.errno === "40P01",
     );
+  }
+
+  /**
+   * The oldest transaction that's still running, in any database of this server. Whatever isn't
+   * visible yet was written by that one or by a later one, and each row says which one (xmin).
+   */
+  async moment() {
+    const row = await this.read((tx) => tx.get("SELECT (txid_snapshot_xmin(txid_current_snapshot()) % 4294967296)::text AS xid"));
+    return row!.xid as string;
+  }
+
+  /** Reads the whole table, but only its row headers: 40 ms for 500,000 documents. */
+  async writtenSince(tx: Exec, moment: string, limit: number) {
+    // By age, as transaction numbers start over after four billion.
+    const rows = await tx.all("SELECT id FROM documents WHERE age(xmin) <= age(?::text::xid) LIMIT ?::bigint", [moment, limit]);
+    return rows.map((r) => r.id as string);
   }
 
   async publish(tx: Exec, message: string) {

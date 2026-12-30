@@ -329,10 +329,18 @@ for (const { name, make } of DRIVERS) {
       for (let i = 0; i < 400 && !(await ready()); i++) await Bun.sleep(10);
       expect(await ready()).toBe(true);
     };
+    /**
+     * Postgres can count a document written just before a change as written during it, while any
+     * older transaction is open (Driver.moment). The deploy then refuses it at once; here it doesn't see it.
+     */
+    const unseen = (driver: Driver) => {
+      if (driver.writtenSince) driver.writtenSince = async () => [];
+    };
     const rechecked = async (driver: Driver) => JSON.parse((await meta(driver, "schema:tables"))!).rechecked as boolean;
 
     test("is followed by a check of everything, so a document that got past the validators is heard of", async () => {
       const { driver, runtime } = await start();
+      unseen(driver);
       const said = await rechecking(runtime);
       const id = await runtime.runMutation("docs:put", { table: "a", doc: { n: 2 } });
       const write = (doc: object) => driver.write((tx) => tx.run(`UPDATE documents SET doc = ${driver.dialect.docPlaceholder} WHERE id = ?`, [JSON.stringify(doc), id]));
@@ -355,6 +363,7 @@ for (const { name, make } of DRIVERS) {
     test("on one server finds what another with an older schema still writes long after", async () => {
       const { driver, runtime, folder } = await start();
       const old = await second(folder, { ...project(schema()), loadCode: null }); // like --no-deploy
+      unseen(driver);
       await committed();
       const narrower = (more: string[]) => schema({ n: v.literal(1) }, B, Object.fromEntries(more.map((t) => [t, defineTable(B)])));
       await push(runtime, narrower([]));
@@ -386,6 +395,7 @@ for (const { name, make } of DRIVERS) {
       const last = await second(folder);
       expect(await tablesRead(last.driver, async () => (await rechecking(last.runtime), await Bun.sleep(100)))).toEqual([]);
       // Its documents are right for a schema it doesn't know of yet.
+      unseen(last.driver);
       const said = await rechecking(last.runtime);
       await last.driver.write((tx) => tx.run(`UPDATE documents SET doc = ${last.driver.dialect.docPlaceholder} WHERE tbl = 'a'`, [JSON.stringify({ n: "x" })]));
       const { read } = last.driver;

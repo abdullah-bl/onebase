@@ -20,8 +20,10 @@ import { BACKFILL_BATCH, backfilled, coalesce, hookState, readProgress, writePro
 import { StorageFullError } from "./disk";
 import { applySchema, DatabaseImpl, newestCreationTime, OnebaseError, readerView, writerView, type ReadSet, type VectorSearchQuery, type Write } from "./database";
 import { besideCreation, isIdForTable, newId } from "./dialect";
+import { IndexBuilds } from "./index-build";
 import { Turns } from "./turns";
-import { envNumber, savepoint, Semaphore, SerialQueue, SqliteDriver, type Driver, type Exec, type Row } from "./driver";
+import { envNumber, PostgresDriver, savepoint, Semaphore, SerialQueue, SqliteDriver, type Driver, type Exec, type Row } from "./driver";
+import { PostgresIndexes } from "./postgres-indexes";
 import {
   CONFIRMED,
   DIRECT_UPLOAD_DEFAULT_SECONDS,
@@ -212,6 +214,8 @@ export type ConfirmUploadOptions = {
 };
 
 const SWEEP_INTERVAL_MS = 10 * 60_000;
+/** A vector search waits this often for its index to load beside other reads; if it still isn't there, the search loads it itself. */
+const MAX_VECTOR_WAITS = 3;
 
 /** What an environment variable change did. */
 export type EnvChange = {
@@ -282,8 +286,11 @@ export type CallOptions = {
 
 /** Documents that don't match the schema: how many, and the first few. */
 type InvalidDocuments = { invalid: number; examples: string[] };
-/** A document check done ahead of a deploy's transaction: the schema it was for, the tables it read, and what was written during and after it. */
-type PrecheckedDocuments = { fingerprint: string; read: Set<string>; touched: Set<string>; overflowed: boolean };
+/**
+ * A document check done ahead of a deploy's transaction: the schema it was for, the tables it read, and what was written during and after it.
+ * `since`: when it began, where the database can tell what was written since (Driver.moment). Then nothing is in `touched`.
+ */
+type PrecheckedDocuments = { fingerprint: string; read: Set<string>; touched: Set<string>; overflowed: boolean; since?: string };
 /**
  * _meta "schema:tables", next to "schema" (the fingerprint, all that older versions know): each
  * table's validator when its documents last matched. Void unless `schema` is the fingerprint
@@ -305,6 +312,10 @@ const RECHECK_AFTER_MS = 60_000;
 const RECHECK_BATCH = 100;
 /** Past this many documents written during a precheck, the deploy checks everything again in its transaction. */
 const MAX_PRECHECK_WRITES = 100_000;
+/** Past this many written while a deploy built its indexes, they're all checked again before its transaction. */
+const MAX_WRITES_BEFORE_RECHECK = 500;
+/** This many or fewer are left to the deploy's transaction. */
+const FEW_WRITES = 500;
 
 /** What changed in a commit: exact writes, or (when too large to broadcast) just the tables. */
 export type CommitEvent = ({ writes: Write[]; tables?: undefined } | { tables: string[]; writes?: undefined }) & { settle?: Settle };
@@ -453,6 +464,10 @@ export class Runtime {
   /** Whether one is due once the server has started. */
   private recheckDue = false;
   private recheckAfterMs = RECHECK_AFTER_MS;
+  /** Fills the indexes a deploy adds, before its transaction. Only for a SQLite file. */
+  private readonly indexBuilds: IndexBuilds | null;
+  /** Builds the indexes a new schema adds before its transaction (Postgres only). */
+  private readonly indexes: PostgresIndexes | null;
   /** Set by the server: told which function starts, to name it if the thread gets stuck (watchdog.ts). */
   watchdog: Watchdog | null = null;
   private draining = false;
@@ -468,6 +483,8 @@ export class Runtime {
   constructor(opts: RuntimeOptions) {
     installGuards();
     this.driver = opts.driver;
+    this.indexBuilds = opts.driver instanceof SqliteDriver && opts.driver.path !== ":memory:" ? new IndexBuilds(opts.driver, () => this.log, () => this.shuttingDown) : null;
+    this.indexes = opts.driver instanceof PostgresDriver && opts.driver.connect ? new PostgresIndexes(opts.driver, () => this.log, () => this.shuttingDown) : null;
     // Postgres decides which transactions conflict (and those are retried), so this process's
     // mutations needn't queue behind each other there: $ONEBASE_WRITE_CONCURRENCY run at once.
     const writers = this.driver.kind === "postgres" ? Math.max(1, Math.floor(envNumber("ONEBASE_WRITE_CONCURRENCY") ?? 1)) : 1;
@@ -522,6 +539,7 @@ export class Runtime {
     if (storage.previous && compareVersions(storage.previous, VERSION) > 0) {
       this.log.warn(`This database was last opened by onebase ${storage.previous}, newer than this ${VERSION}. It runs, but go back to ${storage.previous} when you can.`);
     }
+    await this.indexBuilds?.removeLeftovers();
     this.handleKey = await this.loadHandleKey();
     // Values saved before $ONEBASE_SECRET_KEY was set are encrypted now.
     if (secretKey()) {
@@ -579,14 +597,19 @@ export class Runtime {
 
   /** Startup's index update and document check, unless the active deployment is no longer `expected`. */
   private async applyStartupSchema(expected: string | null) {
-    const applied = await this.driver.write(async (tx) => {
-      // Applying this schema after another instance deployed would drop that deployment's indexes.
-      if (this.loadCode && (await activeDeploymentId(tx)) !== expected) return null;
-      const result = await applySchema(tx, this.driver.dialect, this.catalog);
-      const { warnings, recheck, record } = await this.checkDocuments(tx, this.catalog);
-      await record();
-      return { result, warnings, recheck };
-    });
+    // Other instances may be serving requests, which this shouldn't hold up. Checked before any index is built for nothing.
+    const prechecked = this.indexes && (await this.precheckDocuments(this.catalog));
+    const indexes = await this.indexes?.prepare(this.catalog);
+    const applied = await this.driver
+      .write(async (tx) => {
+        // Applying this schema after another instance deployed would drop that deployment's indexes.
+        if (this.loadCode && (await activeDeploymentId(tx)) !== expected) return null;
+        const result = await applySchema(tx, this.driver.dialect, this.catalog, indexes?.built);
+        const { warnings, recheck, record } = await this.checkDocuments(tx, this.catalog, prechecked);
+        await record();
+        return { result, warnings, recheck };
+      })
+      .finally(() => indexes?.done());
     if (applied?.result.created.length) await this.driver.optimize?.(); // new indexes need statistics too
     return applied;
   }
@@ -666,6 +689,31 @@ export class Runtime {
     }
   }
 
+  /** Checks the documents with these ids, in the tables that are checked. */
+  private async checkWritten(
+    ids: string[],
+    tables: [string, { validator: AnyValidator }][],
+    found: InvalidDocuments,
+    all: (sql: string, params: unknown[]) => Promise<Row[]>,
+  ) {
+    const byTable = new Map(tables);
+    for (let i = 0; i < ids.length; i += 500) {
+      const batch = ids.slice(i, i + 500);
+      for (const row of await all(`SELECT id, tbl, doc FROM documents WHERE id IN (${batch.map(() => "?").join(", ")})`, batch)) {
+        const def = byTable.get(row.tbl as string);
+        if (def) this.checkRows(row.tbl as string, def, [row], found);
+      }
+    }
+  }
+
+  /** What was written since a precheck began, or null when that's too much to look at one by one. */
+  private async writtenSince(tx: Exec, prechecked: PrecheckedDocuments): Promise<string[] | null> {
+    if (prechecked.overflowed) return null;
+    if (prechecked.since === undefined) return [...prechecked.touched];
+    const ids = await this.driver.writtenSince!(tx, prechecked.since, MAX_PRECHECK_WRITES + 1);
+    return ids.length > MAX_PRECHECK_WRITES ? null : ids;
+  }
+
   private mismatches({ invalid, examples }: InvalidDocuments) {
     return (
       `schema.ts doesn't match ${invalid} existing document${invalid === 1 ? "" : "s"}:\n  - ${examples.join("\n  - ")}` +
@@ -686,25 +734,31 @@ export class Runtime {
    * deploy's transaction would hold up every write (and, with one thread, every request) for as
    * long as the scan takes. So the scan happens first, a batch at a time with requests served in
    * between, while the ids of documents written meanwhile are collected; the transaction then
-   * only re-checks those (checkDocuments).
+   * only re-checks those (checkDocuments). Postgres can say itself what was written, by this
+   * instance or another one.
    *
-   * Returns null when there is nothing to gain: no schema, an unchanged one, or a shared database,
-   * where other instances write too and their writes can't be collected in time. The caller must
-   * call endPrecheck() once its transaction is over.
+   * Returns null when there is nothing to gain: no schema, an unchanged one, or another shared
+   * database, where other instances write too and their writes can't be collected in time. The
+   * caller must call endPrecheck() once its transaction is over.
    */
   private async precheckDocuments(catalog: Catalog | null): Promise<PrecheckedDocuments | null> {
-    if (!catalog || this.driver.shared) return null;
+    if (!catalog || (this.driver.shared && !this.driver.moment)) return null;
     const { tables, fingerprint } = this.checkedTables(catalog);
     const stored = await this.driver.read((tx) => this.checkedSchema(tx));
     if (stored.fingerprint === fingerprint) return null;
     const { unread } = this.tablesToCheck(tables, stored.checked);
-    const prechecked: PrecheckedDocuments = { fingerprint, read: new Set(unread.map(([t]) => t)), touched: new Set(), overflowed: false };
-    this.precheck = prechecked;
+    const prechecked: PrecheckedDocuments = { fingerprint, read: new Set(unread.map(([t]) => t)), touched: new Set(), overflowed: false, since: await this.driver.moment?.() };
+    if (prechecked.since === undefined) this.precheck = prechecked;
     const found: InvalidDocuments = { invalid: 0, examples: [] };
     const read = (sql: string, params: unknown[]) => this.driver.read((tx) => tx.all(sql, params));
     const breathe = () => new Promise<void>((resolve) => setImmediate(resolve));
+    const check = async (all: typeof read) => {
+      for (const [table, def] of unread) await this.checkTable(table, def, found, all, breathe);
+    };
     try {
-      for (const [table, def] of unread) await this.checkTable(table, def, found, read, breathe);
+      // On Postgres in one transaction, which holds up nobody there: one for each batch would take four trips instead of one.
+      if (prechecked.since === undefined) await check(read);
+      else await this.driver.read((tx) => check((sql, params) => tx.all(sql, params)));
     } catch (err) {
       this.endPrecheck();
       throw err;
@@ -713,7 +767,28 @@ export class Runtime {
       this.endPrecheck();
       throw this.schemaMismatch(found);
     }
+    await this.checkMeanwhile(prechecked, tables);
     return prechecked;
+  }
+
+  /**
+   * Checks what was written since a precheck began, if that's more than a few documents: during a
+   * long check, or while indexes were built. That takes a moment too, and less is written during
+   * it. False if it was too much. Only for Postgres: elsewhere the transaction does it.
+   */
+  private async checkMeanwhile(prechecked: PrecheckedDocuments, tables: [string, { validator: AnyValidator }][]): Promise<boolean> {
+    for (let round = 0; prechecked.since !== undefined && round < 5; round++) {
+      const since = await this.driver.moment!();
+      const ids = await this.driver.read((tx) => this.writtenSince(tx, prechecked));
+      if (!ids) return false;
+      if (ids.length <= FEW_WRITES) break;
+      const found: InvalidDocuments = { invalid: 0, examples: [] };
+      await this.checkWritten(ids, tables, found, (sql, params) => this.driver.read((tx) => tx.all(sql, params)));
+      if (found.invalid) throw this.schemaMismatch(found);
+      if (prechecked.since === since) break; // the same transaction is still open: it would be the same documents again
+      prechecked.since = since;
+    }
+    return true;
   }
 
   private endPrecheck() {
@@ -753,19 +828,14 @@ export class Runtime {
 
     const found: InvalidDocuments = { invalid: 0, examples: [] };
     const { unread, narrowed } = this.tablesToCheck(tables, stored.checked);
-    const ahead = prechecked?.fingerprint === fingerprint && !prechecked.overflowed ? prechecked : null;
-    if (ahead) {
+    const written = prechecked?.fingerprint === fingerprint ? await this.writtenSince(tx, prechecked) : null;
+    if (written) {
       // These tables were read a moment ago without the write lock (precheckDocuments). Only the
       // documents written since then need another look, which is what keeps this transaction short.
-      const byTable = new Map(tables);
-      for (const id of ahead.touched) {
-        const row = await tx.get("SELECT id, tbl, doc FROM documents WHERE id = ?", [id]);
-        const def = row ? byTable.get(row.tbl as string) : undefined;
-        if (def) this.checkRows(row!.tbl as string, def, [row!], found);
-      }
+      await this.checkWritten(written, tables, found, (sql, params) => tx.all(sql, params));
     }
     for (const [table, def] of unread) {
-      if (!ahead?.read.has(table)) await this.checkTable(table, def, found, (sql, params) => tx.all(sql, params));
+      if (!written || !prechecked!.read.has(table)) await this.checkTable(table, def, found, (sql, params) => tx.all(sql, params));
     }
     if (found.invalid) throw this.schemaMismatch(found);
     const known = new Set(Object.keys(catalog.tables));
@@ -1158,11 +1228,13 @@ export class Runtime {
     const schema = opts.dryRun ? this.dryRunSchema(opts.schema) : prepared!.catalog;
     const deployment = toDeployment(stored);
     // The long part of a schema change, done before the transaction (and, for a dry run, instead of a long read).
-    const prechecked = await this.precheckDocuments(schema);
+    let prechecked = await this.precheckDocuments(schema);
+    if (this.indexBuilds && !opts.dryRun) prechecked = await this.buildIndexes(this.indexBuilds, schema, prechecked);
+    const changes = opts.dryRun ? null : await this.indexes?.prepare(schema);
     const apply = async (tx: Exec) => {
       const { warnings, recheck, record } = await this.checkDocuments(tx, schema, prechecked);
       if (opts.dryRun) return { indexes: { created: [], dropped: [] }, warnings, recheck };
-      const indexes = await applySchema(tx, this.driver.dialect, schema);
+      const indexes = await applySchema(tx, this.driver.dialect, schema, changes?.built ?? this.indexBuilds?.current);
       if (opts.save) await saveDeployment(tx, stored);
       await setActiveDeployment(tx, stored.id, opts.save ? "deploy" : "rollback");
       await record();
@@ -1171,8 +1243,22 @@ export class Runtime {
     };
     // The code is swapped before the writer moves on, so no mutation runs between the check and the
     // swap: the old code would write to indexes that are gone, or not to the new ones.
-    const swap = () => this.setCode(prepared!, deployment);
-    const { indexes, warnings, recheck } = await (opts.dryRun ? this.driver.read(apply) : this.withWriterAlone(apply, swap)).finally(() => this.endPrecheck());
+    const swap = () => {
+      this.indexBuilds?.finished();
+      this.setCode(prepared!, deployment);
+    };
+    let applied: Awaited<ReturnType<typeof apply>>;
+    try {
+      // Both can have taken minutes.
+      if (changes?.waited) await this.followDeployment();
+      if (changes && schema && prechecked && !(await this.checkMeanwhile(prechecked, this.checkedTables(schema).tables))) prechecked = await this.precheckDocuments(schema);
+      applied = await (opts.dryRun ? this.driver.read(apply) : this.withWriterAlone(apply, swap));
+    } finally {
+      this.endPrecheck();
+      await changes?.done();
+      await this.indexBuilds?.abandon();
+    }
+    const { indexes, warnings, recheck } = applied;
     if (!opts.dryRun) {
       await this.installed(deployment);
       if (recheck) this.recheckSoon();
@@ -1192,6 +1278,24 @@ export class Runtime {
     };
   }
 
+  /**
+   * Fills the search and vector indexes that `schema` adds (see index-build.ts). That can take
+   * minutes. The deploy's transaction would have to look again at everything written meanwhile, so
+   * if that's much, the documents are checked again now.
+   */
+  private async buildIndexes(builds: IndexBuilds, schema: Catalog | null, prechecked: PrecheckedDocuments | null): Promise<PrecheckedDocuments | null> {
+    try {
+      if (!(await builds.build(schema)) || !prechecked) return prechecked;
+      if (!prechecked.overflowed && prechecked.touched.size <= MAX_WRITES_BEFORE_RECHECK) return prechecked;
+      this.endPrecheck();
+      return await this.precheckDocuments(schema);
+    } catch (err) {
+      this.endPrecheck();
+      await builds.abandon();
+      throw err;
+    }
+  }
+
   /** Another instance pushed a deployment: it already checked and stored it, so just run it. */
   private async onRemoteDeploy(id: string) {
     if (!this.loadCode) {
@@ -1206,17 +1310,19 @@ export class Runtime {
    * one a broadcast named: two instances deploying at once must both end up on the one that won.
    */
   private async syncDeployment() {
-    if (!this.loadCode) return;
+    if (this.loadCode) await this.deploys.run(() => this.followDeployment());
+  }
+
+  /** syncDeployment(), for a deploy that had to wait for another instance's. Never throws. */
+  private async followDeployment() {
     let id: string | null = null;
     try {
-      await this.deploys.run(async () => {
-        id = await this.driver.read((tx) => activeDeploymentId(tx));
-        if (!id || id === this.deployment?.id) return;
-        const stored = await this.driver.read((tx) => getDeployment(tx, id!));
-        if (!stored) return;
-        await this.install(await this.load(stored), toDeployment(stored));
-        this.log.info(`Deployment ${id} is live (pushed to another instance).`);
-      });
+      id = await this.driver.read((tx) => activeDeploymentId(tx));
+      if (!id || id === this.deployment?.id) return;
+      const stored = await this.driver.read((tx) => getDeployment(tx, id!));
+      if (!stored) return;
+      await this.install(await this.load(stored), toDeployment(stored));
+      this.log.info(`Deployment ${id} is live (pushed to another instance).`);
     } catch (err) {
       this.log.error(`Couldn't load deployment ${id} from another instance: ${err instanceof Error ? err.message : String(err)}`);
     }
@@ -1572,6 +1678,7 @@ export class Runtime {
       onWarning: this.dev ? this.warn : undefined,
       explain: this.driver.explain?.bind(this.driver),
       warned: this.warnedQueries,
+      building: this.indexBuilds?.current,
       ...extra,
     });
   }
@@ -2003,8 +2110,14 @@ export class Runtime {
     const runMutation = deadline.guard((ref: FunctionLike, args?: unknown) => this.runMutation(ref, args, { ...opts, settle: "none" }));
     const runAction = deadline.guard((ref: FunctionLike, args?: unknown) => this.runAction(ref, args, opts));
     const vectorSearch = deadline.guard(async (table: string, index: string, query: VectorSearchQuery) => {
-      const { results } = await this.driver.read((tx) => this.newDb(tx, {}, mount?.scope).vectorSearch(table, index, query));
-      return results;
+      for (let turn = 1; ; turn++) {
+        const found = await this.driver.read((tx) => this.newDb(tx, {}, mount?.scope).vectorSearch(table, index, query, turn > MAX_VECTOR_WAITS));
+        if ("waiting" in found) await found.waiting;
+        else {
+          const hits = await found.results;
+          if (hits) return hits;
+        }
+      }
     });
     const ctx: Record<string, unknown> = mount
       ? { ...this.componentBase(mount, id, null), scheduler: guardAll(this.schedulerFor(null, mount)), runQuery, runMutation, runAction, vectorSearch }

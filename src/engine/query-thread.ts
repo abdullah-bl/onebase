@@ -17,7 +17,7 @@ import { buildCatalog, TableScope, type Catalog } from "./catalog";
 import { checkArgs, checkReturn, indexCode, lookupFunction, type IndexedCode, type MountCode } from "./code";
 import { DatabaseImpl, OnebaseError, readerView, type ReadSet } from "./database";
 import { sqliteDialect } from "./dialect";
-import { openSqliteReader, whileOpen, type Exec, type Row } from "./driver";
+import { allNow, openSqliteReader, whileOpen, type Exec, type Row } from "./driver";
 import { fileMetadata } from "./files";
 import { currentFunction, installGuards } from "./guard";
 import { hookState, readProgress } from "./hooks";
@@ -72,7 +72,7 @@ export async function serveQueries(init: Init, load: (source: Init["source"]) =>
     throw new OnebaseError("Queries are read-only.");
   };
   const reader: Exec = {
-    all: async (sql, params = []) => sqlite.query(sql).all(...(params as any[])) as Row[],
+    all: async (sql, params = [], choose) => allNow(sqlite, sql, params, choose),
     get: async (sql, params = []) => (sqlite.query(sql).get(...(params as any[])) as Row | null) ?? null,
     run: async () => noWrites(),
   };

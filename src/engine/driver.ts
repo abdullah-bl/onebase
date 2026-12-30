@@ -7,7 +7,7 @@ import os from "node:os";
 import { dirname } from "node:path";
 import { describeFullDisk, diskRoom, StorageFullError } from "./disk";
 import { MYSQL_ADDED_INDEXES, mysqlDialect, newId, postgresDialect, sqliteDialect, vector32, vectorDistanceCos, type Dialect } from "./dialect";
-import { alreadyFinished, unguardedFetch } from "./guard";
+import { alreadyFinished, unguardedFetch, unguardedNow } from "./guard";
 import { memoryGauge } from "./memory";
 import type { Logger } from "./runtime";
 import { copyDatabase, findDamage, LogBudget, snapshotOnThread } from "./snapshot";
@@ -16,9 +16,19 @@ import { AT_ONCE, VectorCache, withVectorCache } from "./vectors";
 
 export type Row = Record<string, any>;
 
+/** What a slow statement has taken, and the index SQLite's planner reads for it, if it's just one. */
+type Slow = { ms: number; index: string | null };
+
+/**
+ * Finds the rows of a statement that has been slow by running others, in one go. Null: run that one again. `usual` if it
+ * read what that one would have, and no more.
+ */
+export type Choose = (query: (sql: string, params: unknown[]) => Row[], slow: Slow) => { rows: Row[]; usual?: boolean } | null;
+
 /** A connection inside a transaction. All SQL uses `?` placeholders. */
 export interface Exec {
-  all(sql: string, params?: unknown[]): Promise<Row[]>;
+  /** `choose` may answer for a statement that has been slow, where others take no round trip (SQLite). Other databases ignore it. */
+  all(sql: string, params?: unknown[], choose?: Choose): Promise<Row[]>;
   get(sql: string, params?: unknown[]): Promise<Row | null>;
   run(sql: string, params?: unknown[]): Promise<{ changes: number }>;
 }
@@ -117,6 +127,61 @@ export class Semaphore {
   }
 }
 
+const choiceSetting = process.env.ONEBASE_INDEX_CHOICE_MS?.trim() || "1";
+/** From how many milliseconds on a statement is slow, not counting 5 µs for each row it finds. 0: all are. */
+export const indexChoice = { fromMs: /^(off|false|no)$/i.test(choiceSetting) ? Infinity : Number(choiceSetting) >= 0 ? Number(choiceSetting) : 1 };
+
+/**
+ * The slow statements of each connection, and whether they were so more than once: the first time may be for a cold cache.
+ * Without STAT4, SQLite's plan for one doesn't depend on its parameters.
+ */
+const slowOnes = new WeakMap<Database, Map<string, Slow & { again: boolean }>>();
+const MAX_SLOW = 1000;
+
+/**
+ * Exec.all() of a SQLite connection. A statement runs as it is until it has been slow twice. From then on `choose` goes
+ * first, and may spend a part of the time it took on looking for a shorter way.
+ */
+export function allNow(db: Database, sql: string, params: unknown[], choose?: Choose): Row[] {
+  const query = (sql: string, params: unknown[]) => db.query(sql).all(...(params as any[])) as Row[];
+  const { fromMs } = indexChoice;
+  if (!choose || fromMs === Infinity) return query(sql, params);
+  let slow = slowOnes.get(db);
+  if (!slow) slowOnes.set(db, (slow = new Map()));
+  let known = slow.get(sql);
+  if (!known && fromMs === 0) slow.set(sql, (known = { ms: Infinity, index: plannedIndex(db, sql, params), again: true }));
+  const chosen = known?.again && choose(query, known);
+  if (chosen) {
+    if (chosen.usual) fade(slow, sql, known!, fromMs);
+    return chosen.rows;
+  }
+  const started = unguardedNow();
+  const found = query(sql, params);
+  const took = unguardedNow() - started - found.length * 0.005;
+  if (known) {
+    if (took >= fromMs && !known.again) Object.assign(known, { index: plannedIndex(db, sql, params), again: true });
+    fade(slow, sql, known, fromMs, took);
+  } else if (took >= fromMs) {
+    if (slow.size >= MAX_SLOW) slow.clear();
+    slow.set(sql, { ms: took, index: null, again: false });
+  }
+  return found;
+}
+
+/** One that was slow for other values, or by chance, is forgotten little by little. */
+function fade(slow: Map<string, Slow>, sql: string, known: Slow, fromMs: number, took = 0) {
+  known.ms = Math.max(took, known.ms * 0.98);
+  if (known.ms < fromMs) slow.delete(sql);
+}
+
+function plannedIndex(db: Database, sql: string, params: unknown[]): string | null {
+  // Finalized: Bun leaves it open after all(), and dropping an index fails while it is.
+  using explain = db.prepare(`EXPLAIN QUERY PLAN ${sql}`);
+  const plan = explain.all(...(params as any[])) as { detail: string }[];
+  const read = plan.flatMap(({ detail }) => /^(?:SEARCH|SCAN) documents(?: USING (?:COVERING )?INDEX (\S+))?/.exec(detail)?.slice(1) ?? []);
+  return read.length === 1 ? (read[0] ?? null) : null;
+}
+
 /**
  * Runs `fn` with a `tx` that refuses every statement once `fn` is done. A call nobody awaited can
  * come that late, and would run outside of any transaction, or in somebody else's.
@@ -125,7 +190,7 @@ export async function whileOpen<T>(tx: Exec, fn: (tx: Exec) => Promise<T>): Prom
   let open = true;
   try {
     return await fn({
-      all: (sql, params) => (open ? tx.all(sql, params) : Promise.reject(alreadyFinished())),
+      all: (sql, params, choose) => (open ? tx.all(sql, params, choose) : Promise.reject(alreadyFinished())),
       get: (sql, params) => (open ? tx.get(sql, params) : Promise.reject(alreadyFinished())),
       run: (sql, params) => (open ? tx.run(sql, params) : Promise.reject(alreadyFinished())),
     });
@@ -555,7 +620,7 @@ export class SqliteDriver implements Driver {
       }
     };
     return {
-      all: async (sql, params = []) => attempt(() => db.query(sql).all(...(params as any[])) as Row[]),
+      all: async (sql, params = [], choose) => attempt(() => allNow(db, sql, params, choose)),
       get: async (sql, params = []) => attempt(() => (db.query(sql).get(...(params as any[])) as Row | null) ?? null),
       run: async (sql, params = []) => attempt(() => ({ changes: db.query(sql).run(...(params as any[])).changes })),
     };
@@ -984,7 +1049,7 @@ function libsqlRetryable(err: any): boolean {
  * _commits log written inside each mutation's transaction.
  */
 export class LibsqlDriver implements Driver {
-  readonly dialect = sqliteDialect;
+  readonly dialect: Dialect = { ...sqliteDialect, remote: true };
   readonly kind = "libsql";
   readonly shared = true;
   private client: any;

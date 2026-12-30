@@ -46,8 +46,6 @@ type Sub = {
    * callers got for it. The delta needs the text, because an app may have changed the value in place.
    */
   base?: { tag: string; text: string; result: QueryResult } | null;
-  /** A delta didn't fit: this query gets whole results from now on. */
-  whole?: boolean;
   /** Offline cache for this query, held until the server confirms who is asking. */
   pendingHydration?: { value: unknown; subject: string | null };
 };
@@ -186,9 +184,8 @@ const subKey = (path: string, args: unknown) => `${path}|${stableStringify(args 
 
 /** The server's checksum() in src/engine/delta.ts. */
 function checksum(text: string): number {
-  const step = 1 + (text.length >>> 14);
   let h = text.length;
-  for (let i = 0; i < text.length; i += step) h = Math.imul(h ^ text.charCodeAt(i), 0x01000193);
+  for (let i = 0; i < text.length; i++) h = Math.imul(h ^ text.charCodeAt(i), 0x01000193);
   return h >>> 0;
 }
 
@@ -311,6 +308,8 @@ export class OnebaseClient {
    * nothing reaches the server ahead of the auth message and runs as a signed-out user.
    */
   private ready = false;
+  /** A delta didn't fit, which should never happen: this client gets whole results from now on, as if there were no deltas. */
+  private whole = false;
   /** The current connection has an auth token set on the server. */
   private authSent = false;
   private authRun = 0;
@@ -423,7 +422,7 @@ export class OnebaseClient {
 
   /** Asks for deltas, and names the result it still has, so that the server sends only what is different. */
   private sendSub(sub: Sub) {
-    this.raw({ type: "sub", id: sub.id, path: sub.path, args: sub.args, ...(sub.whole ? {} : { delta: true, have: sub.base?.tag }) });
+    this.raw({ type: "sub", id: sub.id, path: sub.path, args: sub.args, ...(this.whole ? {} : { delta: true, have: sub.base?.tag }) });
     sub.sent = true;
   }
 
@@ -985,7 +984,7 @@ export class OnebaseClient {
   /**
    * A query's result after an update, which has all of it or, since this client asks for that, only
    * what changed: `sub.server` itself if nothing did. Null when the update starts from a result this
-   * client doesn't have: it goes on showing the one it has, and asks for all of the new one.
+   * client doesn't have: it goes on showing the one it has, and asks for whole results, for every query.
    */
   private serverResult(sub: Sub, u: Record<string, any>, message?: string): QueryResult | null {
     if (!u.ok) {
@@ -999,14 +998,14 @@ export class OnebaseClient {
       text = this.newText(last, u);
       if (text === null) {
         sub.base = null;
-        if (sub.whole) return null; // asked already
-        console.warn(`onebase: an update of ${sub.path} didn't fit the result this client has; asking for all of it.`);
-        sub.whole = true;
-        this.sendSub(sub);
+        if (this.whole) return null; // asked already
+        console.warn(`onebase: an update of ${sub.path} didn't fit the result this client has; asking for whole results from now on.`);
+        this.whole = true;
+        for (const s of this.subs.values()) if (s.sent) this.sendSub(s);
         return null;
       }
       value = JSON.parse(text);
-    } else if (typeof u.tag === "string" && !sub.whole) {
+    } else if (typeof u.tag === "string" && !this.whole) {
       // In a message of its own, the value's text is all that follows its name.
       text = message ? message.slice(message.indexOf('"value":') + 8, -1) : JSON.stringify(value);
     }

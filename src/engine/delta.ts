@@ -5,8 +5,13 @@
 // would have. Every delta is tried here first, on the same text the client has: one that doesn't give
 // the new result is never sent.
 
-/** Results shorter than this always go whole: naming their versions would cost more than it saves. */
-const MIN_CHARS = 512;
+// Deltas are for a small change in a large result. Everything else goes whole, as it always did.
+/** Results shorter than this always go whole: they fit in a few packets, so there is little to win. */
+export const MIN_CHARS = 4096;
+/** A delta message is at most this part of the whole result, or the whole result goes. */
+const AT_MOST = 1 / 10;
+/** More new text than this in one edit, and it's worth looking for the rows that changed. */
+const ONE_EDIT = 512;
 /** What a delta message says besides its edits: two tags and a checksum. */
 const DELTA_OVERHEAD = 120;
 /** Between two rows of a list, as JSON.stringify writes them. It may also occur elsewhere; that costs size at most. */
@@ -81,7 +86,7 @@ function byRow(a: string, b: string): Edit[] | null {
     // The row after the last one copied, if that's what comes next: equal rows stay in one range.
     const found = old.rows[previous + 1] === row ? previous + 1 : at.get(row);
     // Too much new, or too many pieces (each takes a few characters to name), to come out smaller.
-    if (fresh + edits.length * 4 > b.length / 2) return null;
+    if (fresh + edits.length * 4 > b.length * AT_MOST) return null;
     if (found === undefined) {
       add(i ? BETWEEN_ROWS + row : row);
       continue;
@@ -112,28 +117,25 @@ function give(a: string, edits: Edit[], b: string): boolean {
 
 /**
  * The edits that turn one result's JSON into the next one's, as the message carries them (two numbers
- * copy, a string adds); null when they aren't under half its size. Takes time in proportion to the
+ * copy, a string adds); null when they aren't far smaller than it. Takes time in proportion to the
  * texts, whatever changed.
  */
 export function editsBetween(a: string, b: string): string | null {
+  if (b.length < MIN_CHARS) return null;
   let edits = splice(a, b);
-  if (added(edits) > MIN_CHARS) {
+  if (added(edits) > ONE_EDIT) {
     const rows = byRow(a, b);
     if (rows && added(rows) < added(edits)) edits = rows;
   }
   const text = JSON.stringify(edits.filter((e) => typeof e === "string" || e[1] > e[0]).flat());
-  if (text.length + DELTA_OVERHEAD > b.length / 2) return null;
+  if (text.length + DELTA_OVERHEAD > b.length * AT_MOST) return null;
   return give(a, edits, b) ? text : null;
 }
 
-/**
- * A checksum the client can make too, of the text it put together. Reads every character up to 16K of
- * them and evenly spaced ones after that, so it stays cheap for big results.
- */
+/** A checksum of every character, which the client makes too, of the text it put together, before it shows any of it. */
 export function checksum(text: string): number {
-  const step = 1 + (text.length >>> 14);
   let h = text.length;
-  for (let i = 0; i < text.length; i += step) h = Math.imul(h ^ text.charCodeAt(i), 0x01000193);
+  for (let i = 0; i < text.length; i++) h = Math.imul(h ^ text.charCodeAt(i), 0x01000193);
   return h >>> 0;
 }
 

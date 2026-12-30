@@ -135,15 +135,17 @@ string for itself. Joined together and parsed, that's the new result. Keep its t
   JavaScript's `JSON.stringify`. Characters are UTF-16 code units, as in JavaScript.
 - **Never apply a delta to anything but the result `from` names.** If the client doesn't have it, or
   `check` doesn't match, keep showing the last result and send the `sub` again without `delta` and
-  `have`: the server answers with everything.
+  `have`: the server answers with everything. It should never happen, so do it for every live
+  query, and don't ask for deltas again: onebase's own client doesn't until the page is reloaded.
 - **`check`** is 32 bits, unsigned: start with the text's length, and for every character code `c` do
-  `h = (h XOR c) * 16777619`, modulo 2^32. In a text of 16,384 characters or more, use only every
-  `1 + floor(length / 16384)`th character, starting with the first.
+  `h = (h XOR c) * 16777619`, modulo 2^32.
 - **Tags are opaque.** Equal tags mean equal results, on every server and after a restart, whoever
   is signed in.
 
-The server sends a delta only when it is less than half the size of the result, and never one that
-starts from a result sent before the connection's identity changed. `ONEBASE_LIVE_DELTAS=off` on the
+Deltas are for small changes in large results. The server sends one only when the result has at
+least 4,096 characters and the message is at most a tenth of it, and never one that starts from a
+result sent before the connection's identity changed. Every other result goes whole, and one under
+4,096 characters has no `tag`. `ONEBASE_LIVE_DELTAS=off` on the
 server sends whole results to every client.
 
 ### Semantics a client should keep

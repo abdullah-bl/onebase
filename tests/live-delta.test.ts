@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startApp } from "../src/app";
 import { OnebaseClient } from "../src/client";
-import { checksum, editsBetween, LiveResult, Sent } from "../src/engine/delta";
+import { checksum, editsBetween, LiveResult, MIN_CHARS, Sent } from "../src/engine/delta";
 import { defineSchema, defineTable, mutation, query } from "../src/server";
 import { v } from "../src/values";
 
@@ -99,7 +99,7 @@ const random = (seed: number) => () => {
   t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
   return ((t ^ (t >>> 14)) >>> 0) / 2 ** 32;
 };
-const row = (pos: number, more: object = {}) => ({ pos, text: `Row ${pos}: something that people write in a row like this one`, ...more });
+const row = (pos: number, more: object = {}) => ({ pos, text: `Row ${pos}: something that people write in a row like this one, and a little more of it, so that twenty of them are worth a delta. ${"And more. ".repeat(6)}`, ...more });
 const empty = async () => call("mutation", "t:remove", { ids: ((await call("query", "t:list", {})).value as any[]).map((r) => r._id) });
 
 /** Speaks the protocol by hand: every message as text, and the bytes of the updates among them. */
@@ -136,7 +136,7 @@ describe("edits between two results", () => {
     };
     let sent = 0;
     for (let n = 0; n < 3000; n++) {
-      const list = Array.from({ length: Math.floor(r() * 40) }, (_, i) => (r() < 0.9 ? { _id: `id${i}`, a: thing(), b: "padding ".repeat(r() * 20) } : thing()));
+      const list = Array.from({ length: Math.floor(r() * (r() < 0.3 ? 20 : 300)) }, (_, i) => (r() < 0.9 ? { _id: `id${i}`, a: thing(), b: "padding ".repeat(r() * 20) } : thing()));
       const wrap = pick([(x: unknown[]) => x, (x: unknown[]) => ({ page: x, isDone: false }), (x: unknown[]) => ({ a: { b: x }, c: x.slice(3) })]);
       const next = [...list];
       for (let changes = Math.floor(r() * 5); changes--; ) {
@@ -154,9 +154,27 @@ describe("edits between two results", () => {
       if (edits === null) continue;
       sent++;
       expect(apply(a, JSON.parse(edits))).toBe(b);
-      expect(edits.length).toBeLessThan(b.length / 2);
+      expect(b.length).toBeGreaterThanOrEqual(MIN_CHARS);
+      expect(edits.length).toBeLessThan(b.length / 10);
     }
     expect(sent).toBeGreaterThan(1000);
+  });
+
+  test("are for a small change in a large result only", () => {
+    const list = (n: number, changed = 0) => JSON.stringify(Array.from({ length: n }, (_, i) => ({ _id: `id${i}`, text: `${i < changed ? "new" : "old"} ${"text ".repeat(20)}` })));
+    expect(list(30).length).toBeLessThan(MIN_CHARS);
+    expect(editsBetween(list(30), list(30, 1))).toBeNull(); // small
+    expect(new LiveResult(list(30)).tag).toBeNull(); // so it has no name either, and nothing is kept for it
+    expect(editsBetween(list(100), list(100, 1))).not.toBeNull();
+    expect(editsBetween(list(100), list(100, 5))).not.toBeNull();
+    expect(editsBetween(list(100), list(100, 11))).toBeNull(); // more than a tenth of it is new
+    expect(editsBetween(list(100), list(30))).toBeNull(); // became small
+  });
+
+  test("the checksum notices any one character, wherever it is, in results of any size", () => {
+    const text = JSON.stringify(Array.from({ length: 2000 }, (_, i) => row(i)));
+    const right = checksum(text);
+    for (let at = 0; at < text.length; at += 997) expect(checksum(`${text.slice(0, at)}\u0000${text.slice(at + 1)}`)).not.toBe(right);
   });
 
   test("cost what changed, not what the result holds", () => {
@@ -262,6 +280,7 @@ describe("the messages", () => {
   });
 
   test("switching user on an open connection never sends the difference between two users", async () => {
+    await call("mutation", "t:add", { rows: Array.from({ length: 60 }, (_, i) => row(i, { owner: i % 2 ? "ann" : "bob" })) });
     const c = await socket();
     c.send({ type: "auth", token: "ann" });
     await c.next();
@@ -450,7 +469,7 @@ describe("the client", () => {
     client.close();
   });
 
-  test("a delta that doesn't fit is never shown: the client asks for everything, once", async () => {
+  test("a delta that doesn't fit is never shown: the client asks for whole results, for every query, once", async () => {
     await empty();
     await call("mutation", "t:add", { rows: Array.from({ length: 20 }, (_, i) => row(i)) });
     const warn = spyOn(console, "warn").mockImplementation(() => {});
@@ -463,7 +482,10 @@ describe("the client", () => {
         const { client, wire, messages, drop } = connect();
         const seen: any[] = [];
         client.onUpdate("t:list", {}, (rows: any) => void seen.push(rows));
-        await until(() => seen.length === 1);
+        // One delta that doesn't fit is enough: another query of this client gets no more of them either.
+        let other: any;
+        client.onUpdate("t:nested", {}, (value: any) => (other = value));
+        await until(() => seen.length === 1 && other);
         wire.alter = (text) => {
           const m = JSON.parse(text);
           if (m.delta) change(m);
@@ -472,13 +494,19 @@ describe("the client", () => {
         for (let i = 0; i < 2; i++) {
           await call("mutation", "t:edit", { edits: [{ id: seen[0][5]._id, set: { text: `edit ${Math.random()}` } }] });
           const truth = (await call("query", "t:list", {})).value;
-          await until(() => Bun.deepEquals(seen.at(-1), truth));
+          const nested = (await call("query", "t:nested", {})).value;
+          await until(() => Bun.deepEquals(seen.at(-1), truth) && Bun.deepEquals(other, nested));
           expect(seen.at(-1)).toEqual(truth);
+          expect(other).toEqual(nested);
+          if (!i) messages.length = 0;
         }
         expect(warn).toHaveBeenCalledTimes(1);
-        expect(messages.filter((m) => m.includes('"delta"'))).toHaveLength(1); // whole results since
+        const whole = () => messages.length >= 2 && !messages.some((m) => m.includes('"delta"') || m.includes('"tag"') || m.includes('"same"'));
+        expect(whole()).toBe(true); // as without deltas, also on the next connection
+        messages.length = 0;
         drop();
-        await until(() => messages.at(-1)!.includes('"value"'));
+        await until(whole);
+        expect(whole()).toBe(true);
         client.close();
       }
     } finally {
@@ -522,7 +550,7 @@ describe("the client", () => {
     const upTo = (n: number) => Math.floor(r() * n);
     const odd = [null, -0, 0.1 + 0.2, 1e21, "", "},{", '"}],[{"', "\\", "\u2028", "é😀", "\ud83d", { "1": 1, b: { c: [] }, "a b": "}]" }, [[], [{}], [{ x: 1 }, { x: 1 }]], "long ".repeat(200), { _id: "not an id" }];
     const some = () => odd[upTo(odd.length)]!;
-    const fresh = () => ({ pos: upTo(60), text: r() < 0.7 ? `Text ${upTo(1000)} that is as long as such texts are` : String(some()), ...(r() < 0.5 ? { data: some() } : {}), ...(r() < 0.6 ? { owner: r() < 0.5 ? "ann" : "bob" } : {}) });
+    const fresh = () => ({ pos: upTo(60), text: r() < 0.7 ? `Text ${upTo(1000)} that is as long as such texts are, or longer. ${"More of it. ".repeat(upTo(40))}` : String(some()), ...(r() < 0.5 ? { data: some() } : {}), ...(r() < 0.6 ? { owner: r() < 0.5 ? "ann" : "bob" } : {}) });
     await call("mutation", "t:add", { rows: Array.from({ length: 40 }, fresh) });
     const warn = spyOn(console, "warn").mockImplementation(() => {});
     const failed = spyOn(console, "error").mockImplementation(() => {});

@@ -18,6 +18,7 @@ const schema = defineSchema({
   rows: defineTable({ pos: v.number(), owner: v.optional(v.string()), text: v.string(), data: v.optional(v.any()) }).index("by_pos", ["pos"]).index("by_owner", ["owner"]),
 });
 const id = v.id("rows");
+let unread = 0;
 const all = (ctx: any) => ctx.db.query("rows").withIndex("by_pos").collect();
 const modules = {
   t: {
@@ -38,6 +39,8 @@ const modules = {
     twice: query({ args: {}, handler: async (ctx) => { const rows = await all(ctx); return [...rows, ...rows.slice(0, 5)]; } }),
     texts: query({ args: {}, handler: async (ctx) => (await all(ctx)).map((r: any) => r.text) }),
     byId: query({ args: {}, handler: async (ctx) => Object.fromEntries((await all(ctx)).map((r: any) => [r._id, r])) }),
+    // Its answer comes from the server's memory, not the database.
+    unread: query({ args: {}, handler: async () => ({ unread, rows: Array.from({ length: 50 }, (_, i) => row(i)) }) }),
     count: query({ args: {}, handler: async (ctx) => (await all(ctx)).length }),
     joined: query({ args: {}, handler: async (ctx) => (await all(ctx)).map((r: any) => r.text).join("\n") }),
     mine: query({
@@ -334,6 +337,23 @@ describe("the messages", () => {
       await own.close();
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  test("a query that reads no documents re-runs late: whoever joins meanwhile gets the old result, then the difference to it", async () => {
+    unread = 1;
+    const c = await socket();
+    c.send({ type: "sub", id: 1, path: "t:unread", args: {}, delta: true });
+    const first = await c.json();
+    expect(first.value.unread).toBe(1);
+    unread = 2;
+    await call("mutation", "t:add", { rows: [row(0)] }); // less than a second after its last run
+    const d = await socket();
+    d.send({ type: "sub", id: 1, path: "t:unread", args: {}, delta: true, have: first.tag });
+    expect((await d.json()).same).toBe(first.tag);
+    const now = checksum(JSON.stringify({ ...first.value, unread: 2 }));
+    for (const socket of [c, d]) expect(await socket.json()).toMatchObject({ from: first.tag, check: now });
+    c.close();
+    d.close();
   });
 
   test("ONEBASE_LIVE_DELTAS=off sends whole results to everyone", async () => {

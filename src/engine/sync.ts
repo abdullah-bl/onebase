@@ -23,6 +23,8 @@ const BACKGROUND_SLICE_MS = 8;
  * mostly waiting, so more of them overlap (as many as the most connections a driver opens by itself).
  */
 const DEPLOY_BATCH_SHARED = 32;
+/** With runs that wait together sharing a transaction (read-groups.ts), it takes more of them to fill those. */
+const BACKGROUND_BATCH_GROUPED = 64;
 /** A live query that reads no documents re-runs in the background this often at most (see SubscriptionManager.soon). */
 const UNREAD_EVERY_MS = 1000;
 
@@ -707,7 +709,7 @@ export class SubscriptionManager {
         // A round that is still going after a few milliseconds is a large fan-out: the rest of it
         // goes to the query workers. A small one is done before that, with no thread in between.
         if (!this.offloadingRound && this.backlog.size && performance.now() - started >= this.runtime.queryWorkersAfterMs) this.offloadingRound = true;
-        const batch = this.outdated.size && this.runtime.driver.shared ? DEPLOY_BATCH_SHARED : BACKGROUND_BATCH;
+        const batch = this.runtime.readGroups ? BACKGROUND_BATCH_GROUPED : this.outdated.size && this.runtime.driver.shared ? DEPLOY_BATCH_SHARED : BACKGROUND_BATCH;
         const limit = (this.offloading && this.runtime.queryWorkerSlots) || batch;
         for (const e of this.backlog) {
           if (inFlight.size >= limit) break;

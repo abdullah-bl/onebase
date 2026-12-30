@@ -3,6 +3,9 @@
 
 import { OnebaseError } from "./database";
 
+/** A call took longer than the time limit for its type. */
+export class TimeLimitError extends OnebaseError {}
+
 /** What one call may read and write; 0 turns a limit off. */
 export type CallLimits = {
   /** Documents a query or mutation may read with db.get() and db.query(). */

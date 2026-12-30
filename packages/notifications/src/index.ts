@@ -122,7 +122,8 @@ const publish = mutation({
 const list = query({
   args: { subject: v.string(), limit: v.optional(v.number()) },
   handler: async (ctx, { subject, limit = 50 }) => {
-    const rows = await ctx.db.query("events").withIndex("by_subject_createdAt", (q: any) => q.eq("subject", subject)).collect();
+    const newest = ctx.db.query("events").withIndex("by_subject_createdAt", (q: any) => q.eq("subject", subject)).order("desc");
+    const rows = Number.isSafeInteger(limit) && limit >= 0 ? await newest.take(limit) : await newest.collect();
     const lastRead = (await findRead(ctx, subject))?.lastReadAtMs ?? 0;
     return rows
       .sort((a: any, b: any) => b.createdAtMs - a.createdAtMs || Number(b._creationTime) - Number(a._creationTime))

@@ -187,6 +187,17 @@ It talks to `ONEBASE_DEPLOY_URL` with `ONEBASE_DEPLOY_KEY`, like [`onebase deplo
 - **Not for server settings:** `ONEBASE_*` names are refused, since the server reads them when it starts. Set those in its environment.
 - **Where they're kept:** in the database (the `_env` table), so [backups](./backups.md) include them. They are plain text unless the server has `ONEBASE_SECRET_KEY` (at least 32 characters), which encrypts each value in the database; values saved earlier are encrypted the next time the server starts. Every instance needs the same key, and a server without it refuses to start on encrypted values instead of running half-configured. Anyone with the admin key can read them. Names are letters, digits and `_`; values can be up to 64 KB.
 
+## How the frontend is served
+
+It's the same for a `public/` folder, a deployment's frontend and files built into a binary:
+
+- **Compressed:** text files (HTML, CSS, JavaScript, JSON, SVG, WebAssembly) from 1 KB to 8 MB are sent gzipped to browsers that take it. Each is compressed once and kept in memory, 16 MB at most for all of them. Images, video and other files go as they are.
+- **Always up to date:** a browser asks each time whether a file has changed (`Cache-Control: no-cache` with an `ETag`), and gets a short `304` if it hasn't. So a deploy, or a file you change in the folder, shows at once.
+- **Kept for good:** scripts and styles named after their contents, as bundlers do it (`/assets/index-B71cUw87.js` from Vite, `main.3f9a1c2e.js` from webpack), are cached for a year without asking. Don't change such a file and keep its name.
+- **Other rules:** serve the file from an [HTTP route](./http-actions.md) with the headers you want. Routes come before static files.
+
+Function results aren't compressed.
+
 ## Behind a reverse proxy
 
 onebase uses WebSockets at `/api/sync`, so make sure your proxy forwards upgrades. With Caddy, it works out of the box:
@@ -303,6 +314,6 @@ systemctl restart onebase # or however you run it
 - **Metrics:** `GET /_admin/api/metrics` with `Authorization: Bearer <admin key>` answers in the Prometheus text format: calls and errors, open connections, live queries (and how many are waiting for a background re-run), time writes spent queued, the longest the server's thread was held up since the last scrape, memory, connections refused or dropped for lack of it, whether the disk is full, and scheduled jobs by state.
 - **Logs:** `ONEBASE_LOG_FORMAT=json` for a log collector.
 - **Health checks:** `GET /api/health` answers 200 when the database answers, and 503 when it doesn't or the server is shutting down. A `warning` in the answer means the disk is nearly full (see [Small servers](#small-servers)). The Docker image checks it by itself.
-- **Stopping:** on `SIGTERM` or `SIGINT` the server stops taking connections and gives running calls and jobs up to 10 seconds to finish. Give it that long before a kill: `TimeoutStopSec=15` in systemd, `stop_grace_period: 15s` in Compose.
+- **Stopping:** on `SIGTERM` or `SIGINT` the server stops taking connections and gives running calls and jobs up to 10 seconds to finish; a job cut off after that runs again on the next start. Give it that long before a kill: `TimeoutStopSec=15` in systemd, `stop_grace_period: 15s` in Compose.
 - **Errors:** in production (no `--dev`), unexpected errors reach clients as `Server Error`. Use `OneBaseError` for messages users should see.
 - **Memory:** expect about 40 MB at startup with SQLite; Postgres adds a few MB for its connection pool.

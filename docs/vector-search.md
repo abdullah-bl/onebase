@@ -66,9 +66,13 @@ The SQLite side tables are stored in the same file as the documents, so [backups
 
 An index is loaded into memory by the first search that uses it, so indexes nobody searches cost nothing, and it's dropped again after 30 minutes without a search. Writes reach it in the same order they commit: a search sees every committed write and nothing that was rolled back.
 
-Vectors take `dimensions × 4` bytes each, about 60 MB for 10k vectors of 1536 dimensions, and room is added by doubling. All indexes together may use `ONEBASE_VECTOR_MEMORY_MB` (default `2048`). An index that doesn't fit is searched in SQL instead, which gives the same results much more slowly. Set it to `0` to always search in SQL.
+Loading a big index takes a while: about 4 seconds for 100,000 vectors of 1536 dimensions with a filter field, on our test machine. Searches of that index wait for it, sharing one load, while other reads and writes carry on. The same goes for catching up after a bulk import.
 
-Searches of larger indexes (over about a million numbers: 700 vectors of 1536 dimensions) run on worker threads, so they don't hold up other requests or each other. The workers start with the first such search and stop when no index is left in memory. There are up to 8, one less than the CPU cores; `ONEBASE_VECTOR_WORKERS` sets how many, and `0` keeps searches on the main thread.
+Vectors take `dimensions × 4` bytes each, about 60 MB for 10k vectors of 1536 dimensions, and room is added by doubling. All indexes together may use `ONEBASE_VECTOR_MEMORY_MB`. The default is `2048`, about 348,000 vectors of 1536 dimensions, or less on a server with little memory: what its limit leaves after 192 MB for everything else. With 512 MB that's 320 MB, about 54,000 such vectors.
+
+An index that doesn't fit is searched in the database file instead, by a worker thread that reads every vector. The results are the same and other requests carry on, but searches take longer and run one at a time. On our test machine, a search of 100,000 vectors of 1536 dimensions took 0.55 seconds that way, and 3 seconds for 500,000. That's with the file in the operating system's cache. A server whose memory is much smaller than the index reads it from disk each time, which took a minute for 100,000 vectors with a 512 MB limit on a busy disk, so give it more memory if you can. Once an index has shrunk enough to fit, it's loaded into memory again. Set the variable to `0` to never keep vectors in memory.
+
+Searches of larger indexes (over about a million numbers: 700 vectors of 1536 dimensions) run on worker threads, so they don't hold up other requests or each other. The workers start with the first such search and stop when no index is left in memory. There are up to 8, one less than the CPU cores; `ONEBASE_VECTOR_WORKERS` sets how many, and `0` keeps all searches on the main thread, where one of an index that isn't in memory holds up everything else.
 
 Writes and searches don't wait for each other: a search compares the vectors as they were when it started, and sees every write committed before that.
 

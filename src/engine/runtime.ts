@@ -281,10 +281,15 @@ export type CallOptions = {
 
 /** Documents that don't match the schema: how many, and the first few. */
 type InvalidDocuments = { invalid: number; examples: string[] };
-/** A document check done ahead of a deploy's transaction: the schema it was for, and what was written during and after it. */
-type PrecheckedDocuments = { fingerprint: string; touched: Set<string>; overflowed: boolean };
+/**
+ * A document check done ahead of a deploy's transaction: the schema it was for, and what was written during and after it.
+ * `since`: when it began, where the database can tell what was written since (Driver.moment). Then nothing is in `touched`.
+ */
+type PrecheckedDocuments = { fingerprint: string; touched: Set<string>; overflowed: boolean; since?: string };
 /** Past this many documents written during a precheck, the deploy checks everything again in its transaction. */
 const MAX_PRECHECK_WRITES = 100_000;
+/** This many or fewer are left to the deploy's transaction. */
+const FEW_WRITES = 500;
 
 /** What changed in a commit: exact writes, or (when too large to broadcast) just the tables. */
 export type CommitEvent = ({ writes: Write[]; tables?: undefined } | { tables: string[]; writes?: undefined }) & { settle?: Settle };
@@ -605,6 +610,31 @@ export class Runtime {
     }
   }
 
+  /** Checks the documents with these ids, in the tables that are checked. */
+  private async checkWritten(
+    ids: string[],
+    tables: [string, { validator: AnyValidator }][],
+    found: InvalidDocuments,
+    all: (sql: string, params: unknown[]) => Promise<Row[]>,
+  ) {
+    const byTable = new Map(tables);
+    for (let i = 0; i < ids.length; i += 500) {
+      const batch = ids.slice(i, i + 500);
+      for (const row of await all(`SELECT id, tbl, doc FROM documents WHERE id IN (${batch.map(() => "?").join(", ")})`, batch)) {
+        const def = byTable.get(row.tbl as string);
+        if (def) this.checkRows(row.tbl as string, def, [row], found);
+      }
+    }
+  }
+
+  /** What was written since a precheck began, or null when that's too much to look at one by one. */
+  private async writtenSince(tx: Exec, prechecked: PrecheckedDocuments): Promise<string[] | null> {
+    if (prechecked.overflowed) return null;
+    if (prechecked.since === undefined) return [...prechecked.touched];
+    const ids = await this.driver.writtenSince!(tx, prechecked.since, MAX_PRECHECK_WRITES + 1);
+    return ids.length > MAX_PRECHECK_WRITES ? null : ids;
+  }
+
   private schemaMismatch({ invalid, examples }: InvalidDocuments) {
     return new OnebaseError(
       `schema.ts doesn't match ${invalid} existing document${invalid === 1 ? "" : "s"}:\n  - ${examples.join("\n  - ")}` +
@@ -619,24 +649,30 @@ export class Runtime {
    * deploy's transaction would hold up every write (and, with one thread, every request) for as
    * long as the scan takes. So the scan happens first, a batch at a time with requests served in
    * between, while the ids of documents written meanwhile are collected; the transaction then
-   * only re-checks those (checkDocuments).
+   * only re-checks those (checkDocuments). Postgres can say itself what was written, by this
+   * instance or another one.
    *
-   * Returns null when there is nothing to gain: no schema, an unchanged one, or a shared database,
-   * where other instances write too and their writes can't be collected in time. The caller must
-   * call endPrecheck() once its transaction is over.
+   * Returns null when there is nothing to gain: no schema, an unchanged one, or another shared
+   * database, where other instances write too and their writes can't be collected in time. The
+   * caller must call endPrecheck() once its transaction is over.
    */
   private async precheckDocuments(catalog: Catalog | null): Promise<PrecheckedDocuments | null> {
-    if (!catalog || this.driver.shared) return null;
+    if (!catalog || (this.driver.shared && !this.driver.moment)) return null;
     const { tables, fingerprint } = this.checkedTables(catalog);
     const stored = await this.driver.read((tx) => tx.get("SELECT value FROM _meta WHERE \"key\" = 'schema'"));
     if (stored?.value === fingerprint) return null;
-    const prechecked: PrecheckedDocuments = { fingerprint, touched: new Set(), overflowed: false };
-    this.precheck = prechecked;
+    const prechecked: PrecheckedDocuments = { fingerprint, touched: new Set(), overflowed: false, since: await this.driver.moment?.() };
+    if (prechecked.since === undefined) this.precheck = prechecked;
     const found: InvalidDocuments = { invalid: 0, examples: [] };
     const read = (sql: string, params: unknown[]) => this.driver.read((tx) => tx.all(sql, params));
     const breathe = () => new Promise<void>((resolve) => setImmediate(resolve));
+    const check = async (all: typeof read) => {
+      for (const [table, def] of tables) await this.checkTable(table, def, found, all, breathe);
+    };
     try {
-      for (const [table, def] of tables) await this.checkTable(table, def, found, read, breathe);
+      // On Postgres in one transaction, which holds up nobody there: one for each batch would take four trips instead of one.
+      if (prechecked.since === undefined) await check(read);
+      else await this.driver.read((tx) => check((sql, params) => tx.all(sql, params)));
     } catch (err) {
       this.endPrecheck();
       throw err;
@@ -645,7 +681,25 @@ export class Runtime {
       this.endPrecheck();
       throw this.schemaMismatch(found);
     }
+    await this.checkMeanwhile(prechecked, tables);
     return prechecked;
+  }
+
+  /**
+   * Checks what was written since a precheck began, if that's more than a few documents. That takes
+   * a moment too, and less is written during it. Only for Postgres: elsewhere the transaction does it.
+   */
+  private async checkMeanwhile(prechecked: PrecheckedDocuments, tables: [string, { validator: AnyValidator }][]) {
+    for (let round = 0; prechecked.since !== undefined && round < 5; round++) {
+      const since = await this.driver.moment!();
+      const ids = await this.driver.read((tx) => this.writtenSince(tx, prechecked));
+      if (!ids || ids.length <= FEW_WRITES) break;
+      const found: InvalidDocuments = { invalid: 0, examples: [] };
+      await this.checkWritten(ids, tables, found, (sql, params) => this.driver.read((tx) => tx.all(sql, params)));
+      if (found.invalid) throw this.schemaMismatch(found);
+      if (prechecked.since === since) break; // the same transaction is still open: it would be the same documents again
+      prechecked.since = since;
+    }
   }
 
   private endPrecheck() {
@@ -668,15 +722,11 @@ export class Runtime {
     if (stored?.value === fingerprint) return [];
 
     const found: InvalidDocuments = { invalid: 0, examples: [] };
-    if (prechecked?.fingerprint === fingerprint && !prechecked.overflowed) {
+    const written = prechecked?.fingerprint === fingerprint ? await this.writtenSince(tx, prechecked) : null;
+    if (written) {
       // Every document was checked a moment ago without the write lock (precheckDocuments). Only
       // the ones written since then need another look, which is what keeps this transaction short.
-      const byTable = new Map(tables);
-      for (const id of prechecked.touched) {
-        const row = await tx.get("SELECT id, tbl, doc FROM documents WHERE id = ?", [id]);
-        const def = row ? byTable.get(row.tbl as string) : undefined;
-        if (def) this.checkRows(row!.tbl as string, def, [row!], found);
-      }
+      await this.checkWritten(written, tables, found, (sql, params) => tx.all(sql, params));
     } else {
       for (const [table, def] of tables) await this.checkTable(table, def, found, (sql, params) => tx.all(sql, params));
     }

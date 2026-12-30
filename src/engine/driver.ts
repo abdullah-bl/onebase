@@ -47,6 +47,10 @@ export interface Driver {
   explain?(tx: Exec, sql: string, params: unknown[]): Promise<string[]>;
   /** Refreshes the planner's statistics (SQLite only); called after indexes are created. */
   optimize?(): Promise<void>;
+  /** Remembers this moment, for writtenSince() (Postgres only). */
+  moment?(): Promise<string>;
+  /** Ids of the documents that any instance wrote since then, `limit` at most, with maybe some from just before. */
+  writtenSince?(tx: Exec, moment: string, limit: number): Promise<string[]>;
   /** Why new data can't be stored right now, or null when it can (SQLite only). */
   storageFull?(): string | null;
   close(): Promise<void>;
@@ -709,6 +713,22 @@ export class PostgresDriver implements Driver {
         }) as Promise<T>,
       (err: any) => err?.errno === "40001" || err?.errno === "40P01",
     );
+  }
+
+  /**
+   * The oldest transaction that's still running, in any database of this server. Whatever isn't
+   * visible yet was written by that one or by a later one, and each row says which one (xmin).
+   */
+  async moment() {
+    const row = await this.read((tx) => tx.get("SELECT (txid_snapshot_xmin(txid_current_snapshot()) % 4294967296)::text AS xid"));
+    return row!.xid as string;
+  }
+
+  /** Reads the whole table, but only its row headers: 40 ms for 500,000 documents. */
+  async writtenSince(tx: Exec, moment: string, limit: number) {
+    // By age, as transaction numbers start over after four billion.
+    const rows = await tx.all("SELECT id FROM documents WHERE age(xmin) <= age(?::text::xid) LIMIT ?::bigint", [moment, limit]);
+    return rows.map((r) => r.id as string);
   }
 
   async publish(tx: Exec, message: string) {

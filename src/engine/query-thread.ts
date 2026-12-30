@@ -181,7 +181,7 @@ export async function serveQueries(init: Init, load: (source: Init["source"]) =>
     };
     const scoped = readerView(db.withScope(mount?.scope ?? TableScope.app));
     if (mount) {
-      return { db: scoped, totals: totalsReader(db.withScope(mount.scope)), auth: authFor(id, run.readSet), config: mount.config, component: { mount: mount.name }, hooks: { status: hookStatus(run, mount) }, runQuery };
+      return { db: scoped, totals: totalsReader(db.withScope(mount.scope)), auth: authFor(id, run.readSet), config: mount.config, component: { mount: mount.name, codePointOrder: true }, hooks: { status: hookStatus(run, mount) }, runQuery };
     }
     const metadata = (fileId: string) => {
       run.readSet.ids.add(fileId);

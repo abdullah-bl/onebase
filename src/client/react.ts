@@ -1,6 +1,6 @@
 // React bindings (imported as "onebase/react"). Same hook names as convex/react.
 
-import { createContext, createElement, Fragment, useCallback, useContext, useEffect, useMemo, useState, useSyncExternalStore, type ReactNode } from "react";
+import { createContext, createElement, Fragment, useCallback, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import type { FunctionArgs, FunctionReference, FunctionReturnType, OptionalRestArgs } from "../api";
 import { getFunctionName } from "../api";
 import { OnebaseClient, type OptimisticUpdate, type QueryResult } from "./index";
@@ -129,15 +129,37 @@ export function usePaginatedQuery<Q extends FunctionReference<"query">>(
     setResults({});
   }, [path, argsKey]);
 
+  /** The open subscription of each page, by its place and what it asks for. */
+  const subs = useRef(new Map<string, () => void>());
+
+  // Closes them all when the client, query or args change, and on unmount. Cleanups run before
+  // any effect does, so the one below starts from none.
+  useEffect(
+    () => () => {
+      for (const unsubscribe of subs.current.values()) unsubscribe();
+      subs.current.clear();
+    },
+    [client, path, argsKey],
+  );
+
+  // loadMore changes the last page and adds one. The pages before them keep their subscription:
+  // opening it again would make the server send every loaded page once more.
   useEffect(() => {
     if (argsKey === "skip") return;
     const base = JSON.parse(argsKey);
-    const unsubs = pages.map((p, i) =>
-      client.subscribe(path, { ...base, paginationOpts: { numItems: p.numItems, cursor: p.cursor, endCursor: p.endCursor } }, (r) =>
+    const keys = pages.map((p, i) => JSON.stringify([i, p]));
+    for (const [key, unsubscribe] of subs.current) {
+      if (keys.includes(key)) continue;
+      unsubscribe();
+      subs.current.delete(key);
+    }
+    pages.forEach((p, i) => {
+      if (subs.current.has(keys[i]!)) return;
+      const unsubscribe = client.subscribe(path, { ...base, paginationOpts: { numItems: p.numItems, cursor: p.cursor, endCursor: p.endCursor } }, (r) =>
         setResults((prev) => ({ ...prev, [i]: r })),
-      ),
-    );
-    return () => unsubs.forEach((u) => u());
+      );
+      subs.current.set(keys[i]!, unsubscribe);
+    });
   }, [client, path, argsKey, JSON.stringify(pages)]);
 
   const combined = useMemo(() => combinePages(pages.length, results), [pages, results]);

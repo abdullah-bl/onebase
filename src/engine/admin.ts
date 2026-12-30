@@ -11,6 +11,7 @@ import { OnebaseError } from "./database";
 import { hookState, readProgress } from "./hooks";
 import { RateLimiter } from "./http";
 import type { Runtime } from "./runtime";
+import { serveStatic, type StaticFile } from "./static";
 import type { UpdateInfo } from "../update-check";
 
 /** The dashboard's script, stylesheet and fonts (file name → base64 woff2; names carry a content hash). */
@@ -137,6 +138,9 @@ export function createAdmin(opts: {
   const { runtime } = opts;
   // Assets are cached for an hour: their URL has to change whenever they do, even within one release.
   const assetsVersion = Bun.hash(opts.assets.js + opts.assets.css).toString(36);
+  const file = (key: string, text: string, type: string): StaticFile => ({ key, version: assetsVersion, body: new Blob([text]), type, cacheControl: "public, max-age=3600" });
+  const script = file("dashboard app.js", opts.assets.js, "text/javascript; charset=utf-8");
+  const style = file("dashboard app.css", opts.assets.css, "text/css; charset=utf-8");
   const fonts = new Map(Object.entries(opts.assets.fonts ?? {}).map(([name, b64]) => [name, Buffer.from(b64, "base64")]));
   const preload = Object.keys(opts.assets.fonts ?? {}).find((name) => name.startsWith("plex-sans"));
   const keyDigest = digest(opts.key);
@@ -561,8 +565,8 @@ export function createAdmin(opts: {
     if (path === "/_admin" || path === "/_admin/") {
       return new Response(HTML(assetsVersion, preload), { headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" } });
     }
-    if (path === "/_admin/app.js") return new Response(opts.assets.js, { headers: { "Content-Type": "text/javascript; charset=utf-8", "Cache-Control": "public, max-age=3600" } });
-    if (path === "/_admin/app.css") return new Response(opts.assets.css, { headers: { "Content-Type": "text/css; charset=utf-8", "Cache-Control": "public, max-age=3600" } });
+    if (path === "/_admin/app.js") return serveStatic(req, script);
+    if (path === "/_admin/app.css") return serveStatic(req, style);
     if (path.startsWith("/_admin/fonts/")) {
       const font = fonts.get(path.slice(14));
       if (!font) return new Response("Not found", { status: 404 });

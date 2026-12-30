@@ -320,10 +320,11 @@ function equalityConditions(e: Expr): [string, unknown][] {
   return [];
 }
 
-/** Every document field an expression mentions. */
-function fieldsIn(e: Expr): string[] {
+/** The fields an expression compares in a way an index may look up. Not those in a neq, a not or arithmetic. */
+function comparedFields(e: Expr): string[] {
   if (e.op === "field") return [(e as any).path];
-  return e.op === "lit" ? [] : ((e as any).args as Expr[]).flatMap(fieldsIn);
+  if (["and", "or", "eq", "lt", "lte", "gt", "gte"].includes(e.op)) return ((e as any).args as Expr[]).flatMap(comparedFields);
+  return [];
 }
 
 // ---- Cursors ----
@@ -658,8 +659,11 @@ class QueryImpl {
       params.push(...ranges.flatMap((r) => r.params));
     }
 
-    await this.db.checkPlan(sql, params, this.table, this.filters);
-    const raw = await this.rows(sql, params, opts.limit !== undefined);
+    const index = this.indexToRead(opts.limit !== undefined);
+    // Looked up by a field, the index leaves few documents for the filter: nothing to warn about. Awaited all the same, so
+    // that every read takes as many turns: reads side by side end in the order they began.
+    await this.db.checkPlan(sql, params, this.table, index?.fields.length ? [] : this.filters);
+    const raw = await this.rows(sql, params, index?.name);
     const docs = raw.map((row) => ({ _id: row.id, _creationTime: Number(row.ct), ...d.parseDoc(row.doc) }) as Doc);
     // Only the last row's key is ever needed (for a cursor or the read window), so keys are decoded
     // on demand rather than for every row: a full scan would otherwise build one array per document.
@@ -684,11 +688,11 @@ class QueryImpl {
     return { docs, keyAt };
   }
 
-  /** Runs run()'s SQL, on SQLite reading the index .withIndex() named when that's the better plan. */
-  private async rows(sql: string, params: unknown[], limited: boolean) {
+  /** Runs run()'s SQL, on SQLite reading the index indexToRead() chose. */
+  private async rows(sql: string, params: unknown[], index: string | undefined) {
     const { dialect: d, tx } = this.db;
-    if (d.indexedBy && this.indexName && this.shouldNameIndex(limited)) {
-      const from = `FROM documents ${d.indexedBy(indexIdent("cl", this.table, this.indexName))}`;
+    if (d.indexedBy && index) {
+      const from = `FROM documents ${d.indexedBy(indexIdent("cl", this.table, index))}`;
       try {
         return await tx.all(sql.replace("FROM documents", () => from), params);
       } catch (err) {
@@ -700,16 +704,38 @@ class QueryImpl {
   }
 
   /**
-   * Without a q.eq(), SQLite's planner takes reading the whole table by creation time and sorting it
-   * for cheaper than reading the named index in order, even for one row. The planner still decides
-   * where it does well, or knows better: after a q.eq(), in creation order, for a filter that
-   * another index may answer, and for a filter over the whole table, which may match very little.
+   * The index to name in SQLite's SQL, and which of its fields the conditions look documents up by.
+   * Left alone, SQLite's planner may read the whole table by creation time, even for one document:
+   * without a q.eq(), and with one on a field where many documents share a value. Its statistics come
+   * from about 1,000 entries of each index, and by those a table can seem smaller than one value.
+   * An index whose fields are all pinned by equality, in .withIndex() or .filter(), holds just the
+   * documents that match those, in creation order, so reading it is never more work. The planner
+   * still decides where it does well, or knows better: in creation order, when another index can look
+   * up a field this one can't, and for a filter over the whole table, which may match very little.
    */
-  private shouldNameIndex(limited: boolean): boolean {
-    if (this.indexFields[0] === "_creationTime" || this.rangeConds.some((c) => c.op === "eq")) return false;
-    if (!this.filters.length) return true;
-    const filtered = this.filters.flatMap(fieldsIn);
-    return (limited || this.rangeConds.length > 0) && !filtered.some((f) => this.db.leadsOtherIndex(this.table, this.indexName!, f));
+  private indexToRead(limited: boolean): { name: string; fields: string[] } | null {
+    if (!this.db.dialect.indexedBy || this.sortField) return null;
+    const filtered = this.filters.flatMap(comparedFields);
+    if (filtered.some((f) => systemKind(f))) return null;
+    const asked = new Set([...filtered, ...this.rangeConds.map((c) => c.field)]);
+    const pinned = new Set([...this.filters.flatMap(equalityConditions).map(([f]) => f), ...this.rangeConds.filter((c) => c.op === "eq").map((c) => c.field)]);
+    // Looked up by: its first fields that are pinned, and the one after them if it has a condition.
+    // Every index ends with the creation time, whether it names it or not.
+    const indexes = this.db.indexesOf(this.table).map(({ name, fields: declared }) => {
+      const fields = declared.at(-1) === "_creationTime" ? declared.slice(0, -1) : declared;
+      const end = fields.findIndex((f) => !pinned.has(f));
+      return { name, whole: fields.length > 0 && end < 0, fields: end < 0 ? fields : fields.slice(0, asked.has(fields[end]!) ? end + 1 : end) };
+    });
+    const best = (index: { fields: string[] }) => indexes.every((i) => i.fields.every((f) => index.fields.includes(f)));
+
+    if (this.indexFields.every((f) => f === "_creationTime" || pinned.has(f))) {
+      const whole = indexes.find((i) => i.whole && best(i));
+      if (whole) return whole;
+    }
+    const own = indexes.find((i) => i.name === this.indexName);
+    if (!own || this.indexFields[0] === "_creationTime") return null;
+    if (!this.filters.length) return own;
+    return (limited || this.rangeConds.length > 0) && best(own) ? own : null;
   }
 
   /** Relevance-ordered search; each row's key is its position, for cursors. */
@@ -884,11 +910,8 @@ export class DatabaseImpl {
     return index.fields;
   }
 
-  /** Could an index other than `indexName` look documents up by `field`? */
-  leadsOtherIndex(table: string, indexName: string, field: string): boolean {
-    if (systemKind(field)) return true;
-    const indexes = (this.tableDef(table)?.indexes ?? []) as { name: string; fields: string[] }[];
-    return indexes.some((i) => i.name !== indexName && i.fields[0] === field);
+  indexesOf(table: string): { name: string; fields: string[] }[] {
+    return this.tableDef(table)?.indexes ?? [];
   }
 
   private readonly warned: Set<string>;

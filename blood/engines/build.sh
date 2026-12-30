@@ -55,7 +55,7 @@ cp src/hot.blood src/sqlite.blood "$work/hot/"
 cat > "$work/hot/package.blood" << 'END'
 Package {
     name: "onebase_hot"
-    toolchain: "0.0.23"
+    toolchain: "0.0.28"
     ffi: Ffi { symbols: ["sqlite3_*", "memcpy", "strlen", "ob_*"] }
 }
 END

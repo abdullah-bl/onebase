@@ -191,7 +191,7 @@ describe("sqlite planner statistics", () => {
 
       const seen: string[] = [];
       const open = driver.reader.query.bind(driver.reader);
-      (driver.reader as any).query = (sql: string) => (sql.includes("FROM documents WHERE") && seen.push(sql), open(sql));
+      (driver.reader as any).query = (sql: string) => (/FROM documents .*WHERE/.test(sql) && seen.push(sql), open(sql));
       expect(((await runtime.runQuery("posts:newest", { author: "a3" })) as any).value).toBe(10);
       expect(seen).toHaveLength(1);
       const plan = (await driver.read((tx) => driver.explain(tx, seen[0]!, ["a3", 0]))).join(" | ");

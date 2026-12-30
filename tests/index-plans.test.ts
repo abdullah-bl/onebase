@@ -6,13 +6,27 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { mysqlDialect, postgresDialect } from "../src/engine/dialect";
-import { SqliteDriver } from "../src/engine/driver";
+import { allNow, indexChoice, SqliteDriver, type Choose } from "../src/engine/driver";
+import { installGuards } from "../src/engine/guard";
 import type { Runtime } from "../src/engine/runtime";
 import { defineSchema, defineTable, mutation, query } from "../src/server";
 import { v } from "../src/values";
 import { openRuntime } from "./helpers";
 
 const NOTES = 4000;
+
+// Whether a statement was slow depends on the machine: here none is, or all are.
+const { fromMs } = indexChoice;
+beforeAll(() => void (indexChoice.fromMs = Infinity));
+afterAll(() => void (indexChoice.fromMs = fromMs));
+const allSlow = async <T>(fn: () => Promise<T>) => {
+  indexChoice.fromMs = 0;
+  try {
+    return await fn();
+  } finally {
+    indexChoice.fromMs = Infinity;
+  }
+};
 
 const schema = defineSchema({
   notes: defineTable({ rank: v.optional(v.number()), owner: v.string(), tag: v.string() })
@@ -230,11 +244,12 @@ describe("sqlite plans where many documents share a value", () => {
   const JOBS = 3000;
   const jobs = defineSchema({
     accounts: defineTable({ name: v.string() }),
-    jobs: defineTable({ status: v.string(), worker: v.optional(v.string()), kind: v.string(), n: v.number() })
+    jobs: defineTable({ status: v.string(), worker: v.optional(v.string()), kind: v.string(), n: v.number(), score: v.optional(v.number()) })
       .index("by_status", ["status"])
       .index("by_status_time", ["status", "_creationTime"] as any)
       .index("by_worker", ["worker"])
-      .index("by_kind_status", ["kind", "status"]),
+      .index("by_kind_status", ["kind", "status"])
+      .index("by_score", ["score"]),
   });
   const dir = mkdtempSync(join(tmpdir(), "onebase-plans-"));
   const warnings: string[] = [];
@@ -247,7 +262,7 @@ describe("sqlite plans where many documents share a value", () => {
       handler: async (ctx) => {
         for (let i = 0; i < 20; i++) await ctx.db.insert("accounts", { name: `a${i}` });
         for (let i = 0; i < JOBS; i++) {
-          await ctx.db.insert("jobs", { status: "done", ...(i % 1000 === 3 ? {} : { worker: `w${i % 2}` }), kind: `k${i % 2}`, n: i });
+          await ctx.db.insert("jobs", { status: "done", ...(i % 1000 === 3 ? {} : { worker: `w${i % 2}` }), kind: `k${i % 2}`, n: i, ...(i % 10 ? { score: (i * 7919) % JOBS } : {}) });
         }
       },
     });
@@ -266,7 +281,21 @@ describe("sqlite plans where many documents share a value", () => {
     for (const side of ["read", "write"] as const) {
       const through = (driver[side] as any).bind(driver);
       (driver as any)[side] = (fn: any, ...rest: any[]) =>
-        through((tx: any) => fn({ ...tx, all: (sql: string, params: unknown[] = []) => (sql.includes("ORDER BY") && sent.push({ sql, params }), tx.all(sql, params)) }), ...rest);
+        through((tx: any) => {
+          const note = (sql: string, params: unknown[]) => void (sql.includes("FROM documents") && sent.push({ sql, params }));
+          // With `choose`, what's sent is what that runs, and then the statement it came with if it answers null.
+          const all = (sql: string, params: unknown[] = [], choose?: Choose) => {
+            const own = { sql, params };
+            if (sql.includes("FROM documents")) sent.push(own);
+            return tx.all(sql, params, choose && ((query: any, slow: any) => {
+              sent.splice(sent.indexOf(own), 1);
+              const chosen = choose((sql, params) => (sent.push({ sql, params }), query(sql, params)), slow);
+              if (!chosen) sent.push(own);
+              return chosen;
+            }));
+          };
+          return fn({ ...tx, all });
+        }, ...rest);
     }
   });
 
@@ -311,6 +340,8 @@ describe("sqlite plans where many documents share a value", () => {
   test("left alone, SQLite would read the whole table for these", async () => {
     const { unnamed } = await run(lookups["withIndex, collect()"]![0]);
     expect(unnamed).toContain("documents_by_creation_time (tbl=?)");
+    // Here half of it, by the other index, for two documents.
+    expect((await run(several["few in the index named"]![0])).unnamed).toContain("cl_jobs__by_worker");
   });
 
   test("the plan is left to SQLite where the conditions don't settle it", async () => {
@@ -320,11 +351,101 @@ describe("sqlite plans where many documents share a value", () => {
     };
     await left((db) => db.query("jobs").collect());
     await left((db) => db.query("jobs").filter({ n: 5 }).collect()); // no index
-    await left((db) => db.query("jobs").filter({ kind: "k1" }).first()); // the index has them by status
-    await left((db) => db.query("jobs").withIndex("by_status", failed).filter({ worker: "w1" }).collect()); // two indexes, each for one field
     await left((db) => db.query("jobs").filter((f: any) => f.or(f.eq(f.field("status"), "failed"), f.eq(f.field("worker"), "w9"))).collect());
     const { _id } = (await run((db) => db.query("jobs").first())).value;
     await left((db) => db.query("jobs").withIndex("by_status", (q: any) => q.eq("status", "done")).filter({ _id }).collect());
+  });
+
+  // Two indexes, each for another field. By the statistics either may look best, or the whole table; the values asked for decide.
+  const done = (q: any) => q.eq("status", "done");
+  const several: Record<string, [(db: any) => Promise<any>, number, string, number]> = {
+    // the query, how many it finds, the index that answers it, and how many documents it may look at in others before
+    "few in the index named": [(db) => db.query("jobs").withIndex("by_status", failed).filter({ worker: "w1" }).collect(), 2, "by_status", 0],
+    "few in the index of the filter": [(db) => db.query("jobs").withIndex("by_status", done).filter({ worker: undefined }).filter((f: any) => f.eq(f.field("worker"), null)).collect(), 3, "by_worker", 0],
+    "none in the index of the filter, first()": [async (db) => [await db.query("jobs").withIndex("by_status", done).filter({ worker: "w9" }).first()].filter(Boolean), 0, "by_worker", 0],
+    "none in the index named, first()": [async (db) => [await db.query("jobs").withIndex("by_worker", (q: any) => q.eq("worker", "w9")).filter({ status: "done" }).first()].filter(Boolean), 0, "by_worker", 0],
+    "many in both, all": [(db) => db.query("jobs").withIndex("by_status", done).filter({ worker: "w0" }).collect(), 1500, "by_worker", 0],
+    "many in both, the newest 5": [(db) => db.query("jobs").withIndex("by_status", done).order("desc").filter({ worker: "w0" }).take(5), 5, "by_worker", 30],
+    "no index named": [(db) => db.query("jobs").filter({ status: "failed", worker: "w1" }).collect(), 2, "by_status", 0],
+    "no index in creation order": [async (db) => [await db.query("jobs").filter({ kind: "k9" }).first()].filter(Boolean), 0, "by_kind_status", 0],
+    "the top scores": [(db) => db.query("jobs").withIndex("by_score").order("desc").filter({ status: "done" }).take(20), 20, "by_score", 62],
+    "the top scores of few": [(db) => db.query("jobs").withIndex("by_score").order("desc").filter({ status: "failed" }).take(20), 2, "by_status", 0],
+    "a narrow range": [(db) => db.query("jobs").withIndex("by_score", (q: any) => q.gte("score", JOBS - 30)).filter({ status: "done" }).collect(), 27, "by_score", 0],
+    "a wide range": [(db) => db.query("jobs").withIndex("by_score", (q: any) => q.gte("score", 5)).filter({ status: "failed" }).collect(), 2, "by_status", 0],
+    "a narrow range in the filter": [(db) => db.query("jobs").withIndex("by_status", done).filter((f: any) => f.lt(JOBS - 30, f.field("score"))).collect(), 27, "by_score", 0],
+    "a creation time in the filter": [(db) => db.query("jobs").withIndex("by_status", failed).filter((f: any) => f.gt(f.field("_creationTime"), 0)).collect(), 2, "by_status", 0],
+    "a q.or() of indexed fields": [(db) => db.query("jobs").withIndex("by_status", failed).filter((f: any) => f.or(f.eq(f.field("worker"), "w1"), f.eq(f.field("kind"), "k9"))).collect(), 2, "by_status", 0],
+  };
+  /** The statements that read part of an index in order: how many documents, and after how many. */
+  const triesOf = (statements: typeof sent) =>
+    statements.filter(({ sql }) => sql.startsWith("SELECT * FROM (")).map(({ sql, params }) => params.slice((sql.split(" LIMIT ? OFFSET ?")[0]!.match(/\?/g) ?? []).length).slice(0, 2) as [number, number]);
+  for (const [name, [q, found, index, most]] of Object.entries(several)) {
+    test.each(["run", "change"] as const)(`several indexes, ${name}: once slow, reads about the shortest (%s)`, async (fn) => {
+      const { value, plan } = await allSlow(() => run(q, fn));
+      if (fn === "run") expect(value).toHaveLength(found);
+      expect(plan).toContain(` cl_jobs__${index}`);
+      expect(triesOf(sent).reduce((n, [count]) => n + count, 0)).toBeLessThanOrEqual(most);
+      expect(sent.length).toBeLessThanOrEqual(12);
+    });
+
+    test(`several indexes, ${name}: while not slow, runs the same statement as ever`, async () => {
+      const { value, tries } = await run(q);
+      expect(value).toHaveLength(found);
+      expect(tries).toBe(1);
+      expect(sent[0]!.sql).not.toContain("INDEXED BY");
+    });
+  }
+
+  test("each document is looked at once when a page has to be searched for", async () => {
+    const { plan } = await allSlow(() => run((db) => db.query("jobs").withIndex("by_status", done).filter({ worker: "w0", n: 2222 }).first()));
+    expect(triesOf(sent)).toEqual([[22, 0], [66, 22], [264, 88], [-1, 352]]); // 22 of them, then up to the 88th, the 352nd, the last
+    expect(plan).toContain("cl_jobs__by_worker"); // the planner's way, as it's in order
+  });
+
+  test("conditions that contradict each other find nothing, whichever is looked up", async () => {
+    for (const end of ["first", "collect", "take", "paginate"]) {
+      const finish = (q: any) => (end === "take" ? q.take(5) : end === "paginate" ? q.paginate({ numItems: 5, cursor: null }).then((p: any) => p.page) : end === "first" ? q.first().then((d: any) => (d ? [d] : [])) : q.collect());
+      for (const other of [null, 7, "x"]) {
+        const { value } = await allSlow(() => run((db) => finish(db.query("jobs").withIndex("by_score", (q: any) => q.gte("score", 1000)).filter((f: any) => f.eq(f.field("score"), other)).filter({ status: "done" }))));
+        expect(value).toEqual([]);
+      }
+    }
+  });
+
+  test("pages after the first choose too, from their cursor on", async () => {
+    const q = (db: any) => db.query("jobs").withIndex("by_status", done).filter({ worker: "w0" });
+    const all = (await run((db) => q(db).collect())).value.map((d: any) => d._id);
+    const pages: any[] = [];
+    let cursor: string | null = null;
+    for (let isDone = false; !isDone; ) {
+      const { value } = await allSlow(() => run((db) => q(db).paginate({ numItems: 400, cursor })));
+      pages.push(...value.page.map((d: any) => d._id));
+      expect(sent.some(({ sql }) => sql.includes("INDEXED BY"))).toBe(true);
+      ({ isDone, continueCursor: cursor } = value);
+    }
+    expect(pages).toEqual(all);
+  });
+
+  test("timing a query doesn't make it one that reads the clock, whose result live queries can't share", async () => {
+    installGuards();
+    build = (db) => db.query("jobs").withIndex("by_status", done).filter({ worker: "w0" }).take(5);
+    indexChoice.fromMs = 1000;
+    expect((await runtime.runQuery("jobs:run", {})).readSet.impure).toBeUndefined();
+    expect((await allSlow(() => runtime.runQuery("jobs:run", {}))).readSet.impure).toBeUndefined();
+    build = async () => Date.now();
+    expect((await runtime.runQuery("jobs:run", {})).readSet.impure).toBe(true);
+  });
+
+  test("an index dropped meanwhile doesn't fail the query", async () => {
+    const q = (db: any) => db.query("jobs").withIndex("by_status", failed).filter({ worker: "w1" }).collect();
+    const { value } = await run(q);
+    const { sql } = (driver as any).writer.query("SELECT sql FROM sqlite_master WHERE name = 'cl_jobs__by_status'").get();
+    (driver as any).writer.run("DROP INDEX cl_jobs__by_status");
+    try {
+      expect((await allSlow(() => run(q))).value).toEqual(value);
+    } finally {
+      (driver as any).writer.run(sql);
+    }
   });
 
   test("reads side by side end in the order they began, with an index named or not", async () => {
@@ -338,12 +459,14 @@ describe("sqlite plans where many documents share a value", () => {
     ];
     (runtime as any).dev = false; // in development, the first run of a filter also asks for its plan
     for (const order of [reads, [...reads].reverse()]) {
-      const { value } = await run(async (db) => {
-        const ended: number[] = [];
-        await Promise.all(order.map((read, i) => read(db.query("jobs")).then(() => ended.push(i))));
-        return ended;
-      });
-      expect(value).toEqual([0, 1, 2, 3, 4, 5]);
+      const all = () =>
+        run(async (db) => {
+          const ended: number[] = [];
+          await Promise.all(order.map((read, i) => read(db.query("jobs")).then(() => ended.push(i))));
+          return ended;
+        });
+      expect((await all()).value).toEqual([0, 1, 2, 3, 4, 5]);
+      expect((await allSlow(all)).value).toEqual([0, 1, 2, 3, 4, 5]);
     }
     (runtime as any).dev = true;
   });
@@ -397,4 +520,130 @@ describe("sqlite plans where many documents share a value", () => {
 test("only SQLite's SQL names an index", () => {
   expect(postgresDialect.indexedBy).toBeUndefined();
   expect(mysqlDialect.indexedBy).toBeUndefined();
+});
+
+test("random queries over several indexes find what a plain array does, chosen or left to SQLite", async () => {
+  let seed = 7;
+  const random = (n: number) => (seed = (seed * 48271) % 2147483647) % n;
+  const FIELDS = ["a", "b", "c"];
+  const VALUES = [undefined, null, 0, 1, 2, "", "x"] as const;
+  const value = () => VALUES[random(4) ? random(4) : random(VALUES.length)];
+  const field = () => v.optional(v.any());
+  let q: (db: any) => Promise<any>;
+  const { driver, runtime } = await openRuntime(() => new SqliteDriver(":memory:"), {
+    schema: defineSchema({
+      rows: defineTable({ a: field(), b: field(), c: field(), n: v.number() })
+        .index("by_a", ["a"]).index("by_b", ["b"]).index("by_c_a", ["c", "a"]).index("by_b_time", ["b", "_creationTime"] as any),
+    }),
+    modules: {
+      rows: {
+        seed: mutation({ handler: async (ctx) => { for (let n = 0; n < 1500; n++) await ctx.db.insert("rows", { ...Object.fromEntries(FIELDS.map((f) => [f, value()]).filter(([, x]) => x !== undefined)), n } as any); } }),
+        run: query({ handler: async (ctx) => await q(ctx.db) }),
+        change: mutation({ handler: async (ctx) => await q(ctx.db) }),
+      },
+    },
+  } as any);
+  await runtime.runMutation("rows:seed", {});
+  q = (db) => db.query("rows").collect();
+  const all = (await runtime.runQuery("rows:run", {})).value as any[];
+  let chosen = 0;
+  let leave = false;
+  indexChoice.fromMs = 0;
+  const exec = (tx: any) => ({
+    ...tx,
+    all: (sql: string, params: unknown[], choose?: Choose) => tx.all(sql, params, choose && ((query: any, slow: any) => (leave ? null : (chosen++, choose(query, slow))))),
+  });
+  for (const key of ["read", "write"] as const) {
+    const through = driver[key].bind(driver) as any;
+    driver[key] = ((fn: any, ...rest: any[]) => through((tx: any) => fn(exec(tx)), ...rest)) as any;
+  }
+  const show = (docs: any[]) => docs.map((d) => d.n);
+  const rank = (x: unknown) => ((x ?? null) === null ? 0 : typeof x === "number" ? 1 : 2);
+  for (let i = 0; i < 400; i++) {
+    const named = [null, "a", "b", "c"][random(4)]!;
+    const first = value();
+    const wanted = Array.from({ length: 1 + random(2) }, () => [FIELDS[random(3)]!, value() ?? null] as const);
+    const after = random(3) ? null : all[random(all.length)]._creationTime;
+    const desc = random(2) === 1;
+    const count = [1, 7, 100, 5000][random(4)]!;
+    const build = (db: any) => {
+      let found = db.query("rows");
+      if (named) found = found.withIndex(named === "c" ? "by_c_a" : `by_${named}`, (r: any) => r.eq(named, first));
+      found = found.order(desc ? "desc" : "asc");
+      for (const [f, x] of wanted) found = found.filter((e: any) => e.eq(e.field(f), x));
+      return after === null ? found : found.filter((e: any) => e.gt(e.field("_creationTime"), after));
+    };
+    const same = (x: unknown, y: unknown) => (x ?? null) === (y ?? null);
+    const expected = all.filter((d) => (!named || same(d[named], first)) && wanted.every(([f, x]) => same(d[f], x)) && (after === null || d._creationTime > after));
+    if (named === "c") expected.sort((x, y) => rank(x.a) - rank(y.a) || (x.a < y.a ? -1 : x.a > y.a ? 1 : 0)); // by_c_a sorts by a, too
+    if (desc) expected.reverse();
+    for (leave of [false, true]) {
+      for (const fn of ["run", "change"]) {
+        q = async (db) => show(await build(db).take(count));
+            const value = fn === "run" ? (await runtime.runQuery("rows:run", {})).value : await runtime.runMutation("rows:change", {});
+        expect(value, `query ${i}, ${fn}`).toEqual(show(expected).slice(0, count));
+      }
+    }
+  }
+  indexChoice.fromMs = Infinity;
+  expect(chosen).toBeGreaterThan(200);
+  runtime.stop();
+  await driver.close();
+});
+
+test("a statement runs as it is until it has been slow twice, and then others may answer for it", () => {
+  indexChoice.fromMs = 5;
+  const ran: string[] = [];
+  let takes = 0;
+  const db = {
+    prepare: () => ({ all: () => [{ detail: "SEARCH documents USING INDEX cl_jobs__by_status (<expr>=?)" }], [Symbol.dispose]() {} }),
+    query: (sql: string) => ({
+      all: () => {
+        ran.push(sql);
+        for (const end = performance.now() + takes; performance.now() < end; );
+        return [{ sql }];
+      },
+    }),
+  } as any;
+  const asked: { ms: number; index: string | null }[] = [];
+  let answers: null | "shorter" | "usual" = null;
+  const read = (sql: string) => {
+    ran.length = 0;
+    const rows = allNow(db, sql, [], (query, slow) => (asked.push({ ...slow }), answers && { rows: query("other", []), usual: answers === "usual" }));
+    return [rows[0]!.sql, ran.length];
+  };
+  for (let i = 0; i < 3; i++) expect(read("fast")).toEqual(["fast", 1]);
+  expect(asked).toEqual([]);
+
+  takes = 20;
+  for (let i = 0; i < 2; i++) expect(read("slow")).toEqual(["slow", 1]); // the first time may be for a cold cache
+  expect(asked).toEqual([]);
+  takes = 0;
+  answers = "shorter";
+  expect(read("slow")).toEqual(["other", 1]);
+  expect(asked[0]!.index).toBe("cl_jobs__by_status");
+  expect(asked[0]!.ms).toBeGreaterThan(19);
+  expect(read("fast")).toEqual(["fast", 1]); // another statement isn't
+
+  // Slow only by chance: forgotten after a while.
+  for (const way of [null, "usual"] as const) {
+    takes = 20;
+    answers = null;
+    for (let i = 0; i < 2; i++) read(`slow ${way}`);
+    takes = 0;
+    answers = way;
+    for (let i = 0; i < 400; i++) read(`slow ${way}`);
+    asked.length = 0;
+    expect(read(`slow ${way}`)).toEqual([`slow ${way}`, 1]);
+    expect(asked).toEqual([]);
+  }
+  answers = "shorter";
+  for (let i = 0; i < 400; i++) read("slow");
+  expect(read("slow")).toEqual(["other", 1]); // while a shorter way is found, it stays
+
+  indexChoice.fromMs = Infinity; // turned off
+  asked.length = 0;
+  takes = 20;
+  for (let i = 0; i < 3; i++) expect(read("off")).toEqual(["off", 1]);
+  expect(asked).toEqual([]);
 });

@@ -586,7 +586,7 @@ ONEBASE_DEPLOY_KEY=<key> onebase deploy --url http://127.0.0.1:8090
 
 ## Run it
 
-The server is a native program with no Bun in it. To build it you need Blood 0.0.23, Clang 16 or newer, and Bun, which turns the TypeScript that its JavaScript engine runs into one file. The C sources aren't kept here. From this folder, this downloads SQLite 3.53.2, QuickJS 0.19.0 and ICU 79.1 (34 MB), checks that they're the right ones and puts them in `vendor/`:
+The server is a native program with no Bun in it. To build it you need Blood 0.0.28, Clang 16 or newer, and Bun, which turns the TypeScript that its JavaScript engine runs into one file. The C sources aren't kept here. From this folder, this downloads SQLite 3.53.2, QuickJS 0.19.0 and ICU 79.1 (34 MB), checks that they're the right ones and puts them in `vendor/`:
 
 ```sh
 sh engines/sources.sh

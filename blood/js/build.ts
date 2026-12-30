@@ -26,10 +26,18 @@ NODE.worker_threads = here("node/none.ts");
  */
 const FASTER: Record<string, [from: string, to: string][]> = {
   "values.ts": [
+    // problems() asks the engine at every step, so it's not worth asking fits() about the whole first.
+    [`  return fits(val, value, opts) ? [] : problems(val, value, path, opts);\n`, `  return problems(val, value, path, opts);\n`],
     [
-      `export function validate(val: AnyValidator, value: unknown, path = "value", opts: ValidateOptions = {}): string[] {\n`,
-      `export function validate(val: AnyValidator, value: unknown, path = "value", opts: ValidateOptions = {}): string[] {
+      `function problems(val: AnyValidator, value: unknown, path: string, opts: ValidateOptions): string[] {\n`,
+      `function problems(val: AnyValidator, value: unknown, path: string, opts: ValidateOptions): string[] {
   if (native.fits(val, value, opts.idTable)) return [];
+`,
+    ],
+    [
+      `function fits(val: AnyValidator, value: unknown, opts: ValidateOptions): boolean {\n`,
+      `function fits(val: AnyValidator, value: unknown, opts: ValidateOptions): boolean {
+  if (native.fits(val, value, opts.idTable)) return true;
 `,
     ],
   ],
@@ -130,7 +138,7 @@ const REPEATED: Record<string, Record<string, string>> = {
     normalizeFunctionName: "f4302fc", getFunctionName: "5ae86a9a",
   },
   "values.ts": {
-    validate: "6e787323", isPlainObject: "16874e1e",
+    validate: "7010f952", fits: "87196d48", isIdOf: "dadbfc38", isPlainObject: "16874e1e",
   },
   "ids.ts": {
     tableTag: "ea8d9fda", newId: "9918b758", isIdForTable: "e5d7d01d", ID_ALPHABET: "f5277c3b", ID_PATTERN: "85cd053",
@@ -139,7 +147,7 @@ const REPEATED: Record<string, Record<string, string>> = {
     identifySession: "4cd3edc3", identityFor: "7306faa9",
   },
   "engine/calllog.ts": {
-    track: "e95f0e4", "CallLog.add": "dc6585f4", "CallLog.measure": "7b559ef6", "TimeRing.add": "d7c24531", SLOW_MS: "4d759c4d",
+    track: "6b72ffe4", "CallLog.add": "dc6585f4", "CallLog.measure": "7b559ef6", "TimeRing.add": "d7c24531", SLOW_MS: "4d759c4d",
   },
   "engine/catalog.ts": {
     tableMount: "3b176c04", validatesTable: "3bcf870d", "TableScope.table": "ef89e4fb", "TableScope.owns": "cc13be7", indexIdent: "d543f943",
@@ -149,10 +157,10 @@ const REPEATED: Record<string, Record<string, string>> = {
   },
   "engine/database.ts": {
     checkStorable: "fd1502dc", prepareValue: "eef4b286", loadRaw: "d1562f90", tableFirst: "bca44c5d", get: "b629fb2e", insert: "9cced50f", prepareInsert: "5cc8568a", store: "72e43a1b", withTx: "c1f96de9", existing: "c4997d67", patched: "149386b6", replaced: "aa922362", writeDoc: "c04456fb", patch: "e47b7b40", replace: "92fb57b2", delete: "ebcf1e1e", readerView: "81f6be83", writerView: "c5dae3f5", cleanDocument: "594edcb8", "DatabaseImpl.constructor": "db7c0ad4", withScope: "259db359", checkTable: "704f74aa", validateDoc: "dcab571e", requireId: "43f36800", syncSearch: "3e2bbfc0", syncVectors: "44383c25",
-    "QueryImpl.withIndex": "395201c6", "QueryImpl.checkRange": "55b85b57", "QueryImpl.order": "77ea0f8", "QueryImpl.keys": "8d97bea", "QueryImpl.condSql": "bbe65840", "QueryImpl.run": "9056aaa1", "QueryImpl.rows": "966f448b", "QueryImpl.shouldNameIndex": "9978b703", "QueryImpl.recordRead": "db4f7254", "QueryImpl.collect": "883fff82", "QueryImpl.take": "3b765817", "QueryImpl.first": "ef45d6d1", "QueryImpl.unique": "59f60ec3", condSql: "5e9e1679", checkPlan: "86cdbbed", indexFields: "af9c5d79", "DatabaseImpl.query": "bd513187", getPath: "99585240",
+    "QueryImpl.withIndex": "395201c6", "QueryImpl.checkRange": "55b85b57", "QueryImpl.order": "77ea0f8", "QueryImpl.keys": "8d97bea", "QueryImpl.condSql": "bbe65840", "QueryImpl.run": "7eb4883c", "QueryImpl.rows": "aff67f73", "QueryImpl.indexToRead": "1ca55f60", "QueryImpl.recordRead": "db4f7254", "QueryImpl.collect": "883fff82", "QueryImpl.take": "3b765817", "QueryImpl.first": "ef45d6d1", "QueryImpl.unique": "59f60ec3", condSql: "5e9e1679", checkPlan: "86cdbbed", indexFields: "af9c5d79", "DatabaseImpl.query": "bd513187", getPath: "99585240",
   },
   "engine/dialect.ts": {
-    sqliteEncode: "ba8a4296", tableLiteral: "16e2e97", sqliteDialect: "719f50e2",
+    sqliteEncode: "ba8a4296", tableLiteral: "16e2e97", sqliteDialect: "7d37709a",
   },
   "engine/driver.ts": {
     retrying: "a48f4710", savepoint: "f1ba3605", whileOpen: "ad450fba", "PostgresDriver.read": "788c0e3", "PostgresDriver.write": "6132228e", "SqliteDriver.exec": "636d5be5", "SqliteDriver.write": "7c0e3e70",
@@ -164,7 +172,7 @@ const REPEATED: Record<string, Record<string, string>> = {
     surviveStrayErrors: "240234a1", markImpure: "7fc89f79",
   },
   "engine/http.ts": {
-    identityFromRequest: "74259826", fetch: "907796eb",
+    identityFromRequest: "74259826", fetch: "988a59b3",
   },
   "engine/mcp.ts": {
     handle: "21ffdaf6",

@@ -412,6 +412,83 @@ describe("limits", () => {
     expect(Object.values(runs).reduce((x, y) => x + y, 0)).toBe(before + 3);
   });
 
+  test("what stays is what was used last, whatever comes and goes", async () => {
+    const room = 12;
+    const topic = (i: number) => ({ topic: `t${10 + i}` });
+    const ids: string[] = [];
+    for (let i = 0; i < 20; i++) ids.push(await add(topic(i).topic, "x".repeat(50)));
+    // All these results are the same size, so the cache holds exactly `room` of them.
+    await read("notes:bodies", topic(0));
+    await settle();
+    subs = new SubscriptionManager(runtime, { cacheBytes: subs.cached.bytes * room });
+
+    /** The order the cache should be in, least recently used first. */
+    const model: number[] = [];
+    const live = new Map<number, () => void>();
+    const use = (i: number) => {
+      if (model.includes(i)) model.splice(model.indexOf(i), 1);
+      model.push(i);
+      if (model.length > room) model.shift();
+    };
+    let seed = 7;
+    const random = (n: number) => (seed = (seed * 48271) % 2147483647) % n;
+    for (let step = 0; step < 1500; step++) {
+      // Two topics get most of the reads.
+      const i = random(2) ? random(2) : random(20);
+      const what = random(20);
+      if (what < 16) {
+        const key = `notes:bodies${JSON.stringify(topic(i))}`;
+        const before = runsOf(key);
+        await subs.query("notes:bodies", topic(i), null, "http");
+        await Bun.sleep(0);
+        expect(runsOf(key) - before).toBe(live.has(i) || model.includes(i) ? 0 : 1);
+        if (!live.has(i)) use(i);
+      } else if (what < 18) {
+        await runtime.runMutation("notes:edit", { id: ids[i]!, body: "y".repeat(50) });
+        if (!live.has(i) && model.includes(i)) model.splice(model.indexOf(i), 1);
+        await Bun.sleep(1);
+      } else if (live.has(i)) {
+        live.get(i)!();
+        live.delete(i);
+        use(i);
+      } else {
+        live.set(i, subs.subscribe("notes:bodies", topic(i), null, () => {}));
+        if (model.includes(i)) model.splice(model.indexOf(i), 1);
+        await Bun.sleep(1);
+      }
+      expect(subs.cached.entries).toBe(model.length);
+      expect(subs.cached.bytes).toBeLessThanOrEqual((subs as any).cacheBytes);
+    }
+    for (const stop of live.values()) stop();
+    await subs.rerunAll();
+    expect(subs.cached).toEqual({ entries: 0, bytes: 0 });
+  });
+
+  test("a cached answer doesn't delete and set its key again, which slows down as a Map grows", async () => {
+    await add("t", "one");
+    await read("notes:bodies", { topic: "t" });
+    await read("notes:bodies", { topic: "u" });
+    await settle();
+    const changed: unknown[] = [];
+    const { delete: del, set } = Map.prototype;
+    Map.prototype.delete = function (key) {
+      changed.push(key);
+      return del.call(this, key);
+    };
+    Map.prototype.set = function (key, value) {
+      changed.push(key);
+      return set.call(this, key, value);
+    };
+    try {
+      await read("notes:bodies", { topic: "t" });
+      await read("notes:bodies", { topic: "u" });
+    } finally {
+      Object.assign(Map.prototype, { delete: del, set });
+    }
+    expect(changed.filter((key) => String(key).startsWith("notes:bodies|"))).toEqual([]);
+    expect(runsOf('notes:bodies{"topic":"t"}')).toBe(1);
+  });
+
   test("a result too big for the cache isn't kept", async () => {
     subs = new SubscriptionManager(runtime, { cacheBytes: 16_000 });
     await subs.query("notes:big", { size: 8000 }, null, "http");

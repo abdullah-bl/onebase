@@ -14,7 +14,7 @@
 
 import { AsyncLocalStorage } from "node:async_hooks";
 import { whileOpen, type Driver, type Exec } from "./driver";
-import { alreadyFinished, repeatedErrors } from "./guard";
+import { alreadyFinished, repeatedErrors, unguardedNow as now } from "./guard";
 import { TimeLimitError } from "./limits";
 
 /** How many runs share a transaction at most. */
@@ -51,9 +51,6 @@ type Lane = {
 
 /** One run's part in a group. */
 type Part = { run: Run; open: Set<Promise<unknown>>; failed: boolean; left: boolean; /** The others waited for its statement. */ stuck: boolean; over: () => void };
-
-// Not performance.now(): a query that calls it is marked as reading the clock (guard.ts).
-const now = () => Bun.nanoseconds() / 1e6;
 
 /** The run that gets this error is repeated, so nobody needs to hear of it. */
 function noted(err: unknown): unknown {

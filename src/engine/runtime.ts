@@ -9,10 +9,12 @@ import type { SchemaDefinition } from "../schema";
 import { isRegisteredFunction, type CronJob, type HttpAction, type HttpRouter, type RegisteredFunction, type UserIdentity } from "../server";
 import { OneBaseError, describeValue, isPlainObject, validate, type AnyValidator } from "../values";
 import { ActionPool, defaultActionWorkers, defaultWorkerEntry } from "./action-pool";
-import { defaultQueryWorkers, QUERY_WORKERS_AFTER_MS, QueryPool } from "./query-pool";
+import { AfterCommit } from "./after-commit";
+import { documentsPage, readsWholeTable, type DocumentsArgs } from "./admin-documents";
+import { defaultQueryWorkers, QUERY_WORKERS_AFTER_MS, QueryPool, type QueryOutcome } from "./query-pool";
 import type { CodeSource } from "./action-wire";
 import { checkArgs, checkReturn, indexCode, lookupFunction, lookupRoute, type MountCode } from "./code";
-import { buildCatalog, TableScope, tableMount, validatesTable, type Catalog } from "./catalog";
+import { buildCatalog, covers, TableScope, tableMount, validatesTable, type Catalog } from "./catalog";
 import { CronRunner } from "./crons";
 import { Scheduler } from "./scheduler";
 import type { Watchdog } from "./watchdog";
@@ -26,6 +28,7 @@ import { envNumber, PostgresDriver, savepoint, Semaphore, SerialQueue, SqliteDri
 import { PostgresIndexes } from "./postgres-indexes";
 import {
   CONFIRMED,
+  DELETED,
   DIRECT_UPLOAD_DEFAULT_SECONDS,
   DIRECT_UPLOAD_MAX_SECONDS,
   FileStore,
@@ -35,6 +38,7 @@ import {
   type BlobBackend,
   type BlobStat,
   type FileMetadata,
+  type Leftover,
 } from "./files";
 import { DEFAULT_MAX_BODY_BYTES } from "./http";
 import { addLine, CallLog, callLines, type CallSource } from "./calllog";
@@ -215,6 +219,12 @@ export type ConfirmUploadOptions = {
 };
 
 const SWEEP_INTERVAL_MS = 10 * 60_000;
+/** Deleted files looked up and noted down together. */
+const FILES_AT_ONCE = 500;
+/** How long a deleted file's note may outlast its bytes. */
+const FORGET_AFTER_MS = 500;
+/** A shutdown waits this long at most for the bytes of deleted files. The next start deletes the rest. */
+const FINISH_MS = 2_000;
 /** A vector search waits this often for its index to load beside other reads; if it still isn't there, the search loads it itself. */
 const MAX_VECTOR_WAITS = 3;
 
@@ -288,16 +298,37 @@ export type CallOptions = {
 /** Documents that don't match the schema: how many, and the first few. */
 type InvalidDocuments = { invalid: number; examples: string[] };
 /**
- * A document check done ahead of a deploy's transaction: the schema it was for, and what was written during and after it.
+ * A document check done ahead of a deploy's transaction: the schema it was for, the tables it read, and what was written during and after it.
  * `since`: when it began, where the database can tell what was written since (Driver.moment). Then nothing is in `touched`.
  */
-type PrecheckedDocuments = { fingerprint: string; touched: Set<string>; overflowed: boolean; since?: string };
+type PrecheckedDocuments = { fingerprint: string; read: Set<string>; touched: Set<string>; overflowed: boolean; since?: string };
+/**
+ * _meta "schema:tables", next to "schema" (the fingerprint, all that older versions know): each
+ * table's validator when its documents last matched. Void unless `schema` is the fingerprint
+ * stored there, so a schema recorded by an older version makes the next change check everything.
+ */
+type CheckedSchema = {
+  schema: string;
+  /** The onebase that checked. Another one may have other rules, so it checks every table once more. */
+  onebase: string;
+  tables: Record<string, AnyValidator>;
+  /** Tables whose validator refuses something it accepted before. Another server may have written under the old one after the check, so the next change reads them again. */
+  again: string[];
+  /** Whether every table has been read since, in the background (recheck). */
+  rechecked: boolean;
+};
+/** How long after a schema change every document is checked once more. By then other servers run the new code. */
+const RECHECK_AFTER_MS = 60_000;
+/** How many documents that reads at a time: few, since they may be large and requests wait for them. */
+const RECHECK_BATCH = 100;
 /** Past this many documents written during a precheck, the deploy checks everything again in its transaction. */
 const MAX_PRECHECK_WRITES = 100_000;
 /** Past this many written while a deploy built its indexes, they're all checked again before its transaction. */
 const MAX_WRITES_BEFORE_RECHECK = 500;
 /** This many or fewer are left to the deploy's transaction. */
 const FEW_WRITES = 500;
+/** From this many documents on (about 10 ms to scan), the dashboard's scans of a table run on a query worker. */
+const LARGE_TABLE = 20_000;
 
 /** What changed in a commit: exact writes, or (when too large to broadcast) just the tables. */
 export type CommitEvent = ({ writes: Write[]; tables?: undefined } | { tables: string[]; writes?: undefined }) & { settle?: Settle };
@@ -347,7 +378,8 @@ type TxState = {
   lost?: { error: unknown };
   writes: Write[];
   scheduled: boolean;
-  afterCommit: (() => Promise<void> | void)[];
+  /** The bytes to delete after the commit, in the background: see finish(). */
+  afterCommit: Leftover[];
   /** Auth sessions ended in this transaction; connections using them are signed out after commit. */
   revoked: string[];
   /** Per table hook: how many of `writes` it has been given. */
@@ -433,6 +465,14 @@ export class Runtime {
   /** Scheduled jobs: the timer, claims, leases and recovery (scheduler.ts). */
   private readonly scheduler = new Scheduler(this);
   private uploadSweeper: ReturnType<typeof setInterval> | null = null;
+  private readonly afterCommit = new AfterCommit();
+  /** Calls of finish() still at it. */
+  private finishing = 0;
+  private sweeping = false;
+  /** Deleted files whose bytes are gone, which the database doesn't know yet. */
+  private removed: string[] = [];
+  private forgetTimer: ReturnType<typeof setTimeout> | null = null;
+  private leftoverLogged = -Infinity;
   readonly maxUploadBytes: number;
   private lastCreationTime = 0;
   private readonly warnedQueries = new Set<string>();
@@ -441,6 +481,11 @@ export class Runtime {
   private stopped = false;
   /** A deploy's document check in progress: every write adds the ids it touched (see precheckDocuments). */
   private precheck: PrecheckedDocuments | null = null;
+  /** The check of all documents that follows a schema change, waiting or running (see recheck); replaced or null: it stops. */
+  private rechecking: { fingerprint: string } | null = null;
+  /** Whether one is due once the server has started. */
+  private recheckDue = false;
+  private recheckAfterMs = RECHECK_AFTER_MS;
   /** Fills the indexes a deploy adds, before its transaction. Only for a SQLite file. */
   private readonly indexBuilds: IndexBuilds | null;
   /** Builds the indexes a new schema adds before its transaction (Postgres only). */
@@ -531,7 +576,7 @@ export class Runtime {
     // Before a deployment loads, so its top level sees them. Local code was loaded already
     // (startApp reads them first when it can); prepare it again in case they changed anything.
     if (this.envVars.apply(await this.driver.read(readEnvVars)).length) this.setCode(this.prepare(this.current.code), null);
-    let applied: { result: { created: string[]; dropped: string[] }; warnings: string[] } | null = null;
+    let applied: { result: { created: string[]; dropped: string[] }; warnings: string[]; recheck: boolean } | null = null;
     while (!applied) {
       const stored = this.loadCode ? await this.driver.read((tx) => activeDeployment(tx)) : null;
       if (stored) {
@@ -553,6 +598,7 @@ export class Runtime {
       applied = await this.applyStartupSchema(stored?.id ?? null);
     }
     for (const w of applied.warnings) this.log.warn(w);
+    this.recheckDue = applied.recheck;
     const newest = await this.driver.read((tx) => newestCreationTime(tx, this.driver.dialect));
     this.lastCreationTime = Math.max(this.lastCreationTime, newest);
     if (this.driver.shared && this.driver.subscribe) {
@@ -586,7 +632,9 @@ export class Runtime {
         // Applying this schema after another instance deployed would drop that deployment's indexes.
         if (this.loadCode && (await activeDeploymentId(tx)) !== expected) return null;
         const result = await applySchema(tx, this.driver.dialect, this.catalog, indexes?.built);
-        return { result, warnings: await this.checkDocuments(tx, this.catalog, true, prechecked) };
+        const { warnings, recheck, record } = await this.checkDocuments(tx, this.catalog, prechecked);
+        await record();
+        return { result, warnings, recheck };
       })
       .finally(() => indexes?.done());
     if (applied?.result.created.length) await this.driver.optimize?.(); // new indexes need statistics too
@@ -604,6 +652,40 @@ export class Runtime {
     return { tables, fingerprint };
   }
 
+  private async checkedSchema(tx: Exec): Promise<{ fingerprint: string | null; checked: CheckedSchema | null }> {
+    const rows = await tx.all(`SELECT "key", value FROM _meta WHERE "key" IN ('schema', 'schema:tables')`);
+    const value = (key: string) => (rows.find((r) => r.key === key)?.value as string | undefined) ?? null;
+    const fingerprint = value("schema");
+    let checked: CheckedSchema | null = null;
+    try {
+      checked = JSON.parse(value("schema:tables") ?? "null");
+    } catch {} // unreadable is as good as none: everything is checked
+    return { fingerprint, checked: checked && checked.schema === fingerprint ? checked : null };
+  }
+
+  private async recordSchema(tx: Exec, checked: CheckedSchema) {
+    const upsert = "INSERT INTO _meta (\"key\", value) VALUES (?, ?) ON CONFLICT(\"key\") DO UPDATE SET value = excluded.value";
+    await tx.run(upsert, ["schema:tables", JSON.stringify(checked)]);
+    await tx.run(upsert, ["schema", checked.schema]);
+  }
+
+  /**
+   * Which of `tables` have to be read: all but those whose documents were checked against a
+   * validator that the new one covers. The code running here has to agree, or it may have written
+   * something else since. `narrowed` are the ones that aren't covered.
+   */
+  private tablesToCheck(tables: [string, { validator: AnyValidator }][], checked: CheckedSchema | null) {
+    const before = new Map(Object.entries(checked?.tables ?? {}));
+    const running = new Map(this.catalog ? this.checkedTables(this.catalog).tables : []);
+    const covered = (t: string, now: AnyValidator) => {
+      const [old, ours] = [before.get(t), running.get(t)?.validator];
+      return Boolean(old && ours && covers(now, old) && covers(now, ours));
+    };
+    const narrowed = tables.filter(([t, def]) => !covered(t, def.validator)).map(([t]) => t);
+    const again = new Set([...narrowed, ...(checked?.again ?? [])]);
+    return { narrowed, unread: checked?.onebase === VERSION ? tables.filter(([t]) => again.has(t)) : tables };
+  }
+
   private checkRows(table: string, def: { validator: AnyValidator }, rows: Row[], found: InvalidDocuments) {
     for (const row of rows) {
       const errors = validate(def.validator, this.driver.dialect.parseDoc(row.doc), "document");
@@ -613,21 +695,22 @@ export class Runtime {
     }
   }
 
-  /** Checks a table 500 documents at a time, read with `all`; `between` runs after each batch. */
+  /** Checks a table `size` documents at a time, read with `all`; `between` runs after each batch. */
   private async checkTable(
     table: string,
     def: { validator: AnyValidator },
     found: InvalidDocuments,
     all: (sql: string, params: unknown[]) => Promise<Row[]>,
     between?: () => Promise<void>,
+    size = 500,
   ) {
     const d = this.driver.dialect;
     let after: [number, string] = [-1, ""];
     for (;;) {
       const next = besideCreation(d, ">", ...after);
-      const rows = await all(`SELECT id, ct, doc FROM documents WHERE tbl = ? AND ${next.sql} ORDER BY ct, id LIMIT 500`, [table, ...next.params]);
+      const rows = await all(`SELECT id, ct, doc FROM documents WHERE tbl = ? AND ${next.sql} ORDER BY ct, id LIMIT ${size}`, [table, ...next.params]);
       this.checkRows(table, def, rows, found);
-      if (rows.length < 500) break;
+      if (rows.length < size) break;
       after = [Number(rows[rows.length - 1]!.ct), rows[rows.length - 1]!.id as string];
       await between?.();
     }
@@ -658,17 +741,23 @@ export class Runtime {
     return ids.length > MAX_PRECHECK_WRITES ? null : ids;
   }
 
-  private schemaMismatch({ invalid, examples }: InvalidDocuments) {
-    return new OnebaseError(
+  private mismatches({ invalid, examples }: InvalidDocuments) {
+    return (
       `schema.ts doesn't match ${invalid} existing document${invalid === 1 ? "" : "s"}:\n  - ${examples.join("\n  - ")}` +
-        (invalid > examples.length ? `\n  - … and ${invalid - examples.length} more` : "") +
+      (invalid > examples.length ? `\n  - … and ${invalid - examples.length} more` : "")
+    );
+  }
+
+  private schemaMismatch(found: InvalidDocuments) {
+    return new OnebaseError(
+      this.mismatches(found) +
         `\nMake the schema accept the data (v.optional(...), v.union(...)), or fix the data: start with ` +
         `defineSchema({ ... }, { schemaValidation: false }), update the documents in a mutation (or the dashboard), then turn validation back on.`,
     );
   }
 
   /**
-   * A deploy's document check, without the write lock. Checking every document inside the
+   * A deploy's document check, without the write lock. Checking documents inside the
    * deploy's transaction would hold up every write (and, with one thread, every request) for as
    * long as the scan takes. So the scan happens first, a batch at a time with requests served in
    * between, while the ids of documents written meanwhile are collected; the transaction then
@@ -682,15 +771,16 @@ export class Runtime {
   private async precheckDocuments(catalog: Catalog | null): Promise<PrecheckedDocuments | null> {
     if (!catalog || (this.driver.shared && !this.driver.moment)) return null;
     const { tables, fingerprint } = this.checkedTables(catalog);
-    const stored = await this.driver.read((tx) => tx.get("SELECT value FROM _meta WHERE \"key\" = 'schema'"));
-    if (stored?.value === fingerprint) return null;
-    const prechecked: PrecheckedDocuments = { fingerprint, touched: new Set(), overflowed: false, since: await this.driver.moment?.() };
+    const stored = await this.driver.read((tx) => this.checkedSchema(tx));
+    if (stored.fingerprint === fingerprint) return null;
+    const { unread } = this.tablesToCheck(tables, stored.checked);
+    const prechecked: PrecheckedDocuments = { fingerprint, read: new Set(unread.map(([t]) => t)), touched: new Set(), overflowed: false, since: await this.driver.moment?.() };
     if (prechecked.since === undefined) this.precheck = prechecked;
     const found: InvalidDocuments = { invalid: 0, examples: [] };
     const read = (sql: string, params: unknown[]) => this.driver.read((tx) => tx.all(sql, params));
     const breathe = () => new Promise<void>((resolve) => setImmediate(resolve));
     const check = async (all: typeof read) => {
-      for (const [table, def] of tables) await this.checkTable(table, def, found, all, breathe);
+      for (const [table, def] of unread) await this.checkTable(table, def, found, all, breathe);
     };
     try {
       // On Postgres in one transaction, which holds up nobody there: one for each batch would take four trips instead of one.
@@ -733,43 +823,58 @@ export class Runtime {
   }
 
   /**
-   * When schema.ts (or a component's schema) changes, every stored document is checked against
-   * it, like a Convex deploy. The schema's fingerprint is saved once the data matches (unless
-   * `record` is false, for a dry run), so unchanged schemas cost nothing. Returns warnings about
-   * data the schema ignores.
+   * When schema.ts (or a component's schema) changes, stored documents are checked against it,
+   * like a Convex deploy: those of every table whose validator might refuse something it accepted
+   * before (tablesToCheck). Returns warnings about data the schema ignores, whether a recheck()
+   * is due, and `record`, which saves that the data matches, so an unchanged schema costs nothing.
+   * Call it last: MySQL commits what was written so far when it creates an index, and a deploy can
+   * still fail after that.
    */
-  private async checkDocuments(tx: Exec, catalog: Catalog | null, record = true, prechecked: PrecheckedDocuments | null = null): Promise<string[]> {
+  private async checkDocuments(
+    tx: Exec,
+    catalog: Catalog | null,
+    prechecked: PrecheckedDocuments | null = null,
+  ): Promise<{ warnings: string[]; recheck: boolean; record: () => Promise<void> }> {
     if (!catalog) {
-      if (record) await tx.run("DELETE FROM _meta WHERE \"key\" = 'schema'");
-      return [];
+      return { warnings: [], recheck: false, record: async () => void (await tx.run(`DELETE FROM _meta WHERE "key" IN ('schema', 'schema:tables')`)) };
     }
     const { tables, fingerprint } = this.checkedTables(catalog);
-    const stored = await tx.get("SELECT value FROM _meta WHERE \"key\" = 'schema'");
-    if (stored?.value === fingerprint) return [];
+    const stored = await this.checkedSchema(tx);
+    const checked = (onebase: string, again: string[]): CheckedSchema => ({
+      schema: fingerprint,
+      onebase,
+      tables: Object.fromEntries(tables.map(([t, d]) => [t, d.validator])),
+      again,
+      rechecked: false,
+    });
+    if (stored.fingerprint === fingerprint) {
+      // Checked by an older version, which didn't keep the tables. Keep them now, as not checked by this one.
+      const record = async () => void (stored.checked || (await this.recordSchema(tx, { ...checked("", []), rechecked: true })));
+      return { warnings: [], recheck: stored.checked?.rechecked === false, record };
+    }
 
     const found: InvalidDocuments = { invalid: 0, examples: [] };
+    const { unread, narrowed } = this.tablesToCheck(tables, stored.checked);
     const written = prechecked?.fingerprint === fingerprint ? await this.writtenSince(tx, prechecked) : null;
     if (written) {
-      // Every document was checked a moment ago without the write lock (precheckDocuments). Only
-      // the ones written since then need another look, which is what keeps this transaction short.
+      // These tables were read a moment ago without the write lock (precheckDocuments). Only the
+      // documents written since then need another look, which is what keeps this transaction short.
       await this.checkWritten(written, tables, found, (sql, params) => tx.all(sql, params));
-    } else {
-      for (const [table, def] of tables) await this.checkTable(table, def, found, (sql, params) => tx.all(sql, params));
+    }
+    for (const [table, def] of unread) {
+      if (!written || !prechecked!.read.has(table)) await this.checkTable(table, def, found, (sql, params) => tx.all(sql, params));
     }
     if (found.invalid) throw this.schemaMismatch(found);
     const known = new Set(Object.keys(catalog.tables));
     const orphans = (await tx.all("SELECT DISTINCT tbl FROM documents"))
       .map((r) => r.tbl as string)
       .filter((t) => !known.has(t) && !(catalog.open && tableMount(t) === null));
-    if (record) {
-      await tx.run("INSERT INTO _meta (\"key\", value) VALUES ('schema', ?) ON CONFLICT(\"key\") DO UPDATE SET value = excluded.value", [fingerprint]);
-    }
     const unmounted = new Map<string, string[]>();
     for (const t of orphans) {
       const mount = tableMount(t);
       if (mount) unmounted.set(mount, [...(unmounted.get(mount) ?? []), t]);
     }
-    return [
+    const warnings = [
       ...orphans
         .filter((t) => tableMount(t) === null)
         .map((t) => `Table "${t}" has documents but isn't in schema.ts, so functions can't read them. Add it back to keep using them.`),
@@ -779,6 +884,62 @@ export class Runtime {
           `Mount it again under the same name to use them, or delete them from the dashboard.`,
       ),
     ];
+    return { warnings, recheck: true, record: () => this.recordSchema(tx, checked(VERSION, narrowed)) };
+  }
+
+  /**
+   * Checks every document once more in the background after a schema change, whether the change
+   * read its table or not. So a document that got past the validators is heard of: written by a
+   * server that runs another schema, put into the database directly, or skipped by a mistake
+   * here. Its table is then read at the next change, which refuses it. A server that stops before
+   * it's through starts over the next time.
+   */
+  private recheckSoon() {
+    if (!this.catalog || !this.schedulerStarted) return;
+    const { tables, fingerprint } = this.checkedTables(this.catalog);
+    if (this.rechecking?.fingerprint === fingerprint) return;
+    const own = (this.rechecking = { fingerprint });
+    const over = () => this.rechecking !== own || this.shuttingDown;
+    const run = async () => {
+      try {
+        if (!over()) await this.recheck(tables, fingerprint, over);
+      } catch (err) {
+        if (!over()) this.log.warn(`Couldn't check the documents against schema.ts in the background: ${err instanceof Error ? err.message : String(err)}`);
+      } finally {
+        if (this.rechecking === own) this.rechecking = null;
+      }
+    };
+    setTimeout(() => void run(), this.recheckAfterMs).unref?.();
+  }
+
+  private async recheck(tables: [string, { validator: AnyValidator }][], fingerprint: string, over: () => boolean) {
+    const found: InvalidDocuments = { invalid: 0, examples: [] };
+    const wrong: string[] = [];
+    let from = performance.now();
+    // Requests go first: it rests four times as long as it worked.
+    const rest = async () => {
+      await new Promise((resolve) => setTimeout(resolve, Math.max(10, 4 * (performance.now() - from))));
+      if (over()) throw new Error("stopped");
+      from = performance.now();
+    };
+    for (const [table, def] of tables) {
+      const before = found.invalid;
+      await this.checkTable(table, def, found, (sql, params) => this.driver.read((tx) => tx.all(sql, params)), rest, RECHECK_BATCH);
+      if (found.invalid > before) wrong.push(table);
+      await rest();
+    }
+    const current = await this.withWriter(async (tx) => {
+      const { checked } = await this.checkedSchema(tx);
+      // Another server has changed the schema meanwhile, so what was found may be right by now.
+      if (checked?.schema !== fingerprint) return false;
+      await this.recordSchema(tx, { ...checked, again: [...new Set([...checked.again, ...wrong])], rechecked: true });
+      return true;
+    });
+    if (!current || !found.invalid) return;
+    this.log.warn(
+      `${this.mismatches(found)}\nThey got past the validators: written by a server that runs another schema, or directly in the database. ` +
+        `Update or delete them in a mutation or the dashboard. Until then a change of schema.ts that doesn't accept them is refused.`,
+    );
   }
 
   // ---- Code & deploys ----
@@ -935,6 +1096,8 @@ export class Runtime {
     // The replaced deployment's module is dropped from the module cache, so its memory can be
     // freed once the calls already running with it finish.
     releaseModules(deployment?.id ?? null);
+    // Its documents may be written under another schema now.
+    if (!this.catalog || this.checkedTables(this.catalog).fingerprint !== this.rechecking?.fingerprint) this.rechecking = null;
     if (this.schedulerStarted) {
       this.cronRunner?.stop();
       this.cronRunner = null;
@@ -1012,7 +1175,7 @@ export class Runtime {
 
   /**
    * Replaces the running code with a bundle from `onebase deploy`, without a restart. Like a
-   * Convex push, the new schema is checked against every document first, in the same transaction
+   * Convex push, the new schema is checked against the documents first, in the same transaction
    * that updates indexes, and nothing changes if anything fails. Live queries re-run on the new code.
    *
    * A dry run only checks: it ships the schema as data (with the function count) and never runs
@@ -1096,13 +1259,14 @@ export class Runtime {
     if (this.indexBuilds && !opts.dryRun) prechecked = await this.buildIndexes(this.indexBuilds, schema, prechecked);
     const changes = opts.dryRun ? null : await this.indexes?.prepare(schema);
     const apply = async (tx: Exec) => {
-      const warnings = await this.checkDocuments(tx, schema, !opts.dryRun, prechecked);
-      if (opts.dryRun) return { indexes: { created: [], dropped: [] }, warnings };
+      const { warnings, recheck, record } = await this.checkDocuments(tx, schema, prechecked);
+      if (opts.dryRun) return { indexes: { created: [], dropped: [] }, warnings, recheck };
       const indexes = await applySchema(tx, this.driver.dialect, schema, changes?.built ?? this.indexBuilds?.current);
       if (opts.save) await saveDeployment(tx, stored);
       await setActiveDeployment(tx, stored.id, opts.save ? "deploy" : "rollback");
+      await record();
       if (this.driver.shared && this.driver.publish) await this.driver.publish(tx, JSON.stringify({ o: this.instanceId, d: stored.id }));
-      return { indexes, warnings };
+      return { indexes, warnings, recheck };
     };
     // The code is swapped before the writer moves on, so no mutation runs between the check and the
     // swap: the old code would write to indexes that are gone, or not to the new ones.
@@ -1121,9 +1285,10 @@ export class Runtime {
       await changes?.done();
       await this.indexBuilds?.abandon();
     }
-    const { indexes, warnings } = applied;
+    const { indexes, warnings, recheck } = applied;
     if (!opts.dryRun) {
       await this.installed(deployment);
+      if (recheck) this.recheckSoon();
       this.log.info(`Deployment ${stored.id} is live: ${prepared!.functions.size} function(s).`);
     }
     if (!opts.dryRun && indexes.created.length) await this.driver.optimize?.();
@@ -1608,9 +1773,95 @@ export class Runtime {
 
   /** Deletes a file's metadata as a write, so queries that read the file see it go; the bytes go once it commits. */
   private async removeFile(state: TxState, id: string) {
+    // Noted down with S3, which may be slow or down. Files on disk are gone at once, and a full disk has no room for a note.
+    const noted = this.files.backend.remote === true && !this.driver.storageFull?.();
     await this.files.deleteMetadata(state.tx, id);
+    if (noted) await this.files.noteDeleted(state.tx, id);
     state.writes.push({ table: "_storage", id, before: null, after: null });
-    state.afterCommit.push(() => this.files.backend.remove(id));
+    state.afterCommit.push({ id, noted });
+  }
+
+  /**
+   * Deletes the bytes that committed writes left behind, in the background: nobody waits for it or gets its errors.
+   * Resolves to how many it's done with; the sweep does the others. `sweeping`: these are the sweep's.
+   */
+  private async finish(files: Leftover[], sweeping = false): Promise<number> {
+    this.finishing++;
+    const left: Leftover[] = [];
+    let error: unknown;
+    try {
+      for (let i = 0, down = false; i < files.length; i += FILES_AT_ONCE) {
+        const some = files.slice(i, i + FILES_AT_ONCE);
+        const result: { left: Leftover[]; error?: unknown } = down ? { left: some } : await this.deleteBytes(some, sweeping);
+        left.push(...result.left);
+        error ??= result.error;
+        down = result.left.length === some.length; // the rest needn't try
+      }
+      const unnoted = left.filter((f) => f.noted === false);
+      if (unnoted.length && !this.stopped) {
+        await this.withWriter(async (tx) => {
+          for (const { id } of unnoted) await this.files.noteDeleted(tx, id);
+        });
+      }
+    } catch (err) {
+      error ??= err;
+    } finally {
+      this.finishing--;
+    }
+    // While S3 is down that's true of every mutation that deletes a file: one line a minute says it.
+    if (left.length && error && performance.now() - this.leftoverLogged > 60_000) {
+      this.leftoverLogged = performance.now();
+      this.log.warn(
+        `Files: couldn't delete the bytes of ${left.length} deleted file(s) from ${this.files.backend.description} (${error instanceof Error ? error.message : String(error)}). ` +
+          `Trying again within ${SWEEP_INTERVAL_MS / 60_000} minutes.`,
+      );
+    }
+    return files.length - left.length;
+  }
+
+  private async deleteBytes(files: Leftover[], sweeping: boolean): Promise<{ left: Leftover[]; error?: unknown }> {
+    const { backend } = this.files;
+    let live = new Set<string>();
+    const ids = files.filter((f) => !f.staged).map((f) => f.id);
+    if (backend.remote && ids.length) {
+      // The last look before something that can't be undone. A file is there again if the database lost the commit, say to a failover.
+      try {
+        live = await this.withReader((tx) => this.files.existing(tx, ids));
+      } catch (error) {
+        return { left: files, error };
+      }
+    }
+    const done = new Set<Leftover>();
+    const { error } = await this.afterCommit.run(
+      files
+        .filter((f) => f.staged || !live.has(f.id))
+        .map((file) => async () => {
+          if (file.staged) await backend.direct?.remove(file.id);
+          else await backend.remove(file.id);
+          done.add(file);
+          if (file.noted) this.forgetSoon(file.id);
+        }),
+    );
+    // A note about a file that exists is wrong. Only the sweep says so: until then, that read may have been behind the commit.
+    if (sweeping) for (const f of files) if (live.has(f.id)) (done.add(f), this.forgetSoon(f.id));
+    return { left: files.filter((f) => !done.has(f) && !f.staged), error };
+  }
+
+  /** Many together, since each write costs the same. After a crash meanwhile, the sweep deletes the same bytes again, which does no harm. */
+  private forgetSoon(id: string) {
+    this.removed.push(id);
+    if (this.removed.length >= FILES_AT_ONCE) void this.forgetRemoved();
+    else this.forgetTimer ??= setTimeout(() => void this.forgetRemoved(), FORGET_AFTER_MS);
+  }
+
+  private async forgetRemoved() {
+    if (this.forgetTimer) clearTimeout(this.forgetTimer);
+    this.forgetTimer = null;
+    const ids = this.removed.splice(0);
+    if (!ids.length || this.stopped) return;
+    try {
+      await this.withWriter((tx) => this.files.forgetDeleted(tx, ids));
+    } catch {}
   }
 
   /** generateUploadUrl(): the Convex-style POST URL; with { direct: true }, a DirectUploadUrl. */
@@ -1692,7 +1943,7 @@ export class Runtime {
       return existing;
     }
     const r = await this.files.reservation(state.tx, id);
-    if (!r || r.size === CONFIRMED) {
+    if (!r || r.size === CONFIRMED || r.size === DELETED) {
       throw new OnebaseError(`confirmUpload(): no upload "${id}". Its URL may have expired; get a new one from generateUploadUrl({ direct: true }).`);
     }
     if (r.size === -1) throw new OnebaseError(`confirmUpload(): upload "${id}" is still in progress.`);
@@ -1724,7 +1975,7 @@ export class Runtime {
       // The staging URL can't be revoked; the reservation stays (marked) so the sweep deletes
       // whatever is PUT there later. The file itself is only ever read from its own key.
       await this.files.markConfirmed(state.tx, id);
-      state.afterCommit.push(() => direct.remove(id).catch(() => {}));
+      state.afterCommit.push({ id, staged: true });
     } else {
       await this.files.dropReservation(state.tx, id);
     }
@@ -1756,6 +2007,23 @@ export class Runtime {
       if (gone.length) await this.withWriter((tx) => this.files.dropExpiredReservations(tx, gone, now));
       removed += gone.length;
       if (gone.length < ids.length || this.stopped) return removed;
+    }
+  }
+
+  /** Deletes the bytes of deleted files that are still there: S3 couldn't be reached then, or the server stopped. */
+  async sweepDeleted(): Promise<void> {
+    if (this.sweeping) return; // S3 may take longer than until the next one
+    this.sweeping = true;
+    try {
+      for (let after = ""; !this.stopped && !this.draining; ) {
+        const ids = await this.withReader((tx) => this.files.deletedFiles(tx, after));
+        // One that can't be deleted doesn't keep the others; when none can, it's S3.
+        if (!ids.length || !(await this.finish(ids.map((id) => ({ id, noted: true })), true))) return;
+        after = ids[ids.length - 1]!;
+      }
+    } finally {
+      await this.forgetRemoved();
+      this.sweeping = false;
     }
   }
 
@@ -1861,7 +2129,7 @@ export class Runtime {
     const id = this.identityFor(mount, identity);
     const { tx } = state;
     const reads: Exec = {
-      all: (sql, params) => turns.read(() => tx.all(sql, params)),
+      all: (sql, params, choose) => turns.read(() => tx.all(sql, params, choose)),
       get: (sql, params) => turns.read(() => tx.get(sql, params)),
       run: (sql, params) => turns.write(() => tx.run(sql, params)),
     };
@@ -2288,9 +2556,11 @@ export class Runtime {
       limit ? this.withinLimit("mutation", limit, (deadline) => attempt(deadline.exec(tx))) : attempt(tx),
     );
     if (revoked.length) this.notifyRevoked(revoked);
-    for (const fn of afterCommit) await fn();
     if (scheduled) this.pokeScheduler();
-    if (writes.length) await this.notifyCommit({ writes, settle: opts.settle });
+    const told = writes.length ? this.notifyCommit({ writes, settle: opts.settle }) : null;
+    // Everyone has heard of it, whatever happens now.
+    if (afterCommit.length) void this.finish(afterCommit);
+    if (told) await told;
     return value;
   }
 
@@ -2325,6 +2595,48 @@ export class Runtime {
   /** adminRead(), as withSharedReader(). */
   adminReadShared<T>(name: string, body: (db: DatabaseImpl, tx: Exec) => Promise<T>): Promise<T> {
     return this.withSharedReader(name, (tx) => body(this.newDb(tx, {}, TableScope.admin), tx));
+  }
+
+  /**
+   * A page of a table for the dashboard. One that may read all of a large table is read on a query
+   * worker, if there are any, so the app isn't held up meanwhile.
+   */
+  async adminDocuments(args: DocumentsArgs): Promise<unknown> {
+    if (this.queryPool && readsWholeTable(args) && (await this.isLarge(args.table))) {
+      const outcome = await this.scan(args);
+      if (outcome?.ok) return JSON.parse(outcome.json);
+      if (outcome && "error" in outcome) throw outcome.error;
+    }
+    return this.adminRead((db) => documentsPage(db, args));
+  }
+
+  private isLarge(table: string): Promise<boolean> {
+    return this.adminRead(async (_db, tx) => {
+      const row = await tx.get(`SELECT COUNT(*) AS n FROM (SELECT 1 FROM documents WHERE tbl = ? LIMIT ${LARGE_TABLE})`, [table]);
+      return Number(row?.n) === LARGE_TABLE;
+    });
+  }
+
+  /** The dashboard's scan in progress, and those after it by what they read. */
+  private scanning: Promise<unknown> = Promise.resolve();
+  private readonly scansWaiting = new Map<string, Promise<QueryOutcome | undefined>>();
+
+  /**
+   * Reads a page on a query worker, one at a time however many dashboards are open. Equal pages that
+   * haven't started are read once: they'll see every commit made before they were asked for.
+   */
+  private scan(args: DocumentsArgs): Promise<QueryOutcome | undefined> {
+    const key = JSON.stringify(args);
+    let scan = this.scansWaiting.get(key);
+    if (!scan) {
+      scan = this.scanning.then(() => {
+        this.scansWaiting.delete(key);
+        return this.queryPool?.run({ name: "The dashboard's page", args, identity: null, documents: true }, 0);
+      });
+      this.scansWaiting.set(key, scan);
+      this.scanning = scan.catch(() => {});
+    }
+    return scan;
   }
 
   private broadcastMessages(state: TxState): string[] {
@@ -2436,6 +2748,7 @@ export class Runtime {
     // On each heartbeat (shared databases), also catch up on a deploy whose broadcast was missed (say, while reconnecting).
     await this.scheduler.start(() => void this.syncDeployment());
     this.schedulerStarted = true;
+    if (this.recheckDue) this.recheckSoon();
     // Old jobs and unconfirmed direct uploads: at startup, then every 10 minutes. Never fails startup.
     const sweep = () => {
       void this.scheduler.forgetOld();
@@ -2443,8 +2756,10 @@ export class Runtime {
         .then((n) => n && this.log.info(`Uploads: deleted ${n} unconfirmed upload(s).`))
         .catch((err) => this.log.error(`Uploads: ${err instanceof Error ? err.message : String(err)}`));
     };
+    const sweepDeleted = () => void this.sweepDeleted().catch((err) => this.log.error(`Files: ${err instanceof Error ? err.message : String(err)}`));
     sweep();
-    this.uploadSweeper = setInterval(sweep, SWEEP_INTERVAL_MS);
+    sweepDeleted();
+    this.uploadSweeper = setInterval(() => (sweep(), sweepDeleted()), SWEEP_INTERVAL_MS);
     this.uploadSweeper.unref?.();
     await this.startCrons();
   }
@@ -2469,6 +2784,9 @@ export class Runtime {
       if (Date.now() - from >= (this.calls.mutating > 0 ? ms : othersMs)) return false;
       await new Promise((r) => setTimeout(r, 20));
     }
+    const until = Math.min(from + othersMs, Date.now() + FINISH_MS);
+    while (this.finishing > 0 && Date.now() < until) await new Promise((r) => setTimeout(r, 20));
+    if (this.removed.length) await Promise.race([this.forgetRemoved(), new Promise((r) => setTimeout(r, Math.max(0, until - Date.now())))]);
     return true;
   }
 
@@ -2484,6 +2802,8 @@ export class Runtime {
 
   stop() {
     this.stopped = true;
+    this.afterCommit.stop();
+    if (this.forgetTimer) clearTimeout(this.forgetTimer);
     this.actionPool?.stop();
     this.queryPool?.stop();
     this.cronRunner?.stop();

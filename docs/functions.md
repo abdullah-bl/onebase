@@ -39,6 +39,8 @@ This applies on SQLite only. With Postgres, MySQL or Turso, other instances lear
 
 A query that reads the clock or a random source (`Date.now()`, `new Date()`, `Math.random()`, `performance.now()`, `crypto.randomUUID()` or `crypto.getRandomValues()`) runs for every read, so its one-off results stay as fresh as before. onebase can't see other things a query might depend on, such as a file, an environment variable or a module-level variable. A result based on those stays until a write or deploy drops it, which is also how a subscribed query behaves.
 
+There is one difference for a subscribed query that read no documents, such as one that only looks at who is signed in. No write can change its result, except through something onebase can't see (or the clock), so it re-runs for other clients' writes at most once a second. A module-level variable that changed can reach its subscribers up to a second after the write. The client that made the write still gets its own queries' results together with the write's, and signing in or out takes effect at once.
+
 ### Live queries on worker threads
 
 After a write, every live query it affects runs again (after a deploy, every live query there is). The write only waits for its own client's queries. The rest re-run in the background, but on the main thread. With many per-user subscriptions to one query, say 2,000 users each watching their own feed, that can be tens of milliseconds of main-thread work per write.
@@ -54,6 +56,8 @@ Each worker loads its own copy of your code and opens its own read-only connecti
 `ONEBASE_QUERY_WORKERS` sets how many workers there may be. The default is 2, or 1 on a machine with two cores and none with one. `0` keeps every query on the main thread. More than 2 gets a very large fan-out to its subscribers sooner, but takes little more off the main thread.
 
 A query on a worker can do everything a query can, with the same results and errors. Like action workers, each has its own copy of your modules, so a module-level variable a query reads isn't shared with the main thread. It also gets the same read limit and the same time limit. One that runs past its time limit is stopped with its worker, even in the middle of `while (true) {}`. A new worker takes its place.
+
+The dashboard uses a query worker too, to [sort or filter a large table](./dashboard.md#finding-data), one page at a time.
 
 Two cases run on the main thread from then on: a query that uses a function handle, and every query if the workers can't load your code (with a warning). After a deploy, or a change to environment variables, no result from the old code is delivered: queries running on the old code's workers run again on the new code.
 

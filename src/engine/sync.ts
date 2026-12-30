@@ -24,6 +24,8 @@ const BACKGROUND_SLICE_MS = 8;
 const DEPLOY_BATCH_SHARED = 32;
 /** With runs that wait together sharing a transaction (read-groups.ts), it takes more of them to fill those. */
 const BACKGROUND_BATCH_GROUPED = 64;
+/** A live query that reads no documents re-runs in the background this often at most (see SubscriptionManager.soon). */
+const UNREAD_EVERY_MS = 1000;
 
 const QUERY_CACHE_MB = 64;
 /** Rough memory for a cached entry's bookkeeping (measured as process RSS), and each read it files, on top of its key and result. */
@@ -92,6 +94,8 @@ type Entry = {
   owners: Map<object, number>;
   /** A commit affected it and it hasn't re-run yet: its result must not answer anyone new. */
   stale: boolean;
+  /** When its latest run started. */
+  ranAt: number;
   readSet: ReadSet | null;
   /**
    * The latest value as JSON, or the update as JSON when the latest run failed. The value itself
@@ -292,6 +296,8 @@ export class SubscriptionManager {
   /** Entries waiting for a background re-run. */
   private backlog = new Set<Entry>();
   private pumping = false;
+  /** Entries that read no documents, waiting for the re-run they share after a second's writes. */
+  private unread = new Set<Entry>();
   /** Entries whose result is still the replaced code's, until they have run on the new code. */
   private outdated = new Set<Entry>();
   private onceUpToDate: (() => void)[] = [];
@@ -331,7 +337,7 @@ export class SubscriptionManager {
   private create(key: string, name: string, args: unknown, identity: UserIdentity | null, source: CallSource) {
     const entry: Entry = {
       cached: false, older: null, newer: null,
-      key, name, args, identity, shared: this.anonymous.has(name), source, listeners: new Map(), owners: new Map(), stale: false,
+      key, name, args, identity, shared: this.anonymous.has(name), source, listeners: new Map(), owners: new Map(), stale: false, ranAt: 0,
       readSet: null, lastJson: null, ok: false, running: null, dirty: false, urgent: false, execution: null, pending: [], keys: [], bytes: 0,
     };
     this.entries.set(key, entry);
@@ -366,6 +372,8 @@ export class SubscriptionManager {
         this.keep(entry, null);
         entry.ok = false;
         if (!entry.running) void this.refresh(entry);
+      } else if (entry.stale) {
+        this.later(entry); // someone new doesn't wait out the second (see soon)
       }
       const json = entry.lastJson;
       if (json !== null) entry.ok ? listener(jsonUpdate(json), json) : listener(JSON.parse(json));
@@ -507,6 +515,7 @@ export class SubscriptionManager {
   private async execute(entry: Entry, background = false) {
     entry.pending = [];
     entry.stale = false;
+    entry.ranAt = performance.now();
     this.executing.add(entry);
     this.counts.runs++;
     const reads: ReadSet = { ids: new Set(), ranges: [] };
@@ -641,12 +650,35 @@ export class SubscriptionManager {
         started = target.running;
       }
       if (settle === "all" || (settle && target.owners.has(settle))) waiting.push(started ?? this.refresh(target));
-      else if (!started) this.later(target);
+      else if (!started) this.soon(target);
     }
     // What the old code read doesn't tell what the new code reads: a caller waits for all of its
     // queries that haven't run on the new code yet, whatever it wrote.
     if (settle) for (const e of this.outdated) if (settle === "all" || e.owners.has(settle)) waiting.push(e.running ?? this.refresh(e));
     await Promise.all(waiting);
+  }
+
+  /**
+   * later(), but an entry that read no documents and ran less than a second ago waits, and one
+   * re-run serves all the writes until then. No write changes its answer: it re-runs for what
+   * onebase can't see, a module-level variable say. When a query only looks at who is asking, that
+   * is a run for every user online after every write. One that failed never waits: what it read
+   * before failing isn't always known.
+   */
+  private soon(entry: Entry) {
+    const rs = entry.readSet;
+    const waits = entry.ok && rs?.ids.size === 0 && rs.ranges.length === 0 && !entry.running && performance.now() - entry.ranAt < UNREAD_EVERY_MS;
+    if (!waits) return this.later(entry);
+    entry.stale = true;
+    if (!this.unread.size) {
+      const timer = setTimeout(() => {
+        const due = [...this.unread];
+        this.unread.clear();
+        for (const e of due) if (e.stale) this.later(e); // not if it has run since
+      }, UNREAD_EVERY_MS);
+      (timer as any).unref?.();
+    }
+    this.unread.add(entry);
   }
 
   /** Marks an entry out of date and queues its re-run. */

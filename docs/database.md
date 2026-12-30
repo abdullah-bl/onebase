@@ -31,7 +31,17 @@ ctx.db
 | `.unique()` | the only match or `null`; throws if more than one matches |
 | `.paginate({ numItems, cursor })` | `{ page, isDone, continueCursor }` |
 
-You can also loop with `for await (const post of ctx.db.query("posts")) { ... }`.
+You can also loop with `for await (const post of ctx.db.query("posts")) { ... }`. Use it to stop as soon as you have what you need:
+
+```ts
+const found = [];
+for await (const post of ctx.db.query("posts").order("desc")) {
+  if (matches(post)) found.push(post);
+  if (found.length === 10) break;
+}
+```
+
+In a query on SQLite, such a loop reads documents as it needs them: 256 first, then more at a time. Those it hasn't read when you stop cost nothing and don't count towards the [read limit](./functions.md#read-and-write-limits). Everywhere else it reads every match before it starts, like `.collect()`: in mutations, on Postgres, MySQL and libSQL, in text search, and with a `.filter()` that another index can answer or that isn't read in creation order. Use `.take(n)` or `.paginate()` there if you don't need them all.
 
 ## Indexes
 

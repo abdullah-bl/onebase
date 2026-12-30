@@ -11,12 +11,13 @@ import type { Database } from "bun:sqlite";
 import { functionPathSymbol, getFunctionName, isFunctionHandle, type FunctionLike } from "../api";
 import { isRegisteredFunction, type RegisteredFunction, type UserIdentity } from "../server";
 import { toWire } from "./action-wire";
+import { documentsPage, type DocumentsArgs } from "./admin-documents";
 import { addLine, type LogLine } from "./calllog";
 import { buildCatalog, TableScope, type Catalog } from "./catalog";
 import { checkArgs, checkReturn, indexCode, lookupFunction, type IndexedCode, type MountCode } from "./code";
 import { DatabaseImpl, OnebaseError, readerView, type ReadSet } from "./database";
 import { sqliteDialect } from "./dialect";
-import { openSqliteReader, whileOpen, type Exec, type Row } from "./driver";
+import { allNow, openSqliteReader, whileOpen, type Exec, type Row } from "./driver";
 import { fileMetadata } from "./files";
 import { currentFunction, installGuards } from "./guard";
 import { hookState, readProgress } from "./hooks";
@@ -67,12 +68,13 @@ export async function serveQueries(init: Init, load: (source: Init["source"]) =>
     return post({ t: "failed", error: err instanceof Error ? err.message : String(err) });
   }
 
+  const noWrites = (): never => {
+    throw new OnebaseError("Queries are read-only.");
+  };
   const reader: Exec = {
-    all: async (sql, params = []) => sqlite.query(sql).all(...(params as any[])) as Row[],
+    all: async (sql, params = [], choose) => allNow(sqlite, sql, params, choose),
     get: async (sql, params = []) => (sqlite.query(sql).get(...(params as any[])) as Row | null) ?? null,
-    run: async () => {
-      throw new OnebaseError("Queries are read-only.");
-    },
+    run: async () => noWrites(),
   };
 
   /** One query run: everything its ctx needs to report back. */
@@ -199,6 +201,11 @@ export async function serveQueries(init: Init, load: (source: Init["source"]) =>
     const output: LogLine[] = [];
     sqlite.run("BEGIN");
     try {
+      if (job.documents) {
+        const db = new DatabaseImpl({ tx: reader, dialect: sqliteDialect, catalog: code.catalog, scope: TableScope.admin, nextCreationTime: noWrites });
+        const json = valueJson(await documentsPage(db, job.args as DocumentsArgs));
+        return post({ t: "done", job: job.job, ok: true, json, readSet: run.readSet, lines: output });
+      }
       const fn = code.functions.get(job.name);
       if (!fn || fn.type !== "query") throw new OnebaseError(`"${job.name}" isn't a query in this worker's copy of the code.`);
       const mount = code.componentFunctions.get(job.name)?.mount ?? null;
@@ -209,9 +216,7 @@ export async function serveQueries(init: Init, load: (source: Init["source"]) =>
           tx,
           dialect: sqliteDialect,
           catalog: code.catalog,
-          nextCreationTime: () => {
-            throw new OnebaseError("Queries are read-only.");
-          },
+          nextCreationTime: noWrites,
           readSet: run.readSet,
           budget,
         });

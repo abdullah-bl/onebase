@@ -53,6 +53,9 @@ export function surviveStrayErrors(log: (message: string) => void): () => void {
 /** The real fetch, for onebase's own network calls made inside a mutation (e.g. the libSQL driver). */
 export const unguardedFetch: typeof fetch = globalThis.fetch.bind(globalThis);
 
+/** The real clock, for onebase's own timing: a query isn't impure for being timed. */
+export const unguardedNow: () => number = performance.now.bind(performance);
+
 let installed = false;
 
 function markImpure() {

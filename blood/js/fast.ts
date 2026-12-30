@@ -578,9 +578,10 @@ class Mutation implements Write {
   /** As the end of onebase's transact(). */
   private async tell() {
     if (this.signedOut?.length) runtime.notifyRevoked(this.signedOut);
-    for (const fn of this.later ?? []) await fn();
     if (this.scheduled) runtime.pokeScheduler();
-    if (this.writes.length) await runtime.notifyCommit({ writes: this.writes, settle: undefined });
+    const told = this.writes.length ? runtime.notifyCommit({ writes: this.writes, settle: undefined }) : null;
+    if (this.later?.length) void runtime.finish(this.later);
+    if (told) await told;
   }
 
   private answer() {

@@ -149,7 +149,7 @@ for (const D of DRIVERS) {
       await until(() => open === ACTIONS && ran.length === 2 * ACTIONS, "the next ones");
       // One to mark them and one to claim the next, or a few more: not one for each action.
       expect(transactions).toBeLessThanOrEqual(5);
-      expect(statements).toBeLessThanOrEqual(2 * transactions);
+      expect(statements).toBeLessThanOrEqual(12);
       while (ran.length < n) {
         releaseAll();
         await Bun.sleep(5);

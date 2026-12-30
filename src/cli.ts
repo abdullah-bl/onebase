@@ -16,7 +16,7 @@ import { LocalBlobs } from "./engine/files";
 import { parseRateLimit, parseSize } from "./engine/http";
 import { CALL_LIMIT_ENV } from "./engine/limits";
 import type { AuthConfig } from "./engine/jwt";
-import type { Modules } from "./engine/runtime";
+import { consoleLogger, type Modules } from "./engine/runtime";
 import { loadEnv, withoutBunEnv } from "./env";
 import { envCommand } from "./env-command";
 import { loadProject, projectEntry, type Project } from "./project";
@@ -301,7 +301,7 @@ async function backupCommand(opts: ReturnType<typeof options>) {
   const driver = new SqliteDriver(dbPath);
   try {
     const blobs = opts.files ? undefined : new LocalBlobs(join(opts.data, "files"));
-    const r = await backupNow(driver, url, Number(opts["backup-keep"]), blobs, Number(opts["backup-keep-daily"]));
+    const r = await backupNow(driver, url, Number(opts["backup-keep"]), blobs, Number(opts["backup-keep-daily"]), { log: consoleLogger });
     console.log(`Uploaded ${r.key} (${(r.bytes / 1024).toFixed(1)} KB)${r.filesUploaded ? ` and ${r.filesUploaded} file(s)` : ""}.`);
   } finally {
     await driver.close();
@@ -383,7 +383,9 @@ async function devCommand(opts: ReturnType<typeof options>, argv: string[]) {
   const childEnv = COMPILED ? { ...process.env } : withoutBunEnv(process.env);
   let child: ReturnType<typeof Bun.spawn> | null = null;
 
+  let restarts = 0;
   const restart = async (reason?: string) => {
+    const turn = ++restarts;
     try {
       const changed = await codegen(dir);
       if (changed.length) console.log(`\x1b[2mcodegen: updated ${changed.map((f) => relative(process.cwd(), f)).join(", ")}\x1b[0m`);
@@ -394,6 +396,7 @@ async function devCommand(opts: ReturnType<typeof options>, argv: string[]) {
       child.kill();
       await child.exited;
     }
+    if (turn !== restarts) return; // saved again meanwhile: that restart starts the server, once
     if (reason) console.log(`\x1b[2m${reason} changed, restarting…\x1b[0m`);
     child = Bun.spawn([...selfCommand(), ...childArgs], { stdio: ["inherit", "inherit", "inherit"], env: childEnv });
   };

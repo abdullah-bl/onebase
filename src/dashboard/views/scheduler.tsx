@@ -1,7 +1,7 @@
 /** @jsxImportSource preact */
 import { useEffect, useState } from "preact/hooks";
 import { call, on, refreshScheduler, type Cron } from "../api";
-import { Badge, Empty, Icon, ago, confirmAction, errorText, fullTime, preview, runCronNow, throttle, toast, useLive, useTick } from "../ui";
+import { Badge, Empty, Icon, ago, confirmAction, errorText, fullTime, preview, refresher, runCronNow, toast, useLive, useTick } from "../ui";
 
 type Job = { id: string; fn: string; args: unknown; runAt: number; state: string; error: string | null };
 
@@ -27,11 +27,11 @@ export function SchedulerView({ state: routeState, go }: { state?: string; go: (
     void load();
     if (!scheduler) void refreshScheduler();
     // Jobs change when functions run; refresh on any call from the scheduler or crons.
-    const refresh = throttle(() => void load(), 1000);
+    const refresh = refresher(load, 1000);
     const off = on("call", (r) => {
       if (r.source === "scheduler" || r.source === "cron") refresh();
     });
-    const t = setInterval(load, 10_000);
+    const t = setInterval(refresh, 10_000);
     return () => {
       off();
       clearInterval(t);

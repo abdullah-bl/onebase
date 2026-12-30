@@ -343,6 +343,15 @@ export const MAX_SEARCH_RESULTS = 1024;
 export const MAX_PAGE_SIZE = 8192;
 
 export const searchIndexName = (table: string, index: string) => indexIdent("sx", table, index);
+const searchFiltersName = (table: string, index: string) => indexIdent("sf", table, index);
+
+/**
+ * Whether a search index's filter values get an index of their own. Reading them from a document means
+ * parsing all of it, which takes about 0.1 ms with an embedding inside, for every document that matches.
+ * Small documents gain little and would pay for it on every write.
+ */
+const indexesFilters = (d: Dialect, tableDef: any, index: SearchIndexDef) =>
+  Boolean(d.searchFilters && index.filterFields.length && tableDef?.vectorIndexes?.length);
 
 /** Words in a search string (letters, digits and combining marks), at most 16. */
 export function searchTerms(text: string): string[] {
@@ -851,15 +860,32 @@ class QueryImpl {
     for (const f of this.filters) where.push(compiler.bool(f));
     if (sql.rankTakesQuery) params.push(query);
     const capped = Math.min(limit, (this.db.budget?.readsLeft() ?? Infinity) + 1);
-    const rows = await this.db.tx.all(
-      `SELECT id, ct, doc FROM ${sql.from} WHERE ${where.join(" AND ")} ORDER BY ${sql.rank}, ct DESC, id LIMIT ${Math.floor(capped)} OFFSET ${offset}`,
-      params,
-    );
+    const select = (from: string, conds: string[]) =>
+      this.db.tx.all(
+        `SELECT id, ct, doc FROM ${from} WHERE ${conds.join(" AND ")} ORDER BY ${sql.rank}, ct DESC, id LIMIT ${Math.floor(capped)} OFFSET ${offset}`,
+        params,
+      );
+    const rows = await this.searchRows(search, sql.from, where, select);
     this.db.budget?.read(rows.length);
     return {
       docs: rows.map((row) => ({ _id: row.id, _creationTime: Number(row.ct), ...d.parseDoc(row.doc) }) as Doc),
       keyAt: (i: number): unknown[] => ["search", offset + i + 1],
     };
+  }
+
+  /** Runs runSearch()'s SQL, on SQLite reading the values it filters by from their index if there is one. */
+  private async searchRows(search: Search, from: string, where: string[], select: (from: string, where: string[]) => ReturnType<Exec["all"]>) {
+    const { dialect: d } = this.db;
+    if (search.eq.length && this.db.indexesFilters(this.table, search.index)) {
+      const named = `JOIN documents ${d.indexedBy!(searchFiltersName(this.table, search.index.name))}`;
+      try {
+        return await select(from.replace("JOIN documents", () => named), [...where, d.searchFilters!.condition]);
+      } catch (err) {
+        // As in rows(): a call that was running when a deploy dropped the index.
+        if (!/no such index|no query solution/.test(err instanceof Error ? err.message : "")) throw err;
+      }
+    }
+    return select(from, where);
   }
 
   private recordRead(scanned: { keys: string[]; after?: unknown[]; until?: unknown[] }) {
@@ -1000,6 +1026,10 @@ export class DatabaseImpl {
   }
 
   private readonly warned: Set<string>;
+
+  indexesFilters(table: string, index: SearchIndexDef): boolean {
+    return indexesFilters(this.dialect, this.tableDef(table), index);
+  }
 
   searchIndex(table: string, indexName: string): SearchIndexDef {
     const indexes = (this.tableDef(table)?.searchIndexes ?? []) as SearchIndexDef[];
@@ -1421,6 +1451,11 @@ export async function applySchema(
     for (const index of ((def as any).searchIndexes ?? []) as SearchIndexDef[]) {
       const name = searchIndexName(table, index.name);
       wanted.set(name, dialect.searchIndex(name, table, index.searchField));
+      if (indexesFilters(dialect, def, index)) {
+        const filters = searchFiltersName(table, index.name);
+        const sql = dialect.searchFilters!.index(filters, table, index.filterFields);
+        wanted.set(filters, { def: sql, create: [sql] });
+      }
     }
     for (const index of ((def as any).vectorIndexes ?? []) as VectorIndexDef[]) {
       const name = vectorIndexName(table, index.name);

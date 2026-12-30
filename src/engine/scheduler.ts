@@ -11,8 +11,6 @@ import type { Runtime } from "./runtime";
  * its own slots and they never hold up a mutation.
  */
 const MAX_RUNNING_JOBS = 20;
-/** The same for everything but mutations on a shared database (Postgres, MySQL, libSQL). Each instance has this many. */
-const MAX_RUNNING_ACTIONS_SHARED = 100;
 /** Finished, failed and canceled jobs are kept this long. */
 const KEEP_FINISHED_MS = 7 * 86400_000;
 
@@ -69,7 +67,7 @@ export class Scheduler {
 
   /** Free slots for jobs of this kind. */
   private room(kind: Kind) {
-    let n = kind === "other" && this.runtime.driver.shared ? MAX_RUNNING_ACTIONS_SHARED : MAX_RUNNING_JOBS;
+    let n = MAX_RUNNING_JOBS;
     for (const k of this.runningJobs.values()) if (k === kind) n--;
     return n;
   }

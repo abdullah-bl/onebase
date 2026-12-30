@@ -13,6 +13,8 @@ import { DRIVERS, openRuntime, quiet } from "./helpers";
 
 /** Scheduled mutations at once. */
 const MUTATIONS = 20;
+/** Actions (and queries) at once. */
+const ACTIONS = 20;
 const schema = defineSchema({ notes: defineTable({ text: v.string() }) });
 
 let ran: string[] = [];
@@ -76,8 +78,6 @@ async function until(done: () => boolean | Promise<boolean>, what: string) {
 
 for (const D of DRIVERS) {
   describe(`${D.name} > scheduler`, () => {
-    /** Actions (and queries) at once. */
-    const ACTIONS = D.name === "sqlite" ? 20 : 100;
     let dir: string;
     let driver: Driver;
     let runtime: Runtime;
@@ -313,7 +313,7 @@ for (const D of DRIVERS) {
               updates.push([sql, params]);
               const before = mysql ? await rowsRead() : 0;
               const result = await tx.run(sql, params);
-              if (mysql) expect((await rowsRead()) - before).toBeLessThan(400); // of 3,002, for up to 100 ids
+              if (mysql) expect((await rowsRead()) - before).toBeLessThan(400); // of 3,002
               return result;
             };
             return fn({ ...tx, run });

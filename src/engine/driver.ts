@@ -3,11 +3,14 @@
 
 import { Database } from "bun:sqlite";
 import { mkdirSync, statSync } from "node:fs";
+import os from "node:os";
 import { dirname } from "node:path";
 import { describeFullDisk, diskRoom, StorageFullError } from "./disk";
 import { mysqlDialect, newId, postgresDialect, sqliteDialect, vector32, vectorDistanceCos, type Dialect } from "./dialect";
 import { alreadyFinished, unguardedFetch } from "./guard";
-import { VectorCache, withVectorCache } from "./vectors";
+import { memoryGauge } from "./memory";
+import { VectorScanner, type VectorScan } from "./vector-scan";
+import { AT_ONCE, VectorCache, withVectorCache } from "./vectors";
 
 export type Row = Record<string, any>;
 
@@ -183,8 +186,16 @@ const FULL_FOR_MS = 60_000;
 /** A group commit closes after this many writes or this long, even while more are waiting. */
 const GROUP_MAX_WRITES = 512;
 const GROUP_MAX_MS = 20;
-/** How much memory vector indexes may use, unless ONEBASE_VECTOR_MEMORY_MB says otherwise (0: none, SQL ranks them). */
+/** How much memory vector indexes may use, unless ONEBASE_VECTOR_MEMORY_MB says otherwise (0: none, they're searched in the file). */
 const VECTOR_MEMORY_MB = 2048;
+/** On a small server they leave this much for everything else: a server that runs out of memory is killed. */
+const OTHER_MEMORY_MB = 192;
+
+/** The default, in MB: `limit` is the machine's memory in bytes, or less where a limit is set on the server. */
+export function defaultVectorMemory(limit = Math.min(os.totalmem(), memoryGauge()?.()?.limit ?? Infinity)): number {
+  const mb = limit / 2 ** 20;
+  return Math.min(VECTOR_MEMORY_MB, Math.max(mb - OTHER_MEMORY_MB, mb / 4));
+}
 
 /** A number from the environment, or null when it isn't set to one. */
 export function envNumber(name: string): number | null {
@@ -204,9 +215,10 @@ const SQLITE_MMAP_MB = 256;
 
 /** Turns on memory-mapped reads for one connection (see SQLITE_MMAP_MB). */
 function useMmap(db: Database) {
-  const mb = envNumber("ONEBASE_SQLITE_MMAP_MB") ?? SQLITE_MMAP_MB;
-  db.run(`PRAGMA mmap_size = ${Math.floor(mb * 2 ** 20)}`);
+  db.run(`PRAGMA mmap_size = ${mmapBytes()}`);
 }
+
+const mmapBytes = () => Math.floor((envNumber("ONEBASE_SQLITE_MMAP_MB") ?? SQLITE_MMAP_MB) * 2 ** 20);
 
 /** The vector functions libSQL has built in, so vector indexes use the same SQL on both. */
 function addVectorFunctions(db: Database) {
@@ -251,6 +263,8 @@ export function worthVacuuming(space: SqliteSpace): boolean {
 export class SqliteDriver implements Driver {
   readonly dialect: Dialect;
   readonly vectors: VectorCache | null;
+  /** Searches the vector indexes that aren't in memory. Null without workers, and for a database that's in memory itself: only this connection can read it. */
+  readonly scanner: VectorScanner | null;
   readonly kind = "sqlite";
   readonly shared = false;
   readonly pipelined = true;
@@ -278,9 +292,14 @@ export class SqliteDriver implements Driver {
   private lastFull = -Infinity;
 
   constructor(readonly path: string) {
-    const vectorMb = envNumber("ONEBASE_VECTOR_MEMORY_MB") ?? VECTOR_MEMORY_MB;
-    this.vectors = vectorMb > 0 ? new VectorCache(vectorMb * 2 ** 20, envNumber("ONEBASE_VECTOR_WORKERS") ?? undefined) : null;
-    this.dialect = this.vectors ? withVectorCache(this.vectors) : sqliteDialect;
+    const vectorMb = envNumber("ONEBASE_VECTOR_MEMORY_MB") ?? defaultVectorMemory();
+    const vectorWorkers = envNumber("ONEBASE_VECTOR_WORKERS") ?? undefined;
+    this.vectors = vectorMb > 0 ? new VectorCache(vectorMb * 2 ** 20, vectorWorkers) : null;
+    this.scanner = path === ":memory:" || vectorWorkers === 0 ? null : new VectorScanner(path, mmapBytes(), () => this.checkpoint());
+    this.dialect = {
+      ...(this.vectors ? withVectorCache(this.vectors) : sqliteDialect),
+      scanVectors: (tx, scan) => this.scanVectors(tx, scan),
+    };
     if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
     this.writer = new Database(path, { create: true, strict: true });
     // Only takes effect before the first table exists; `onebase vacuum` turns it on for older files.
@@ -327,6 +346,24 @@ export class SqliteDriver implements Driver {
     } finally {
       own.close();
     }
+  }
+
+  /** A search of a vector index that isn't in memory, on a worker. Null for one so small that it's quicker right here. */
+  private async scanVectors(tx: Exec, scan: VectorScan) {
+    if (!this.scanner?.usable || !(await tx.get(`SELECT 1 FROM "${scan.name}" LIMIT 1 OFFSET ${AT_ONCE}`))) return null;
+    const results = this.scanner.run(scan).then((found) => {
+      if (found?.read != null) this.vectors?.counted(scan.name, found.read);
+      return found && found.hits;
+    });
+    return { results };
+  }
+
+  /** Moves what it can of the log into the file, so that the next write starts the log over unless someone still reads from it. */
+  private async checkpoint() {
+    await this.writes.run(async () => {
+      this.commitGroup();
+      this.writer.run("PRAGMA wal_checkpoint(PASSIVE)");
+    });
   }
 
   private openReader(): Database {
@@ -652,7 +689,7 @@ export class SqliteDriver implements Driver {
     try {
       await this.optimize();
     } catch {}
-    await this.vectors?.close();
+    await Promise.all([this.vectors?.close(), this.scanner?.close()]);
     if (this.reader !== this.writer) this.reader.close();
     this.writer.close();
   }

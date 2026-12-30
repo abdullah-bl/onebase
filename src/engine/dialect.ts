@@ -4,6 +4,7 @@
 
 import type { VectorIndexDef } from "../schema";
 import type { Exec } from "./driver";
+import type { VectorScan } from "./vector-scan";
 
 export const IDENT = /^[A-Za-z_][A-Za-z0-9_]*$/;
 export const FIELD_PATH = /^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$/;
@@ -74,13 +75,18 @@ export interface Dialect {
   syncVector?(tx: Exec, docId: string, entries: { name: string; vector: number[] | null }[]): Promise<void>;
   /** Ranks a vector search without vectorSql(), or returns null to leave it to vectorSql(). With `now`, it doesn't ask to wait. */
   rankVectors?(tx: Exec, name: string, index: VectorIndexDef, vector: number[], limit: number, filter: VectorMatch | null, now?: boolean): Promise<RankedVectors | null>;
+  /** Runs vectorSql() apart from the server's thread, or returns null when it should run here. */
+  scanVectors?(tx: Exec, scan: VectorScan): Promise<RankedVectors | null>;
 }
 
 /** A vector search result: `_score` is the cosine similarity, from -1 to 1. */
 export type VectorHit = { _id: string; _score: number };
 
-/** `results` may finish after the transaction has ended. `waiting`: search again, in a new transaction, once this has settled. */
-export type RankedVectors = { results: Promise<VectorHit[]> } | { waiting: Promise<void> };
+/**
+ * `results` may finish after the transaction has ended; null means that the index changed meanwhile,
+ * so search again. `waiting`: search again, in a new transaction, once this has settled.
+ */
+export type RankedVectors = { results: Promise<VectorHit[] | null> } | { waiting: Promise<void> };
 
 /** A vector search filter: a field equal to a value, or any of several filters. */
 export type VectorMatch = { op: "eq"; field: string; value: unknown } | { op: "or"; args: VectorMatch[] };

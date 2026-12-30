@@ -983,6 +983,11 @@ export class DatabaseImpl {
         .map(({ _id, distance }) => ({ _id, _score: 1 - distance }));
       return { results: Promise.resolve(ranked) };
     }
+    if (d.scanVectors && !now) {
+      const filter = match && { from: sql.from, where: conds.join(" AND "), params: params.slice(1) };
+      const scanned = await d.scanVectors(this.tx, { name: vectorIndexName(t, index.name), vector: vector as number[], limit: limit as number, filter });
+      if (scanned) return scanned;
+    }
     params.push(params[0]); // the distance again, for ORDER BY
     await d.vectorSetup?.(this.tx, limit as number);
     const rows = await this.tx.all(

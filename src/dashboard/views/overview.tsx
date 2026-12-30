@@ -1,7 +1,7 @@
 /** @jsxImportSource preact */
 import { useEffect, useMemo, useState } from "preact/hooks";
 import { call, on, refreshScheduler, type CallPoint, type FunctionMetrics, type Metrics, type SchedulerSummary } from "../api";
-import { Badge, Icon, ago, bytes, clockTime, compact, confirmAction, duration, errorText, fullTime, percent, rowLink, runCronNow, throttle, toast, useLatest, useLive, useTick } from "../ui";
+import { Badge, Icon, ago, bytes, clockTime, compact, confirmAction, duration, errorText, fullTime, percent, refresher, rowLink, runCronNow, toast, useLatest, useLive, useTick } from "../ui";
 import { CallsChart, ChartTable, LatencyChart } from "./charts";
 
 type Overview = {
@@ -539,9 +539,7 @@ export function OverviewView({ go }: { go: Go }) {
     void load();
     if (!scheduler) void refreshScheduler();
     // Table counts scan the documents table, so a busy server refreshes them on a slow clock.
-    const refresh = throttle(() => {
-      if (!document.hidden) void loadRef.current();
-    }, 10_000);
+    const refresh = refresher(() => loadRef.current(), 10_000);
     const off = on("commit", refresh);
     const timer = setInterval(refresh, 30_000);
     return () => {

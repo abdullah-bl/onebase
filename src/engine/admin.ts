@@ -11,6 +11,7 @@ import { OnebaseError } from "./database";
 import { hookState, readProgress } from "./hooks";
 import { RateLimiter } from "./http";
 import type { Runtime } from "./runtime";
+import { serveStatic, type StaticFile } from "./static";
 import type { UpdateInfo } from "../update-check";
 
 /** The dashboard's script, stylesheet and fonts (file name → base64 woff2; names carry a content hash). */
@@ -91,17 +92,6 @@ const HTML = (version: string, font?: string) => `<!doctype html>
 
 type Handler = (body: any) => Promise<unknown> | unknown;
 
-// Searching a table reads its documents one by one: this many per request, then the caller may ask to go on.
-const SEARCH_BATCH = 250;
-const MAX_SEARCHED = 5_000;
-
-/** Whether a value, or anything inside it, contains `text` (lowercase). */
-function contains(value: unknown, text: string): boolean {
-  if (value === null || value === undefined) return false;
-  if (typeof value === "object") return Object.values(value).some((v) => contains(v, text));
-  return String(value).toLowerCase().includes(text);
-}
-
 /** A pending job this late means the scheduler isn't keeping up (or nothing is running it). */
 const OVERDUE_MS = 60_000;
 
@@ -137,6 +127,9 @@ export function createAdmin(opts: {
   const { runtime } = opts;
   // Assets are cached for an hour: their URL has to change whenever they do, even within one release.
   const assetsVersion = Bun.hash(opts.assets.js + opts.assets.css).toString(36);
+  const file = (key: string, text: string, type: string): StaticFile => ({ key, version: assetsVersion, body: new Blob([text]), type, cacheControl: "public, max-age=3600" });
+  const script = file("dashboard app.js", opts.assets.js, "text/javascript; charset=utf-8");
+  const style = file("dashboard app.css", opts.assets.css, "text/css; charset=utf-8");
   const fonts = new Map(Object.entries(opts.assets.fonts ?? {}).map(([name, b64]) => [name, Buffer.from(b64, "base64")]));
   const preload = Object.keys(opts.assets.fonts ?? {}).find((name) => name.startsWith("plex-sans"));
   const keyDigest = digest(opts.key);
@@ -256,46 +249,10 @@ export function createAdmin(opts: {
 
     components,
 
-    /**
-     * One page of a table. `sort`: any field (creation time without it). `search`: only documents
-     * with that text in some value, or in `searchField`; a document's whole id finds just that one.
-     * A search reads up to MAX_SEARCHED documents, so a page can come back short, or empty, before
-     * the end: `isDone` says whether there's more to search.
-     */
-    documents: async ({ table, cursor = null, numItems = 50, order = "desc", sort, filter, search, searchField, id }) => {
-      if (typeof table !== "string") throw new OnebaseError("table is required.");
-      return runtime.adminRead(async (db) => {
-        if (id) {
-          const doc = await db.get(String(id));
-          return { page: doc ? [doc] : [], isDone: true, continueCursor: "" };
-        }
-        const text = typeof search === "string" ? search.trim() : "";
-        if (text && !searchField && db.normalizeId(table, text)) {
-          const doc = await db.get(text);
-          if (doc) return { page: [doc], isDone: true, continueCursor: "" };
-        }
-        if (filter !== undefined && filter !== null && !isPlainObject(filter)) throw new OnebaseError('Filter must be a JSON object, e.g. {"author": "ali"}.');
-        const from = (at: string | null, n: number) => {
-          const q = (sort && sort !== "_creationTime" ? db.queryBy(table, String(sort)) : db.query(table)).order(order === "asc" ? "asc" : "desc");
-          return (filter ? q.filter(filter) : q).paginate({ numItems: n, cursor: at });
-        };
-        const wanted = Math.min(Math.max(1, Number(numItems) || 50), 500);
-        if (!text) return from(cursor, wanted);
-
-        const needle = text.toLowerCase();
-        const page: Record<string, unknown>[] = [];
-        let searched = 0;
-        let at = cursor;
-        for (;;) {
-          const batch = await from(at, SEARCH_BATCH);
-          searched += batch.page.length;
-          at = batch.continueCursor;
-          for (const { _creationTime, ...doc } of batch.page) {
-            if (contains(searchField ? doc[String(searchField)] : doc, needle)) page.push({ ...doc, _creationTime });
-          }
-          if (batch.isDone || page.length >= wanted || searched >= MAX_SEARCHED) return { page, isDone: batch.isDone, continueCursor: at, searched };
-        }
-      });
+    /** One page of a table: see documentsPage(). */
+    documents: (args) => {
+      if (typeof args.table !== "string") throw new OnebaseError("table is required.");
+      return runtime.adminDocuments(args);
     },
 
     insert: ({ table, doc }) => runtime.adminWrite((db) => db.insert(table, doc)),
@@ -561,8 +518,8 @@ export function createAdmin(opts: {
     if (path === "/_admin" || path === "/_admin/") {
       return new Response(HTML(assetsVersion, preload), { headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" } });
     }
-    if (path === "/_admin/app.js") return new Response(opts.assets.js, { headers: { "Content-Type": "text/javascript; charset=utf-8", "Cache-Control": "public, max-age=3600" } });
-    if (path === "/_admin/app.css") return new Response(opts.assets.css, { headers: { "Content-Type": "text/css; charset=utf-8", "Cache-Control": "public, max-age=3600" } });
+    if (path === "/_admin/app.js") return serveStatic(req, script);
+    if (path === "/_admin/app.css") return serveStatic(req, style);
     if (path.startsWith("/_admin/fonts/")) {
       const font = fonts.get(path.slice(14));
       if (!font) return new Response("Not found", { status: 404 });
@@ -589,10 +546,14 @@ export function createAdmin(opts: {
     } catch {
       return json({ error: "Body must be JSON." }, 400);
     }
+    // The dashboard sets its pace by how long the server worked, whatever the network adds.
+    const start = performance.now();
+    const timing = () => ({ "Server-Timing": `total;dur=${(performance.now() - start).toFixed(1)}` });
     try {
-      return json({ ok: true, value: (await handler(body ?? {})) ?? null });
+      const value = (await handler(body ?? {})) ?? null;
+      return json({ ok: true, value }, 200, timing());
     } catch (err) {
-      return json({ ok: false, error: err instanceof Error ? err.message : String(err) }, 400);
+      return json({ ok: false, error: err instanceof Error ? err.message : String(err) }, 400, timing());
     }
   };
 

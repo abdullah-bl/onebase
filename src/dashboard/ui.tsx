@@ -3,7 +3,8 @@
 
 import type { ComponentChildren } from "preact";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
-import { call, live, on } from "./api";
+import { call, live, on, serverMs } from "./api";
+import { throttle } from "./refresh";
 
 // ---------- formatting ----------
 
@@ -55,30 +56,10 @@ export function percent(part: number, whole: number): string {
   return `${p < 10 ? p.toFixed(1) : Math.round(p)}%`;
 }
 
-/** Runs `fn` at most once per `ms`, and once more after the last call so the final state always lands. */
-export function throttle(fn: () => void, ms: number) {
-  let last = 0;
-  let timer: ReturnType<typeof setTimeout> | null = null;
-  const run = () => {
-    timer = null;
-    last = Date.now();
-    fn();
-  };
-  const throttled = () => {
-    if (timer) return;
-    const wait = last + ms - Date.now();
-    if (wait <= 0) run();
-    else timer = setTimeout(run, wait);
-  };
-  throttled.cancel = () => {
-    if (timer) clearTimeout(timer);
-    timer = null;
-  };
-  return throttled;
-}
-
 export const fullTime = (ts: number) => new Date(ts).toLocaleString();
-export const clockTime = (ts: number) => new Date(ts).toLocaleTimeString([], { hour12: false });
+// One formatter for all: toLocaleTimeString makes a new one every time, which was most of the work of drawing Logs.
+const clock = new Intl.DateTimeFormat([], { hour: "numeric", minute: "numeric", second: "numeric", hour12: false });
+export const clockTime = (ts: number) => clock.format(ts);
 
 /** Re-renders every `ms` so relative times stay fresh. */
 export function useTick(ms = 5000) {
@@ -102,6 +83,9 @@ export function useLatest<T>(value: T) {
   ref.current = value;
   return ref;
 }
+
+/** throttle() for a view: when it loads again as the data changes. `onPace` hears how far apart loads now are, in ms. */
+export const refresher = (load: () => unknown, ms: number, onPace?: (every: number) => void) => throttle(load, ms, () => serverMs, onPace);
 
 /** Makes a clickable table row reachable and usable from the keyboard: Enter opens it, up and down move between rows. */
 export function rowLink(action: () => void) {

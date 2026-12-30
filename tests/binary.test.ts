@@ -4,6 +4,8 @@ import { afterAll, beforeAll, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { SqliteDriver } from "../src/engine/driver";
+import { fakeS3 } from "./fake-s3";
 
 const root = mkdtempSync(join(tmpdir(), "onebase-binary-"));
 const binary = join(root, "onebase-bin");
@@ -58,5 +60,21 @@ export const run = action({ args: {}, handler: async () => [a, b] });
   } finally {
     server.kill();
     await server.exited;
+  }
+}, 30_000);
+
+test("copies the database for a backup on a thread, as from source", async () => {
+  const data = join(root, "backup-data");
+  await new SqliteDriver(join(data, "db.sqlite")).close();
+  const s3 = fakeS3();
+  try {
+    const backup = Bun.spawn([binary, "backup", "--data", data, "--backup", s3.url("binary")], { stdout: "pipe", stderr: "pipe" });
+    const [said, complaints] = await Promise.all([new Response(backup.stdout).text(), new Response(backup.stderr).text()]);
+    expect(complaints).toBe(""); // it would say so if it had to do it on the main thread
+    expect(said).toStartWith("Uploaded binary/db/onebase-");
+    expect(s3.objects.size).toBe(1);
+    expect(await backup.exited).toBe(0);
+  } finally {
+    s3.stop();
   }
 }, 30_000);

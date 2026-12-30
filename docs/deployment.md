@@ -52,8 +52,8 @@ Deploying 5 source file(s) (6.0 KB) and 1 static file(s) from public/ (7.7 KB) t
 What happens:
 
 1. **On your machine:** `codegen` and `doctor` run, and doctor errors stop the deploy. Your functions and the npm packages they import are bundled into one module. The `public/` folder is included (pick another folder with `--public ./dist`).
-2. **On the server:** the new code is loaded, and auth config and crons are checked. When `schema.ts` changed, every document is checked against the new schema, in the same transaction that updates the indexes, like a Convex push. If any check fails, nothing changes and the old code keeps running. On SQLite that check doesn't hold up the server: documents are read 500 at a time before the transaction, with requests served in between, and the transaction only looks again at documents written meanwhile.
-3. **The swap:** new calls use the new code, and calls already running finish with the old code. The replaced deployment's module is dropped from the module cache, so its memory is freed once those calls finish. Connected clients stay connected, and their live queries re-run on the new code.
+2. **On the server:** the new code is loaded, and auth config and crons are checked. When `schema.ts` changed, stored documents are checked against the new schema ([only the tables it matters for](./schema.md#changing-a-schema)), in the same transaction that updates the indexes, like a Convex push. If any check fails, nothing changes and the old code keeps running. On SQLite that check doesn't hold up the server: documents are read 500 at a time before the transaction, with requests served in between, and the transaction only looks again at documents written meanwhile.
+3. **The swap:** new calls use the new code, and calls already running finish with the old code. The replaced deployment's module is dropped from the module cache, so its memory is freed once those calls finish. Connected clients stay connected, and their live queries re-run on the new code, a few at a time so other requests don't wait for all of them. Until its turn, a live query on screen still shows the old code's result; anything new (a call, a page that opens) gets the new code's. `onebase deploy` reports success once all of them have run.
 
 Two more forms:
 
@@ -61,7 +61,7 @@ Two more forms:
 onebase deploy --dry-run    # check the code against the server's data, change nothing
 ```
 
-A dry run never runs the pushed code on the server: the CLI reads the schema from the project locally and ships it as data, and the server checks that against every document (and answers with the function count). Bundles whose top level never settles (an awaited promise that never resolves) are refused after 30 seconds, on a dry run and on a real deploy alike.
+A dry run never runs the pushed code on the server: the CLI reads the schema from the project locally and ships it as data, and the server checks that against its documents like a deploy would (and answers with the function count). Bundles whose top level never settles (an awaited promise that never resolves) are refused after 30 seconds, on a dry run and on a real deploy alike.
 
 ```bash
 onebase deploy --rollback   # go back to the deployment that was live before this one (the last 10 are kept)
@@ -69,8 +69,9 @@ onebase deploy --rollback   # go back to the deployment that was live before thi
 
 Things to know:
 
-- **Where it's kept:** in the database. A restart keeps running the deployment, backups include it, and with [several instances](./databases.md) on Postgres or Turso they all switch to it together. The other instances switch a moment after the deploy commits (under a second), and until then they check writes against the old schema. So with several instances, a write that lands on another instance in that moment isn't checked against a validator the deploy tightened.
+- **Where it's kept:** in the database. A restart keeps running the deployment, backups include it, and with [several instances](./databases.md) on Postgres or Turso they all switch to it together. The other instances switch a moment after the deploy commits (under a second), and until then they check writes against the old schema. So with several instances, a write that lands on another instance in that moment isn't checked against a validator the deploy tightened. A minute later the server you deployed to [checks every document again](./schema.md#changing-a-schema) and names those that don't match in its log.
 - **It replaces the local code:** a deployment runs instead of the server's `onebase/` folder or the code built into the binary. Start with `--no-deploy` (or `ONEBASE_DEPLOY=off`; `0`, `false` and `no` work too) to run the local code and refuse pushes. `onebase dev` servers always refuse them.
+- **New search and vector indexes** on a table that has documents make a deploy take longer. On SQLite they're filled before the transaction, a few documents at a time, with requests served in between: a minute or so for 100,000 documents with embeddings. When the deploy reports success, they're complete. A proxy in front of the server may give up waiting for the answer. The deploy goes on regardless, so look at the server's log before you try again.
 - **Secrets stay on the server:** a deploy ships code, not environment variables. Functions read `process.env` on the server: set API keys with [`onebase env set`](#environment-variables-on-a-running-server) or the dashboard, or put them in the server's `.env`.
 - **The key:** `ONEBASE_DEPLOY_KEY` is the server's [admin key](./dashboard.md): `ONEBASE_ADMIN_KEY` there, or the contents of its `onebase_data/admin.key`. Anyone with it can run code on the server. Deploy over `https://`.
 - **The admin API:** deploys go to `/_admin/api/deploy`, so `--no-dashboard` turns them off too. If you block `/_admin` at the proxy, deploy through an SSH tunnel (`--url http://localhost:8090`) or allow that path from your CI's addresses.
@@ -144,7 +145,9 @@ Every flag also has an environment variable, and environment variables can come 
 | `--admin-host` | `ONEBASE_ADMIN_HOST` | any host; a host name such as `admin.example.com` to serve the dashboard and admin API only there |
 | | `ONEBASE_SECRET_KEY` | off; a secret of 32 or more characters that encrypts stored environment variables and backups |
 | | `ONEBASE_DB_POOL` | `10`; Postgres connections each instance may hold |
-| | `ONEBASE_WRITE_CONCURRENCY` | `1`; Postgres only: mutations one instance runs at once (see [Databases](./databases.md#several-instances)) |
+| | `ONEBASE_READ_GROUP` | `32`; Postgres only: how many queries that wait for a connection may share one read-only transaction (`1`: none) |
+| | `ONEBASE_WRITE_CONCURRENCY` | `1`; Postgres only: mutations one instance runs side by side, which then no longer share transactions (see [Databases](./databases.md#several-instances)) |
+| | `ONEBASE_SHARED_WRITES=off` | on; Postgres only: `off` saves every mutation in a transaction of its own (see [Databases](./databases.md#several-instances)) |
 | | `ONEBASE_LOG_FORMAT=json` | coloured text; `json` writes one JSON object per line (`time`, `level`, `msg`) |
 | `--no-deploy` | `ONEBASE_DEPLOY=off` | deploys on (see [onebase deploy](#onebase-deploy)) |
 | `--no-update-check` | `ONEBASE_UPDATE_CHECK=off` | on in the binary; a daily look at GitHub's latest release for the dashboard's notice (see [Upgrading onebase](#upgrading-onebase)) |
@@ -186,6 +189,17 @@ It talks to `ONEBASE_DEPLOY_URL` with `ONEBASE_DEPLOY_KEY`, like [`onebase deplo
 - **The server's own environment wins:** a variable set in the server's environment or `.env` files overrides a stored one with the same name. `onebase env list` and the dashboard mark those as overridden, so a change that can't take effect doesn't go unnoticed.
 - **Not for server settings:** `ONEBASE_*` names are refused, since the server reads them when it starts. Set those in its environment.
 - **Where they're kept:** in the database (the `_env` table), so [backups](./backups.md) include them. They are plain text unless the server has `ONEBASE_SECRET_KEY` (at least 32 characters), which encrypts each value in the database; values saved earlier are encrypted the next time the server starts. Every instance needs the same key, and a server without it refuses to start on encrypted values instead of running half-configured. Anyone with the admin key can read them. Names are letters, digits and `_`; values can be up to 64 KB.
+
+## How the frontend is served
+
+It's the same for a `public/` folder, a deployment's frontend and files built into a binary:
+
+- **Compressed:** text files (HTML, CSS, JavaScript, JSON, SVG, WebAssembly) from 1 KB to 8 MB are sent gzipped to browsers that take it. Each is compressed once and kept in memory, 16 MB at most for all of them. Images, video and other files go as they are.
+- **Always up to date:** a browser asks each time whether a file has changed (`Cache-Control: no-cache` with an `ETag`), and gets a short `304` if it hasn't. So a deploy, or a file you change in the folder, shows at once.
+- **Kept for good:** scripts and styles named after their contents, as bundlers do it (`/assets/index-B71cUw87.js` from Vite, `main.3f9a1c2e.js` from webpack), are cached for a year without asking. Don't change such a file and keep its name.
+- **Other rules:** serve the file from an [HTTP route](./http-actions.md) with the headers you want. Routes come before static files.
+
+Function results aren't compressed.
 
 ## Behind a reverse proxy
 
@@ -303,6 +317,6 @@ systemctl restart onebase # or however you run it
 - **Metrics:** `GET /_admin/api/metrics` with `Authorization: Bearer <admin key>` answers in the Prometheus text format: calls and errors, open connections, live queries (and how many are waiting for a background re-run), time writes spent queued, the longest the server's thread was held up since the last scrape, memory, connections refused or dropped for lack of it, whether the disk is full, and scheduled jobs by state.
 - **Logs:** `ONEBASE_LOG_FORMAT=json` for a log collector.
 - **Health checks:** `GET /api/health` answers 200 when the database answers, and 503 when it doesn't or the server is shutting down. A `warning` in the answer means the disk is nearly full (see [Small servers](#small-servers)). The Docker image checks it by itself.
-- **Stopping:** on `SIGTERM` or `SIGINT` the server stops taking connections and gives running calls and jobs up to 10 seconds to finish. Give it that long before a kill: `TimeoutStopSec=15` in systemd, `stop_grace_period: 15s` in Compose.
+- **Stopping:** on `SIGTERM` or `SIGINT` the server stops taking connections and gives running calls and jobs up to 10 seconds to finish; a job cut off after that runs again on the next start. Give it that long before a kill: `TimeoutStopSec=15` in systemd, `stop_grace_period: 15s` in Compose.
 - **Errors:** in production (no `--dev`), unexpected errors reach clients as `Server Error`. Use `OneBaseError` for messages users should see.
 - **Memory:** expect about 40 MB at startup with SQLite; Postgres adds a few MB for its connection pool.

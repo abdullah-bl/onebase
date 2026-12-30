@@ -217,6 +217,8 @@ export class CallLog {
   readonly totals = { calls: 0, errors: 0 };
   /** Calls running right now; a shutdown waits for this to reach zero. */
   active = 0;
+  /** Those of them that are mutations. */
+  mutating = 0;
 
   constructor(private readonly max = 1000) {
     this.records = new Array(max);
@@ -229,6 +231,7 @@ export class CallLog {
     const at = Date.now();
     const start = performance.now();
     this.active++;
+    if (type === "mutation") this.mutating++;
     try {
       const value = await capture.run(lines, fn);
       this.add({ id: this.nextId++, at, name, type, source, ms: performance.now() - start, ok: true, lines }, false, expectedMs);
@@ -239,6 +242,7 @@ export class CallLog {
       throw err;
     } finally {
       this.active--;
+      if (type === "mutation") this.mutating--;
     }
   }
 

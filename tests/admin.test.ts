@@ -136,6 +136,13 @@ describe("dashboard admin API", () => {
     expect(dashboardAssets.js).toContain('localStorage.removeItem("ob-admin-key")');
   });
 
+  test("every answer says how long the server worked, which sets the dashboard's pace", async () => {
+    for (const [name, body] of [["documents", { table: "notes" }], ["documents", {}]] as const) {
+      const { res } = await admin(name, body);
+      expect(res.headers.get("Server-Timing")).toMatch(/^total;dur=\d+\.\d$/);
+    }
+  });
+
   test("documents: finds text in any field, and sorts by any field without losing rows", async () => {
     await ok("insert", { table: "notes", doc: { text: "Sara: hello", done: true } });
     await ok("insert", { table: "notes", doc: { text: "ali says HELLO", done: false } });

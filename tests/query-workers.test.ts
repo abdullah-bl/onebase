@@ -57,6 +57,14 @@ const FILES: Record<string, string> = {
         return notes.filter((n) => !n.owner || n.owner === me).map((n) => n.text).sort();
       },
     });
+    export const someOf = query({
+      args: { n: v.number() },
+      handler: async (ctx, { n }) => {
+        const seen: string[] = [];
+        for await (const note of ctx.db.query("notes").withIndex("by_text")) if (seen.push(note.text) === n) break;
+        return { texts: seen, where: where() };
+      },
+    });
     export const slow = query({ args: { n: v.number() }, handler: async (ctx, { n }) => { const t = await texts(ctx); burn(n); return { texts: t, where: where() }; } });
     export const throws = query({
       args: {},
@@ -158,6 +166,18 @@ afterAll(async () => {
     await driver.close();
   }
   rmSync(root, { recursive: true, force: true });
+});
+
+test("a loop that reads in steps does so on a worker too", async () => {
+  const { runtime, subs } = await start("loops", FILES);
+  const texts = Array.from({ length: 600 }, (_, i) => `n${String(i).padStart(3, "0")}`);
+  for (const text of texts) await runtime.runMutation("notes:add", { text }, { settle: "none" });
+  const shown = new Map<number, any>();
+  for (const n of [3, 256, 300, 5000]) subs.subscribe("notes:someOf", { n }, null, (u) => shown.set(n, u.ok ? u.value : u));
+  await until(() => shown.size === 4, "the first results");
+  await runtime.runMutation("notes:add", { text: "a" }, { settle: "none" });
+  await until(() => [...shown.values()].every((s) => s.texts[0] === "a"), "the re-runs");
+  for (const [n, s] of shown) expect(s).toEqual({ texts: ["a", ...texts].slice(0, n), where: "worker" });
 });
 
 test("a background re-run runs on a worker and sees the commit that caused it", async () => {
@@ -277,6 +297,46 @@ test("a query that uses a function handle runs on the main thread from then on",
   await runtime.runMutation("notes:add", { text: "after-handle" }, { settle: "none" });
   await until(() => (last(got).value.texts as string[]).includes("after-handle"), "the next write");
   expect(last(got).value.where).toBe("main");
+});
+
+test("a worker looks for a shorter way than the planner's too", async () => {
+  process.env.ONEBASE_INDEX_CHOICE_MS = "0"; // read when the worker starts: every statement counts as slow
+  try {
+    const { runtime, subs } = await start("several-indexes", {
+      "schema.ts": `
+        import { defineSchema, defineTable } from "onebase/server";
+        import { v } from "onebase/values";
+        export default defineSchema({ jobs: defineTable({ status: v.string(), queue: v.string() }).index("by_status", ["status"]).index("by_queue", ["queue"]) });
+      `,
+      "jobs.ts": `
+        import { Database } from "bun:sqlite";
+        import { mutation, query } from "onebase/server";
+        const sent: string[] = [];
+        if (!Bun.isMainThread) {
+          const { query: prepare } = Database.prototype;
+          Database.prototype.query = function (this: Database, sql: string) { sent.push(sql); return prepare.call(this, sql); } as any;
+        }
+        export const add = mutation({ args: {}, handler: async (ctx) => { for (let i = 0; i < 300; i++) await ctx.db.insert("jobs", { status: i % 100 ? "done" : "failed", queue: "q" + (i % 2) }); } });
+        export const failed = query({
+          args: {},
+          handler: async (ctx) => {
+            sent.length = 0;
+            const found = await ctx.db.query("jobs").withIndex("by_queue", (q) => q.eq("queue", "q0")).filter({ status: "failed" }).collect();
+            return { found: found.length, worker: !Bun.isMainThread, read: sent.filter((sql) => sql.startsWith("SELECT 1 FROM documents INDEXED BY")).at(0) ?? null };
+          },
+        });
+      `,
+    });
+    const got: any[] = [];
+    subs.subscribe("jobs:failed", {}, null, (u) => got.push(u));
+    await until(() => got.length === 1, "the first result");
+    await runtime.runMutation("jobs:add", {}, { settle: "none" });
+    await until(() => got.length > 1, "the re-run");
+    expect(got.at(-1)).toMatchObject({ ok: true, value: { found: 3, worker: true } });
+    expect(got.at(-1).value.read).not.toBeNull(); // looked at the indexes; which one is in index-plans.test.ts
+  } finally {
+    delete process.env.ONEBASE_INDEX_CHOICE_MS;
+  }
 });
 
 test("nested ctx.runQuery runs on the worker too", async () => {

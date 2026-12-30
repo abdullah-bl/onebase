@@ -9,6 +9,7 @@ import { Runtime } from "../src/engine/runtime";
 import { SqliteDriver } from "../src/engine/driver";
 import { action, cronJobs, internalMutation, mutation, query } from "../src/server";
 import { v } from "../src/values";
+import { until } from "./helpers";
 
 // ---------- JWT ----------
 
@@ -312,7 +313,7 @@ for (const [backendName, filesUrl] of FILE_BACKENDS) describe(`file storage (${b
     expect((await fetch(url)).status).toBe(200);
 
     await call("mutation", "files:remove", { id: storageId });
-    expect(await stored(storageId)).toBe(false);
+    await until(async () => !(await stored(storageId))); // S3 is asked once the mutation has answered
     expect(await call("query", "files:url", { id: storageId })).toBeNull();
     expect((await fetch(url)).status).toBe(404);
   });

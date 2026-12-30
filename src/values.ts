@@ -111,8 +111,67 @@ export function describeValidator(val: AnyValidator): string {
  */
 export type ValidateOptions = { idTable?: (table: string) => string };
 
+/**
+ * Whether validate() would find nothing wrong. It writes no paths or messages, and leaves a value at
+ * its first mistake: most values are right, and a union tries members until one fits.
+ */
+function fits(val: AnyValidator, value: unknown, opts: ValidateOptions): boolean {
+  if (value === undefined) return val.isOptional;
+  switch (val.kind) {
+    case "any":
+      return true;
+    case "string":
+      return typeof value === "string";
+    case "number":
+      return typeof value === "number" && !Number.isNaN(value);
+    case "boolean":
+      return typeof value === "boolean";
+    case "null":
+      return value === null;
+    case "id":
+      return typeof value === "string" && value.length > 0 && (!opts.idTable || isIdOf(val.tableName!, value, opts.idTable));
+    case "literal":
+      return value === val.value;
+    case "array": {
+      if (!Array.isArray(value)) return false;
+      const element = val.element!;
+      for (let i = 0; i < value.length; i++) {
+        // A hole ([, 1]) is not an item, like in the flatMap() below.
+        if (!fits(element, value[i], opts) && i in value) return false;
+      }
+      return true;
+    }
+    case "record": {
+      if (!isPlainObject(value)) return false;
+      for (const k of Object.keys(value)) if (!fits(val.values!, value[k], opts)) return false;
+      return true;
+    }
+    case "object": {
+      if (!isPlainObject(value)) return false;
+      const fields = val.fields!;
+      for (const k of Object.keys(fields)) if (!fits(fields[k]!, Object.hasOwn(value, k) ? value[k] : undefined, opts)) return false;
+      for (const k of Object.keys(value)) if (!Object.hasOwn(fields, k) && value[k] !== undefined) return false;
+      return true;
+    }
+    case "union": {
+      for (const m of val.members!) if (fits(m, value, opts)) return true;
+      return false;
+    }
+  }
+}
+
+/** System tables (_scheduled, _storage) don't all tag their ids: only the shape is checked. */
+function isIdOf(table: string, id: string, idTable: (table: string) => string): boolean {
+  return table.startsWith("_") ? ID_PATTERN.test(id) : isIdForTable(id, idTable(table));
+}
+
 /** Returns a list of human-readable problems; empty means valid. */
 export function validate(val: AnyValidator, value: unknown, path = "value", opts: ValidateOptions = {}): string[] {
+  return fits(val, value, opts) ? [] : problems(val, value, path, opts);
+}
+
+/** What validate() returns, found the slow way: with a path for every value on the way. */
+function problems(val: AnyValidator, value: unknown, path: string, opts: ValidateOptions): string[] {
   if (value === undefined) {
     return val.isOptional ? [] : [`${path} is required (expected ${describeValidator(val)})`];
   }
@@ -131,25 +190,23 @@ export function validate(val: AnyValidator, value: unknown, path = "value", opts
     case "id": {
       if (typeof value !== "string" || value.length === 0) return expected();
       if (!opts.idTable) return [];
-      // System tables (_scheduled, _storage) don't all tag their ids: only the shape is checked.
       const table = val.tableName!;
-      const ok = table.startsWith("_") ? ID_PATTERN.test(value) : isIdForTable(value, opts.idTable(table));
-      return ok ? [] : [`${path} must be an id for table "${table}", got ${describeValue(value)}`];
+      return isIdOf(table, value, opts.idTable) ? [] : [`${path} must be an id for table "${table}", got ${describeValue(value)}`];
     }
     case "literal":
       return value === val.value ? [] : expected();
     case "array":
       if (!Array.isArray(value)) return expected();
-      return value.flatMap((item, i) => validate(val.element!, item, `${path}[${i}]`, opts));
+      return value.flatMap((item, i) => problems(val.element!, item, `${path}[${i}]`, opts));
     case "record":
       if (!isPlainObject(value)) return expected();
-      return Object.entries(value).flatMap(([k, item]) => validate(val.values!, item, `${path}.${k}`, opts));
+      return Object.entries(value).flatMap(([k, item]) => problems(val.values!, item, `${path}.${k}`, opts));
     case "object": {
       if (!isPlainObject(value)) return expected();
       const errors: string[] = [];
       for (const [k, fieldVal] of Object.entries(val.fields!)) {
         // Own fields only: every object inherits "constructor", "toString" and so on.
-        errors.push(...validate(fieldVal, Object.hasOwn(value, k) ? value[k] : undefined, `${path}.${k}`, opts));
+        errors.push(...problems(fieldVal, Object.hasOwn(value, k) ? value[k] : undefined, `${path}.${k}`, opts));
       }
       for (const k of Object.keys(value)) {
         if (!Object.hasOwn(val.fields!, k) && value[k] !== undefined) {
@@ -159,12 +216,8 @@ export function validate(val: AnyValidator, value: unknown, path = "value", opts
       }
       return errors;
     }
-    case "union": {
-      for (const m of val.members!) {
-        if (validate(m, value, path, opts).length === 0) return [];
-      }
-      return expected();
-    }
+    case "union":
+      return fits(val, value, opts) ? [] : expected();
   }
 }
 

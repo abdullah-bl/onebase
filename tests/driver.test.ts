@@ -187,7 +187,7 @@ describe("sqlite planner statistics", () => {
 
       const seen: string[] = [];
       const open = driver.reader.query.bind(driver.reader);
-      (driver.reader as any).query = (sql: string) => (sql.includes("FROM documents WHERE") && seen.push(sql), open(sql));
+      (driver.reader as any).query = (sql: string) => (/FROM documents .*WHERE/.test(sql) && seen.push(sql), open(sql));
       expect(((await runtime.runQuery("posts:newest", { author: "a3" })) as any).value).toBe(10);
       expect(seen).toHaveLength(1);
       const plan = (await driver.read((tx) => driver.explain(tx, seen[0]!, ["a3", 0]))).join(" | ");
@@ -398,6 +398,7 @@ describe("sqlite free space", () => {
       const driver = new SqliteDriver(path);
       await driver.write((tx) => tx.run("CREATE TABLE pad (n INTEGER, x TEXT)"));
       await churn(driver, 70, 10);
+      while ((driver as any).checkpointing) await Bun.sleep(1); // what was written gets to the file on another thread
       expect(driver.space()).toMatchObject({ autoVacuum: "incremental" });
       expect(statSync(path).size).toBeGreaterThan(70e6);
       expect(freeSpaceWarnings(path)).toHaveLength(1);

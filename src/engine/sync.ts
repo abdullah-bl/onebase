@@ -2,12 +2,13 @@ import type { FunctionLike } from "../api";
 import type { UserIdentity } from "../server";
 import type { CallSource } from "./calllog";
 import { getPath, MAX_NESTING, NESTING_ERROR, OnebaseError, writeAffects, type ReadSet } from "./database";
+import { LiveResult } from "./delta";
 import { envNumber } from "./driver";
 import type { CommitEvent, Runtime } from "./runtime";
 
 export type QueryUpdate = { ok: true; value: unknown } | { ok: false; error: string; data?: unknown };
-/** `json` is a successful update's value as JSON, already made, so each connection needn't make it again. */
-type Listener = (update: QueryUpdate, json?: string) => void;
+/** `result` is a successful update's value as JSON, already made, so each connection needn't make it again. */
+type Listener = (update: QueryUpdate, result?: LiveResult) => void;
 /** One subscription: who asked, on whose behalf (a connection, say), and the entry serving it now. */
 type Sub = { identity: UserIdentity | null; owner: object | undefined; entry: Entry };
 
@@ -17,6 +18,15 @@ type Sub = { identity: UserIdentity | null; owner: object | undefined; entry: En
  */
 const BACKGROUND_BATCH = 8;
 const BACKGROUND_SLICE_MS = 8;
+/**
+ * After a deploy, when every live query re-runs, on a database reached over the network: that is
+ * mostly waiting, so more of them overlap (as many as the most connections a driver opens by itself).
+ */
+const DEPLOY_BATCH_SHARED = 32;
+/** With runs that wait together sharing a transaction (read-groups.ts), it takes more of them to fill those. */
+const BACKGROUND_BATCH_GROUPED = 64;
+/** A live query that reads no documents re-runs in the background this often at most (see SubscriptionManager.soon). */
+const UNREAD_EVERY_MS = 1000;
 
 const QUERY_CACHE_MB = 64;
 /** Rough memory for a cached entry's bookkeeping (measured as process RSS), and each read it files, on top of its key and result. */
@@ -26,8 +36,8 @@ const READ_OVERHEAD_BYTES = 128;
 /** One execution of a query, with its value as JSON, and the code generation it ran (see Runtime.codeGeneration). */
 type Run = { update: QueryUpdate; readSet: ReadSet; json: string; generation: number };
 
-/** A successful update from a query worker: its value is parsed from the JSON only if something asks for it. */
-function workerUpdate(json: string): QueryUpdate {
+/** A successful update known as JSON: its value is parsed only if something asks for it. */
+function jsonUpdate(json: string): QueryUpdate {
   let parsed = false;
   let value: unknown;
   return {
@@ -40,6 +50,32 @@ function workerUpdate(json: string): QueryUpdate {
       return value;
     },
   };
+}
+
+/** Results at least this long are kept once however many entries have the same one. For shorter ones the bookkeeping would cost more. */
+const SHARE_CHARS = 1024;
+
+/**
+ * Results as JSON, each kept once while anything holds it. A query that checks who is asking runs
+ * for each user, and often gives them all the same.
+ */
+export class SharedText {
+  private texts = new Map<string, { text: string; holders: number }>();
+
+  /** The text to keep in place of this equal one. Every take() needs a drop(). */
+  take(text: string): string {
+    if (text.length < SHARE_CHARS) return text;
+    const known = this.texts.get(text);
+    if (!known) this.texts.set(text, { text, holders: 1 });
+    else known.holders++;
+    return known ? known.text : text;
+  }
+
+  drop(text: string | null) {
+    if (text === null || text.length < SHARE_CHARS) return;
+    const known = this.texts.get(text);
+    if (known && --known.holders === 0) this.texts.delete(text);
+  }
 }
 
 /** A value as it goes to a client. Queries return null for undefined; anything else JSON leaves out is sent the same way. */
@@ -59,11 +95,16 @@ type Entry = {
   owners: Map<object, number>;
   /** A commit affected it and it hasn't re-run yet: its result must not answer anyone new. */
   stale: boolean;
+  /** When its latest run started. */
+  ranAt: number;
   readSet: ReadSet | null;
-  /** The latest result. A cached entry keeps only `lastJson`, which is smaller and can't be mutated. */
-  last: QueryUpdate | null;
-  /** The latest value as JSON, or the error as JSON when the latest run failed. */
+  /**
+   * The latest value as JSON, or the update as JSON when the latest run failed. The value itself
+   * isn't kept: it takes several times the memory, and a listener could change it.
+   */
   lastJson: string | null;
+  /** The same as subscribers get it, while there are any and the latest run succeeded. */
+  result: LiveResult | null;
   /** Whether the latest run succeeded. */
   ok: boolean;
   running: Promise<void> | null;
@@ -77,23 +118,36 @@ type Entry = {
   keys: string[];
   /** What this entry counts for in the cache. */
   bytes: number;
+  /** Whether it is in the cache, and its neighbours there (see RecentEntries). */
+  cached: boolean;
+  older: Entry | null;
+  newer: Entry | null;
 };
 
-/** Hash key for an equality value, matching database.ts sameValue(): null and undefined are equal, objects compare as JSON. */
+/** Long values are filed under their start and length, so keys stay small. */
+const VALUE_KEY_CHARS = 200;
+
+/**
+ * Hash key for an equality value: the same for any two values database.ts sameValue() calls equal
+ * (null and undefined are, objects compare as JSON). Different values may share a key; that only costs a check.
+ */
 function valueKey(v: unknown): string {
-  if (v === null || v === undefined) return "null";
-  return typeof v === "object" ? `o:${JSON.stringify(v)}` : `${typeof v}:${String(v)}`;
+  if (typeof v === "string" && v.length <= VALUE_KEY_CHARS) return `string:${v}`;
+  const json = v === null || v === undefined || typeof v === "object";
+  const text = json ? (JSON.stringify(v ?? null) ?? "") : String(v);
+  return `${json ? "json" : typeof v}:${text.length > VALUE_KEY_CHARS ? `${text.length}:${text.slice(0, VALUE_KEY_CHARS)}` : text}`;
 }
 
 /**
  * Finds the subscriptions a commit could affect without scanning all of them. Each entry is filed
- * under the ids it read and, per range, under its first equality condition (or the whole table when
- * a range has none). A commit looks up only those keys; affected() still makes the exact decision.
+ * under the ids it read and, per range, under all its equality conditions together (or the whole
+ * table when a range has none): thousands of subscriptions can share the first one, an organization
+ * say. A commit looks up only those keys; affected() still makes the exact decision.
  */
 class SubscriptionIndex {
   private byKey = new Map<string, Set<Entry>>();
-  /** Equality paths in use per table, with reference counts. */
-  private paths = new Map<string, Map<string, number>>();
+  /** The sets of equality paths in use per table (by their names, "org,owner"), with reference counts. */
+  private paths = new Map<string, Map<string, { paths: string[]; uses: number }>>();
   /** Entries that must be checked on every commit (no read set yet, or one that reads nothing). */
   readonly always = new Set<Entry>();
 
@@ -107,17 +161,20 @@ class SubscriptionIndex {
     const keys = new Set<string>();
     for (const id of rs.ids) keys.add(`id|${id}`);
     for (const r of rs.ranges) {
-      const first = r.eq[0];
-      if (!first) {
+      if (!r.eq.length) {
         keys.add(`tbl|${r.table}`);
         continue;
       }
-      const key = `eq|${r.table}|${first[0]}|${valueKey(first[1])}`;
+      const fields = r.eq.map(([path]) => path).join(",");
+      let key = `eq|${r.table}|${fields}`;
+      for (const [, value] of r.eq) key += `|${valueKey(value)}`;
       // Count each key once, as remove() does: a query can read the same range twice.
       if (keys.has(key)) continue;
       keys.add(key);
       const paths = this.paths.get(r.table) ?? this.paths.set(r.table, new Map()).get(r.table)!;
-      paths.set(first[0], (paths.get(first[0]) ?? 0) + 1);
+      const used = paths.get(fields);
+      if (used) used.uses++;
+      else paths.set(fields, { paths: r.eq.map(([path]) => path), uses: 1 });
     }
     entry.keys = [...keys];
     for (const k of entry.keys) (this.byKey.get(k) ?? this.byKey.set(k, new Set()).get(k)!).add(entry);
@@ -130,11 +187,10 @@ class SubscriptionIndex {
       set?.delete(entry);
       if (set?.size === 0) this.byKey.delete(k);
       if (k.startsWith("eq|")) {
-        const [, table, path] = k.split("|");
+        const [, table, fields] = k.split("|", 3);
         const paths = this.paths.get(table!);
-        const n = (paths?.get(path!) ?? 1) - 1;
-        if (n <= 0) paths?.delete(path!);
-        else paths!.set(path!, n);
+        const used = paths?.get(fields!);
+        if (used && --used.uses === 0) paths!.delete(fields!);
       }
     }
     entry.keys = [];
@@ -146,8 +202,15 @@ class SubscriptionIndex {
     for (const w of writes) {
       take(`id|${w.id}`);
       take(`tbl|${w.table}`);
-      for (const path of this.paths.get(w.table)?.keys() ?? []) {
-        for (const doc of [w.before, w.after]) if (doc) take(`eq|${w.table}|${path}|${valueKey(getPath(doc, path))}`);
+      const used = this.paths.get(w.table);
+      if (!used) continue;
+      for (const doc of [w.before, w.after]) {
+        if (!doc) continue;
+        for (const [fields, { paths }] of used) {
+          let key = `eq|${w.table}|${fields}`;
+          for (const path of paths) key += `|${valueKey(getPath(doc, path))}`;
+          take(key);
+        }
       }
     }
     return out;
@@ -168,6 +231,45 @@ export function stableStringify(value: unknown, depth = 0): string {
 }
 
 /**
+ * The cached entries in order of use, as a linked list, so that using one or dropping the oldest
+ * takes the same time however many there are. A Map keeps a hole for each key it deletes until it
+ * next rebuilds itself: a key deleted and set again on every read has to get past all of its own.
+ */
+class RecentEntries {
+  size = 0;
+  /** The least recently used one. */
+  oldest: Entry | null = null;
+  private newest: Entry | null = null;
+
+  add(entry: Entry) {
+    if (entry.cached) return;
+    entry.cached = true;
+    entry.older = this.newest;
+    if (this.newest) this.newest.newer = entry;
+    else this.oldest = entry;
+    this.newest = entry;
+    this.size++;
+  }
+
+  delete(entry: Entry): boolean {
+    if (!entry.cached) return false;
+    entry.cached = false;
+    if (entry.older) entry.older.newer = entry.newer;
+    else this.oldest = entry.newer;
+    if (entry.newer) entry.newer.older = entry.older;
+    else this.newest = entry.older;
+    entry.older = entry.newer = null;
+    this.size--;
+    return true;
+  }
+
+  /** Makes a cached entry the most recently used one. */
+  touch(entry: Entry) {
+    if (entry !== this.newest && this.delete(entry)) this.add(entry);
+  }
+}
+
+/**
  * Shared, reactive query results. Identical subscriptions (same function, args and user)
  * share one execution; after each commit only queries whose reads overlap the writes re-run.
  * A function that never looks at who is asking is shared between users too.
@@ -182,8 +284,7 @@ export function stableStringify(value: unknown, depth = 0): string {
 export class SubscriptionManager {
   private entries = new Map<string, Entry>();
   private index = new SubscriptionIndex();
-  /** Cached entries, least recently used first. */
-  private cache = new Map<string, Entry>();
+  private cache = new RecentEntries();
   private cacheUsed = 0;
   private readonly cacheBytes: number;
   /** Entries executing right now, which see every commit whatever their index keys say. */
@@ -194,9 +295,15 @@ export class SubscriptionManager {
   private anonymous = new Set<string>();
   private personal = new Set<string>();
   private subscribed = 0;
+  private texts = new SharedText();
   /** Entries waiting for a background re-run. */
   private backlog = new Set<Entry>();
   private pumping = false;
+  /** Entries that read no documents, waiting for the re-run they share after a second's writes. */
+  private unread = new Set<Entry>();
+  /** Entries whose result is still the replaced code's, until they have run on the new code. */
+  private outdated = new Set<Entry>();
+  private onceUpToDate: (() => void)[] = [];
   /** The round of background re-runs in progress has run long enough to use the query workers. */
   private offloadingRound = false;
   /** Counters for /api/metrics. */
@@ -232,8 +339,9 @@ export class SubscriptionManager {
 
   private create(key: string, name: string, args: unknown, identity: UserIdentity | null, source: CallSource) {
     const entry: Entry = {
-      key, name, args, identity, shared: this.anonymous.has(name), source, listeners: new Map(), owners: new Map(), stale: false,
-      readSet: null, last: null, lastJson: null, ok: false, running: null, dirty: false, urgent: false, execution: null, pending: [], keys: [], bytes: 0,
+      cached: false, older: null, newer: null,
+      key, name, args, identity, shared: this.anonymous.has(name), source, listeners: new Map(), owners: new Map(), stale: false, ranAt: 0,
+      readSet: null, lastJson: null, result: null, ok: false, running: null, dirty: false, urgent: false, execution: null, pending: [], keys: [], bytes: 0,
     };
     this.entries.set(key, entry);
     this.index.add(entry);
@@ -262,8 +370,16 @@ export class SubscriptionManager {
     } else {
       this.uncache(entry);
       entry.source = "subscription";
-      if (!entry.last && entry.ok) entry.last = { ok: true, value: JSON.parse(entry.lastJson!) };
-      if (entry.last) listener(entry.last, entry.last.ok ? (entry.lastJson ?? undefined) : undefined);
+      if (this.outdated.has(entry)) {
+        // Someone new never gets the replaced code's result. The query runs now, and everyone here is sent what it returns.
+        this.keep(entry, null);
+        entry.ok = false;
+        if (!entry.running) void this.refresh(entry);
+      } else if (entry.stale) {
+        this.later(entry); // someone new doesn't wait out the second (see soon)
+      }
+      const json = entry.lastJson;
+      if (json !== null) entry.ok ? listener(jsonUpdate(json), (entry.result ??= new LiveResult(json))) : listener(JSON.parse(json));
     }
     if (entry.listeners.size === 0) this.subscribed++;
     entry.listeners.set(listener, sub);
@@ -320,7 +436,7 @@ export class SubscriptionManager {
       return shared.json;
     }
     if (!entry.ok || entry.stale) return run();
-    if (this.cache.delete(key)) this.cache.set(key, entry);
+    this.cache.touch(entry);
     this.runtime.calls.record(name, "query", source);
     return entry.lastJson!;
   }
@@ -333,24 +449,36 @@ export class SubscriptionManager {
     const bytes = ENTRY_OVERHEAD_BYTES + reads * READ_OVERHEAD_BYTES + 2 * (entry.key.length + (entry.lastJson?.length ?? 0));
     // Too big means pushing out most of the cache for one result.
     if (!entry.ok || entry.dirty || entry.stale || this.impure.has(entry.name) || bytes > this.cacheBytes / 4) return this.discard(entry);
-    entry.last = null;
+    entry.result = null;
     entry.bytes = bytes;
-    this.cache.set(entry.key, entry);
+    this.cache.add(entry);
     this.cacheUsed += bytes;
-    for (const oldest of this.cache.values()) {
-      if (this.cacheUsed <= this.cacheBytes) break;
-      this.discard(oldest);
-    }
+    while (this.cacheUsed > this.cacheBytes && this.cache.oldest) this.discard(this.cache.oldest);
   }
 
   private uncache(entry: Entry) {
-    if (this.cache.delete(entry.key)) this.cacheUsed -= entry.bytes;
+    if (this.cache.delete(entry)) this.cacheUsed -= entry.bytes;
   }
 
   private discard(entry: Entry) {
     this.uncache(entry);
     if (this.entries.get(entry.key) === entry) this.entries.delete(entry.key);
     this.index.remove(entry);
+    this.keep(entry, null);
+    this.upToDate(entry);
+  }
+
+  /** An entry has run on the new code after a deploy, or is gone: rerunAll() needn't wait for it any more. */
+  private upToDate(entry: Entry) {
+    if (this.outdated.delete(entry) && !this.outdated.size) for (const done of this.onceUpToDate.splice(0)) done();
+  }
+
+  /** Makes this the entry's latest result. One no longer in use holds none. */
+  private keep(entry: Entry, json: string | null) {
+    const before = entry.lastJson;
+    entry.result = null; // it was made of the text before
+    entry.lastJson = json !== null && this.entries.get(entry.key) === entry ? this.texts.take(json) : null;
+    this.texts.drop(before);
   }
 
   /** `background`: nobody waits for this run, so it may go to a query worker. */
@@ -383,7 +511,7 @@ export class SubscriptionManager {
     const onWorker = background && this.offloading ? this.runtime.runQueryOnWorker(entry.name, entry.args, opts) : null;
     if (onWorker) {
       const { json, readSet } = await onWorker;
-      return { update: workerUpdate(json), readSet, json, generation };
+      return { update: jsonUpdate(json), readSet, json, generation };
     }
     const { value, readSet } = await this.runtime.runQuery(entry.name, entry.args, opts);
     return { update: { ok: true, value }, readSet, json: valueJson(value), generation };
@@ -392,6 +520,7 @@ export class SubscriptionManager {
   private async execute(entry: Entry, background = false) {
     entry.pending = [];
     entry.stale = false;
+    entry.ranAt = performance.now();
     this.executing.add(entry);
     this.counts.runs++;
     const reads: ReadSet = { ids: new Set(), ranges: [] };
@@ -455,12 +584,16 @@ export class SubscriptionManager {
     // A commit during the run may have missed the index, which still held the previous run's reads.
     if (entry.pending.some((event) => this.affected(entry, event))) entry.dirty = true;
     entry.pending = [];
+    const same = json === entry.lastJson && update.ok === entry.ok;
     entry.ok = update.ok;
+    this.upToDate(entry);
     if (this.entries.get(entry.key) === entry) this.index.add(entry);
-    if (json === entry.lastJson && update.ok === entry.last?.ok) return;
-    entry.last = update;
-    entry.lastJson = json;
-    for (const listener of entry.listeners.keys()) listener(update, update.ok ? json : undefined);
+    if (same) return;
+    this.keep(entry, json);
+    // Made from the kept text, not this run's own: a client that is behind holds it until it has caught up.
+    const result = (entry.result = update.ok ? new LiveResult(entry.lastJson ?? json) : null);
+    for (const listener of entry.listeners.keys()) listener(update, result ?? undefined);
+    result?.forget();
   }
 
   private affected(entry: Entry, event: CommitEvent): boolean {
@@ -473,14 +606,21 @@ export class SubscriptionManager {
     return event.writes.some((w) => rs.ids.has(w.id) || rs.ranges.some((r) => writeAffects(r, w, dialect)));
   }
 
-  /** Re-runs every query (after a deploy replaced the code); resolves once results are delivered. */
+  /**
+   * Re-runs every query (after a deploy replaced the code); resolves once results are delivered. In
+   * the background, like a large commit's: started all at once, they would hold up everything else
+   * until the last one is done.
+   */
   async rerunAll(): Promise<void> {
     this.impure.clear();
     this.anonymous.clear();
     this.personal.clear();
     const all = [...this.entries.values()];
     for (const e of all) if (e.listeners.size === 0) this.discard(e);
-    await Promise.all(all.filter((e) => e.listeners.size > 0).map((e) => this.refresh(e)));
+    const live = all.filter((e) => e.listeners.size > 0);
+    for (const e of live) this.outdated.add(e);
+    for (const e of live) this.later(e);
+    if (this.outdated.size) await new Promise<void>((resolve) => this.onceUpToDate.push(resolve));
   }
 
   /** Nobody has asked for a query, so no commit concerns this. */
@@ -516,9 +656,35 @@ export class SubscriptionManager {
         started = target.running;
       }
       if (settle === "all" || (settle && target.owners.has(settle))) waiting.push(started ?? this.refresh(target));
-      else if (!started) this.later(target);
+      else if (!started) this.soon(target);
     }
+    // What the old code read doesn't tell what the new code reads: a caller waits for all of its
+    // queries that haven't run on the new code yet, whatever it wrote.
+    if (settle) for (const e of this.outdated) if (settle === "all" || e.owners.has(settle)) waiting.push(e.running ?? this.refresh(e));
     await Promise.all(waiting);
+  }
+
+  /**
+   * later(), but an entry that read no documents and ran less than a second ago waits, and one
+   * re-run serves all the writes until then. No write changes its answer: it re-runs for what
+   * onebase can't see, a module-level variable say. When a query only looks at who is asking, that
+   * is a run for every user online after every write. One that failed never waits: what it read
+   * before failing isn't always known.
+   */
+  private soon(entry: Entry) {
+    const rs = entry.readSet;
+    const waits = entry.ok && rs?.ids.size === 0 && rs.ranges.length === 0 && !entry.running && performance.now() - entry.ranAt < UNREAD_EVERY_MS;
+    if (!waits) return this.later(entry);
+    entry.stale = true;
+    if (!this.unread.size) {
+      const timer = setTimeout(() => {
+        const due = [...this.unread];
+        this.unread.clear();
+        for (const e of due) if (e.stale) this.later(e); // not if it has run since
+      }, UNREAD_EVERY_MS);
+      (timer as any).unref?.();
+    }
+    this.unread.add(entry);
   }
 
   /** Marks an entry out of date and queues its re-run. */
@@ -543,7 +709,8 @@ export class SubscriptionManager {
         // A round that is still going after a few milliseconds is a large fan-out: the rest of it
         // goes to the query workers. A small one is done before that, with no thread in between.
         if (!this.offloadingRound && this.backlog.size && performance.now() - started >= this.runtime.queryWorkersAfterMs) this.offloadingRound = true;
-        const limit = (this.offloading && this.runtime.queryWorkerSlots) || BACKGROUND_BATCH;
+        const batch = this.runtime.readGroups ? BACKGROUND_BATCH_GROUPED : this.outdated.size && this.runtime.driver.shared ? DEPLOY_BATCH_SHARED : BACKGROUND_BATCH;
+        const limit = (this.offloading && this.runtime.queryWorkerSlots) || batch;
         for (const e of this.backlog) {
           if (inFlight.size >= limit) break;
           this.backlog.delete(e);

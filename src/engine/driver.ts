@@ -23,6 +23,9 @@ export interface Exec {
   run(sql: string, params?: unknown[]): Promise<{ changes: number }>;
 }
 
+/** A connection of its own, outside any transaction (PostgresDriver.connect). */
+export type Connection = Exec & { close(): Promise<void> };
+
 export interface Driver {
   readonly dialect: Dialect;
   readonly kind: "sqlite" | "postgres" | "mysql" | "libsql";
@@ -52,6 +55,10 @@ export interface Driver {
   explain?(tx: Exec, sql: string, params: unknown[]): Promise<string[]>;
   /** Refreshes the planner's statistics (SQLite only); called after indexes are created. */
   optimize?(): Promise<void>;
+  /** Remembers this moment, for writtenSince() (Postgres only). */
+  moment?(): Promise<string>;
+  /** Ids of the documents that any instance wrote since then, `limit` at most, with maybe some from just before. */
+  writtenSince?(tx: Exec, moment: string, limit: number): Promise<string[]>;
   /** Why new data can't be stored right now, or null when it can (SQLite only). */
   storageFull?(): string | null;
   close(): Promise<void>;
@@ -810,9 +817,29 @@ export class PostgresDriver implements Driver {
     await this.sql.begin(async (tx: any) => {
       // Serialize schema setup when several instances start at once.
       await tx.unsafe("SELECT pg_advisory_xact_lock(7302461)");
-      for (const ddl of this.dialect.ddl) await tx.unsafe(ddl);
+      for (const ddl of this.dialect.ddl) {
+        // Even with IF NOT EXISTS, this locks the table first. It would wait for an index that another
+        // instance is building there (postgres-indexes.ts), and everybody's writes would wait for it.
+        const index = /^CREATE INDEX IF NOT EXISTS (\w+)/.exec(ddl)?.[1];
+        if (index && (await tx.unsafe("SELECT to_regclass($1::text)::text AS name", [index]))[0]?.name) continue;
+        await tx.unsafe(ddl);
+      }
     });
   }
+
+  /** For what can't run in a transaction, or may take minutes: it isn't one of the pool's. */
+  readonly connect?: () => Promise<Connection> = async () => {
+    const sql = new Bun.SQL(this.url, { max: 1 });
+    // At once, whatever is still running on it. Without the timeout, Bun waits for a reserved connection forever.
+    const close = () => sql.close({ timeout: 0 }).catch(() => {});
+    try {
+      // Reserved, so nothing goes on on another connection if this one is lost.
+      return { ...this.exec(await sql.reserve()), close };
+    } catch (err) {
+      await close();
+      throw err;
+    }
+  };
 
   /**
    * Nothing waits for the answer to BEGIN, which comes with the first statement's, or to COMMIT,
@@ -863,6 +890,22 @@ export class PostgresDriver implements Driver {
         }) as Promise<T>,
       (err: any) => err?.errno === "40001" || err?.errno === "40P01",
     );
+  }
+
+  /**
+   * The oldest transaction that's still running, in any database of this server. Whatever isn't
+   * visible yet was written by that one or by a later one, and each row says which one (xmin).
+   */
+  async moment() {
+    const row = await this.read((tx) => tx.get("SELECT (txid_snapshot_xmin(txid_current_snapshot()) % 4294967296)::text AS xid"));
+    return row!.xid as string;
+  }
+
+  /** Reads the whole table, but only its row headers: 40 ms for 500,000 documents. */
+  async writtenSince(tx: Exec, moment: string, limit: number) {
+    // By age, as transaction numbers start over after four billion.
+    const rows = await tx.all("SELECT id FROM documents WHERE age(xmin) <= age(?::text::xid) LIMIT ?::bigint", [moment, limit]);
+    return rows.map((r) => r.id as string);
   }
 
   async publish(tx: Exec, message: string) {

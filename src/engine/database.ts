@@ -3,6 +3,7 @@ import type { PaginationOptions, PaginationResult } from "../server";
 import { describeValue, isPlainObject, validate, type AnyValidator } from "../values";
 import { besideCreation, cosineDistance, FIELD_PATH, isIdForTable, newId, systemKind, tableLiteral, type Dialect, type RankedVectors, type ValueKind } from "./dialect";
 import type { Exec } from "./driver";
+import type { IndexBuild } from "./index-build";
 import { indexIdent, TableScope, tableMount, validatesTable, type Catalog } from "./catalog";
 import type { CallBudget } from "./limits";
 import { changesCovered, type Cover, type ItemChange } from "./totals";
@@ -56,6 +57,8 @@ export type DbOptions = {
   budget?: CallBudget;
   /** Called with the sessions of a user that was deleted, so connections using them can be closed. */
   revokeSessions?: (sessionIds: string[]) => void;
+  /** Indexes a deploy is filling: writes keep them in step too (see index-build.ts). */
+  building?: readonly IndexBuild[];
 };
 
 export class OnebaseError extends Error {
@@ -400,6 +403,12 @@ function documentVector(index: VectorIndexDef, table: string, doc: Record<string
     );
   }
   return value as number[];
+}
+
+/** The same, but null when it isn't. */
+function fittingVector(index: VectorIndexDef, doc: Record<string, unknown>): number[] | null {
+  const value = getPath(doc, index.vectorField);
+  return Array.isArray(value) && value.length === index.dimensions && value.every((x) => typeof x === "number") ? value : null;
 }
 
 // ---- Queries ----
@@ -1078,8 +1087,11 @@ export class DatabaseImpl {
   /** Checks the table's vector fields and keeps vector indexes in step with a write (where the database doesn't index documents itself). */
   private async syncVectors(table: string, id: string, doc: Record<string, unknown> | null) {
     const indexes = (this.tableDef(table)?.vectorIndexes ?? []) as VectorIndexDef[];
-    if (!indexes.length) return;
+    const building = this.opts.building?.length ? this.opts.building.filter((b) => b.vector && b.table === table) : [];
+    if (!indexes.length && !building.length) return;
     const entries = indexes.map((i) => ({ name: vectorIndexName(table, i.name), vector: doc ? documentVector(i, table, doc) : null }));
+    // The running code doesn't know this index, so a vector that doesn't fit it is left out, not an error.
+    for (const b of building) entries.push({ name: b.building, vector: doc && fittingVector(b.vector!, doc) });
     await this.dialect.syncVector?.(this.tx, id, entries);
   }
 
@@ -1170,11 +1182,14 @@ export class DatabaseImpl {
   /** Keeps the table's search indexes in step with a write (a no-op where the database indexes documents itself). */
   private async syncSearch(table: string, id: string, doc: Record<string, unknown> | null) {
     const indexes = (this.tableDef(table)?.searchIndexes ?? []) as SearchIndexDef[];
-    if (!indexes.length || !this.dialect.syncSearch) return;
-    const entries = indexes.map((i) => {
-      const value = doc ? getPath(doc, i.searchField) : undefined;
-      return { name: searchIndexName(table, i.name), text: typeof value === "string" ? value : null };
-    });
+    const building = this.opts.building?.length ? this.opts.building.filter((b) => b.search && b.table === table) : [];
+    if ((!indexes.length && !building.length) || !this.dialect.syncSearch) return;
+    const entry = (name: string, field: string) => {
+      const value = doc ? getPath(doc, field) : undefined;
+      return { name, text: typeof value === "string" ? value : null };
+    };
+    const entries = indexes.map((i) => entry(searchIndexName(table, i.name), i.searchField));
+    for (const b of building) entries.push(entry(b.building, b.search!.searchField));
     await this.dialect.syncSearch(this.tx, id, entries);
   }
 
@@ -1460,12 +1475,11 @@ const NEWEST_PER_TABLE =
 /** MySQL does ("Using index for group-by"), and doesn't look up the query above in the index. */
 const NEWEST_PER_GROUP = "SELECT MAX(newest.ct) AS ct FROM (SELECT MAX(ct) AS ct FROM documents GROUP BY tbl) newest";
 
-/** Creates the indexes (and search and vector indexes) declared in the schema and drops the ones that were removed. */
-export async function applySchema(
-  tx: Exec,
-  dialect: Dialect,
-  schema: SchemaDefinition<any> | null,
-): Promise<{ created: string[]; dropped: string[] }> {
+/** An index that's complete already, under the name `building`, to become `name`. */
+export type BuiltIndex = { name: string; def: string; building: string };
+
+/** The indexes (and search and vector indexes) declared in the schema: what creates them, by name. */
+export function wantedIndexes(dialect: Dialect, schema: SchemaDefinition<any> | null): Map<string, { def: string; create: string[] }> {
   const wanted = new Map<string, { def: string; create: string[] }>();
   for (const [table, def] of Object.entries(schema?.tables ?? {})) {
     for (const index of (def as any).indexes as { name: string; fields: string[] }[]) {
@@ -1491,6 +1505,20 @@ export async function applySchema(
       wanted.set(name, dialect.vectorIndex(name, table, index));
     }
   }
+  return wanted;
+}
+
+/**
+ * Creates the indexes declared in the schema and drops the ones that were removed. `built`: those
+ * that only need their name (see postgres-indexes.ts and index-build.ts).
+ */
+export async function applySchema(
+  tx: Exec,
+  dialect: Dialect,
+  schema: SchemaDefinition<any> | null,
+  built: readonly BuiltIndex[] = [],
+): Promise<{ created: string[]; dropped: string[] }> {
+  const wanted = wantedIndexes(dialect, schema);
   const existing = new Map((await tx.all("SELECT name, def FROM _indexes")).map((r) => [r.name as string, r.def as string]));
   const created: string[] = [];
   const dropped: string[] = [];
@@ -1504,7 +1532,9 @@ export async function applySchema(
   for (const [name, { def, create }] of wanted) {
     if (existing.get(name) === def) continue;
     await tx.run(dialect.dropIndex(name)); // left over from an older version
-    for (const sql of create) await tx.run(sql);
+    const ready = built.find((index) => index.name === name && index.def === def);
+    if (ready) await tx.run(`ALTER ${dialect.name === "postgres" ? "INDEX" : "TABLE"} "${ready.building}" RENAME TO "${name}"`);
+    else for (const sql of create) await tx.run(sql);
     await tx.run("INSERT INTO _indexes (name, def) VALUES (?, ?)", [name, def]);
     created.push(name);
   }

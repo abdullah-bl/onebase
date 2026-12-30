@@ -26,10 +26,18 @@ NODE.worker_threads = here("node/none.ts");
  */
 const FASTER: Record<string, [from: string, to: string][]> = {
   "values.ts": [
+    // problems() asks the engine at every step, so it's not worth asking fits() about the whole first.
+    [`  return fits(val, value, opts) ? [] : problems(val, value, path, opts);\n`, `  return problems(val, value, path, opts);\n`],
     [
-      `export function validate(val: AnyValidator, value: unknown, path = "value", opts: ValidateOptions = {}): string[] {\n`,
-      `export function validate(val: AnyValidator, value: unknown, path = "value", opts: ValidateOptions = {}): string[] {
+      `function problems(val: AnyValidator, value: unknown, path: string, opts: ValidateOptions): string[] {\n`,
+      `function problems(val: AnyValidator, value: unknown, path: string, opts: ValidateOptions): string[] {
   if (native.fits(val, value, opts.idTable)) return [];
+`,
+    ],
+    [
+      `function fits(val: AnyValidator, value: unknown, opts: ValidateOptions): boolean {\n`,
+      `function fits(val: AnyValidator, value: unknown, opts: ValidateOptions): boolean {
+  if (native.fits(val, value, opts.idTable)) return true;
 `,
     ],
   ],
@@ -130,7 +138,7 @@ const REPEATED: Record<string, Record<string, string>> = {
     normalizeFunctionName: "f4302fc", getFunctionName: "5ae86a9a",
   },
   "values.ts": {
-    validate: "6e787323", isPlainObject: "16874e1e",
+    validate: "7010f952", fits: "87196d48", isIdOf: "dadbfc38", isPlainObject: "16874e1e",
   },
   "ids.ts": {
     tableTag: "ea8d9fda", newId: "9918b758", isIdForTable: "e5d7d01d", ID_ALPHABET: "f5277c3b", ID_PATTERN: "85cd053",

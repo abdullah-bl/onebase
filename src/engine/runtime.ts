@@ -7,12 +7,12 @@ import type { ComponentsDefinition } from "../components";
 import { parseCron } from "../cron";
 import type { SchemaDefinition } from "../schema";
 import { isRegisteredFunction, type CronJob, type HttpAction, type HttpRouter, type RegisteredFunction, type UserIdentity } from "../server";
-import { OneBaseError, covers, describeValue, isPlainObject, validate, type AnyValidator } from "../values";
+import { OneBaseError, describeValue, isPlainObject, validate, type AnyValidator } from "../values";
 import { ActionPool, defaultActionWorkers, defaultWorkerEntry } from "./action-pool";
 import { defaultQueryWorkers, QUERY_WORKERS_AFTER_MS, QueryPool } from "./query-pool";
 import type { CodeSource } from "./action-wire";
 import { checkArgs, checkReturn, indexCode, lookupFunction, lookupRoute, type MountCode } from "./code";
-import { buildCatalog, TableScope, tableMount, validatesTable, type Catalog } from "./catalog";
+import { buildCatalog, covers, TableScope, tableMount, validatesTable, type Catalog } from "./catalog";
 import { CronRunner } from "./crons";
 import { Scheduler } from "./scheduler";
 import type { Watchdog } from "./watchdog";
@@ -295,7 +295,13 @@ type CheckedSchema = {
   tables: Record<string, AnyValidator>;
   /** Tables whose validator refuses something it accepted before. Another server may have written under the old one after the check, so the next change reads them again. */
   again: string[];
+  /** Whether every table has been read since, in the background (recheck). */
+  rechecked: boolean;
 };
+/** How long after a schema change every document is checked once more. By then other servers run the new code. */
+const RECHECK_AFTER_MS = 60_000;
+/** How many documents that reads at a time: few, since they may be large and requests wait for them. */
+const RECHECK_BATCH = 100;
 /** Past this many documents written during a precheck, the deploy checks everything again in its transaction. */
 const MAX_PRECHECK_WRITES = 100_000;
 
@@ -441,6 +447,11 @@ export class Runtime {
   private stopped = false;
   /** A deploy's document check in progress: every write adds the ids it touched (see precheckDocuments). */
   private precheck: PrecheckedDocuments | null = null;
+  /** The check of all documents that follows a schema change, waiting or running (see recheck); replaced or null: it stops. */
+  private rechecking: { fingerprint: string } | null = null;
+  /** Whether one is due once the server has started. */
+  private recheckDue = false;
+  private recheckAfterMs = RECHECK_AFTER_MS;
   /** Set by the server: told which function starts, to name it if the thread gets stuck (watchdog.ts). */
   watchdog: Watchdog | null = null;
   private draining = false;
@@ -519,7 +530,7 @@ export class Runtime {
     // Before a deployment loads, so its top level sees them. Local code was loaded already
     // (startApp reads them first when it can); prepare it again in case they changed anything.
     if (this.envVars.apply(await this.driver.read(readEnvVars)).length) this.setCode(this.prepare(this.current.code), null);
-    let applied: { result: { created: string[]; dropped: string[] }; warnings: string[] } | null = null;
+    let applied: { result: { created: string[]; dropped: string[] }; warnings: string[]; recheck: boolean } | null = null;
     while (!applied) {
       const stored = this.loadCode ? await this.driver.read((tx) => activeDeployment(tx)) : null;
       if (stored) {
@@ -541,6 +552,7 @@ export class Runtime {
       applied = await this.applyStartupSchema(stored?.id ?? null);
     }
     for (const w of applied.warnings) this.log.warn(w);
+    this.recheckDue = applied.recheck;
     const newest = await this.driver.read((tx) => newestCreationTime(tx, this.driver.dialect));
     this.lastCreationTime = Math.max(this.lastCreationTime, newest);
     if (this.driver.shared && this.driver.subscribe) {
@@ -570,9 +582,9 @@ export class Runtime {
       // Applying this schema after another instance deployed would drop that deployment's indexes.
       if (this.loadCode && (await activeDeploymentId(tx)) !== expected) return null;
       const result = await applySchema(tx, this.driver.dialect, this.catalog);
-      const { warnings, record } = await this.checkDocuments(tx, this.catalog);
+      const { warnings, recheck, record } = await this.checkDocuments(tx, this.catalog);
       await record();
-      return { result, warnings };
+      return { result, warnings, recheck };
     });
     if (applied?.result.created.length) await this.driver.optimize?.(); // new indexes need statistics too
     return applied;
@@ -632,30 +644,37 @@ export class Runtime {
     }
   }
 
-  /** Checks a table 500 documents at a time, read with `all`; `between` runs after each batch. */
+  /** Checks a table `size` documents at a time, read with `all`; `between` runs after each batch. */
   private async checkTable(
     table: string,
     def: { validator: AnyValidator },
     found: InvalidDocuments,
     all: (sql: string, params: unknown[]) => Promise<Row[]>,
     between?: () => Promise<void>,
+    size = 500,
   ) {
     const d = this.driver.dialect;
     let after: [number, string] = [-1, ""];
     for (;;) {
       const next = besideCreation(d, ">", ...after);
-      const rows = await all(`SELECT id, ct, doc FROM documents WHERE tbl = ? AND ${next.sql} ORDER BY ct, id LIMIT 500`, [table, ...next.params]);
+      const rows = await all(`SELECT id, ct, doc FROM documents WHERE tbl = ? AND ${next.sql} ORDER BY ct, id LIMIT ${size}`, [table, ...next.params]);
       this.checkRows(table, def, rows, found);
-      if (rows.length < 500) break;
+      if (rows.length < size) break;
       after = [Number(rows[rows.length - 1]!.ct), rows[rows.length - 1]!.id as string];
       await between?.();
     }
   }
 
-  private schemaMismatch({ invalid, examples }: InvalidDocuments) {
-    return new OnebaseError(
+  private mismatches({ invalid, examples }: InvalidDocuments) {
+    return (
       `schema.ts doesn't match ${invalid} existing document${invalid === 1 ? "" : "s"}:\n  - ${examples.join("\n  - ")}` +
-        (invalid > examples.length ? `\n  - … and ${invalid - examples.length} more` : "") +
+      (invalid > examples.length ? `\n  - … and ${invalid - examples.length} more` : "")
+    );
+  }
+
+  private schemaMismatch(found: InvalidDocuments) {
+    return new OnebaseError(
+      this.mismatches(found) +
         `\nMake the schema accept the data (v.optional(...), v.union(...)), or fix the data: start with ` +
         `defineSchema({ ... }, { schemaValidation: false }), update the documents in a mutation (or the dashboard), then turn validation back on.`,
     );
@@ -703,17 +722,18 @@ export class Runtime {
   /**
    * When schema.ts (or a component's schema) changes, stored documents are checked against it,
    * like a Convex deploy: those of every table whose validator might refuse something it accepted
-   * before (tablesToCheck). Returns warnings about data the schema ignores, and `record`, which
-   * saves that the data matches, so an unchanged schema costs nothing. Call it last: MySQL commits
-   * what was written so far when it creates an index, and a deploy can still fail after that.
+   * before (tablesToCheck). Returns warnings about data the schema ignores, whether a recheck()
+   * is due, and `record`, which saves that the data matches, so an unchanged schema costs nothing.
+   * Call it last: MySQL commits what was written so far when it creates an index, and a deploy can
+   * still fail after that.
    */
   private async checkDocuments(
     tx: Exec,
     catalog: Catalog | null,
     prechecked: PrecheckedDocuments | null = null,
-  ): Promise<{ warnings: string[]; record: () => Promise<void> }> {
+  ): Promise<{ warnings: string[]; recheck: boolean; record: () => Promise<void> }> {
     if (!catalog) {
-      return { warnings: [], record: async () => void (await tx.run(`DELETE FROM _meta WHERE "key" IN ('schema', 'schema:tables')`)) };
+      return { warnings: [], recheck: false, record: async () => void (await tx.run(`DELETE FROM _meta WHERE "key" IN ('schema', 'schema:tables')`)) };
     }
     const { tables, fingerprint } = this.checkedTables(catalog);
     const stored = await this.checkedSchema(tx);
@@ -722,10 +742,12 @@ export class Runtime {
       onebase,
       tables: Object.fromEntries(tables.map(([t, d]) => [t, d.validator])),
       again,
+      rechecked: false,
     });
     if (stored.fingerprint === fingerprint) {
       // Checked by an older version, which didn't keep the tables. Keep them now, as not checked by this one.
-      return { warnings: [], record: async () => void (stored.checked || (await this.recordSchema(tx, checked("", [])))) };
+      const record = async () => void (stored.checked || (await this.recordSchema(tx, { ...checked("", []), rechecked: true })));
+      return { warnings: [], recheck: stored.checked?.rechecked === false, record };
     }
 
     const found: InvalidDocuments = { invalid: 0, examples: [] };
@@ -764,7 +786,62 @@ export class Runtime {
           `Mount it again under the same name to use them, or delete them from the dashboard.`,
       ),
     ];
-    return { warnings, record: () => this.recordSchema(tx, checked(VERSION, narrowed)) };
+    return { warnings, recheck: true, record: () => this.recordSchema(tx, checked(VERSION, narrowed)) };
+  }
+
+  /**
+   * Checks every document once more in the background after a schema change, whether the change
+   * read its table or not. So a document that got past the validators is heard of: written by a
+   * server that runs another schema, put into the database directly, or skipped by a mistake
+   * here. Its table is then read at the next change, which refuses it. A server that stops before
+   * it's through starts over the next time.
+   */
+  private recheckSoon() {
+    if (!this.catalog || !this.schedulerStarted) return;
+    const { tables, fingerprint } = this.checkedTables(this.catalog);
+    if (this.rechecking?.fingerprint === fingerprint) return;
+    const own = (this.rechecking = { fingerprint });
+    const over = () => this.rechecking !== own || this.shuttingDown;
+    const run = async () => {
+      try {
+        if (!over()) await this.recheck(tables, fingerprint, over);
+      } catch (err) {
+        if (!over()) this.log.warn(`Couldn't check the documents against schema.ts in the background: ${err instanceof Error ? err.message : String(err)}`);
+      } finally {
+        if (this.rechecking === own) this.rechecking = null;
+      }
+    };
+    setTimeout(() => void run(), this.recheckAfterMs).unref?.();
+  }
+
+  private async recheck(tables: [string, { validator: AnyValidator }][], fingerprint: string, over: () => boolean) {
+    const found: InvalidDocuments = { invalid: 0, examples: [] };
+    const wrong: string[] = [];
+    let from = performance.now();
+    // Requests go first: it rests four times as long as it worked.
+    const rest = async () => {
+      await new Promise((resolve) => setTimeout(resolve, Math.max(10, 4 * (performance.now() - from))));
+      if (over()) throw new Error("stopped");
+      from = performance.now();
+    };
+    for (const [table, def] of tables) {
+      const before = found.invalid;
+      await this.checkTable(table, def, found, (sql, params) => this.driver.read((tx) => tx.all(sql, params)), rest, RECHECK_BATCH);
+      if (found.invalid > before) wrong.push(table);
+      await rest();
+    }
+    const current = await this.withWriter(async (tx) => {
+      const { checked } = await this.checkedSchema(tx);
+      // Another server has changed the schema meanwhile, so what was found may be right by now.
+      if (checked?.schema !== fingerprint) return false;
+      await this.recordSchema(tx, { ...checked, again: [...new Set([...checked.again, ...wrong])], rechecked: true });
+      return true;
+    });
+    if (!current || !found.invalid) return;
+    this.log.warn(
+      `${this.mismatches(found)}\nThey got past the validators: written by a server that runs another schema, or directly in the database. ` +
+        `Update or delete them in a mutation or the dashboard. Until then a change of schema.ts that doesn't accept them is refused.`,
+    );
   }
 
   // ---- Code & deploys ----
@@ -921,6 +998,8 @@ export class Runtime {
     // The replaced deployment's module is dropped from the module cache, so its memory can be
     // freed once the calls already running with it finish.
     releaseModules(deployment?.id ?? null);
+    // Its documents may be written under another schema now.
+    if (!this.catalog || this.checkedTables(this.catalog).fingerprint !== this.rechecking?.fingerprint) this.rechecking = null;
     if (this.schedulerStarted) {
       this.cronRunner?.stop();
       this.cronRunner = null;
@@ -1080,21 +1159,22 @@ export class Runtime {
     // The long part of a schema change, done before the transaction (and, for a dry run, instead of a long read).
     const prechecked = await this.precheckDocuments(schema);
     const apply = async (tx: Exec) => {
-      const { warnings, record } = await this.checkDocuments(tx, schema, prechecked);
-      if (opts.dryRun) return { indexes: { created: [], dropped: [] }, warnings };
+      const { warnings, recheck, record } = await this.checkDocuments(tx, schema, prechecked);
+      if (opts.dryRun) return { indexes: { created: [], dropped: [] }, warnings, recheck };
       const indexes = await applySchema(tx, this.driver.dialect, schema);
       if (opts.save) await saveDeployment(tx, stored);
       await setActiveDeployment(tx, stored.id, opts.save ? "deploy" : "rollback");
       await record();
       if (this.driver.shared && this.driver.publish) await this.driver.publish(tx, JSON.stringify({ o: this.instanceId, d: stored.id }));
-      return { indexes, warnings };
+      return { indexes, warnings, recheck };
     };
     // The code is swapped before the writer moves on, so no mutation runs between the check and the
     // swap: the old code would write to indexes that are gone, or not to the new ones.
     const swap = () => this.setCode(prepared!, deployment);
-    const { indexes, warnings } = await (opts.dryRun ? this.driver.read(apply) : this.withWriterAlone(apply, swap)).finally(() => this.endPrecheck());
+    const { indexes, warnings, recheck } = await (opts.dryRun ? this.driver.read(apply) : this.withWriterAlone(apply, swap)).finally(() => this.endPrecheck());
     if (!opts.dryRun) {
       await this.installed(deployment);
+      if (recheck) this.recheckSoon();
       this.log.info(`Deployment ${stored.id} is live: ${prepared!.functions.size} function(s).`);
     }
     if (!opts.dryRun && indexes.created.length) await this.driver.optimize?.();
@@ -2361,6 +2441,7 @@ export class Runtime {
     // On each heartbeat (shared databases), also catch up on a deploy whose broadcast was missed (say, while reconnecting).
     await this.scheduler.start(() => void this.syncDeployment());
     this.schedulerStarted = true;
+    if (this.recheckDue) this.recheckSoon();
     // Old jobs and unconfirmed direct uploads: at startup, then every 10 minutes. Never fails startup.
     const sweep = () => {
       void this.scheduler.forgetOld();

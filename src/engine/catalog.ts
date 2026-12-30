@@ -2,6 +2,7 @@
 // tables are stored as "<mount>.<table>", a name app tables can't have, so the two never collide.
 
 import type { SchemaDefinition, TableDefinition } from "../schema";
+import type { AnyValidator } from "../values";
 import { OnebaseError } from "./database";
 
 /** A mount name: what `defineComponents({ <name>: ... })` calls a component. */
@@ -51,6 +52,28 @@ export function buildCatalog(app: SchemaDefinition<any> | null, mounts: MountedS
 
 /** Component tables are always validated; app tables when schema.ts says so. */
 export const validatesTable = (catalog: Catalog, stored: string) => catalog.schemaValidation || tableMount(stored) !== null;
+
+/**
+ * Whether a table's documents, checked against `old`, are sure to match `now` too. Only where
+ * that's plain: nothing changed but the order of fields, or fields were added that may be missing
+ * (a document that has one already was refused before). Anything else: no, so they're read.
+ */
+export function covers(now: AnyValidator, old: AnyValidator): boolean {
+  if (same(now, old)) return true;
+  if (!now.fields || !old.fields || !same({ ...now, fields: null }, { ...old, fields: null })) return false;
+  const [after, before] = [now.fields, old.fields];
+  return (
+    Object.keys(before).every((k) => Object.hasOwn(after, k) && same(after[k], before[k])) &&
+    Object.keys(after).every((k) => after[k]!.isOptional || Object.hasOwn(before, k))
+  );
+}
+
+/** Equal all the way down, but for the order of an object's keys. */
+function same(a: any, b: any): boolean {
+  if (typeof a !== "object" || typeof b !== "object" || !a || !b) return a === b;
+  const keys = Object.keys(a);
+  return Array.isArray(a) === Array.isArray(b) && keys.length === Object.keys(b).length && keys.every((k) => Object.hasOwn(b, k) && same(a[k], b[k]));
+}
 
 /** Which tables a database handle may use: the app's, one component's, or (the dashboard) all. */
 export class TableScope {

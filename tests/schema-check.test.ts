@@ -7,11 +7,13 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { componentServer, defineComponent, defineComponents } from "../src/components";
+import { covers } from "../src/engine/catalog";
 import type { Driver, Exec } from "../src/engine/driver";
 import { Runtime, type ProjectCode } from "../src/engine/runtime";
 import { defineSchema, defineTable, type SchemaDefinition } from "../src/schema";
 import { mutation } from "../src/server";
-import { covers, v, validate, type AnyValidator } from "../src/values";
+import { v, validate, type AnyValidator } from "../src/values";
+import { VERSION } from "../src/version";
 import { DRIVERS, openRuntime, quiet } from "./helpers";
 
 const root = mkdtempSync(join(tmpdir(), "onebase-schema-check-"));
@@ -44,6 +46,13 @@ function anyValidator({ roll, pick }: Dice, depth: number): AnyValidator {
 }
 
 const shuffled = <T>({ roll }: Dice, list: T[]) => list.map((x) => [roll(1000), x] as const).sort((a, b) => a[0] - b[0]).map(([, x]) => x);
+
+/** An object validator that only gets other fields that may be missing, in another order. */
+function widened(d: Dice, val: AnyValidator): AnyValidator {
+  const fields = Object.entries(val.fields!);
+  for (const k of FIELDS) if (!Object.hasOwn(val.fields!, k) && d.roll(2)) fields.push([k, v.optional(anyValidator(d, 2))]);
+  return { ...val, fields: Object.fromEntries(shuffled(d, fields)) };
+}
 
 /** `val` with something small changed somewhere: often wider, often narrower, sometimes only in another order. */
 function changed(d: Dice, val: AnyValidator): AnyValidator {
@@ -93,40 +102,46 @@ describe("covers", () => {
   const { object, optional, string, number, union, literal, array, record, id, any } = v;
   const user = object({ name: string(), plan: union(literal("free"), literal("pro")) });
 
-  test("says yes to the same validator and to the plainly wider ones", () => {
-    const yes: [now: AnyValidator, old: AnyValidator][] = [
+  const check = (cases: [now: AnyValidator, old: AnyValidator][], answer: boolean) => {
+    for (const [now, old] of cases) expect([JSON.stringify(now), JSON.stringify(old), covers(now, JSON.parse(JSON.stringify(old)))]).toEqual([JSON.stringify(now), JSON.stringify(old), answer]);
+  };
+
+  test("says yes to the same validator, and to one with more fields that may be missing", () => {
+    check([
       [user, user],
-      [object({ plan: union(literal("pro"), literal("free")), name: string() }), user], // another order
+      [object({ plan: user.fields!.plan!, name: string() }), user], // another order
       [object({ ...user.fields!, avatar: optional(string()) }), user],
-      [object({ ...user.fields!, plan: union(literal("free"), literal("pro"), literal("team")) }), user],
-      [object({ ...user.fields!, name: optional(string()) }), user],
-      [object({ ...user.fields!, name: union(string(), v.null()) }), user],
-      [object({ ...user.fields!, name: any() }), user],
-      [array(union(string(), number())), array(string())],
-      [record(string(), optional(number())), record(string(), number())],
-      [union(id("teams"), id("users")), id("users")],
-      [union(object({ kind: literal("a") }), object({ kind: literal("b") })), object({ kind: literal("a") })],
-    ];
-    for (const [now, old] of yes) expect([JSON.stringify(now), JSON.stringify(old), covers(now, old)]).toEqual([JSON.stringify(now), JSON.stringify(old), true]);
+      [object({ avatar: optional(object({ url: string() })), constructor: optional(any()), ...user.fields! }), user],
+      [union(user, string()), union(user, string())],
+      [any(), any()],
+    ], true);
   });
 
-  test("says no to what is narrower or can't be told", () => {
-    const no: [now: AnyValidator, old: AnyValidator][] = [
+  test("says no to everything else, also where it would be safe", () => {
+    check([
       [object({ name: string() }), user], // a field that's gone is refused where it's still stored
       [object({ ...user.fields!, age: number() }), user],
       [object({ ...user.fields!, name: number() }), user],
       [object({ name: string(), plan: literal("free") }), user],
       [user, object({ ...user.fields!, name: optional(string()) })],
+      [object({ constructor: number() }), object({})],
       [object({}), object({ constructor: optional(string()) })],
+      [object({ ref: id("teams") }), object({ ref: id("users") })],
+      [object({ n: literal(1) }), object({ n: literal("1") })],
+      [object({ n: array(string()) }), object({ n: record(string(), string()) })],
       [string(), any()],
-      [id("teams"), id("users")],
-      [literal(1), literal("1")],
-      [literal("free"), string()],
-      [array(string()), record(string(), string())],
       [union(), string()],
-      [{ ...string(), kind: "date" as any }, { ...string(), kind: "date" as any }], // a kind it doesn't know
-    ];
-    for (const [now, old] of no) expect([JSON.stringify(now), JSON.stringify(old), covers(now, old)]).toEqual([JSON.stringify(now), JSON.stringify(old), false]);
+      // Not worth a rule of their own: those tables are read.
+      [any(), user],
+      [union(user, string()), user],
+      [optional(user), user],
+      [object({ ...user.fields!, name: optional(string()) }), user],
+      [object({ ...user.fields!, plan: union(literal("free"), literal("pro"), literal("team")) }), user],
+      [object({ in: object({ a: string(), b: optional(string()) }) }), object({ in: object({ a: string() }) })],
+      // Something a validator doesn't have yet.
+      [{ ...user, loose: false } as any, user],
+      [{ ...user, loose: false } as any, { ...user, loose: true } as any],
+    ], false);
   });
 
   test("never says yes when the new validator refuses something the old one accepted", () => {
@@ -134,8 +149,9 @@ describe("covers", () => {
     let yes = 0;
     let tried = 0;
     for (let i = 0; i < Number(process.env.FUZZ ?? 30_000); i++) {
-      const old = anyValidator(d, 3);
-      const now = changed(d, old);
+      const any = anyValidator(d, 3);
+      const old = any.fields || d.roll(2) ? any : v.object({ a: any });
+      const now = old.fields && d.roll(2) ? widened(d, old) : changed(d, old);
       // As a stored validator is read back.
       if (!covers(now, JSON.parse(JSON.stringify(old)))) continue;
       yes++;
@@ -162,7 +178,7 @@ let names = 0;
 const push = (runtime: Runtime, schema: SchemaDefinition<any> | null, components: any = null) => {
   const code = `code${names++}`;
   pushed[code] = project(schema, components);
-  return runtime.deploy({ code });
+  return runtime.deploy({ code, onebaseVersion: VERSION });
 };
 const asJson = (schema: SchemaDefinition<any>) =>
   JSON.stringify({ schemaValidation: schema.schemaValidation, open: false, tables: Object.fromEntries(Object.entries(schema.tables).map(([t, d]: any) => [t, { validator: d.validator }])) });
@@ -222,14 +238,14 @@ for (const { name, make } of DRIVERS) {
 
     test("reads only the tables whose documents might not match", async () => {
       const { driver, runtime } = await start();
-      const wider = { n: v.union(v.number(), v.null()), extra: v.optional(v.string()) };
+      const wider = { n: v.number(), extra: v.optional(v.string()) };
       expect(await tablesRead(driver, () => push(runtime, schema(wider)))).toEqual([]);
       expect(await tablesRead(driver, () => push(runtime, schema({ extra: wider.extra, n: wider.n })))).toEqual([]); // only another order
       expect(await tablesRead(driver, () => push(runtime, schema()))).toEqual(["a"]); // narrower again
       const more = { c: defineTable(A) };
       expect(await tablesRead(driver, () => push(runtime, schema(A, B, more)))).toEqual(["a", "c"]); // a: once more, see below
-      expect(await tablesRead(driver, () => push(runtime, schema(A, { text: v.any() }, more)))).toEqual(["c"]);
-      expect(await tablesRead(driver, () => push(runtime, schema(A, { text: v.any() }, { ...more, d: defineTable(A) })))).toEqual(["d"]);
+      expect(await tablesRead(driver, () => push(runtime, schema(A, { text: v.any() }, more)))).toEqual(["b", "c"]);
+      expect(await tablesRead(driver, () => push(runtime, schema(A, { text: v.any() }, { ...more, d: defineTable(A) })))).toEqual(["b", "d"]);
       expect(await tablesRead(driver, () => push(runtime, schema(A, { text: v.any() }, { ...more, d: defineTable(A) })))).toEqual([]); // the same
     }, 30_000);
 
@@ -302,6 +318,88 @@ for (const { name, make } of DRIVERS) {
       expect(await tablesRead(driver, () => push(runtime, now({})))).toEqual(["a", "b", "settled"]);
     }, 30_000);
 
+    /** A server that checks everything again as soon as it can, and what it says about it. */
+    const rechecking = async (runtime: Runtime) => {
+      const said: string[] = [];
+      Object.assign(runtime, { recheckAfterMs: 0, log: { ...quiet, warn: (m: string) => said.push(m) } });
+      await runtime.startScheduler();
+      return said;
+    };
+    const until = async (ready: () => Promise<boolean> | boolean) => {
+      for (let i = 0; i < 400 && !(await ready()); i++) await Bun.sleep(10);
+      expect(await ready()).toBe(true);
+    };
+    const rechecked = async (driver: Driver) => JSON.parse((await meta(driver, "schema:tables"))!).rechecked as boolean;
+
+    test("is followed by a check of everything, so a document that got past the validators is heard of", async () => {
+      const { driver, runtime } = await start();
+      const said = await rechecking(runtime);
+      const id = await runtime.runMutation("docs:put", { table: "a", doc: { n: 2 } });
+      const write = (doc: object) => driver.write((tx) => tx.run(`UPDATE documents SET doc = ${driver.dialect.docPlaceholder} WHERE id = ?`, [JSON.stringify(doc), id]));
+      await write({ n: "directly" });
+      // Nothing changed for its table, so the deploy doesn't see it.
+      await push(runtime, schema(A, B, { c: defineTable(A) }));
+      expect(await rechecked(driver)).toBe(false);
+      await until(() => said.length > 0);
+      expect(said).toHaveLength(1);
+      expect(said[0]).toContain(`schema.ts doesn't match 1 existing document:\n  - a ${id}: document.n must be v.number()`);
+      expect(await rechecked(driver)).toBe(true);
+      const next = schema(A, B, { c: defineTable(A), d: defineTable(A) });
+      await expect(push(runtime, next)).rejects.toThrow(`a ${id}: document.n must be v.number()`);
+      await write({ n: 3 });
+      await push(runtime, next);
+      await until(() => rechecked(driver));
+      expect(said).toHaveLength(1);
+    }, 30_000);
+
+    test("on one server finds what another with an older schema still writes long after", async () => {
+      const { driver, runtime, folder } = await start();
+      const old = await second(folder, { ...project(schema()), loadCode: null }); // like --no-deploy
+      await committed();
+      const narrower = (more: string[]) => schema({ n: v.literal(1) }, B, Object.fromEntries(more.map((t) => [t, defineTable(B)])));
+      await push(runtime, narrower([]));
+      await push(runtime, narrower(["c"]));
+      const said = await rechecking(runtime);
+      await committed();
+      await old.runtime.runMutation("docs:put", { table: "a", doc: { n: 5 } });
+      await committed();
+      await push(runtime, narrower(["c", "d"]));
+      await until(() => said.length > 0);
+      expect(said[0]).toContain("document.n must be v.literal(1), got number (5)");
+      await expect(push(runtime, narrower(["c", "d", "e"]))).rejects.toThrow("got number (5)");
+    }, 30_000);
+
+    test("that's cut off by a stop is checked after the next start, and one another server replaced isn't reported", async () => {
+      const { driver, runtime, folder } = await start();
+      await rechecking(runtime);
+      Object.assign(runtime, { recheckAfterMs: 50 });
+      await push(runtime, schema(A, B, { c: defineTable(A) }));
+      runtime.stop();
+      await Bun.sleep(150);
+      expect(await rechecked(driver)).toBe(false);
+      const next = await second(folder);
+      expect(await tablesRead(next.driver, async () => {
+        await rechecking(next.runtime);
+        await until(() => rechecked(next.driver));
+      })).toEqual(["a", "b", "c"]);
+      // Started again with nothing due.
+      const last = await second(folder);
+      expect(await tablesRead(last.driver, async () => (await rechecking(last.runtime), await Bun.sleep(100)))).toEqual([]);
+      // Its documents are right for a schema it doesn't know of yet.
+      const said = await rechecking(last.runtime);
+      await last.driver.write((tx) => tx.run(`UPDATE documents SET doc = ${last.driver.dialect.docPlaceholder} WHERE tbl = 'a'`, [JSON.stringify({ n: "x" })]));
+      const { read } = last.driver;
+      last.driver.read = (async (fn: any) => {
+        const result = await read.call(last.driver, fn);
+        if ((last.runtime as any).rechecking) await setMeta(last.driver, "schema", "another").then(() => setMeta(last.driver, "schema:tables", '{"schema":"another","onebase":"","tables":{},"again":[],"rechecked":false}'));
+        return result;
+      }) as Driver["read"];
+      await push(last.runtime, schema(A, B, { c: defineTable(A), d: defineTable(A) }));
+      await until(() => !(last.runtime as any).rechecking);
+      last.driver.read = read;
+      expect(said).toEqual([]);
+    }, 30_000);
+
     test("isn't recorded when the deploy fails after creating its indexes", async () => {
       const { driver, runtime } = await start();
       const before = [await meta(driver, "schema"), await meta(driver, "schema:tables")];
@@ -329,7 +427,7 @@ for (const { name, make } of DRIVERS) {
       await push(runtime, off, mounted(v.number()));
       await runtime.runMutation("components/box:add", { n: 5 }, { allowInternal: true });
       await push(runtime, off, mounted(v.union(v.number(), v.string())));
-      expect(await tablesRead(driver, () => push(runtime, off, mounted(v.union(v.number(), v.string(), v.null()))))).toEqual([]);
+      expect(await tablesRead(driver, () => push(runtime, schema(A, B, { c: defineTable(A) }, { schemaValidation: false }), mounted(v.union(v.number(), v.string()))))).toEqual([]);
       await expect(push(runtime, off, mounted(v.string()))).rejects.toThrow("box.notes");
     }, 30_000);
   });
@@ -350,7 +448,7 @@ test("a long series of schemas and documents gives the same answers as checking 
       const dies = d.roll(12);
       if (dies === 0) delete next[t];
       else if (dies < 4 || !next[t]) {
-        const val = next[t] ? changed(d, next[t]!) : anyValidator(d, 2);
+        const val = next[t] ? (d.roll(2) ? widened(d, next[t]!) : changed(d, next[t]!)) : anyValidator(d, 2);
         next[t] = val.kind === "object" ? { ...val, isOptional: false } : v.object({ a: val });
       }
     }
@@ -395,3 +493,29 @@ test("a long series of schemas and documents gives the same answers as checking 
   // All of it happened, or this test would say nothing.
   for (const n of Object.values(counts)) expect(n).toBeGreaterThan(30);
 }, 60_000);
+
+test("the check that follows reads a few documents at a time and rests in between", async () => {
+  const folder = join(root, "rest");
+  mkdirSync(folder);
+  const { driver, runtime } = await openRuntime(() => DRIVERS[0]!.make(folder), { ...project(schema()), loadCode, actionWorkers: 0, queryWorkers: 0 });
+  await driver.write(async (tx) => {
+    for (let i = 0; i < 950; i++) await tx.run("INSERT INTO documents (id, tbl, ct, doc) VALUES (?, 'a', ?, ?)", [`doc${i}`, i + 1, JSON.stringify({ n: i })]);
+  });
+  const rows: number[] = [];
+  const { read } = driver;
+  driver.read = ((fn: any) =>
+    read.call(driver, (tx: Exec) =>
+      fn({ ...tx, get: tx.get.bind(tx), all: async (sql: string, params: unknown[]) => {
+        const found = await tx.all(sql, params);
+        if ((runtime as any).rechecking && sql.includes("FROM documents WHERE tbl = ?")) rows.push(found.length);
+        return found;
+      } }))) as Driver["read"];
+  (runtime as any).recheckAfterMs = 0;
+  const from = performance.now();
+  await runtime.startScheduler(); // the first start of a new database is a schema change, too
+  while ((runtime as any).rechecking) await Bun.sleep(5);
+  expect(rows).toEqual([...Array(9).fill(100), 50, 0]);
+  expect(performance.now() - from).toBeGreaterThan(10 * 11 - 5); // at least 10 ms after each
+  runtime.stop();
+  await driver.close();
+});

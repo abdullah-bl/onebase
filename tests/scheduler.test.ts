@@ -11,7 +11,8 @@ import { defineSchema, defineTable, internalAction, internalMutation, internalQu
 import { v } from "../src/values";
 import { DRIVERS, openRuntime, quiet } from "./helpers";
 
-const SLOTS = 20;
+/** Scheduled mutations at once. */
+const MUTATIONS = 20;
 const schema = defineSchema({ notes: defineTable({ text: v.string() }) });
 
 let ran: string[] = [];
@@ -36,6 +37,13 @@ const modules = {
       },
     }),
     quick: internalAction({ args: text, handler: async (_ctx, a) => void ran.push(a.text) }),
+    fail: internalAction({
+      args: text,
+      handler: async (_ctx, a) => {
+        await new Promise<void>((done) => release.push(done));
+        if (!a.text.endsWith("0")) throw new Error(a.text.endsWith("1") ? "the same" : `about ${a.text}`);
+      },
+    }),
     look: internalQuery({ args: text, handler: async (_ctx, a) => void ran.push(a.text) }),
     schedule: mutation({
       args: { fn: v.string(), text: v.string(), delayMs: v.optional(v.number()) },
@@ -68,6 +76,8 @@ async function until(done: () => boolean | Promise<boolean>, what: string) {
 
 for (const D of DRIVERS) {
   describe(`${D.name} > scheduler`, () => {
+    /** Actions (and queries) at once. */
+    const ACTIONS = D.name === "sqlite" ? 20 : 100;
     let dir: string;
     let driver: Driver;
     let runtime: Runtime;
@@ -92,9 +102,9 @@ for (const D of DRIVERS) {
     test("due mutations start while every action slot is taken and more actions wait", async () => {
       await runtime.withWriter((tx) => insertJobs(tx, jobs("jobs:wait", 300, (i) => i + 1)));
       await runtime.startScheduler();
-      await until(() => open === SLOTS, "the actions");
+      await until(() => open === ACTIONS, "the actions");
 
-      // No action finishes meanwhile: these can only start past the 280 that are due before them.
+      // No action finishes meanwhile: these can only start past the ones still waiting, which are all due before them.
       await schedule({ fn: "jobs:note", text: "now" });
       await schedule({ fn: "jobs:another", text: "in a moment", delayMs: 60 });
       const canceled = await schedule({ fn: "jobs:note", text: "canceled", delayMs: 80 });
@@ -102,7 +112,7 @@ for (const D of DRIVERS) {
       await until(async () => (await notes()).length === 2, "the mutations");
       await Bun.sleep(100);
       expect(await notes()).toEqual(["in a moment", "now"]);
-      expect(open).toBe(SLOTS);
+      expect(open).toBe(ACTIONS);
 
       // The actions then go on in the order they were due, never more at once than before.
       while (ran.length < 300) {
@@ -111,11 +121,84 @@ for (const D of DRIVERS) {
       }
       releaseAll();
       await until(async () => (await count("done")) === 302, "every job");
-      expect(peak).toBe(SLOTS);
+      expect(peak).toBe(ACTIONS);
       expect(new Set(ran).size).toBe(300);
-      expect([...ran.slice(0, SLOTS)].sort()).toEqual(jobs("jobs:wait", SLOTS, () => 0).map((j) => j.id).sort());
+      expect([...ran.slice(0, ACTIONS)].sort()).toEqual(jobs("jobs:wait", ACTIONS, () => 0).map((j) => j.id).sort());
       expect(await notes()).toEqual(["in a moment", "now"]);
     }, 60_000);
+
+    test("actions that end together are marked, and the next ones claimed, in a few transactions of a few statements", async () => {
+      const n = 3 * ACTIONS;
+      await runtime.withWriter((tx) => insertJobs(tx, jobs("jobs:wait", n, (i) => i)));
+      const write = driver.write.bind(driver);
+      let [transactions, statements] = [0, 0];
+      driver.write = (fn, committed) => {
+        transactions++;
+        const counted = (tx: Exec): Exec => ({
+          all: (sql, params) => (statements++, tx.all(sql, params)),
+          get: (sql, params) => (statements++, tx.get(sql, params)),
+          run: (sql, params) => (statements++, tx.run(sql, params)),
+        });
+        return write((tx) => fn(counted(tx)), committed);
+      };
+      await runtime.startScheduler();
+      await until(() => open === ACTIONS, "the first actions");
+      await Bun.sleep(50);
+      [transactions, statements] = [0, 0];
+      releaseAll();
+      await until(() => open === ACTIONS && ran.length === 2 * ACTIONS, "the next ones");
+      // One to mark them and one to claim the next, or a few more: not one for each action.
+      expect(transactions).toBeLessThanOrEqual(5);
+      expect(statements).toBeLessThanOrEqual(2 * transactions);
+      while (ran.length < n) {
+        releaseAll();
+        await Bun.sleep(5);
+      }
+      releaseAll();
+      await until(async () => (await count("done")) === n, "every job");
+      expect(new Set(ran).size).toBe(n);
+      expect((runtime as any).scheduler.ending.size).toBe(0);
+    }, 60_000);
+
+    test("jobs that end together each get their own result", async () => {
+      await runtime.withWriter((tx) => insertJobs(tx, jobs("jobs:fail", 20, (i) => i)));
+      await runtime.startScheduler();
+      await until(() => release.length === 20, "the actions");
+      releaseAll();
+      await until(async () => (await count("done")) + (await count("failed")) === 20, "every job");
+      const rows = await runtime.withReader((tx) => tx.all("SELECT id, state, error FROM _scheduled"));
+      for (const { id, state, error } of rows) {
+        const want = id.endsWith("0") ? null : id.endsWith("1") ? "the same" : `about ${id}`;
+        expect([id, state, error]).toEqual([id, want === null ? "done" : "failed", want]);
+      }
+    }, 60_000);
+
+    test("when jobs can't be marked, the next ones that end still are", async () => {
+      const scheduler = (runtime as any).scheduler;
+      await runtime.withWriter((tx) => insertJobs(tx, jobs("jobs:quick", 3, () => Date.now() + 1e9)));
+      const write = driver.write;
+      driver.write = () => Promise.reject(new Error("no connection"));
+      const lost = [scheduler.end("quick0", null), scheduler.end("quick1", null)];
+      for (const end of lost) await expect(end).rejects.toThrow("no connection");
+      driver.write = write;
+      await scheduler.end("quick2", null);
+      expect([await count("done"), await count("pending")]).toEqual([1, 2]);
+    });
+
+    test("one claim fills the free slots of both kinds, and leaves what there's no slot for", async () => {
+      const mix = [...jobs("jobs:note", 30, (i) => i), ...jobs("jobs:look", 200, (i) => 100 + i)];
+      await runtime.withWriter((tx) => insertJobs(tx, mix));
+      const scheduler = (runtime as any).scheduler;
+      for (let i = 0; i < MUTATIONS - 5; i++) scheduler.runningJobs.set(`x${i}`, "mutation");
+      const started: string[] = [];
+      scheduler.runJob = async (job: Row) => (started.push(job.id), new Promise(() => {}));
+      await scheduler.runDue();
+      scheduler.drain();
+      // The first jobs by time, as many as the larger number of free slots: 30 mutations, of which 5 have a slot, then the others.
+      const others = Math.max(0, ACTIONS - 30);
+      expect(started).toEqual([...jobs("jobs:note", 5, () => 0), ...jobs("jobs:look", others, () => 0)].map((j) => j.id));
+      expect([await count("running"), await count("pending")]).toEqual([5 + others, 225 - others]);
+    });
 
     test("a mix of jobs all run, each once", async () => {
       const mix = [...jobs("jobs:note", 60, (i) => i * 3), ...jobs("jobs:another", 60, (i) => 180 - i), ...jobs("jobs:quick", 60, (i) => i * 2), ...jobs("jobs:look", 60, (i) => 90 + i), ...jobs("jobs:gone", 3, (i) => i)];
@@ -142,10 +225,10 @@ for (const D of DRIVERS) {
           await insertJobs(tx, all);
         });
         for (const kind of ["mutation", "other"]) {
-          const limit = 1 + Math.floor(Math.random() * SLOTS);
+          const limit = 1 + Math.floor(Math.random() * (kind === "mutation" ? MUTATIONS : ACTIONS));
           // Only this kind has a free slot.
           const other = kind === "mutation" ? "other" : "mutation";
-          for (let i = 0; i < SLOTS; i++) scheduler.runningJobs.set(`x${i}`, other);
+          for (let i = 0; i < (other === "mutation" ? MUTATIONS : ACTIONS); i++) scheduler.runningJobs.set(`x${i}`, other);
           const [next, due] = await runtime.withReader(async (tx) => {
             const next = await scheduler.next(tx);
             return [next, next ? await scheduler.due(tx, limit, next.only) : []];
@@ -193,19 +276,60 @@ for (const D of DRIVERS) {
           };
 
           // (Postgres may sort all the jobs here when it thinks there are none, with or without the other index.)
-          if (D.name !== "postgres") expect((await cheap("_scheduled_pending", () => scheduler.due(spy, SLOTS))).map((j: Row) => j.id)).toEqual(jobs("jobs:look", SLOTS, () => 0).map((j) => j.id));
+          if (D.name !== "postgres") expect((await cheap("_scheduled_pending", () => scheduler.due(spy, MUTATIONS))).map((j: Row) => j.id)).toEqual(jobs("jobs:look", MUTATIONS, () => 0).map((j) => j.id));
 
-          for (let i = 0; i < SLOTS; i++) scheduler.runningJobs.set(`x${i}`, "other");
+          for (let i = 0; i < ACTIONS; i++) scheduler.runningJobs.set(`x${i}`, "other");
           const next = await cheap("_scheduled_by_fn", () => scheduler.next(spy));
           scheduler.runningJobs.clear();
           expect(next).toEqual({ at: 5000, only: { kind: "mutation", fns: [{ fn: "jobs:note", at: 5000 }] } });
           expect(asked).toHaveLength(mysql ? 3 : 1); // for two functions, not for each waiting job
           if (!mysql && D.name !== "postgres") expect(JSON.stringify(await tx.all("EXPLAIN QUERY PLAN " + asked[0]![0]))).toContain("(fn>?)");
-          expect((await cheap("_scheduled_by_fn", () => scheduler.due(spy, SLOTS, next.only))).map((j: Row) => j.id)).toEqual(["note0", "note1"]);
+          expect((await cheap("_scheduled_by_fn", () => scheduler.due(spy, MUTATIONS, next.only))).map((j: Row) => j.id)).toEqual(["note0", "note1"]);
           // Also when the function that waits longest is one of those looked for.
           const both = { kind: "other", fns: [{ fn: "jobs:look", at: 0 }, { fn: "jobs:note", at: 5000 }] };
-          expect(await cheap("_scheduled_by_fn", () => scheduler.due(spy, SLOTS, both))).toHaveLength(SLOTS);
+          expect(await cheap("_scheduled_by_fn", () => scheduler.due(spy, MUTATIONS, both))).toHaveLength(MUTATIONS);
         });
+
+        // Renewing, marking and claiming many jobs goes by their ids. (Counted on the writer: explaining the
+        // query above leaves SQLite's reader on the state it saw.)
+        const done = async () => Number((await driver.write((tx) => tx.get("SELECT COUNT(*) AS n FROM _scheduled WHERE state = 'done'")))!.n);
+        const updates: [string, unknown[]][] = [];
+        const write = driver.write.bind(driver);
+        driver.write = (fn, committed) =>
+          write((tx) => {
+            const rowsRead = async () => (await tx.all("SHOW SESSION STATUS LIKE 'Handler_read%'")).reduce((n, r) => n + Number(Object.values(r)[1]), 0);
+            const run: Exec["run"] = async (sql, params = []) => {
+              if (!sql.includes("id IN (")) return tx.run(sql, params);
+              updates.push([sql, params]);
+              const before = mysql ? await rowsRead() : 0;
+              const result = await tx.run(sql, params);
+              if (mysql) expect((await rowsRead()) - before).toBeLessThan(400); // of 3,002, for up to 100 ids
+              return result;
+            };
+            return fn({ ...tx, run });
+          }, committed);
+        for (let i = 0; i < ACTIONS; i++) scheduler.runningJobs.set(`look${2000 + i}`, "other");
+        await scheduler.renewLeases();
+        await Promise.all([...scheduler.runningJobs.keys()].map((id) => scheduler.end(id, null)));
+        expect(await done()).toBe(ACTIONS);
+        scheduler.runningJobs.clear();
+        await scheduler.runDue();
+        scheduler.drain();
+        await until(() => scheduler.running === 0, "the claimed jobs");
+        expect(await done()).toBe(2 * ACTIONS);
+        driver.write = write;
+        expect(updates.map(([sql]) => /SET (.*?) WHERE/.exec(sql)![1]).slice(0, 3)).toEqual(["error = ?", "state = ?, error = ?", "state = 'running', run_at = ?, error = ?"]);
+        if (!mysql)
+          await runtime.withReader(async (tx) => {
+            for (const [sql, params] of updates) {
+              const [, where] = sql.split(" WHERE ");
+              const ids = params.slice(-where!.split("?").length + 1);
+              const plan = JSON.stringify(await tx.all(`${D.name === "postgres" ? "EXPLAIN" : "EXPLAIN QUERY PLAN"} SELECT args FROM _scheduled WHERE ${where}`, ids));
+              // (Postgres may rightly read all of a table this small.)
+              expect(plan).toMatch(D.name === "postgres" ? /_scheduled_pkey|Seq Scan/ : /SEARCH _scheduled USING (COVERING )?INDEX sqlite_autoindex__scheduled_1 \(id=\?\)/);
+              expect(plan).not.toMatch(/_scheduled_pending|_scheduled_by_fn/);
+            }
+          });
       } finally {
         if (mysql) await run("ALTER TABLE _scheduled STATS_AUTO_RECALC = DEFAULT");
       }
@@ -242,23 +366,23 @@ for (const D of DRIVERS) {
 
     if (D.name !== "sqlite") {
       test("two instances share the jobs: each runs once, and each instance keeps to its slots", async () => {
-        await runtime.withWriter((tx) => insertJobs(tx, [...jobs("jobs:wait", 100, (i) => i), ...jobs("jobs:note", 50, (i) => 1000 + i)]));
+        await runtime.withWriter((tx) => insertJobs(tx, [...jobs("jobs:wait", 300, (i) => i), ...jobs("jobs:note", 50, (i) => 1000 + i)]));
         const second = D.make(dir);
         const other = new Runtime({ driver: second, schema, modules, log: quiet });
         await other.init();
         try {
           await Promise.all([runtime.startScheduler(), other.startScheduler()]);
-          await until(() => open === 2 * SLOTS, "both instances' actions");
+          await until(() => open === 2 * ACTIONS, "both instances' actions");
           await until(async () => (await notes()).length === 50, "the mutations");
           for (const r of [runtime, other]) expect((r as any).scheduler.room("other")).toBe(0);
-          while (ran.length < 100) {
+          while (ran.length < 300) {
             releaseAll();
             await Bun.sleep(5);
           }
           releaseAll();
-          await until(async () => (await count("done")) === 150, "every job");
-          expect(new Set(ran).size).toBe(100);
-          expect(peak).toBeLessThanOrEqual(2 * SLOTS);
+          await until(async () => (await count("done")) === 350, "every job");
+          expect(new Set(ran).size).toBe(300);
+          expect(peak).toBeLessThanOrEqual(2 * ACTIONS);
           expect(new Set(await notes()).size).toBe(50);
         } finally {
           other.stop();

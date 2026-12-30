@@ -1,16 +1,18 @@
 // Scheduled jobs (ctx.scheduler.runAfter / runAt): the timer for the next due job, claiming and
 // running jobs, and getting back the ones a stopped server left behind. Crons are CronRunner's.
 
-import { BY_FUNCTION, BY_TIME } from "./dialect";
+import { BY_FUNCTION, BY_ID, BY_TIME } from "./dialect";
 import type { Exec } from "./driver";
 import type { Runtime } from "./runtime";
 
 /**
- * Scheduled mutations one instance runs at the same time, and as many of everything else: mostly
- * actions, which may wait on another service for minutes. Each kind has its own slots, so that
- * those never hold up a mutation.
+ * Jobs one instance runs at the same time: this many scheduled mutations, and as many of everything
+ * else. Those are mostly actions, which may wait on another service for minutes, so each kind has
+ * its own slots and they never hold up a mutation.
  */
 const MAX_RUNNING_JOBS = 20;
+/** The same for everything but mutations on a shared database (Postgres, MySQL, libSQL). Each instance has this many. */
+const MAX_RUNNING_ACTIONS_SHARED = 100;
 /** Finished, failed and canceled jobs are kept this long. */
 const KEEP_FINISHED_MS = 7 * 86400_000;
 
@@ -22,6 +24,14 @@ type Kind = "mutation" | "other";
 /** When the next job is due. `only`: the functions to take it from, while the other kind's slots are taken. */
 type Next = { at: number; only?: { kind: Kind; fns: { fn: string; at: number }[] } };
 
+/** `id IN (…)`, for one statement instead of one per job: each is a round trip to a database elsewhere. */
+function withIds(ids: string[]) {
+  // The last id again up to a power of two, so that there are only a few different statements to prepare.
+  const params = [...ids];
+  while (params.length & (params.length - 1)) params.push(ids.at(-1)!);
+  return { where: `id IN (${params.map(() => "?").join(", ")})`, params };
+}
+
 export class Scheduler {
   /** How often a shared database is checked for missed work, and how long a job's claim lasts without being renewed. */
   static heartbeatMs = 30_000;
@@ -31,9 +41,12 @@ export class Scheduler {
   private heartbeat: ReturnType<typeof setInterval> | null = null;
   private readonly runningJobs = new Map<string, Kind>();
   private claiming = false;
+  /** Jobs that ended and wait for the writer to be marked, by their error (null: done). */
+  private readonly ending = new Map<string | null, { ids: string[]; marked: Promise<void> }>();
   /** Pokes so far, and the latest one whose answer set the timer: an older answer that arrives later is out of date. */
   private pokes = 0;
   private answered = 0;
+  private poking = false;
   private stopped = false;
   private draining = false;
 
@@ -50,7 +63,7 @@ export class Scheduler {
 
   /** Free slots for jobs of this kind. */
   private room(kind: Kind) {
-    let n = MAX_RUNNING_JOBS;
+    let n = kind === "other" && this.runtime.driver.shared ? MAX_RUNNING_ACTIONS_SHARED : MAX_RUNNING_JOBS;
     for (const k of this.runningJobs.values()) if (k === kind) n--;
     return n;
   }
@@ -78,6 +91,16 @@ export class Scheduler {
 
   /** Sets the timer for the next pending job there is a slot for. Call it whenever a job may have been added or changed. */
   poke() {
+    if (this.poking) return;
+    this.poking = true;
+    // Jobs marked in one transaction end at the same moment: one lookup is enough for all of them.
+    void Promise.resolve().then(() => {
+      this.poking = false;
+      this.lookForNext();
+    });
+  }
+
+  private lookForNext() {
     if (this.stopped || this.draining) return;
     // Every slot is taken: a finishing job pokes the scheduler again.
     if (!this.room("mutation") && !this.room("other")) return;
@@ -139,7 +162,10 @@ export class Scheduler {
     const now = Date.now();
     try {
       const reclaimed = await this.runtime.withWriter(async (tx) => {
-        for (const id of this.runningJobs.keys()) await tx.run("UPDATE _scheduled SET error = ? WHERE id = ? AND state = 'running'", [leaseMark(now), id]);
+        if (this.runningJobs.size) {
+          const { where, params } = withIds([...this.runningJobs.keys()]);
+          await tx.run(`UPDATE ${BY_ID} _scheduled SET error = ? WHERE ${where} AND LOWER(state) = 'running'`, [leaseMark(now), ...params]);
+        }
         const { changes } = await tx.run(
           "UPDATE _scheduled SET state = 'pending', error = NULL WHERE state = 'running' AND error LIKE 'lease:%' AND error < ?",
           [leaseMark(now - Scheduler.jobLeaseMs)],
@@ -204,23 +230,29 @@ export class Scheduler {
   private async runDue(only: Next["only"]) {
     // One claim at a time, each ending with a poke: two at once would both take the same free slots.
     if (this.claiming || this.draining) return;
-    // Room for this many jobs whatever their kind. When a slot is taken or comes free, a new poke follows.
-    const limit = () => (only ? this.room(only.kind) : Math.min(this.room("mutation"), this.room("other")));
-    if (limit() <= 0) return;
+    if (!this.room("mutation") && !this.room("other")) return;
     this.claiming = true;
     const shared = this.runtime.driver.shared;
-    // Claim each job with a conditional update so that no two runs (or instances) take the same one.
     const due = await this.runtime
       .withWriter(async (tx) => {
-        const claimed = [];
         // Counted again here: more slots may have come free while this waited its turn to write.
-        for (const job of await this.due(tx, limit(), only)) {
-          // run_at becomes the claim time (recoverInterrupted); on a shared database the claim is also a lease (renewLeases).
-          const now = Date.now();
-          const { changes } = await tx.run("UPDATE _scheduled SET state = 'running', run_at = ?, error = ? WHERE id = ? AND state = 'pending'", [now, shared ? leaseMark(now) : null, job.id]);
-          if (changes === 1) claimed.push(job);
-        }
-        return claimed;
+        const room = { mutation: this.room("mutation"), other: this.room("other") };
+        const due = await this.due(tx, only ? room[only.kind] : Math.max(room.mutation, room.other), only);
+        // Those there's no slot for stay in the queue: the lookup after this one looks past them.
+        const jobs = due.filter((job) => room[this.kindOf(job.fn)]-- > 0);
+        if (!jobs.length) return jobs;
+        // run_at becomes the claim time (recoverInterrupted); on a shared database the claim is also a lease (renewLeases).
+        const now = Date.now();
+        const { where, params } = withIds(jobs.map((job) => job.id));
+        const { changes } = await tx.run(`UPDATE ${BY_ID} _scheduled SET state = 'running', run_at = ?, error = ? WHERE ${where} AND LOWER(state) = 'pending'`, [
+          now,
+          shared ? leaseMark(now) : null,
+          ...params,
+        ]);
+        // No two runs (or instances) take the same job: had another one taken any of these since they were read, the
+        // database would have refused this transaction. Should it not, take none of them.
+        if (changes !== jobs.length) throw new Error(`Claimed ${changes} of ${jobs.length} scheduled jobs`);
+        return jobs;
       })
       .catch((err) => {
         this.logError(err);
@@ -238,23 +270,43 @@ export class Scheduler {
     this.poke();
   }
 
+  /**
+   * Marks a job done, or failed with `error`. Jobs that end the same way while the writer is busy share
+   * one transaction: many actions often end together, and other writes would wait for each of them.
+   */
+  private end(id: string, error: string | null): Promise<void> {
+    let group = this.ending.get(error);
+    if (!group) {
+      const ids: string[] = [];
+      const close = () => void (this.ending.get(error)?.ids === ids && this.ending.delete(error));
+      const mark = async (tx: Exec) => {
+        close();
+        const { where, params } = withIds(ids);
+        await tx.run(`UPDATE ${BY_ID} _scheduled SET state = ?, error = ? WHERE ${where}`, [error === null ? "done" : "failed", error, ...params]);
+      };
+      group = { ids, marked: Promise.resolve().then(() => this.runtime.withWriter(mark)).finally(close) };
+      this.ending.set(error, group);
+    }
+    group.ids.push(id);
+    return group.marked;
+  }
+
   private async runJob(job: Job) {
     const { runtime } = this;
-    const setState = (tx: Exec, state: string, error: string | null = null) => tx.run("UPDATE _scheduled SET state = ?, error = ? WHERE id = ?", [state, error, job.id]);
     try {
       const args = JSON.parse(job.args);
       const fn = runtime.functions.get(job.fn);
       if (fn?.type === "mutation") {
         // Exactly once: the job is marked done in the mutation's own transaction.
-        await runtime.runMutation(job.fn, args, { allowInternal: true, source: "scheduler", settle: "none", inTransaction: (tx) => setState(tx, "done") });
+        await runtime.runMutation(job.fn, args, { allowInternal: true, source: "scheduler", settle: "none", inTransaction: (tx) => tx.run("UPDATE _scheduled SET state = 'done', error = NULL WHERE id = ?", [job.id]) });
       } else {
         await runtime.call(job.fn, args, { allowInternal: true, source: "scheduler" });
-        await runtime.withWriter((tx) => setState(tx, "done"));
+        await this.end(job.id, null);
       }
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       runtime.logFailure(`Scheduled ${job.fn} failed`, err);
-      await runtime.withWriter((tx) => setState(tx, "failed", message)).catch(() => {});
+      await this.end(job.id, message).catch(() => {});
     }
   }
 }

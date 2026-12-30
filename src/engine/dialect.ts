@@ -112,12 +112,13 @@ function sqliteEncode(value: unknown): unknown {
 export type PendingFunction = { fn: string; at: number };
 
 /**
- * After SELECT, makes MySQL read pending jobs in the index by time or by function. Left to choose, it reads
+ * After SELECT or UPDATE, makes MySQL find jobs in the index by time, by function or by id. Left to choose, it reads
  * and sorts all of them when its statistics are older than the jobs. To the other databases, and to a MySQL
  * without that index, it's a comment.
  */
 export const BY_TIME = "/*+ INDEX(_scheduled _scheduled_pending) */";
 export const BY_FUNCTION = "/*+ INDEX(_scheduled _scheduled_by_fn) */";
+export const BY_ID = "/*+ INDEX(_scheduled PRIMARY) */";
 
 /**
  * The condition of the index _scheduled_by_fn, for queries by function. It isn't `state = 'pending'` so that no

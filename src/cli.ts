@@ -16,7 +16,7 @@ import { LocalBlobs } from "./engine/files";
 import { parseRateLimit, parseSize } from "./engine/http";
 import { CALL_LIMIT_ENV } from "./engine/limits";
 import type { AuthConfig } from "./engine/jwt";
-import type { Modules } from "./engine/runtime";
+import { consoleLogger, type Modules } from "./engine/runtime";
 import { loadEnv, withoutBunEnv } from "./env";
 import { envCommand } from "./env-command";
 import { loadProject, projectEntry, type Project } from "./project";
@@ -301,7 +301,7 @@ async function backupCommand(opts: ReturnType<typeof options>) {
   const driver = new SqliteDriver(dbPath);
   try {
     const blobs = opts.files ? undefined : new LocalBlobs(join(opts.data, "files"));
-    const r = await backupNow(driver, url, Number(opts["backup-keep"]), blobs, Number(opts["backup-keep-daily"]));
+    const r = await backupNow(driver, url, Number(opts["backup-keep"]), blobs, Number(opts["backup-keep-daily"]), { log: consoleLogger });
     console.log(`Uploaded ${r.key} (${(r.bytes / 1024).toFixed(1)} KB)${r.filesUploaded ? ` and ${r.filesUploaded} file(s)` : ""}.`);
   } finally {
     await driver.close();

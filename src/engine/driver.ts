@@ -7,6 +7,8 @@ import { dirname } from "node:path";
 import { describeFullDisk, diskRoom, StorageFullError } from "./disk";
 import { mysqlDialect, newId, postgresDialect, sqliteDialect, vector32, vectorDistanceCos, type Dialect } from "./dialect";
 import { alreadyFinished, unguardedFetch } from "./guard";
+import type { Logger } from "./runtime";
+import { copyDatabase, findDamage, snapshotOnThread } from "./snapshot";
 import { VectorCache, withVectorCache } from "./vectors";
 
 export type Row = Record<string, any>;
@@ -180,6 +182,15 @@ const NEARLY_FULL_BYTES = 16 * 2 ** 20;
 const MAX_PAGES = 4294967294;
 /** After a write didn't fit, the storage counts as full for this long, even if a smaller one still would. */
 const FULL_FOR_MS = 60_000;
+/** Pages in the log at which a commit moves them into the database: SQLite's default. */
+const CHECKPOINT_PAGES = 1000;
+/**
+ * While a backup copies the database the log can't start over. Past this size it may only grow this
+ * fast, so that writes going flat out all the while neither fill the disk nor outrun emptying it.
+ */
+const COPY_LOG_BYTES = 256 * 2 ** 20;
+const COPY_LOG_BYTES_PER_MS = 16_000;
+const COPY_LOG_CHECK_MS = 20;
 /** A group commit closes after this many writes or this long, even while more are waiting. */
 const GROUP_MAX_WRITES = 512;
 const GROUP_MAX_MS = 20;
@@ -202,10 +213,11 @@ export function envNumber(name: string): number | null {
  */
 const SQLITE_MMAP_MB = 256;
 
+const mmapSize = () => Math.floor((envNumber("ONEBASE_SQLITE_MMAP_MB") ?? SQLITE_MMAP_MB) * 2 ** 20);
+
 /** Turns on memory-mapped reads for one connection (see SQLITE_MMAP_MB). */
 function useMmap(db: Database) {
-  const mb = envNumber("ONEBASE_SQLITE_MMAP_MB") ?? SQLITE_MMAP_MB;
-  db.run(`PRAGMA mmap_size = ${Math.floor(mb * 2 ** 20)}`);
+  db.run(`PRAGMA mmap_size = ${mmapSize()}`);
 }
 
 /** The vector functions libSQL has built in, so vector indexes use the same SQL on both. */
@@ -276,6 +288,8 @@ export class SqliteDriver implements Driver {
   private nearlyFull = false;
   /** When a write last failed for lack of room. */
   private lastFull = -Infinity;
+  /** Backups reading the database now: meanwhile their threads look after the log (see snapshot.ts). */
+  private copying = 0;
 
   constructor(readonly path: string) {
     const vectorMb = envNumber("ONEBASE_VECTOR_MEMORY_MB") ?? VECTOR_MEMORY_MB;
@@ -371,7 +385,7 @@ export class SqliteDriver implements Driver {
       this.commitGroup();
       // A read in progress still uses the WAL, and waiting for it here would stall this thread
       // (and so the read itself). Another process's reader makes the checkpoint stop short instead.
-      if (!this.reader.inTransaction) {
+      if (!this.reader.inTransaction && !this.copying) {
         this.writer.run("PRAGMA busy_timeout = 0");
         try {
           this.writer.run("PRAGMA wal_checkpoint(TRUNCATE)");
@@ -613,10 +627,51 @@ export class SqliteDriver implements Driver {
     for (const w of group) w.reject(err);
   }
 
-  /** Writes a consistent copy of the database to `path` without blocking writers. */
-  snapshot(path: string): Promise<void> {
-    const quoted = path.replace(/'/g, "''");
-    return this.reads.run(async () => void this.reader.run(`VACUUM INTO '${quoted}'`));
+  /**
+   * Writes a consistent copy of the database to `path`, and checks it, on a thread of its own: reads
+   * and writes go on meanwhile. Without a thread it's done on this one, and `log` says so.
+   */
+  async snapshot(path: string, opts: { signal?: AbortSignal; log?: Logger } = {}): Promise<void> {
+    const mmapBytes = mmapSize();
+    // Another connection to an in-memory database would find it empty.
+    const noThread = this.path === ":memory:" ? "in memory" : await this.snapshotAside(path, mmapBytes, opts.signal);
+    if (noThread === null) return;
+    opts.log?.warn(`Copying the database on the main thread, so nothing else is answered until it's done: a thread for it didn't start (${noThread}).`);
+    await this.reads.run(async () => copyDatabase(this.reader, path));
+    const damage = findDamage(Database, path, mmapBytes > 0);
+    if (damage) throw new Error(`The snapshot failed its integrity check (${damage}).`);
+  }
+
+  /** snapshotOnThread(), with the log left to it until it's done with the database. */
+  private async snapshotAside(to: string, mmapBytes: number, signal?: AbortSignal): Promise<string | null> {
+    let pace: ReturnType<typeof setInterval> | null = setInterval(this.logPacer(), COPY_LOG_CHECK_MS);
+    const onCopied = () => {
+      if (!pace) return;
+      clearInterval(pace);
+      pace = null;
+      if (--this.copying === 0) this.writer.run(`PRAGMA wal_autocheckpoint = ${CHECKPOINT_PAGES}`);
+    };
+    if (this.copying++ === 0) this.writer.run("PRAGMA wal_autocheckpoint = 0");
+    try {
+      return await snapshotOnThread({ from: this.path, to, mmapBytes, signal, onCopied });
+    } finally {
+      onCopied();
+    }
+  }
+
+  /** Called regularly, it holds the next writes back when the log is big and has grown fast since (see COPY_LOG_BYTES). */
+  private logPacer(): () => void {
+    let before = 0;
+    return () => {
+      const size = statSync(`${this.path}-wal`, { throwIfNoEntry: false })?.size ?? 0;
+      const wait = (size - before) / COPY_LOG_BYTES_PER_MS - COPY_LOG_CHECK_MS;
+      before = size;
+      if (size <= COPY_LOG_BYTES || wait <= 0) return;
+      void this.writes.run(async () => {
+        this.commitGroup();
+        await Bun.sleep(wait);
+      });
+    };
   }
 
   async explain(tx: Exec, sql: string, params: unknown[]) {

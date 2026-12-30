@@ -1,0 +1,275 @@
+// A backup copies and checks the database on a thread of its own, so the server goes on answering;
+// the copy is consistent while writes go on, and is never left behind.
+
+import { afterAll, afterEach, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { backupNow, removeAbandonedCopies, restore, startBackups } from "../src/backup";
+import { SqliteDriver } from "../src/engine/driver";
+import { emptyLog } from "../src/engine/snapshot";
+import { newId } from "../src/ids";
+import { fakeS3 } from "./fake-s3";
+
+const root = mkdtempSync(join(tmpdir(), "onebase-backup-thread-"));
+const s3 = fakeS3();
+const drivers: SqliteDriver[] = [];
+const RealWorker = globalThis.Worker;
+afterEach(async () => {
+  globalThis.Worker = RealWorker;
+  for (const driver of drivers.splice(0)) await driver.close();
+});
+afterAll(() => {
+  s3.stop();
+  rmSync(root, { recursive: true, force: true });
+});
+
+let made = 0;
+/** A driver on a new database with `rows` documents. */
+function open(rows = 100) {
+  const dir = join(root, String(made++));
+  const driver = new SqliteDriver(join(dir, "db.sqlite"));
+  drivers.push(driver);
+  driver.writer.run("CREATE INDEX by_n ON documents (tbl, json_extract(doc, '$.n'))");
+  driver.writer.run("CREATE TABLE counter (n INTEGER)");
+  driver.writer.run("INSERT INTO counter VALUES (0)");
+  const insert = driver.writer.prepare("INSERT INTO documents (id, tbl, ct, doc) VALUES (?, 'items', ?, ?)");
+  driver.writer.transaction(() => {
+    for (let i = 0; i < rows; i++) insert.run(newId("items"), i, JSON.stringify({ n: i, body: crypto.randomUUID().repeat(20) }));
+  })();
+  insert.finalize();
+  return { dir, driver };
+}
+
+function logger() {
+  const lines: string[] = [];
+  const add = (level: string) => (line: string) => void lines.push(`${level}: ${line}`);
+  return { lines, info: add("info"), warn: add("warn"), error: add("error") };
+}
+
+/** Everything in a database: its schema and every table's rows. */
+function dump(db: Database) {
+  const schema = db.query("SELECT type, name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name").all() as { type: string; name: string }[];
+  const rows = schema.filter((s) => s.type === "table").map(({ name }) => [name, db.query(`SELECT * FROM "${name}"`).values().map((r) => JSON.stringify(r)).sort()]);
+  return { schema, rows };
+}
+
+const pragma = (db: Database, name: string) => Object.values(db.query(`PRAGMA ${name}`).get() as object)[0];
+const copies = (dir: string) => readdirSync(dir).filter((name) => name.startsWith(".onebase-snapshot-"));
+
+test("the server's own connections neither copy nor check, and the copy holds the same as the database", async () => {
+  const { dir, driver } = open(2000);
+  const ran: string[] = [];
+  for (const db of [driver.reader, driver.writer]) {
+    const run = db.run.bind(db);
+    db.run = ((sql: string, ...rest: any[]) => (ran.push(sql), run(sql, ...rest))) as typeof db.run;
+  }
+  const log = logger();
+  const to = join(dir, "copy.sqlite");
+  await driver.snapshot(to, { log });
+  expect(ran.filter((sql) => /vacuum|check\b/i.test(sql))).toEqual([]);
+  expect(log.lines).toEqual([]);
+  const copy = new Database(to, { readonly: true });
+  expect(dump(copy)).toEqual(dump(driver.writer));
+  copy.close();
+});
+
+test("a copy made while writes go on is the database at one moment", async () => {
+  const { dir, driver } = open(20_000);
+  let written = 0;
+  let copying = true;
+  // Each write adds a document and counts it, in one transaction.
+  const write = () =>
+    driver.write(async (tx) => {
+      await tx.run("INSERT INTO documents (id, tbl, ct, doc) VALUES (?, 'added', ?, ?)", [newId("added"), written, JSON.stringify({ n: written })]);
+      await tx.run("UPDATE counter SET n = n + 1");
+    });
+  for (; written < 10; written++) await write();
+  const writing = (async () => {
+    for (; copying; written++) await write();
+  })();
+  const to = join(dir, "copy.sqlite");
+  await driver.snapshot(to);
+  copying = false;
+  await writing;
+  expect(written).toBeGreaterThan(11); // they weren't held up until the copy was done
+
+  const copy = new Database(to, { readonly: true });
+  const { n } = copy.query("SELECT n FROM counter").get() as { n: number };
+  const added = copy.query("SELECT ct FROM documents WHERE tbl = 'added' ORDER BY ct").values().map(([ct]) => ct as number);
+  copy.close();
+  expect(n).toBeGreaterThanOrEqual(10);
+  expect(n).toBeLessThanOrEqual(written);
+  expect(added).toEqual(Array.from({ length: n }, (_, i) => i));
+});
+
+test("while the database is copied its log is left to the thread, which empties it", async () => {
+  const { dir, driver } = open(20_000);
+  const body = "x".repeat(50_000);
+  const write = () => driver.write((tx) => tx.run("INSERT INTO documents (id, tbl, ct, doc) VALUES (?, 'big', 0, ?)", [newId("big"), JSON.stringify({ body })]));
+  let copying = true;
+  const copied = driver.snapshot(join(dir, "copy.sqlite")).finally(() => (copying = false));
+  expect(pragma(driver.writer, "wal_autocheckpoint")).toBe(0);
+  while (copying) await write();
+  await copied;
+  // As before, for the commits that follow.
+  expect(pragma(driver.writer, "wal_autocheckpoint")).toBe(1000);
+  await write();
+  const left = driver.writer.query("PRAGMA wal_checkpoint(PASSIVE)").get() as { log: number; checkpointed: number };
+  expect(left.checkpointed).toBe(left.log);
+
+  // Also when the copy fails.
+  await expect(driver.snapshot(join(dir, "no such folder", "copy.sqlite"))).rejects.toThrow();
+  expect(pragma(driver.writer, "wal_autocheckpoint")).toBe(1000);
+});
+
+test("the log is emptied but for the last bit, and not waited for when a read holds it", () => {
+  const { driver } = open();
+  driver.writer.run("PRAGMA wal_autocheckpoint = 0");
+  const other = new Database(driver.path, { readwrite: true, create: false });
+  const fill = () => driver.writer.run("INSERT INTO documents (id, tbl, ct, doc) VALUES (?, 'big', 0, ?)", [newId("big"), JSON.stringify("x".repeat(8_000_000))]);
+  const left = () => driver.writer.query("PRAGMA wal_checkpoint(PASSIVE)").get() as { log: number; checkpointed: number };
+  fill();
+  driver.reader.run("BEGIN");
+  driver.reader.query("SELECT count(*) FROM documents").get();
+  fill();
+  emptyLog(other); // up to where the read began
+  const held = left();
+  expect(held.checkpointed).toBeGreaterThan(1900);
+  expect(held.log - held.checkpointed).toBeGreaterThan(1900);
+  driver.reader.run("COMMIT");
+  emptyLog(other);
+  other.close();
+  expect(left().checkpointed).toBe(left().log);
+});
+
+test("writes that would make a backup's log huge are held back, and others aren't", async () => {
+  const { driver } = open();
+  driver.writer.run("PRAGMA wal_autocheckpoint = 0");
+  const write = (bytes: number) => driver.write((tx) => tx.run("INSERT INTO documents (id, tbl, ct, doc) VALUES (?, 'big', 0, ?)", [newId("big"), JSON.stringify("x".repeat(bytes))]));
+  const waits: number[] = [];
+  const sleep = Bun.sleep;
+  Bun.sleep = ((ms: number) => (waits.push(ms), sleep(0))) as typeof Bun.sleep;
+  try {
+    const check = (driver as any).logPacer() as () => void;
+    for (let i = 0; i < 12; i++) await write(20_000_000); // 240 MB: under the limit
+    check();
+    await write(10);
+    expect(waits).toEqual([]);
+    for (let i = 0; i < 2; i++) await write(20_000_000);
+    check();
+    await write(10); // behind the pause
+    expect(waits).toHaveLength(1);
+    expect(waits[0]).toBeGreaterThan(2000); // 40 MB at 16 MB a second
+    // Still big, but growing slowly.
+    await write(100_000);
+    check();
+    await write(10);
+    expect(waits).toHaveLength(1);
+  } finally {
+    Bun.sleep = sleep;
+  }
+});
+
+test("without a thread the backup is made on the main one, and says so", async () => {
+  const failures: [string, new (url: string) => unknown][] = [
+    ["no threads left", class { constructor() { throw new Error("no threads left"); } }],
+    ["not a module", class extends RealWorker { constructor() { super(URL.createObjectURL(new Blob(["throw new Error('not a module')"], { type: "text/javascript" }))); } }],
+  ];
+  for (const [reason, Broken] of failures) {
+    const { dir, driver } = open();
+    globalThis.Worker = Broken as typeof Worker;
+    const log = logger();
+    const url = s3.url(`fallback-${dir.length}-${made}`);
+    await backupNow(driver, url, 2, undefined, 0, { log });
+    expect(log.lines).toHaveLength(1);
+    expect(log.lines[0]).toStartWith("warn: Copying the database on the main thread");
+    expect(log.lines[0]).toContain(reason);
+    globalThis.Worker = RealWorker;
+    await restore(url, join(dir, "restored.sqlite"), join(dir, "files"));
+    const back = new Database(join(dir, "restored.sqlite"), { readonly: true });
+    expect(dump(back)).toEqual(dump(driver.writer));
+    back.close();
+    expect(copies(dir)).toEqual([]);
+  }
+});
+
+test("a thread that stops halfway, or a database that can't be copied, is a failed backup and not an upload", async () => {
+  const { dir, driver } = open();
+  globalThis.Worker = class extends RealWorker {
+    constructor() {
+      super(URL.createObjectURL(new Blob(["self.onmessage = () => process.exit(0); self.postMessage({ ready: true })"], { type: "text/javascript" })));
+    }
+  } as typeof Worker;
+  const url = s3.url("stopped");
+  await expect(backupNow(driver, url, 2)).rejects.toThrow("The snapshot's thread stopped");
+  globalThis.Worker = RealWorker;
+
+  // Blanks two pages in the middle of the file.
+  const { dir: dir2, driver: damaged } = open(3000);
+  damaged.writer.run("PRAGMA wal_checkpoint(TRUNCATE)");
+  const path = damaged.path;
+  await damaged.close();
+  drivers.splice(drivers.indexOf(damaged), 1);
+  const bytes = new Uint8Array(await Bun.file(path).arrayBuffer());
+  const middle = (bytes.length >> 13) * 4096;
+  bytes.fill(0, middle, middle + 8192);
+  writeFileSync(path, bytes);
+  const reopened = new SqliteDriver(path);
+  drivers.push(reopened);
+  await expect(backupNow(reopened, url, 2)).rejects.toThrow(/malformed|integrity check/);
+
+  expect([...s3.objects.keys()].filter((key) => key.startsWith("stopped/"))).toEqual([]);
+  expect([...copies(dir), ...copies(dir2)]).toEqual([]);
+});
+
+test("stopping the server in the middle of a backup ends it at once and leaves no copy", async () => {
+  const { dir, driver } = open(20_000);
+  // A bucket that takes the upload and never answers.
+  let uploading!: () => void;
+  const reached = new Promise<void>((resolve) => (uploading = resolve));
+  const stuck = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => (uploading(), new Promise<Response>(() => {})) });
+  const url = `s3://bucket/x?endpoint=http://127.0.0.1:${stuck.port}&accessKeyId=a&secretAccessKey=b&region=us-east-1`;
+  try {
+    for (const moment of ["copy", "upload"]) {
+      const log = logger();
+      const backups = startBackups(driver, { url, everyMs: 3600_000, keep: 2 }, log);
+      const run = backups.run();
+      if (moment === "copy") while (!copies(dir).length) await Bun.sleep(1);
+      else await reached;
+      backups.stop();
+      await backups.cancel();
+      await run;
+      expect(copies(dir)).toEqual([]);
+      expect(log.lines).toEqual(["warn: The server stopped in the middle of a backup. The next one starts a few seconds after it does."]);
+      await backups.cancel(); // nothing running: nothing to do
+    }
+  } finally {
+    stuck.stop(true);
+  }
+});
+
+test("copies a killed process left are deleted, and nothing else is", async () => {
+  const { dir, driver } = open();
+  const abandoned = `.onebase-snapshot-${newId()}.sqlite`;
+  const inUse = `.onebase-snapshot-${newId()}.sqlite`;
+  const others = [".onebase-snapshot-mine.sqlite", `.onebase-snapshot-${newId()}.sqlite.bak`, `onebase-snapshot-${newId()}.sqlite`, `x.onebase-snapshot-${newId()}.sqlite`];
+  const folder = `.onebase-snapshot-${newId()}.sqlite`;
+  const lone = `.onebase-snapshot-${newId()}.sqlite-journal`;
+  for (const name of [abandoned, `${abandoned}-journal`, inUse, `${inUse}-journal`, lone, ...others]) writeFileSync(join(dir, name), "x");
+  mkdirSync(join(dir, folder));
+  const old = new Date(Date.now() - 90_000);
+  // Only the copy is marked as in use, not its journal: deleting that would fail the backup.
+  for (const name of [abandoned, `${abandoned}-journal`, `${inUse}-journal`, lone, folder, ...others]) utimesSync(join(dir, name), old, old);
+  const before = readdirSync(dir);
+
+  await removeAbandonedCopies(dir);
+  expect(readdirSync(dir).sort()).toEqual(before.filter((name) => !name.startsWith(abandoned) && name !== lone).sort());
+
+  // Every backup does it first.
+  utimesSync(join(dir, inUse), old, old);
+  await backupNow(driver, s3.url("sweep"), 2);
+  expect(readdirSync(dir)).not.toContain(inUse);
+  expect(readdirSync(dir)).toContain(".onebase-snapshot-mine.sqlite");
+});

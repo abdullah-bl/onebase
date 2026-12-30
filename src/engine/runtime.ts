@@ -20,6 +20,7 @@ import { BACKFILL_BATCH, backfilled, coalesce, hookState, readProgress, writePro
 import { StorageFullError } from "./disk";
 import { applySchema, DatabaseImpl, newestCreationTime, OnebaseError, readerView, writerView, type ReadSet, type VectorSearchQuery, type Write } from "./database";
 import { besideCreation, isIdForTable, newId } from "./dialect";
+import { IndexBuilds } from "./index-build";
 import { Turns } from "./turns";
 import { envNumber, PostgresDriver, savepoint, Semaphore, SerialQueue, SqliteDriver, type Driver, type Exec, type Row } from "./driver";
 import { PostgresIndexes } from "./postgres-indexes";
@@ -213,6 +214,8 @@ export type ConfirmUploadOptions = {
 };
 
 const SWEEP_INTERVAL_MS = 10 * 60_000;
+/** A vector search waits this often for its index to load beside other reads; if it still isn't there, the search loads it itself. */
+const MAX_VECTOR_WAITS = 3;
 
 /** What an environment variable change did. */
 export type EnvChange = {
@@ -290,6 +293,8 @@ type InvalidDocuments = { invalid: number; examples: string[] };
 type PrecheckedDocuments = { fingerprint: string; touched: Set<string>; overflowed: boolean; since?: string };
 /** Past this many documents written during a precheck, the deploy checks everything again in its transaction. */
 const MAX_PRECHECK_WRITES = 100_000;
+/** Past this many written while a deploy built its indexes, they're all checked again before its transaction. */
+const MAX_WRITES_BEFORE_RECHECK = 500;
 /** This many or fewer are left to the deploy's transaction. */
 const FEW_WRITES = 500;
 
@@ -435,6 +440,8 @@ export class Runtime {
   private stopped = false;
   /** A deploy's document check in progress: every write adds the ids it touched (see precheckDocuments). */
   private precheck: PrecheckedDocuments | null = null;
+  /** Fills the indexes a deploy adds, before its transaction. Only for a SQLite file. */
+  private readonly indexBuilds: IndexBuilds | null;
   /** Builds the indexes a new schema adds before its transaction (Postgres only). */
   private readonly indexes: PostgresIndexes | null;
   /** Set by the server: told which function starts, to name it if the thread gets stuck (watchdog.ts). */
@@ -452,6 +459,7 @@ export class Runtime {
   constructor(opts: RuntimeOptions) {
     installGuards();
     this.driver = opts.driver;
+    this.indexBuilds = opts.driver instanceof SqliteDriver && opts.driver.path !== ":memory:" ? new IndexBuilds(opts.driver, () => this.log, () => this.shuttingDown) : null;
     this.indexes = opts.driver instanceof PostgresDriver && opts.driver.connect ? new PostgresIndexes(opts.driver, () => this.log, () => this.shuttingDown) : null;
     // Postgres decides which transactions conflict (and those are retried), so this process's
     // mutations needn't queue behind each other there: $ONEBASE_WRITE_CONCURRENCY run at once.
@@ -507,6 +515,7 @@ export class Runtime {
     if (storage.previous && compareVersions(storage.previous, VERSION) > 0) {
       this.log.warn(`This database was last opened by onebase ${storage.previous}, newer than this ${VERSION}. It runs, but go back to ${storage.previous} when you can.`);
     }
+    await this.indexBuilds?.removeLeftovers();
     this.handleKey = await this.loadHandleKey();
     // Values saved before $ONEBASE_SECRET_KEY was set are encrypted now.
     if (secretKey()) {
@@ -1078,11 +1087,12 @@ export class Runtime {
     const deployment = toDeployment(stored);
     // The long part of a schema change, done before the transaction (and, for a dry run, instead of a long read).
     let prechecked = await this.precheckDocuments(schema);
+    if (this.indexBuilds && !opts.dryRun) prechecked = await this.buildIndexes(this.indexBuilds, schema, prechecked);
     const changes = opts.dryRun ? null : await this.indexes?.prepare(schema);
     const apply = async (tx: Exec) => {
       const warnings = await this.checkDocuments(tx, schema, !opts.dryRun, prechecked);
       if (opts.dryRun) return { indexes: { created: [], dropped: [] }, warnings };
-      const indexes = await applySchema(tx, this.driver.dialect, schema, changes?.built);
+      const indexes = await applySchema(tx, this.driver.dialect, schema, changes?.built ?? this.indexBuilds?.current);
       if (opts.save) await saveDeployment(tx, stored);
       await setActiveDeployment(tx, stored.id, opts.save ? "deploy" : "rollback");
       if (this.driver.shared && this.driver.publish) await this.driver.publish(tx, JSON.stringify({ o: this.instanceId, d: stored.id }));
@@ -1090,7 +1100,10 @@ export class Runtime {
     };
     // The code is swapped before the writer moves on, so no mutation runs between the check and the
     // swap: the old code would write to indexes that are gone, or not to the new ones.
-    const swap = () => this.setCode(prepared!, deployment);
+    const swap = () => {
+      this.indexBuilds?.finished();
+      this.setCode(prepared!, deployment);
+    };
     let applied: Awaited<ReturnType<typeof apply>>;
     try {
       // Both can have taken minutes.
@@ -1100,6 +1113,7 @@ export class Runtime {
     } finally {
       this.endPrecheck();
       await changes?.done();
+      await this.indexBuilds?.abandon();
     }
     const { indexes, warnings } = applied;
     if (!opts.dryRun) {
@@ -1118,6 +1132,24 @@ export class Runtime {
       warnings,
       dryRun: opts.dryRun,
     };
+  }
+
+  /**
+   * Fills the search and vector indexes that `schema` adds (see index-build.ts). That can take
+   * minutes. The deploy's transaction would have to look again at everything written meanwhile, so
+   * if that's much, the documents are checked again now.
+   */
+  private async buildIndexes(builds: IndexBuilds, schema: Catalog | null, prechecked: PrecheckedDocuments | null): Promise<PrecheckedDocuments | null> {
+    try {
+      if (!(await builds.build(schema)) || !prechecked) return prechecked;
+      if (!prechecked.overflowed && prechecked.touched.size <= MAX_WRITES_BEFORE_RECHECK) return prechecked;
+      this.endPrecheck();
+      return await this.precheckDocuments(schema);
+    } catch (err) {
+      this.endPrecheck();
+      await builds.abandon();
+      throw err;
+    }
   }
 
   /** Another instance pushed a deployment: it already checked and stored it, so just run it. */
@@ -1502,6 +1534,7 @@ export class Runtime {
       onWarning: this.dev ? this.warn : undefined,
       explain: this.driver.explain?.bind(this.driver),
       warned: this.warnedQueries,
+      building: this.indexBuilds?.current,
       ...extra,
     });
   }
@@ -1933,8 +1966,14 @@ export class Runtime {
     const runMutation = deadline.guard((ref: FunctionLike, args?: unknown) => this.runMutation(ref, args, { ...opts, settle: "none" }));
     const runAction = deadline.guard((ref: FunctionLike, args?: unknown) => this.runAction(ref, args, opts));
     const vectorSearch = deadline.guard(async (table: string, index: string, query: VectorSearchQuery) => {
-      const { results } = await this.driver.read((tx) => this.newDb(tx, {}, mount?.scope).vectorSearch(table, index, query));
-      return results;
+      for (let turn = 1; ; turn++) {
+        const found = await this.driver.read((tx) => this.newDb(tx, {}, mount?.scope).vectorSearch(table, index, query, turn > MAX_VECTOR_WAITS));
+        if ("waiting" in found) await found.waiting;
+        else {
+          const hits = await found.results;
+          if (hits) return hits;
+        }
+      }
     });
     const ctx: Record<string, unknown> = mount
       ? { ...this.componentBase(mount, id, null), scheduler: guardAll(this.schedulerFor(null, mount)), runQuery, runMutation, runAction, vectorSearch }

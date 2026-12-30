@@ -1,8 +1,9 @@
 import type { SchemaDefinition, SearchIndexDef, VectorIndexDef } from "../schema";
 import type { PaginationOptions, PaginationResult } from "../server";
 import { describeValue, isPlainObject, validate, type AnyValidator } from "../values";
-import { besideCreation, cosineDistance, FIELD_PATH, isIdForTable, newId, systemKind, tableLiteral, type Dialect, type ValueKind, type VectorHit } from "./dialect";
+import { besideCreation, cosineDistance, FIELD_PATH, isIdForTable, newId, systemKind, tableLiteral, type Dialect, type RankedVectors, type ValueKind } from "./dialect";
 import type { Exec } from "./driver";
+import type { IndexBuild } from "./index-build";
 import { indexIdent, TableScope, tableMount, validatesTable, type Catalog } from "./catalog";
 import type { CallBudget } from "./limits";
 import { changesCovered, type Cover, type ItemChange } from "./totals";
@@ -56,6 +57,8 @@ export type DbOptions = {
   budget?: CallBudget;
   /** Called with the sessions of a user that was deleted, so connections using them can be closed. */
   revokeSessions?: (sessionIds: string[]) => void;
+  /** Indexes a deploy is filling: writes keep them in step too (see index-build.ts). */
+  building?: readonly IndexBuild[];
 };
 
 export class OnebaseError extends Error {
@@ -400,6 +403,12 @@ function documentVector(index: VectorIndexDef, table: string, doc: Record<string
     );
   }
   return value as number[];
+}
+
+/** The same, but null when it isn't. */
+function fittingVector(index: VectorIndexDef, doc: Record<string, unknown>): number[] | null {
+  const value = getPath(doc, index.vectorField);
+  return Array.isArray(value) && value.length === index.dimensions && value.every((x) => typeof x === "number") ? value : null;
 }
 
 // ---- Queries ----
@@ -1078,17 +1087,21 @@ export class DatabaseImpl {
   /** Checks the table's vector fields and keeps vector indexes in step with a write (where the database doesn't index documents itself). */
   private async syncVectors(table: string, id: string, doc: Record<string, unknown> | null) {
     const indexes = (this.tableDef(table)?.vectorIndexes ?? []) as VectorIndexDef[];
-    if (!indexes.length) return;
+    const building = this.opts.building?.length ? this.opts.building.filter((b) => b.vector && b.table === table) : [];
+    if (!indexes.length && !building.length) return;
     const entries = indexes.map((i) => ({ name: vectorIndexName(table, i.name), vector: doc ? documentVector(i, table, doc) : null }));
+    // The running code doesn't know this index, so a vector that doesn't fit it is left out, not an error.
+    for (const b of building) entries.push({ name: b.building, vector: doc && fittingVector(b.vector!, doc) });
     await this.dialect.syncVector?.(this.tx, id, entries);
   }
 
   /**
    * The documents nearest to `query.vector` by cosine similarity, most similar first, as
    * `{ _id, _score }` with `_score` from -1 to 1. Wrapped, because `results` may finish after
-   * the transaction: ranking in memory doesn't need it, and other reads can carry on.
+   * the transaction: ranking in memory doesn't need it, and other reads can carry on. Or it's
+   * `waiting`, to search again in a new transaction after that; never with `now`.
    */
-  async vectorSearch(table: unknown, indexName: unknown, query: VectorSearchQuery): Promise<{ results: Promise<VectorHit[]> }> {
+  async vectorSearch(table: unknown, indexName: unknown, query: VectorSearchQuery, now = false): Promise<RankedVectors> {
     const t = this.checkTable(table);
     const index = this.vectorIndex(t, indexName);
     const where = `vector index "${index.name}" on "${t}"`;
@@ -1124,7 +1137,7 @@ export class DatabaseImpl {
       if (!isVectorFilter(result)) throw new OnebaseError(`vectorSearch() filter must return q.eq(...) or q.or(...).`);
       match = result;
     }
-    const ranked = await d.rankVectors?.(this.tx, vectorIndexName(t, index.name), index, vector as number[], limit as number, match);
+    const ranked = await d.rankVectors?.(this.tx, vectorIndexName(t, index.name), index, vector as number[], limit as number, match, now);
     if (ranked) return ranked;
 
     const sql = d.vectorSql(vectorIndexName(t, index.name), index);
@@ -1152,6 +1165,11 @@ export class DatabaseImpl {
         .map(({ _id, distance }) => ({ _id, _score: 1 - distance }));
       return { results: Promise.resolve(ranked) };
     }
+    if (d.scanVectors && !now) {
+      const filter = match && { from: sql.from, where: conds.join(" AND "), params: params.slice(1) };
+      const scanned = await d.scanVectors(this.tx, { name: vectorIndexName(t, index.name), vector: vector as number[], limit: limit as number, filter });
+      if (scanned) return scanned;
+    }
     params.push(params[0]); // the distance again, for ORDER BY
     await d.vectorSetup?.(this.tx, limit as number);
     const rows = await this.tx.all(
@@ -1164,11 +1182,14 @@ export class DatabaseImpl {
   /** Keeps the table's search indexes in step with a write (a no-op where the database indexes documents itself). */
   private async syncSearch(table: string, id: string, doc: Record<string, unknown> | null) {
     const indexes = (this.tableDef(table)?.searchIndexes ?? []) as SearchIndexDef[];
-    if (!indexes.length || !this.dialect.syncSearch) return;
-    const entries = indexes.map((i) => {
-      const value = doc ? getPath(doc, i.searchField) : undefined;
-      return { name: searchIndexName(table, i.name), text: typeof value === "string" ? value : null };
-    });
+    const building = this.opts.building?.length ? this.opts.building.filter((b) => b.search && b.table === table) : [];
+    if ((!indexes.length && !building.length) || !this.dialect.syncSearch) return;
+    const entry = (name: string, field: string) => {
+      const value = doc ? getPath(doc, field) : undefined;
+      return { name, text: typeof value === "string" ? value : null };
+    };
+    const entries = indexes.map((i) => entry(searchIndexName(table, i.name), i.searchField));
+    for (const b of building) entries.push(entry(b.building, b.search!.searchField));
     await this.dialect.syncSearch(this.tx, id, entries);
   }
 
@@ -1489,7 +1510,7 @@ export function wantedIndexes(dialect: Dialect, schema: SchemaDefinition<any> | 
 
 /**
  * Creates the indexes declared in the schema and drops the ones that were removed. `built`: those
- * that only need their name (Postgres, see postgres-indexes.ts).
+ * that only need their name (see postgres-indexes.ts and index-build.ts).
  */
 export async function applySchema(
   tx: Exec,
@@ -1512,7 +1533,7 @@ export async function applySchema(
     if (existing.get(name) === def) continue;
     await tx.run(dialect.dropIndex(name)); // left over from an older version
     const ready = built.find((index) => index.name === name && index.def === def);
-    if (ready) await tx.run(`ALTER INDEX "${ready.building}" RENAME TO "${name}"`);
+    if (ready) await tx.run(`ALTER ${dialect.name === "postgres" ? "INDEX" : "TABLE"} "${ready.building}" RENAME TO "${name}"`);
     else for (const sql of create) await tx.run(sql);
     await tx.run("INSERT INTO _indexes (name, def) VALUES (?, ?)", [name, def]);
     created.push(name);

@@ -53,6 +53,8 @@ export class HostPostgres extends PostgresDriver {
 
   /** Writes that wait for each other are saved together: see writes.ts. */
   override readonly pipelined = true;
+  /** But not as in driver.ts: it takes no turns. */
+  protected override readonly sharing = false;
 
   /** For remote.ts. */
   get pool() {

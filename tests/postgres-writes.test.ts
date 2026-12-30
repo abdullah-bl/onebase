@@ -88,6 +88,21 @@ const modules = {
         return trace;
       },
     }),
+    working: mutation({
+      args: {},
+      handler: async (ctx) => {
+        const add = (text: string) => ctx.db.insert("notes", { text, n: 0 });
+        await add("own1");
+        void (async () => {
+          await add("left1");
+          await ctx.db.query("notes").first();
+          await add("left2");
+          await add("left3");
+        })().catch(() => {});
+        await ctx.db.query("notes").first();
+        await add("own2");
+      },
+    }),
   },
   made: { up: mutation({ args: { steps: v.array(step) }, handler: (ctx, { steps }) => perform(ctx, steps as Step[], []) }) },
 };
@@ -95,16 +110,23 @@ const modules = {
 /** Between a driver and the database: counts the times the driver had to wait for an answer before it sent more, and can cut connections. */
 async function between(url: string) {
   const target = new URL(url);
-  const state = { trips: 0, cutAt: null as string | null, cuts: 0 };
+  const state = { trips: 0, cutAt: null as string | null, cuts: 0, /** Cut before that gets to the database, not after. */ early: false };
+  const open = new Set<() => void>();
   const server = net.createServer((client) => {
     const db = net.connect({ host: target.hostname, port: Number(target.port || 5432) });
     let answered = true;
-    const end = () => (client.destroy(), db.destroy());
+    const end = () => (open.delete(end), client.destroy(), db.destroy());
+    open.add(end);
     for (const socket of [client, db]) socket.on("error", end).on("close", end);
     let cut = false;
     client.on("data", (bytes) => {
       if (answered) state.trips++;
       answered = false;
+      if (state.early && state.cutAt && bytes.includes(state.cutAt)) {
+        state.cutAt = null;
+        state.cuts++;
+        return end();
+      }
       db.write(bytes);
       // Prepared statements go by a name later on, so this looks for what is written with it.
       if (state.cutAt && bytes.includes(state.cutAt)) cut = true;
@@ -123,7 +145,7 @@ async function between(url: string) {
   const through = new URL(url);
   through.hostname = "127.0.0.1";
   through.port = String((server.address() as net.AddressInfo).port);
-  return { url: through.toString(), state, close: () => server.close() };
+  return { url: through.toString(), state, cutOne: () => [...open][Math.floor(Math.random() * open.size)]?.(), close: () => server.close() };
 }
 
 describe.skipIf(!URL_)("postgres: writes share transactions", () => {
@@ -269,24 +291,124 @@ describe.skipIf(!URL_)("postgres: writes share transactions", () => {
     expect(await driver.read((tx) => tx.get(`SELECT value FROM _meta WHERE "key" = 'ignored'`))).toBeNull();
   });
 
-  test("when the connection is lost while saving, nothing runs a second time", async () => {
+  for (const early of [false, true]) {
+    test(`a connection that is lost while saving: ${early ? "what wasn't saved runs again" : "what was saved is answered so, and doesn't run again"}`, async () => {
+      const proxy = await between(URL_!);
+      cleanup.push(proxy.close);
+      const { driver } = await start(() => createDriver(proxy.url));
+      const { runtime: direct } = await start(() => createDriver(URL_!));
+      proxy.state.early = early;
+      let tries = 0;
+      const write = (n: number) =>
+        driver.write(async (tx: Exec) => {
+          await tx.get("SELECT 1");
+          if (n === 2 && !tries++) proxy.state.cutAt = "COMMIT";
+          await tx.run("INSERT INTO documents (id, tbl, ct, doc) VALUES (?, ?, ?, ?::text::jsonb)", [crypto.randomUUID(), "notes", n, JSON.stringify({ text: "saved", n })]);
+          return n;
+        });
+      expect(await Promise.all([write(0), write(1), write(2)])).toEqual([0, 1, 2]);
+      expect(proxy.state.cuts).toBe(1);
+      expect(tries).toBe(early ? 2 : 1);
+      expect((await list(direct)).map(([, n]) => n)).toEqual([0, 1, 2]);
+    });
+  }
+
+  test("servers whose connections are lost at any moment lose nothing and do nothing twice", async () => {
     const proxy = await between(URL_!);
     cleanup.push(proxy.close);
-    const { driver } = await start(() => createDriver(proxy.url));
     const { runtime: direct } = await start(() => createDriver(URL_!));
-    // Everything of this write, COMMIT included, has reached the database when the connection goes: it was saved, and nobody hears of it.
-    proxy.state.cutAt = "lost-and-found";
+    const servers = [await another(direct, () => createDriver(proxy.url)), await another(direct, () => createDriver(proxy.url))];
+    await direct.runMutation("counters:increment", {});
+    let counted = 1;
+    let unsure = 0;
+    const until = performance.now() + 3000;
+    const cutting = (async () => {
+      while (performance.now() < until) {
+        await Bun.sleep(Math.random() * 60);
+        proxy.cutOne();
+      }
+    })();
+    const answers = await Promise.all(
+      Array.from({ length: 24 }, async (_, who) => {
+        const mine: { n: number; saved: boolean }[] = [];
+        for (let i = 0; performance.now() < until; i++) {
+          const server = servers[who % 2]!;
+          if (i % 4 === 3) await server.runMutation("counters:increment", {}).then(() => counted++, () => unsure++);
+          else {
+            const n = who * 100_000 + i;
+            mine.push({ n, saved: await server.runMutation("notes:add", { text: "soak", n }).then(() => true, () => false) });
+          }
+        }
+        return mine;
+      }),
+    );
+    await cutting;
+    const times = new Map<number, number>();
+    for (const [, n] of await list(direct)) times.set(n, (times.get(n) ?? 0) + 1);
+    for (const { n, saved } of answers.flat()) {
+      if (saved) expect(times.get(n)).toBe(1);
+      else expect(times.get(n) ?? 0).toBeLessThanOrEqual(1);
+    }
+    const value = (await direct.runQuery("counters:get", {})).value as number;
+    expect(value).toBeGreaterThanOrEqual(counted);
+    expect(value).toBeLessThanOrEqual(counted + unsure);
+  }, 30_000);
+
+  test("a quick write doesn't wait for a slow one that was asked for after it", async () => {
+    const { driver } = await start(() => createDriver(URL_!));
+    const put = (tx: Exec, n: number) => tx.run("INSERT INTO documents (id, tbl, ct, doc) VALUES (?, ?, ?, ?::text::jsonb)", [crypto.randomUUID(), "slow", n, "{}"]);
+    const answered: string[] = [];
     let tries = 0;
-    const lost = driver.write(async (tx: Exec) => {
-      tries++;
-      await tx.run("INSERT INTO documents (id, tbl, ct, doc) VALUES (?, ?, ?, ?::text::jsonb)", [crypto.randomUUID(), "notes", 1, JSON.stringify({ text: "lost-and-found", n: tries })]);
-    });
-    await expect(lost).rejects.toThrow();
-    expect(proxy.state.cuts).toBe(1);
-    expect(tries).toBe(1);
-    expect((await list(direct)).length).toBeLessThanOrEqual(1);
-    // The next one gets a new connection.
-    await driver.write((tx) => tx.run("DELETE FROM _meta WHERE \"key\" = 'nothing'"));
+    let steps = 0;
+    const quick = Array.from({ length: 5 }, (_, n) => driver.write((tx) => put(tx, n)).then(() => answered.push(`quick, at step ${steps}`)));
+    const slow = driver
+      .write(async (tx) => {
+        tries++;
+        await put(tx, 100);
+        for (steps = 0; steps < 20; steps++) await tx.get("SELECT pg_sleep(0.03), ?::text", ["x"]);
+      })
+      .then(() => answered.push("slow"));
+    await Promise.all([...quick, slow]);
+    // It began next to them, and again on its own once they were saved.
+    expect(answered.slice(0, 5).every((a) => a.startsWith("quick"))).toBe(true);
+    expect(answered[5]).toBe("slow");
+    expect(answered[0]).not.toBe("quick, at step 20");
+    expect(tries).toBe(2);
+    expect((await driver.read((tx) => tx.get("SELECT count(*)::int AS n FROM documents WHERE tbl = ?", ["slow"])))!.n).toBe(6);
+  });
+
+  test("a call that a mutation doesn't wait for gets as far as the mutation's own writes give it time", async () => {
+    const { runtime } = await start(() => createDriver(URL_!));
+    await runtime.runMutation("left:working", {});
+    expect((await list(runtime)).map(([text]) => text).filter((text) => text !== "left3").sort()).toEqual(["left1", "left2", "own1", "own2"]);
+  });
+
+  /** Which transaction each of these writes was in. */
+  const transactions = (driver: Driver) => Promise.all(Array.from({ length: 12 }, () => driver.write(async (tx) => (await tx.get("SELECT txid_current()::text AS id"))!.id as string)));
+
+  test("nothing is shared while an older server is running, which knows nothing of turns", async () => {
+    const { runtime, driver } = await start(() => createDriver(URL_!));
+    const other = await another(runtime, () => createDriver(URL_!));
+    await other.runMutation("notes:add", { text: "a newer one", n: 0 });
+    await Bun.sleep(100);
+    expect(new Set(await transactions(driver)).size).toBeLessThan(4);
+    const sql = new Bun.SQL(URL_!, { max: 1 });
+    cleanup.push(() => sql.close());
+    await sql`SELECT pg_notify('onebase_commits', '{"o":"older","t":[]}')`;
+    await Bun.sleep(100);
+    expect(new Set(await transactions(driver)).size).toBe(12);
+  });
+
+  test("$ONEBASE_SHARED_WRITES=off gives each write a transaction of its own", async () => {
+    process.env.ONEBASE_SHARED_WRITES = "off";
+    try {
+      const { runtime, driver } = await start(() => createDriver(URL_!));
+      expect(new Set(await transactions(driver)).size).toBe(12);
+      await Promise.all(Array.from({ length: 10 }, () => runtime.runMutation("counters:increment", {})));
+      expect((await runtime.runQuery("counters:get", {})).value).toBe(10);
+    } finally {
+      delete process.env.ONEBASE_SHARED_WRITES;
+    }
   });
 
   for (const writers of [undefined, "8"]) {

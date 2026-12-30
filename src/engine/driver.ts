@@ -660,8 +660,16 @@ const PG_TURN_MS = 250;
 const PG_TURN_REST_MS = 10_000;
 /** A turn that has time for fewer writes than this isn't worth stopping the others for. */
 const PG_TURN_WRITES = 8;
+/** For this long after a commit of a server that knows nothing of turns, this one writes as that one does. */
+const PG_OLDER_MS = 60_000;
+/** Marks the notices of servers that take turns. The JSON in front of it reads the same. */
+const PG_TAKES_TURNS = " ";
 /** How often a write is tried on its own. */
 const PG_ATTEMPTS = 20;
+/** A write that takes longer than this doesn't keep the ones before it waiting: they are saved without it. */
+const PG_SLOW_MS = 100;
+/** How long to go on asking whether a transaction was saved, when the connection was lost while saving it. */
+const PG_UNSURE_MS = 2000;
 /** Changes whose answer the engine doesn't look at, so nothing waits for it (see PgWrites). */
 const PG_UNSEEN = /^(INSERT INTO documents|UPDATE documents|DELETE FROM documents|INSERT INTO _scheduled|SELECT pg_notify)\b/;
 /** After this many of them, or this much, a write waits for the database to catch up. */
@@ -694,7 +702,12 @@ type PgWrite = {
   conflicts: number;
   /** Something it hadn't waited for failed: now it waits for every answer, so the app sees what failed, and where. */
   careful: boolean;
+  /** It took too long to share the transaction of others. */
+  slow: boolean;
 };
+
+/** What Postgres calls a transaction, and which server it was that did. */
+type PgName = { id: string; up: string; at: string };
 
 /**
  * Group commit for Postgres. Writes run one after another, in the order they were asked for. The
@@ -709,8 +722,11 @@ type PgWrite = {
  * A transaction with many writes holds many rows, so two instances soon wait for each other. After
  * a conflict they take turns: every transaction holds a shared lock, and now asks for it alone.
  * That waits for the transactions already going, holds up new ones, and leaves nobody to conflict
- * with. Where that doesn't work or isn't worth it, because of an older onebase or slow writes,
- * there's one write to a transaction, next to those of the others, and it waits as long as it has to.
+ * with. Where that isn't worth it, because of slow writes, there's one write to a transaction, next to
+ * those of the others, and it waits as long as it has to.
+ *
+ * An older onebase knows nothing of turns, and would hardly ever get to save what both change. While
+ * one is running (its notices have no PG_TAKES_TURNS), nothing is shared: see PostgresDriver.apart.
  */
 class PgWrites {
   private readonly queue: PgWrite[] = [];
@@ -722,14 +738,18 @@ class PgWrites {
   private single = 0;
   private wary = 2;
 
-  /** `rest`: until when nobody takes turns. */
-  constructor(private readonly sql: any, private readonly rest = { until: 0 }) {}
+  /** `rest`: until when nobody takes turns, and until when an older onebase counts as running. */
+  constructor(
+    private readonly sql: any,
+    private readonly rest: { until: number; older: number },
+    private readonly apart: PostgresDriver["apart"],
+  ) {}
 
   add<T>(fn: (tx: Exec) => Promise<T>, committed?: (result: T) => void): Promise<T> {
     return new Promise<T>((resolve, reject) => {
       const answer = (o: PgOutcome) => ("err" in o ? reject(o.err) : resolve(o.value as T));
       // Whoever's write starts the queue, each runs as the call it belongs to (its log lines, say).
-      this.queue.push({ fn: AsyncResource.bind(fn), committed, answer, conflicts: 0, careful: false });
+      this.queue.push({ fn: AsyncResource.bind(fn), committed, answer, conflicts: 0, careful: false, slow: false });
       if (!this.busy) void this.run();
     });
   }
@@ -754,6 +774,10 @@ class PgWrites {
   private async next() {
     const group: PgWrite[] = [];
     let outcomes: PgOutcome[];
+    if (performance.now() < this.rest.older) {
+      const { fn, committed, answer } = this.queue.shift()!;
+      return this.apart(fn).then((value) => (committed?.(value), answer({ value }))).catch((err) => answer({ err }));
+    }
     const inTurn = this.turns > 0 && performance.now() >= this.rest.until;
     try {
       outcomes = await this.transaction(group, inTurn);
@@ -785,9 +809,12 @@ class PgWrites {
     }
     if (inTurn) this.turns = Math.max(0, this.turns - 1);
     else if (this.single) this.single--;
-    else if (group.length > 1) this.wary = Math.max(2, this.wary >> 1);
+    else if (group[outcomes.length]?.slow) {
+      this.single = this.wary; // there may be more like it
+      this.wary = Math.min(PG_TURNS, this.wary * 2);
+    } else if (group.length > 1) this.wary = Math.max(2, this.wary >> 1);
     this.room = Math.min(PG_GROUP_WRITES, this.room * 2);
-    this.queue.unshift(...group.slice(outcomes.length)); // the transaction's time was up before these
+    this.queue.unshift(...group.slice(outcomes.length)); // the transaction's time was up before these were done
     outcomes.forEach((outcome, i) => {
       const { committed, answer } = group[i]!;
       try {
@@ -833,16 +860,25 @@ class PgWrites {
       }
       group.push(...this.take()); // more have come while this waited for its turn
       check();
+      let name: PgName | undefined;
+      conn`SELECT txid_current()::text AS id, pg_postmaster_start_time()::text AS up, now()::text AS at`.execute().then((rows: PgName[]) => (name = rows[0]), failed);
       const shared = group.length > 1;
       const hurried = inTurn || shared;
       // A shared transaction waits this long for a row that another one has changed. That mostly ends in a conflict anyway, or is a
       // deadlock, which Postgres looks for after a second.
       if (hurried) tell(conn`SET LOCAL lock_timeout = '50ms'`);
-      const exec = this.exec(conn, group[0]!.careful, failed);
+      let running = group[0]!;
+      let began = 0;
+      const exec = this.exec(conn, running.careful, failed, () => {
+        if (!outcomes.length || performance.now() - began < PG_SLOW_MS) return;
+        running.slow = true;
+        throw new Error("This write runs again, in a transaction of its own.");
+      });
       const started = performance.now();
       let until = Infinity;
       for (const w of group) {
-        if (performance.now() > until) break;
+        if ((began = performance.now()) > until) break;
+        running = w;
         const point: Promise<unknown> | null = shared ? conn`SAVEPOINT onebase_write`.execute().catch(failed) : null;
         let outcome: PgOutcome;
         try {
@@ -851,7 +887,7 @@ class PgWrites {
           outcome = { err };
         }
         check();
-        if ("err" in outcome) {
+        if ("err" in outcome || (w.slow && outcomes.length)) {
           if (!shared) {
             tell(conn`ROLLBACK`);
             return [outcome];
@@ -863,6 +899,7 @@ class PgWrites {
           tell(conn`ROLLBACK TO SAVEPOINT onebase_write`);
         }
         if (shared) tell(conn`RELEASE SAVEPOINT onebase_write`);
+        if (w.slow && outcomes.length) break;
         // One that failed is told so once the others are saved: it may have failed because of what they wrote.
         outcomes.push(outcome);
         if (until === Infinity) until = performance.now() + PG_GROUP_MS;
@@ -875,8 +912,11 @@ class PgWrites {
         command = (await conn`COMMIT`.execute()).command;
       } catch (err) {
         if (pgConflict(err)) throw err;
-        // Nobody knows whether it was saved, as when the connection is lost now: so it mustn't run again.
-        return outcomes.map(() => ({ err }));
+        // The connection was lost, say. It mustn't run again unless it's certain that it wasn't saved.
+        const saved = name && (await this.saved(name));
+        if (saved === false) throw err;
+        if (!saved) return outcomes.map(() => ({ err }));
+        command = "COMMIT";
       }
       // That's how Postgres answers when something before it had failed.
       if (command !== "COMMIT") throw new Error("Nothing was saved: a statement in this transaction had failed.");
@@ -893,14 +933,37 @@ class PgWrites {
     }
   }
 
-  private exec(conn: any, careful: boolean, failed: (err: unknown) => void): Exec {
+  /** Whether a transaction was saved, asked on another connection. Undefined when that can't be told. */
+  private async saved({ id, up, at }: PgName): Promise<boolean | undefined> {
+    const end = performance.now() + PG_UNSURE_MS;
+    for (let wait = 5; performance.now() < end; wait *= 2) {
+      // After a crash Postgres may give the same id to another transaction. It starts with a checkpoint then, or is another server.
+      const asked = this.sql`SELECT txid_status(${id}::bigint) AS status, pg_postmaster_start_time() = ${up}::timestamptz
+        AND checkpoint_time < date_trunc('second', ${at}::timestamptz) AS same FROM pg_control_checkpoint()`;
+      const rows = await Promise.race([asked.execute().catch(() => null), Bun.sleep(end - performance.now())]);
+      const { status, same } = rows?.[0] ?? {};
+      if (status === "aborted") return false;
+      if (status === "committed" && same) return true;
+      if (rows?.[0] && status !== "in progress") return;
+      await Bun.sleep(wait); // still saving, or the database can't be reached
+    }
+  }
+
+  /** `next` is called before every statement, and may throw. */
+  private exec(conn: any, careful: boolean, failed: (err: unknown) => void, next: () => void): Exec {
+    /** Reads that aren't answered yet. */
+    let asking = 0;
     const ask = async (sql: string, params: unknown[] = []) => {
+      next();
+      asking++;
       try {
         return await conn.unsafe(numbered(sql), params);
       } catch (err) {
         // A handler may catch this and go on, but its transaction can't be saved any more.
         if (pgConflict(err)) failed(err);
         throw err;
+      } finally {
+        asking--;
       }
     };
     let unseen = 0;
@@ -909,7 +972,9 @@ class PgWrites {
       all: async (sql, params) => [...(await ask(sql, params))],
       get: async (sql, params) => (await ask(sql, params))[0] ?? null,
       run: async (sql, params = []) => {
-        if (careful || !PG_UNSEEN.test(sql)) return { changes: (await ask(sql, params)).count ?? 0 };
+        // While a call that the handler may not wait for is reading, the handler's own writes give it the time they take.
+        if (careful || asking || !PG_UNSEEN.test(sql)) return { changes: (await ask(sql, params)).count ?? 0 };
+        next();
         const sent = conn.unsafe(numbered(sql), params).execute().catch(failed);
         for (const p of params) if (typeof p === "string") chars += p.length;
         if (++unseen >= PG_UNSEEN_MAX || chars >= PG_UNSEEN_CHARS) {
@@ -926,16 +991,18 @@ export class PostgresDriver implements Driver {
   readonly dialect = postgresDialect;
   readonly kind = "postgres";
   readonly shared = true;
-  readonly pipelined: boolean = !((envNumber("ONEBASE_WRITE_CONCURRENCY") ?? 1) >= 2);
+  /** $ONEBASE_SHARED_WRITES=off: one transaction per write, as before there were shared ones. */
+  protected readonly sharing: boolean = !["0", "false", "no", "off"].includes(process.env.ONEBASE_SHARED_WRITES?.toLowerCase() ?? "");
+  readonly pipelined: boolean = this.sharing && !((envNumber("ONEBASE_WRITE_CONCURRENCY") ?? 1) >= 2);
   private readonly sql: InstanceType<typeof Bun.SQL>;
   /** Shared by all writes, also those that run side by side. */
-  private readonly rest = { until: 0 };
+  private readonly rest = { until: 0, older: 0 };
   private readonly writes: PgWrites;
 
   constructor(private readonly url: string) {
     // $ONEBASE_DB_POOL: connections this instance may hold. Reads, writes and live-query re-runs share them.
     this.sql = new Bun.SQL(url, { max: Math.max(2, envNumber("ONEBASE_DB_POOL") ?? 10) });
-    this.writes = new PgWrites(this.sql, this.rest);
+    this.writes = new PgWrites(this.sql, this.rest, this.apart);
   }
 
   get description() {
@@ -968,16 +1035,33 @@ export class PostgresDriver implements Driver {
 
   /** With $ONEBASE_WRITE_CONCURRENCY the caller decides how many run side by side, each in a transaction of its own. */
   write<T>(fn: (tx: Exec) => Promise<T>, committed?: (result: T) => void): Promise<T> {
-    return (this.pipelined ? this.writes : new PgWrites(this.sql, this.rest)).add(fn, committed);
+    if (!this.sharing) return this.apart(fn);
+    return (this.pipelined ? this.writes : new PgWrites(this.sql, this.rest, this.apart)).add(fn, committed);
   }
+
+  /** One write in a transaction of its own that waits for every answer. */
+  readonly apart = <T>(fn: (tx: Exec) => Promise<T>): Promise<T> =>
+    // Serialization failures (another instance touched the same rows) are retried.
+    retrying(
+      () =>
+        this.sql.begin(async (tx: any) => {
+          await tx.unsafe("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE");
+          return whileOpen(this.exec(tx), fn);
+        }) as Promise<T>,
+      (err: any) => err?.errno === "40001" || err?.errno === "40P01",
+    );
 
   async publish(tx: Exec, message: string) {
     // NOTIFY is transactional: it's delivered only if the transaction commits.
-    await tx.run("SELECT pg_notify(?, ?)", [CHANNEL, message]);
+    await tx.run("SELECT pg_notify(?, ?)", [CHANNEL, this.sharing ? message + PG_TAKES_TURNS : message]);
   }
 
   async subscribe(onMessage: (message: string) => void) {
-    await this.sql.listen(CHANNEL, onMessage);
+    await this.sql.listen(CHANNEL, (message: string) => {
+      if (message.endsWith(PG_TAKES_TURNS)) return onMessage(message.slice(0, -1));
+      this.rest.older = performance.now() + PG_OLDER_MS;
+      onMessage(message);
+    });
   }
 
   async close() {

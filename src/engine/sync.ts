@@ -26,8 +26,8 @@ const READ_OVERHEAD_BYTES = 128;
 /** One execution of a query, with its value as JSON, and the code generation it ran (see Runtime.codeGeneration). */
 type Run = { update: QueryUpdate; readSet: ReadSet; json: string; generation: number };
 
-/** A successful update from a query worker: its value is parsed from the JSON only if something asks for it. */
-function workerUpdate(json: string): QueryUpdate {
+/** A successful update known as JSON: its value is parsed only if something asks for it. */
+function jsonUpdate(json: string): QueryUpdate {
   let parsed = false;
   let value: unknown;
   return {
@@ -40,6 +40,32 @@ function workerUpdate(json: string): QueryUpdate {
       return value;
     },
   };
+}
+
+/** Results at least this long are kept once however many entries have the same one. For shorter ones the bookkeeping would cost more. */
+const SHARE_CHARS = 1024;
+
+/**
+ * Results as JSON, each kept once while anything holds it. A query that checks who is asking runs
+ * for each user, and often gives them all the same.
+ */
+export class SharedText {
+  private texts = new Map<string, { text: string; holders: number }>();
+
+  /** The text to keep in place of this equal one. Every take() needs a drop(). */
+  take(text: string): string {
+    if (text.length < SHARE_CHARS) return text;
+    const known = this.texts.get(text);
+    if (!known) this.texts.set(text, { text, holders: 1 });
+    else known.holders++;
+    return known ? known.text : text;
+  }
+
+  drop(text: string | null) {
+    if (text === null || text.length < SHARE_CHARS) return;
+    const known = this.texts.get(text);
+    if (known && --known.holders === 0) this.texts.delete(text);
+  }
 }
 
 /** A value as it goes to a client. Queries return null for undefined; anything else JSON leaves out is sent the same way. */
@@ -60,9 +86,10 @@ type Entry = {
   /** A commit affected it and it hasn't re-run yet: its result must not answer anyone new. */
   stale: boolean;
   readSet: ReadSet | null;
-  /** The latest result. A cached entry keeps only `lastJson`, which is smaller and can't be mutated. */
-  last: QueryUpdate | null;
-  /** The latest value as JSON, or the error as JSON when the latest run failed. */
+  /**
+   * The latest value as JSON, or the update as JSON when the latest run failed. The value itself
+   * isn't kept: it takes several times the memory, and a listener could change it.
+   */
   lastJson: string | null;
   /** Whether the latest run succeeded. */
   ok: boolean;
@@ -254,6 +281,7 @@ export class SubscriptionManager {
   private anonymous = new Set<string>();
   private personal = new Set<string>();
   private subscribed = 0;
+  private texts = new SharedText();
   /** Entries waiting for a background re-run. */
   private backlog = new Set<Entry>();
   private pumping = false;
@@ -294,7 +322,7 @@ export class SubscriptionManager {
     const entry: Entry = {
       cached: false, older: null, newer: null,
       key, name, args, identity, shared: this.anonymous.has(name), source, listeners: new Map(), owners: new Map(), stale: false,
-      readSet: null, last: null, lastJson: null, ok: false, running: null, dirty: false, urgent: false, execution: null, pending: [], keys: [], bytes: 0,
+      readSet: null, lastJson: null, ok: false, running: null, dirty: false, urgent: false, execution: null, pending: [], keys: [], bytes: 0,
     };
     this.entries.set(key, entry);
     this.index.add(entry);
@@ -323,8 +351,8 @@ export class SubscriptionManager {
     } else {
       this.uncache(entry);
       entry.source = "subscription";
-      if (!entry.last && entry.ok) entry.last = { ok: true, value: JSON.parse(entry.lastJson!) };
-      if (entry.last) listener(entry.last, entry.last.ok ? (entry.lastJson ?? undefined) : undefined);
+      const json = entry.lastJson;
+      if (json !== null) entry.ok ? listener(jsonUpdate(json), json) : listener(JSON.parse(json));
     }
     if (entry.listeners.size === 0) this.subscribed++;
     entry.listeners.set(listener, sub);
@@ -394,7 +422,6 @@ export class SubscriptionManager {
     const bytes = ENTRY_OVERHEAD_BYTES + reads * READ_OVERHEAD_BYTES + 2 * (entry.key.length + (entry.lastJson?.length ?? 0));
     // Too big means pushing out most of the cache for one result.
     if (!entry.ok || entry.dirty || entry.stale || this.impure.has(entry.name) || bytes > this.cacheBytes / 4) return this.discard(entry);
-    entry.last = null;
     entry.bytes = bytes;
     this.cache.add(entry);
     this.cacheUsed += bytes;
@@ -409,6 +436,14 @@ export class SubscriptionManager {
     this.uncache(entry);
     if (this.entries.get(entry.key) === entry) this.entries.delete(entry.key);
     this.index.remove(entry);
+    this.keep(entry, null);
+  }
+
+  /** Makes this the entry's latest result. One no longer in use holds none. */
+  private keep(entry: Entry, json: string | null) {
+    const before = entry.lastJson;
+    entry.lastJson = json !== null && this.entries.get(entry.key) === entry ? this.texts.take(json) : null;
+    this.texts.drop(before);
   }
 
   /** `background`: nobody waits for this run, so it may go to a query worker. */
@@ -441,7 +476,7 @@ export class SubscriptionManager {
     const onWorker = background && this.offloading ? this.runtime.runQueryOnWorker(entry.name, entry.args, opts) : null;
     if (onWorker) {
       const { json, readSet } = await onWorker;
-      return { update: workerUpdate(json), readSet, json, generation };
+      return { update: jsonUpdate(json), readSet, json, generation };
     }
     const { value, readSet } = await this.runtime.runQuery(entry.name, entry.args, opts);
     return { update: { ok: true, value }, readSet, json: valueJson(value), generation };
@@ -513,12 +548,14 @@ export class SubscriptionManager {
     // A commit during the run may have missed the index, which still held the previous run's reads.
     if (entry.pending.some((event) => this.affected(entry, event))) entry.dirty = true;
     entry.pending = [];
+    const same = json === entry.lastJson && update.ok === entry.ok;
     entry.ok = update.ok;
     if (this.entries.get(entry.key) === entry) this.index.add(entry);
-    if (json === entry.lastJson && update.ok === entry.last?.ok) return;
-    entry.last = update;
-    entry.lastJson = json;
-    for (const listener of entry.listeners.keys()) listener(update, update.ok ? json : undefined);
+    if (same) return;
+    this.keep(entry, json);
+    // The kept text, not this run's own: a client that is behind holds it until it has caught up.
+    const kept = update.ok ? (entry.lastJson ?? json) : undefined;
+    for (const listener of entry.listeners.keys()) listener(update, kept);
   }
 
   private affected(entry: Entry, event: CommitEvent): boolean {

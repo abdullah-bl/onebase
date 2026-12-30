@@ -1080,6 +1080,7 @@ function onDuplicateKey(sql: string): string {
 
 const MYSQL_DEADLOCK = 1213;
 const MYSQL_DUPLICATE_INDEX = 1061;
+const MYSQL_NO_PRIVILEGE = 1142;
 
 /** Deadlocks and lock wait timeouts: MySQL rolled the transaction back (or can be retried). */
 function mysqlRetryable(err: any): boolean {
@@ -1173,9 +1174,10 @@ export class MysqlDriver implements Driver {
         for (const ddl of this.dialect.ddl) await tx.run(ddl);
         for (const { table, name, columns } of MYSQL_ADDED_INDEXES) {
           const found = await tx.get("SELECT 1 AS found FROM information_schema.statistics WHERE table_schema = DATABASE() AND table_name = ? AND index_name = ? LIMIT 1", [table, name]);
-          // On a huge table another instance may still be building it, long after GET_LOCK gave up waiting.
+          // On a huge table another instance may still be building it, long after GET_LOCK gave up waiting. And the user
+          // may create tables but not indexes: what the index is for is slower then, but works.
           if (!found) await tx.run(`CREATE INDEX ${name} ON ${table}(${columns})`).catch((err) => {
-            if (err?.errno !== MYSQL_DUPLICATE_INDEX) throw err;
+            if (err?.errno !== MYSQL_DUPLICATE_INDEX && err?.errno !== MYSQL_NO_PRIVILEGE) throw err;
           });
         }
       } finally {

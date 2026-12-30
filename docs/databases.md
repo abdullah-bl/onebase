@@ -33,6 +33,7 @@ onebase serve --db postgres://onebase:secret@db.internal:5432/app
 - **Tables:** onebase creates its tables on first start: `documents` (with `jsonb`) plus a few system tables.
 - **Indexes:** each schema index becomes a `jsonb` expression index, and Postgres's planner uses it for both `withIndex` and `.filter()`.
 - **Isolation:** queries run in `REPEATABLE READ` read-only transactions, mutations in `SERIALIZABLE`.
+- **Schema changes:** a deploy or a start with a new schema checks the documents and builds new indexes first, while every instance goes on reading and writing. When the deploy reports success, they're complete. An index has to wait for transactions that were open before it. If one stays open for more than 30 seconds, such as a running `pg_dump`, the log says so and the index is created the short way: writes wait until it's built. Postgres before 14.4 always does that.
 
 ## MySQL
 

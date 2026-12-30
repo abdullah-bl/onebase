@@ -54,6 +54,9 @@ export class HostPostgres extends PostgresDriver {
   /** Writes that wait for each other are saved together: see writes.ts. */
   readonly pipelined = true;
 
+  /** Its connections are the server's. So a deploy creates indexes in its transaction, while other writes wait. */
+  override readonly connect = undefined;
+
   /** For remote.ts. */
   get pool() {
     return this.inner.sql;

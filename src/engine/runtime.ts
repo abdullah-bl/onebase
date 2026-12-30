@@ -21,7 +21,8 @@ import { StorageFullError } from "./disk";
 import { applySchema, DatabaseImpl, OnebaseError, readerView, writerView, type ReadSet, type VectorSearchQuery, type Write } from "./database";
 import { isIdForTable, newId } from "./dialect";
 import { Turns } from "./turns";
-import { envNumber, savepoint, Semaphore, SerialQueue, SqliteDriver, type Driver, type Exec, type Row } from "./driver";
+import { envNumber, PostgresDriver, savepoint, Semaphore, SerialQueue, SqliteDriver, type Driver, type Exec, type Row } from "./driver";
+import { PostgresIndexes } from "./postgres-indexes";
 import {
   CONFIRMED,
   DIRECT_UPLOAD_DEFAULT_SECONDS,
@@ -433,6 +434,8 @@ export class Runtime {
   private stopped = false;
   /** A deploy's document check in progress: every write adds the ids it touched (see precheckDocuments). */
   private precheck: PrecheckedDocuments | null = null;
+  /** Builds the indexes a new schema adds before its transaction (Postgres only). */
+  private readonly indexes: PostgresIndexes | null;
   /** Set by the server: told which function starts, to name it if the thread gets stuck (watchdog.ts). */
   watchdog: Watchdog | null = null;
   private draining = false;
@@ -448,6 +451,7 @@ export class Runtime {
   constructor(opts: RuntimeOptions) {
     installGuards();
     this.driver = opts.driver;
+    this.indexes = opts.driver instanceof PostgresDriver && opts.driver.connect ? new PostgresIndexes(opts.driver, () => this.log, () => this.shuttingDown) : null;
     // Postgres decides which transactions conflict (and those are retried), so this process's
     // mutations needn't queue behind each other there: $ONEBASE_WRITE_CONCURRENCY run at once.
     const writers = this.driver.kind === "postgres" ? Math.max(1, Math.floor(envNumber("ONEBASE_WRITE_CONCURRENCY") ?? 1)) : 1;
@@ -558,12 +562,17 @@ export class Runtime {
 
   /** Startup's index update and document check, unless the active deployment is no longer `expected`. */
   private async applyStartupSchema(expected: string | null) {
-    const applied = await this.driver.write(async (tx) => {
-      // Applying this schema after another instance deployed would drop that deployment's indexes.
-      if (this.loadCode && (await activeDeploymentId(tx)) !== expected) return null;
-      const result = await applySchema(tx, this.driver.dialect, this.catalog);
-      return { result, warnings: await this.checkDocuments(tx, this.catalog) };
-    });
+    // Other instances may be serving requests, which this shouldn't hold up. Checked before any index is built for nothing.
+    const prechecked = this.indexes && (await this.precheckDocuments(this.catalog));
+    const indexes = await this.indexes?.prepare(this.catalog);
+    const applied = await this.driver
+      .write(async (tx) => {
+        // Applying this schema after another instance deployed would drop that deployment's indexes.
+        if (this.loadCode && (await activeDeploymentId(tx)) !== expected) return null;
+        const result = await applySchema(tx, this.driver.dialect, this.catalog, indexes?.built);
+        return { result, warnings: await this.checkDocuments(tx, this.catalog, true, prechecked) };
+      })
+      .finally(() => indexes?.done());
     if (applied?.result.created.length) await this.driver.optimize?.(); // new indexes need statistics too
     return applied;
   }
@@ -686,20 +695,23 @@ export class Runtime {
   }
 
   /**
-   * Checks what was written since a precheck began, if that's more than a few documents. That takes
-   * a moment too, and less is written during it. Only for Postgres: elsewhere the transaction does it.
+   * Checks what was written since a precheck began, if that's more than a few documents: during a
+   * long check, or while indexes were built. That takes a moment too, and less is written during
+   * it. False if it was too much. Only for Postgres: elsewhere the transaction does it.
    */
-  private async checkMeanwhile(prechecked: PrecheckedDocuments, tables: [string, { validator: AnyValidator }][]) {
+  private async checkMeanwhile(prechecked: PrecheckedDocuments, tables: [string, { validator: AnyValidator }][]): Promise<boolean> {
     for (let round = 0; prechecked.since !== undefined && round < 5; round++) {
       const since = await this.driver.moment!();
       const ids = await this.driver.read((tx) => this.writtenSince(tx, prechecked));
-      if (!ids || ids.length <= FEW_WRITES) break;
+      if (!ids) return false;
+      if (ids.length <= FEW_WRITES) break;
       const found: InvalidDocuments = { invalid: 0, examples: [] };
       await this.checkWritten(ids, tables, found, (sql, params) => this.driver.read((tx) => tx.all(sql, params)));
       if (found.invalid) throw this.schemaMismatch(found);
       if (prechecked.since === since) break; // the same transaction is still open: it would be the same documents again
       prechecked.since = since;
     }
+    return true;
   }
 
   private endPrecheck() {
@@ -1066,11 +1078,12 @@ export class Runtime {
     const schema = opts.dryRun ? this.dryRunSchema(opts.schema) : prepared!.catalog;
     const deployment = toDeployment(stored);
     // The long part of a schema change, done before the transaction (and, for a dry run, instead of a long read).
-    const prechecked = await this.precheckDocuments(schema);
+    let prechecked = await this.precheckDocuments(schema);
+    const changes = opts.dryRun ? null : await this.indexes?.prepare(schema);
     const apply = async (tx: Exec) => {
       const warnings = await this.checkDocuments(tx, schema, !opts.dryRun, prechecked);
       if (opts.dryRun) return { indexes: { created: [], dropped: [] }, warnings };
-      const indexes = await applySchema(tx, this.driver.dialect, schema);
+      const indexes = await applySchema(tx, this.driver.dialect, schema, changes?.built);
       if (opts.save) await saveDeployment(tx, stored);
       await setActiveDeployment(tx, stored.id, opts.save ? "deploy" : "rollback");
       if (this.driver.shared && this.driver.publish) await this.driver.publish(tx, JSON.stringify({ o: this.instanceId, d: stored.id }));
@@ -1079,7 +1092,17 @@ export class Runtime {
     // The code is swapped before the writer moves on, so no mutation runs between the check and the
     // swap: the old code would write to indexes that are gone, or not to the new ones.
     const swap = () => this.setCode(prepared!, deployment);
-    const { indexes, warnings } = await (opts.dryRun ? this.driver.read(apply) : this.withWriterAlone(apply, swap)).finally(() => this.endPrecheck());
+    let applied: Awaited<ReturnType<typeof apply>>;
+    try {
+      // Both can have taken minutes.
+      if (changes?.waited) await this.followDeployment();
+      if (changes && schema && prechecked && !(await this.checkMeanwhile(prechecked, this.checkedTables(schema).tables))) prechecked = await this.precheckDocuments(schema);
+      applied = await (opts.dryRun ? this.driver.read(apply) : this.withWriterAlone(apply, swap));
+    } finally {
+      this.endPrecheck();
+      await changes?.done();
+    }
+    const { indexes, warnings } = applied;
     if (!opts.dryRun) {
       await this.installed(deployment);
       this.log.info(`Deployment ${stored.id} is live: ${prepared!.functions.size} function(s).`);
@@ -1112,17 +1135,19 @@ export class Runtime {
    * one a broadcast named: two instances deploying at once must both end up on the one that won.
    */
   private async syncDeployment() {
-    if (!this.loadCode) return;
+    if (this.loadCode) await this.deploys.run(() => this.followDeployment());
+  }
+
+  /** syncDeployment(), for a deploy that had to wait for another instance's. Never throws. */
+  private async followDeployment() {
     let id: string | null = null;
     try {
-      await this.deploys.run(async () => {
-        id = await this.driver.read((tx) => activeDeploymentId(tx));
-        if (!id || id === this.deployment?.id) return;
-        const stored = await this.driver.read((tx) => getDeployment(tx, id!));
-        if (!stored) return;
-        await this.install(await this.load(stored), toDeployment(stored));
-        this.log.info(`Deployment ${id} is live (pushed to another instance).`);
-      });
+      id = await this.driver.read((tx) => activeDeploymentId(tx));
+      if (!id || id === this.deployment?.id) return;
+      const stored = await this.driver.read((tx) => getDeployment(tx, id!));
+      if (!stored) return;
+      await this.install(await this.load(stored), toDeployment(stored));
+      this.log.info(`Deployment ${id} is live (pushed to another instance).`);
     } catch (err) {
       this.log.error(`Couldn't load deployment ${id} from another instance: ${err instanceof Error ? err.message : String(err)}`);
     }

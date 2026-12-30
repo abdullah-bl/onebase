@@ -18,6 +18,9 @@ export interface Exec {
   run(sql: string, params?: unknown[]): Promise<{ changes: number }>;
 }
 
+/** A connection of its own, outside any transaction (PostgresDriver.connect). */
+export type Connection = Exec & { close(): Promise<void> };
+
 export interface Driver {
   readonly dialect: Dialect;
   readonly kind: "sqlite" | "postgres" | "mysql" | "libsql";
@@ -692,9 +695,29 @@ export class PostgresDriver implements Driver {
     await this.sql.begin(async (tx: any) => {
       // Serialize schema setup when several instances start at once.
       await tx.unsafe("SELECT pg_advisory_xact_lock(7302461)");
-      for (const ddl of this.dialect.ddl) await tx.unsafe(ddl);
+      for (const ddl of this.dialect.ddl) {
+        // Even with IF NOT EXISTS, this locks the table first. It would wait for an index that another
+        // instance is building there (postgres-indexes.ts), and everybody's writes would wait for it.
+        const index = /^CREATE INDEX IF NOT EXISTS (\w+)/.exec(ddl)?.[1];
+        if (index && (await tx.unsafe("SELECT to_regclass($1::text)::text AS name", [index]))[0]?.name) continue;
+        await tx.unsafe(ddl);
+      }
     });
   }
+
+  /** For what can't run in a transaction, or may take minutes: it isn't one of the pool's. */
+  readonly connect?: () => Promise<Connection> = async () => {
+    const sql = new Bun.SQL(this.url, { max: 1 });
+    // At once, whatever is still running on it. Without the timeout, Bun waits for a reserved connection forever.
+    const close = () => sql.close({ timeout: 0 }).catch(() => {});
+    try {
+      // Reserved, so nothing goes on on another connection if this one is lost.
+      return { ...this.exec(await sql.reserve()), close };
+    } catch (err) {
+      await close();
+      throw err;
+    }
+  };
 
   read<T>(fn: (tx: Exec) => Promise<T>): Promise<T> {
     return this.sql.begin(async (tx: any) => {

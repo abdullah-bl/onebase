@@ -513,7 +513,8 @@ export class SubscriptionManager {
       const { json, readSet } = await onWorker;
       return { update: jsonUpdate(json), readSet, json, generation };
     }
-    const { value, readSet } = await this.runtime.runQuery(entry.name, entry.args, opts);
+    // A copy, as on a worker: the next run, maybe for another user, mustn't see what this one changes in it.
+    const { value, readSet } = await this.runtime.runQuery(entry.name, structuredClone(entry.args), opts);
     return { update: { ok: true, value }, readSet, json: valueJson(value), generation };
   }
 

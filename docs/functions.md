@@ -118,6 +118,8 @@ Inside a mutation you can use:
 
 **Await every `ctx` call.** A write or nested mutation that began before the function returned still finishes with it. Anything a function tries after it has returned or thrown is refused with an error, since its transaction has ended. An error nobody handled, such as a rejected promise that wasn't awaited, is logged with the function's name and doesn't stop the server.
 
+**Write many documents at the same time**, with `await Promise.all(docs.map((doc) => ctx.db.patch(doc._id, { done: true })))`. A loop that awaits each one takes at least one round trip per document with a database on another machine, and other writes wait for the mutation meanwhile.
+
 ## Actions
 
 Actions are for side effects: calling APIs, sending email, running AI models. They don't have `ctx.db`. Read with `ctx.runQuery` and write with `ctx.runMutation`.

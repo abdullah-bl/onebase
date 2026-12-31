@@ -89,7 +89,7 @@ for (const D of DRIVERS) describe(`${D.name}: reading an index in order`, () => 
     if (driver.dialect.name !== "sqlite") await driver.write((tx) => tx.all(driver.dialect.name === "mysql" ? "ANALYZE TABLE documents" : "ANALYZE documents"));
     const original = driver.read.bind(driver);
     driver.read = ((fn: any, ...rest: any[]) =>
-      (original as any)((tx: Exec) => fn({ ...tx, all: (sql: string, params: unknown[]) => (/FROM documents .*ORDER BY/.test(sql) ? counted(tx, sql, params) : tx.all(sql, params)) }), ...rest)) as typeof driver.read;
+      (original as any)((tx: Exec) => fn({ ...tx, all: (sql: string, params: unknown[]) => (/FROM documents .*ORDER BY|^SELECT COUNT/.test(sql) ? counted(tx, sql, params) : tx.all(sql, params)) }), ...rest)) as typeof driver.read;
   }, 60_000);
 
   afterAll(async () => {
@@ -211,6 +211,8 @@ for (const D of DRIVERS) describe(`${D.name}: reading an index in order`, () => 
         for (const [op, value, count] of [["gt", 39_980, 19], ["gte", 39_980, 20], ["lt", 20, 20], ["lte", 20, 21], ["gt", 39_999, 0], ["lt", 0, 0], ["gt", true, 0]] as const) {
           expect(await run((db) => inRange(db, index, op, value, dir).collect())).toHaveLength(count);
           expect(read[0]).toBeLessThanOrEqual(2 * count + 1); // in the index and in the table, and the last entry
+          expect(await run((db) => inRange(db, index, op, value, dir).count())).toBe(count);
+          expect(read[0]).toBeLessThanOrEqual(2 * count + 1);
         }
       }
     }, 30_000);
@@ -222,6 +224,7 @@ for (const D of DRIVERS) describe(`${D.name}: reading an index in order`, () => 
         const few = values.length < ODD.length;
         for (const op of OPS) for (const value of few ? [values[0], 0, null] : ODD) for (const dir of ["asc", "desc"]) {
           const all = ids(await run((db) => inRange(db, "by_value", op, value, dir).collect()));
+          expect(await run((db) => inRange(db, "by_value", op, value, dir).count())).toBe(all.length);
           // A page has no second end.
           expect(all).toEqual(ids((await run((db) => inRange(db, "by_value", op, value, dir).paginate({ numItems: 100, cursor: null }))).page));
           if (values.length && value === values[0] && value !== undefined && op.endsWith("e")) expect(all).not.toBeEmpty();

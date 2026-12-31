@@ -75,5 +75,5 @@ The item is queued in your mutation's transaction, so if the mutation fails, not
 
 - **Starting items:** a `pump` mutation starts due items while slots are free, by scheduling them with the [scheduler](./scheduling.md). It runs again whenever an item finishes and when a delayed item becomes due, and only one run of it is scheduled at a time.
 - **Recording results:** an action's result is recorded in a mutation after it returns. A mutation's result is recorded in the same transaction it runs in.
-- **Recovery:** a `sweep` cron runs every minute. It fails attempts that went past `timeoutMs`, so they're retried if attempts remain, and deletes finished items older than `retentionMs`. If an attempt that timed out finishes late, its result is ignored.
+- **Recovery:** a `sweep` cron runs every minute. It fails attempts that went past `timeoutMs`, so they're retried if attempts remain, and deletes finished items older than `retentionMs`, a few hundred at a time so that other writes go on in between. If an attempt that timed out finishes late, its result is ignored.
 - **Retrying actions:** an action that fails partway through, after sending an email for instance, is retried from the start. Make actions that retry idempotent, or leave `maxAttempts` at 1.

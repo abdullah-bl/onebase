@@ -72,6 +72,8 @@ describe.skipIf(!postgres)("postgres: vector searches with a filter", () => {
   let sent: { sql: string; params: unknown[] }[] = [];
 
   const write = (sql: string, params: unknown[] = []) => driver.write((tx) => tx.run(sql, params));
+  /** Workers that build an index together need more shared memory than Postgres has in a container. */
+  const alone = <T>(fn: (tx: Exec) => Promise<T>) => driver.write(async (tx) => (await tx.run("SET LOCAL max_parallel_maintenance_workers = 0"), fn(tx)));
   const fill = async (name: string, rows: Doc[]) => {
     for (let i = 0; i < rows.length; i += 5000) {
       await write(
@@ -104,7 +106,7 @@ describe.skipIf(!postgres)("postgres: vector searches with a filter", () => {
     await write(`DROP INDEX "vx_docs__near"`);
     await fill("docs", docs);
     await fill("own", docs.slice(18_000).map((doc) => ({ ...doc, id: `own${doc.id}`, ...(doc.owner === LONG ? { owner: "short" } : {}) })));
-    await write((index!.def as string).split(";\n")[1]!);
+    await alone((tx) => tx.run((index!.def as string).split(";\n")[1]!));
     await fill("ids", near("some", 30, 1).map((doc, i) => ({ id: `i${i}`, ...doc })));
   }, 60_000);
 
@@ -241,12 +243,13 @@ describe.skipIf(!postgres)("postgres: vector searches with a filter", () => {
       const list = await statements(async () => {
         for (const owner of ["huge", "far", "few"]) expect(await search({ field: "owner", value: owner }, 15), owner).toHaveLength(15);
       });
-      const settings = await driver.read(async (tx) => {
+      await driver.read(async (tx) => {
+        const settings = () => tx.get("SELECT '[1]'::vector IS NULL AS loaded, current_setting('hnsw.iterative_scan', true) AS scan, current_setting('hnsw.max_scan_tuples', true) AS most");
+        await settings(); // loads pgvector, which brings the settings
+        const before = await settings();
         for (const { sql, params } of list.slice(0, 2)) await tx.get(sql, params);
-        return tx.get("SELECT current_setting('hnsw.iterative_scan', true) AS scan, current_setting('hnsw.max_scan_tuples', true) AS most");
+        expect(await settings()).toEqual(before!);
       });
-      expect(["off", "", null]).toContain(settings!.scan as string);
-      expect(["20000", "", null]).toContain(settings!.most as string);
     } finally {
       await write("UPDATE pg_extension SET extversion = ? WHERE extname = 'vector'", [was!.version]);
     }
@@ -314,7 +317,7 @@ describe.skipIf(!postgres)("postgres: vector searches with a filter", () => {
     expect(names(table().index("a", ["owner", "meta"]).index("b", ["meta", "owner"]))).toEqual(["vf_t__near.meta.lang"]);
     expect(names(table(), vectors(D, ["owner", "owner"]))).toEqual(["vf_t__near.owner"]);
 
-    const change = (t: any) => driver.write((tx) => applySchema(tx, driver.dialect, defineSchema({ ...schema.tables, own: t })));
+    const change = (t: any) => alone((tx) => applySchema(tx, driver.dialect, defineSchema({ ...schema.tables, own: t })));
     const own = () => table().vectorIndex("near", vectors());
     // The app drops its own index: the filter needs one now.
     expect(await change(own())).toEqual({ created: ["vf_own__near.owner"], dropped: ["cl_own__by_owner"] });

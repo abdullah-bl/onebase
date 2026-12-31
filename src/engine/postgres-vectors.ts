@@ -32,8 +32,9 @@ const EF_SEARCH = 1000;
 const FOUND = 2;
 
 // A search is alone in its transaction, so the settings end with it. Sorting and reading the whole table still happen where
-// there's no other way, and with them off, compiling the query would always seem worth it to Postgres.
-const SETTINGS = "SELECT set_config('enable_sort', 'off', true), set_config('enable_seqscan', 'off', true), set_config('jit', 'off', true), ";
+// there's no other way, and with them off, compiling the query would always seem worth it to Postgres. Every column has a name
+// of its own: Blood takes no answer with the same one twice.
+const SETTINGS = "SELECT set_config('enable_sort', 'off', true) AS sort, set_config('enable_seqscan', 'off', true) AS seqscan, set_config('jit', 'off', true) AS jit, ";
 /** How many vectors the vector index has, as far as Postgres knows: 0 or less if it doesn't. */
 const VECTORS = "(SELECT reltuples::float8 FROM pg_class WHERE oid = to_regclass(?))";
 /** pgvector 0.8 and newer can continue a scan until enough is found. The older ones don't know these settings. */

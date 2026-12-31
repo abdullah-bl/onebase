@@ -5,7 +5,7 @@ description: Counts, sums, ranks and the n-th item over a table in O(log n), kep
 
 # Aggregate
 
-Counting documents with `.collect().length` reads every one of them. The aggregate component keeps a counted tree of a table's documents, sorted by a key you choose, so these take a few document reads however large the table is:
+Counting documents with [`.count()`](./database.md#counting) goes through every one of them, and `.collect().length` loads them too. That's fine for a few thousand. The aggregate component keeps a counted tree of a table's documents, sorted by a key you choose, so these take a few document reads however large the table is:
 
 - **how many:** "players", "messages in this channel", "scores between 100 and 200"
 - **sums:** total points, revenue this month

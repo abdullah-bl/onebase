@@ -201,6 +201,7 @@ static JSValue query_forward_async(JSContext *ctx, JSValueConst this_val, const 
 static const char *const forwarded[] = {"withSearchIndex", "filter", "fullTableScan"};
 static JSValue query_other(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int which) { return query_forward(ctx, this_val, forwarded[which], argc, argv); }
 static JSValue query_paginate(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) { return query_forward_async(ctx, this_val, "paginate", argc, argv); }
+static JSValue query_count(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) { return query_forward_async(ctx, this_val, "count", argc, argv); }
 static JSValue query_iterate(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
     Query *q = query_of(ctx, this_val);
     if (!q) return JS_ThrowTypeError(ctx, "not a query");
@@ -640,7 +641,7 @@ NATIVE(tables) {
 
 static const JSCFunctionListEntry query_methods[] = {
     JS_CFUNC_DEF("withIndex", 2, query_with_index), JS_CFUNC_DEF("order", 1, query_order), JS_CFUNC_DEF("paginate", 1, query_paginate), JS_CFUNC_DEF("toJSON", 0, query_to_json),
-    JS_CFUNC_DEF("[Symbol.asyncIterator]", 0, query_iterate),
+    JS_CFUNC_DEF("[Symbol.asyncIterator]", 0, query_iterate), JS_CFUNC_DEF("count", 0, query_count),
     JS_CFUNC_MAGIC_DEF("collect", 0, query_run, COLLECT), JS_CFUNC_MAGIC_DEF("take", 1, query_run, TAKE), JS_CFUNC_MAGIC_DEF("first", 0, query_run, FIRST), JS_CFUNC_MAGIC_DEF("unique", 0, query_run, UNIQUE),
     JS_CFUNC_MAGIC_DEF("withSearchIndex", 2, query_other, 0), JS_CFUNC_MAGIC_DEF("filter", 1, query_other, 1), JS_CFUNC_MAGIC_DEF("fullTableScan", 0, query_other, 2),
 };

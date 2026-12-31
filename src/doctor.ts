@@ -214,14 +214,14 @@ function checkComponents(project: Project, files: string[], findings: Finding[])
 /**
  * Is the `.filter(` at `column` of `lines[i]` called on a database query rather than an array?
  * Follows a method chain back over lines that start with "." and looks for `.query(` with no
- * array-producing call (`.collect()`, `.take()`, …) between it and the filter.
+ * call that ends it (`.collect()`, `.take()`, …) between it and the filter.
  */
 function filtersQuery(lines: string[], i: number, column: number): boolean {
   let start = i;
   while (start > 0 && i - start < 10 && /^\s*\./.test(lines[start]!)) start--;
   const before = [...lines.slice(start, i), lines[i]!.slice(0, column)].join("\n");
   const q = before.lastIndexOf(".query(");
-  return q !== -1 && !/\.(collect|take|first|unique|paginate)\(/.test(before.slice(q));
+  return q !== -1 && !/\.(collect|count|take|first|unique|paginate)\(/.test(before.slice(q));
 }
 
 const SOURCE_RULES: {

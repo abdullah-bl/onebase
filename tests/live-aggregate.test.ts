@@ -142,6 +142,39 @@ for (const D of DRIVERS) describe(`${D.name}: live queries over an aggregate`, (
     while (manager.waiting || (manager as any).executing.size || (manager as any).pumping) await Bun.sleep(1);
   };
 
+  /** What's stored: every node reached once, its totals those of the nodes below, and in the leaves exactly `board`. */
+  const checkTrees = async (board: (Item & { ns: string })[]) => {
+    const [trees, nodes] = (await runtime.adminRead(async (db) => [await db.query("byGame.trees").collect(), await db.query("byGame.nodes").collect()])) as any[][];
+    const byId = new Map(nodes!.map((n) => [n._id, n]));
+    const found: (Item & { ns: string })[] = [];
+    const walk = (id: string, ns: string, depth: number): { count: number; sum: number; first: Item | undefined; depth: number } => {
+      const node = byId.get(id);
+      expect(byId.delete(id)).toBe(true);
+      expect(Math.max(node.items.length, node.children.length)).toBeLessThanOrEqual(4);
+      if (node.leaf) {
+        found.push(...node.items.map((x: Item) => ({ ns, ...x })));
+        return { count: node.items.length, sum: node.items.reduce((n: number, x: Item) => n + x.s, 0), first: node.items[0], depth };
+      }
+      const below = node.children.map((c: any) => {
+        const is = walk(c.node, ns, depth + 1);
+        expect(c.count).toBe(is.count);
+        expect(c.sum).toBeCloseTo(is.sum, 9);
+        expect(c.first).toEqual(is.first);
+        return is;
+      });
+      expect(new Set(below.map((b: any) => b.depth)).size).toBe(1);
+      return { count: below.reduce((n: number, b: any) => n + b.count, 0), sum: below.reduce((n: number, b: any) => n + b.sum, 0), first: below[0].first, depth: below[0].depth };
+    };
+    for (const tree of trees!) {
+      const is = walk(tree.root, JSON.parse(tree.ns), 0);
+      expect(tree.count).toBe(is.count);
+      expect(tree.sum).toBeCloseTo(is.sum, 9);
+    }
+    expect([...byId.keys()]).toEqual([]); // nothing left behind
+    const sorted = (list: (Item & { ns: string })[]) => list.map(({ ns, k, id, s }) => ({ ns, k, id, s })).sort((a, b) => (a.ns < b.ns ? -1 : a.ns > b.ns ? 1 : compareItems(a, b)));
+    expect(sorted(found)).toEqual(sorted(board));
+  };
+
   test("random changes: live answers, fresh ones and a plain array agree", async () => {
     const seed = Number(process.env.FUZZ_SEED ?? 11);
     const r = randomness(seed);
@@ -164,7 +197,8 @@ for (const D of DRIVERS) describe(`${D.name}: live queries over an aggregate`, (
           if (r.int(4) === 0) return known.splice(known.indexOf(victim), 1), { do: "remove", id: victim._id };
           return { do: "set", id: victim._id, doc: r.pick<() => Partial<Score>>([() => ({ key: r.key() }), () => ({ worth: r.int(5) }), () => ({ hidden: !victim.hidden }), () => r.doc()])() };
         };
-        const several = () => Array.from({ length: 1 + r.int(3) }, op);
+        // Now and then so many that the tree splits and shrinks several times over in one mutation.
+        const several = () => Array.from({ length: 1 + (r.int(5) ? r.int(3) : r.int(40)) }, op);
         if (r.int(4) === 0) {
           // Not waiting for one another, and for the live queries only at the end.
           await Promise.all([1, 2, 3].map((i) => runtime.runMutation("s:write", { ops: several() }, { settle: i === 3 ? "all" : "none" })));
@@ -196,6 +230,7 @@ for (const D of DRIVERS) describe(`${D.name}: live queries over an aggregate`, (
           const model = expected((w.mount === "manual" ? manual : board).filter((d) => d.ns === w.args.namespace), w.fn, w.args);
           if (model !== undefined) close(fresh[i], model);
         }
+        await checkTrees(board);
         // Some leave and others come, so that queries start at every state of the tree.
         for (let i = 0; i < 4; i++) {
           const at = r.int(live.length);
@@ -245,6 +280,38 @@ for (const D of DRIVERS) describe(`${D.name}: live queries over an aggregate`, (
     expect(await reran([{ do: "set", id: idOf(50), doc: { worth: 3 } }])).toEqual({ ranks: 0, others: ["sumLow"] });
     expect(await reran([{ do: "add", doc: { game: "b", key: 5, worth: 1 } }])).toEqual({ ranks: 0, others: [] });
     expect(ranks.map((w) => w.value)).toEqual(await Promise.all(ranks.map((w) => ask("byGame", "indexOf", w.args))));
+    // Many in one mutation count as each of them would: these are all between the players at 150 and 160.
+    expect(await reran(Array.from({ length: 30 }, (_, i) => ({ do: "add", doc: { game: "a", key: 151 + i / 10, worth: 1 } })))).toEqual({ ranks: 16, others: ["count"] });
+    const added = (await docs()).filter((d) => d.key >= 151 && d.key < 154);
+    expect(added.length).toBe(30);
+    expect(await reran(added.map((d) => ({ do: "set", id: d._id, doc: { key: d.key + 4 } })))).toEqual({ ranks: 0, others: [] });
+    expect(await reran([...added.map((d) => ({ do: "set", id: d._id, doc: { key: d.key + 1 } }) as Op), { do: "add", doc: { game: "b", key: 1, worth: 1 } }])).toEqual({ ranks: 0, others: [] });
+    expect(ranks.map((w) => w.value)).toEqual(await Promise.all(ranks.map((w) => ask("byGame", "indexOf", w.args))));
+  });
+
+  test("a mutation writes each node and each tree once, however many documents it changes", async () => {
+    await write(Array.from({ length: 200 }, (_, i) => ({ do: "add", doc: { game: i % 4 ? "a" : "b", key: i, worth: 1 } })));
+    const before = await docs();
+    const updated: string[] = [];
+    const transaction = driver.write.bind(driver);
+    driver.write = (fn, committed) =>
+      transaction((tx) => {
+        updated.length = 0; // it may run again
+        return fn({ ...tx, run: (sql, params) => (/^UPDATE documents/.test(sql) && updated.push(params!.at(-1) as string), tx.run(sql, params)) });
+      }, committed);
+    try {
+      await write([
+        ...before.slice(0, 80).map((d) => ({ do: "set", id: d._id, doc: { key: d.key + 0.5 } }) as Op),
+        ...before.slice(80, 120).map((d) => ({ do: "set", id: d._id, doc: { game: d.game === "a" ? "b" : "a" } }) as Op),
+        ...before.slice(120, 160).map((d) => ({ do: "remove", id: d._id }) as Op),
+        ...Array.from({ length: 60 }, (_, i) => ({ do: "add", doc: { game: "a", key: i * 3, worth: 2 } }) as Op),
+      ]);
+    } finally {
+      driver.write = transaction;
+    }
+    expect(updated.length).toBeGreaterThan(130); // 120 documents, and the nodes and trees
+    expect(updated.length).toBe(new Set(updated).size);
+    await checkTrees((await docs()).map((d) => ({ ns: d.game, k: d.key, id: d._id, s: d.worth })));
   });
 
   test("a change that doesn't say which item it was re-runs them all", async () => {

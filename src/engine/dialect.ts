@@ -170,6 +170,7 @@ const authDdl = (time: string) => [
   "CREATE INDEX IF NOT EXISTS _auth_codes_kind ON _auth_codes(kind, expires)",
   "CREATE INDEX IF NOT EXISTS _auth_codes_expires ON _auth_codes(expires)",
   `CREATE TABLE IF NOT EXISTS _auth_attempts ("key" TEXT PRIMARY KEY, count INTEGER NOT NULL, window_start ${time} NOT NULL)`,
+  "CREATE INDEX IF NOT EXISTS _auth_attempts_window ON _auth_attempts(window_start)",
   // MCP: registered agents, approved connections, and their tokens (hashed).
   `CREATE TABLE IF NOT EXISTS _mcp_clients (id TEXT PRIMARY KEY, data TEXT NOT NULL, created ${time} NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS _mcp_connections (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, client_id TEXT, kind TEXT NOT NULL, data TEXT NOT NULL, created ${time} NOT NULL, last_used ${time} NOT NULL)`,
@@ -497,6 +498,7 @@ export const MYSQL_ADDED_INDEXES = [
   { table: "_auth_sessions", name: "_auth_sessions_expires", columns: "expires" },
   { table: "_auth_codes", name: "_auth_codes_kind", columns: "kind, expires" },
   { table: "_auth_codes", name: "_auth_codes_expires", columns: "expires" },
+  { table: "_auth_attempts", name: "_auth_attempts_window", columns: "window_start" },
 ];
 
 /**

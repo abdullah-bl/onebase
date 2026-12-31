@@ -13,7 +13,7 @@ import { createDriver } from "../src/engine/driver";
 import { Runtime } from "../src/engine/runtime";
 import { action, authTables, defineSchema, defineTable, getAuthUserId, mutation, query } from "../src/server";
 import { OneBaseError, v } from "../src/values";
-import { quiet } from "./helpers";
+import { quiet, until } from "./helpers";
 
 const schema = defineSchema({
   ...authTables,
@@ -593,12 +593,12 @@ for (const DB of DATABASES) describe(`${DB.name}: built-in auth`, () => {
         await tx.run("INSERT INTO _auth_attempts (key, count, window_start) VALUES ('tidy3', 5, 1)");
       });
       await signIn("tidy@example.com", "nope nope"); // any auth write will do
-      const left = await app.runtime.adminRead((_db, tx) =>
+      const left = () => app.runtime.adminRead((_db, tx) =>
         tx.get(
           "SELECT (SELECT COUNT(*) FROM _auth_sessions WHERE id = 'tidy1') + (SELECT COUNT(*) FROM _auth_codes WHERE code_hash = 'tidy2') + (SELECT COUNT(*) FROM _auth_attempts WHERE key = 'tidy3') AS n",
         ),
       );
-      expect(Number(left?.n)).toBe(0);
+      await until(async () => Number((await left())?.n) === 0); // in the background
     } finally {
       AuthService.cleanupChance = chance;
     }

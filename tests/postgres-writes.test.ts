@@ -7,7 +7,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createDriver, SqliteDriver, type Driver, type Exec } from "../src/engine/driver";
 import type { Runtime } from "../src/engine/runtime";
-import { defineSchema, defineTable, mutation, query } from "../src/server";
+import { Scheduler } from "../src/engine/scheduler";
+import { defineSchema, defineTable, internalMutation, mutation, query } from "../src/server";
 import { v } from "../src/values";
 import { openRuntime } from "./helpers";
 
@@ -18,7 +19,7 @@ const schema = defineSchema({
   counters: defineTable({ value: v.number() }),
 });
 
-type Step = { op: "add" | "bump" | "drop" | "fail" | "nested" | "swallow" | "read" | "edit" | "together" | "byId"; at: number; steps?: Step[] };
+type Step = { op: "add" | "bump" | "drop" | "fail" | "nested" | "swallow" | "read" | "edit" | "together" | "byId" | "each"; at: number; steps?: Step[] };
 const step = v.any();
 
 /** A made-up mutation: what it does, and what it saw. */
@@ -36,6 +37,7 @@ async function perform(ctx: any, steps: Step[], seen: unknown[]) {
       if (doc && s.op === "bump") await ctx.db.patch(doc._id, { n: doc.n + 1000 });
       if (doc && s.op === "drop") await ctx.db.delete(doc._id);
     }
+    if (s.op === "each") for (const doc of (await all()).slice(s.at % 3)) await ctx.db.patch(doc._id, { n: doc.n + 1 });
     if (s.op === "edit" || s.op === "together" || s.op === "byId") {
       const docs = await all();
       const id = docs[s.at % (docs.length || 1)]?._id;
@@ -79,6 +81,49 @@ const modules = {
     }),
   },
   byId: {
+    /** Changes some of `ids`, and compares each with what a query finds, which always asks the database. */
+    compare: mutation({
+      args: { ids: v.array(v.id("notes")), steps: v.array(v.number()), depth: v.number() },
+      handler: async (ctx, { ids, steps, depth }) => {
+        for (const s of steps) {
+          const id = ids[s % ids.length]!;
+          if (s % 7 === 1) await ctx.db.patch(id, { n: s }).catch(() => {});
+          if (s % 7 === 2) await ctx.db.replace(id, { text: "replaced", n: s }).catch(() => {});
+          if (s % 7 === 3 && s % 5 === 0) await ctx.db.delete(id).catch(() => {});
+          if (s % 7 >= 4 && depth) await ctx.runMutation("byId:compare" as any, { ids, steps: steps.map((n) => n + 1), depth: depth - 1 }).catch((err: Error) => { if (err.message !== "undone") throw err; });
+          const found = (await ctx.db.query("notes").order("asc").collect()).find((d) => d._id === id) ?? null;
+          const got = await ctx.db.get(id);
+          if (JSON.stringify(got) !== JSON.stringify(found)) throw new Error(`different: ${JSON.stringify([got, found])}`);
+          if (got) got.n = -1;
+        }
+        if (steps[0]! % 3 === 0) throw new Error("undone");
+      },
+    }),
+    /** Sees a change of a nested mutation, which is then undone. */
+    undone: mutation({
+      args: { id: v.id("notes"), depth: v.number() },
+      handler: async (ctx, { id, depth }): Promise<unknown> => {
+        const seen: unknown[] = [];
+        const see = async () => seen.push((await ctx.db.get(id))?.n);
+        await see();
+        if (depth) {
+          await ctx.runMutation("byId:undone" as any, { id, depth: depth - 1 }).catch((err: Error) => seen.push(JSON.parse(err.message)));
+          await see();
+          return seen;
+        }
+        await ctx.db.patch(id, { n: 100 });
+        await see();
+        throw new Error(JSON.stringify(seen));
+      },
+    }),
+    mine: mutation({
+      args: { id: v.id("notes"), who: v.string() },
+      handler: async (ctx, { id, who }) => {
+        if (who !== "owner") throw new Error("not yours");
+        return (await ctx.db.get(id))?.n ?? "nothing";
+      },
+    }),
+    each: mutation({ args: {}, handler: async (ctx) => { for (const d of await ctx.db.query("notes").collect()) await ctx.db.patch(d._id, { n: d.n + 1 }); } }),
     read: mutation({ args: { id: v.id("notes") }, handler: (ctx, { id }) => ctx.db.get(id) }),
     bump: mutation({
       args: { id: v.id("notes") },
@@ -139,24 +184,64 @@ const modules = {
       },
     }),
   },
+  jobs: {
+    plan: mutation({
+      args: { fn: v.string(), from: v.number(), count: v.number(), ids: v.optional(v.array(v.id("notes"))), at: v.optional(v.number()) },
+      handler: async (ctx, { fn, from, count, ids, at }) => {
+        for (let n = 0; n < count; n++) await ctx.scheduler.runAt(at ?? 0, fn as any, ids ? { n: from + n, id: ids[n % ids.length] } : { n: from + n });
+      },
+    }),
+    add: internalMutation({ args: { n: v.number() }, handler: async (ctx, { n }) => void (await ctx.db.insert("notes", { text: "job", n })) }),
+    bump: internalMutation({
+      args: { n: v.number(), id: v.id("notes") },
+      handler: async (ctx, { n, id }) => {
+        await ctx.db.patch(id, { n: (await ctx.db.get(id))!.n + 1 });
+        await ctx.db.insert("notes", { text: "job", n });
+      },
+    }),
+  },
   made: { up: mutation({ args: { steps: v.array(step) }, handler: (ctx, { steps }) => perform(ctx, steps as Step[], []) }) },
 };
 
-/** Between a driver and the database: counts the times the driver had to wait for an answer before it sent more, and can cut connections. */
+/** Counts the messages of these kinds in what one side of a connection sends, wherever the network cuts it into pieces. */
+function counter(kinds: string) {
+  let rest = Buffer.alloc(0);
+  return (bytes: Buffer) => {
+    rest = Buffer.concat([rest, bytes]);
+    let n = 0;
+    let at = 0;
+    while (rest.length >= at + 5 && rest.length > at + rest.readUInt32BE(at + 1)) {
+      if (kinds.includes(String.fromCharCode(rest[at]!))) n++;
+      at += 1 + rest.readUInt32BE(at + 1);
+    }
+    rest = rest.subarray(at);
+    return n;
+  };
+}
+
+/**
+ * Between a driver and the database: counts the times the driver had every answer before it sent more, and can cut connections.
+ * Answers may come one by one, with more sent after each of them: that's still one trip, as nobody waited for the last of them.
+ */
 async function between(url: string) {
   const target = new URL(url);
-  const state = { trips: 0, cutAt: null as string | null, cuts: 0, /** Cut before that gets to the database, not after. */ early: false };
+  const state = { trips: 0, cutAt: null as string | null, cuts: 0, /** Cut before that gets to the database, not after. */ early: false, /** Nothing the database answers from then on arrives. */ mute: false };
   const open = new Set<() => void>();
   const server = net.createServer((client) => {
     const db = net.connect({ host: target.hostname, port: Number(target.port || 5432) });
     let answered = true;
+    let ready = false; // signed in: what a client says before that has another form
+    let asked = 0;
+    const asks = counter("SQ"); // Sync and Query, each answered with a ReadyForQuery
+    const answers = counter("Z");
     const end = () => (open.delete(end), client.destroy(), db.destroy());
     open.add(end);
     for (const socket of [client, db]) socket.on("error", end).on("close", end);
     let cut = false;
-    client.on("data", (bytes) => {
+    client.on("data", (bytes: Buffer) => {
       if (answered) state.trips++;
       answered = false;
+      if (ready) asked += asks(bytes);
       if (state.early && state.cutAt && bytes.includes(state.cutAt)) {
         state.cutAt = null;
         state.cuts++;
@@ -164,16 +249,23 @@ async function between(url: string) {
       }
       db.write(bytes);
       // Prepared statements go by a name later on, so this looks for what is written with it.
-      if (state.cutAt && bytes.includes(state.cutAt)) cut = true;
+      if (state.cutAt && bytes.includes(state.cutAt)) {
+        cut = true;
+        if (state.mute) setTimeout(() => (state.cutAt = null, state.cuts++, end()), 100);
+      }
     });
-    db.on("data", (bytes) => {
+    db.on("data", (bytes: Buffer) => {
+      if (cut && state.mute) return;
       // Saved, says the database.
       if (cut && bytes.includes("COMMIT\0")) {
         state.cutAt = null;
         state.cuts++;
         return end();
       }
-      answered = true;
+      const n = answers(bytes);
+      if (ready) asked -= n;
+      ready ||= n > 0;
+      answered = asked === 0;
       client.write(bytes);
     });
   });
@@ -222,7 +314,7 @@ describe.skipIf(!URL_)("postgres: writes share transactions", () => {
     for (let i = 0; i < 5; i++) one.push(await trips(() => add(i)));
     expect(Math.min(...one)).toBe(1);
     expect(Math.max(...one)).toBeLessThanOrEqual(2);
-    // The first goes alone, then 64 and 35 of them; answers that come while more is being sent count too. One after another they took 500.
+    // The first goes alone, then 64 and 35 of them. One after another they took 500.
     expect(await trips(() => Promise.all(Array.from({ length: 100 }, (_, i) => add(i))))).toBeLessThanOrEqual(25);
     expect(await trips(() => runtime.runMutation("notes:addMany", { count: 100 }))).toBeLessThanOrEqual(8);
   });
@@ -249,6 +341,82 @@ describe.skipIf(!URL_)("postgres: writes share transactions", () => {
     expect((await list(runtime))[0]).toEqual(["one", 12 + 12 + 36]);
   });
 
+  for (const off of [false, true]) {
+    test(`documents named in the arguments, and those a loop goes through, are ${off ? "loaded one by one with $ONEBASE_READ_AHEAD=off" : "loaded together"}`, async () => {
+      const proxy = await between(URL_!);
+      cleanup.push(proxy.close);
+      process.env.ONEBASE_DB_POOL = "2";
+      if (off) process.env.ONEBASE_READ_AHEAD = "off";
+      const { runtime } = await start(() => createDriver(proxy.url)).finally(() => (delete process.env.ONEBASE_DB_POOL, delete process.env.ONEBASE_READ_AHEAD));
+      const ids = (await Promise.all(Array.from({ length: 100 }, (_, n) => runtime.runMutation("notes:add", { text: "one", n })))) as string[];
+      const fewest = async (fn: () => Promise<unknown>) => {
+        const trips = [];
+        for (let i = 0; i < 6; i++) {
+          const before = proxy.state.trips;
+          await fn();
+          trips.push(proxy.state.trips - before);
+        }
+        return Math.min(...trips);
+      };
+      const bumps = await fewest(() => Promise.all(ids.slice(0, 40).map((id) => runtime.runMutation("byId:bump", { id }))));
+      const each = await fewest(() => runtime.runMutation("byId:each", {}));
+      if (off) {
+        expect(bumps).toBeGreaterThanOrEqual(40);
+        expect(each).toBeGreaterThanOrEqual(100);
+      } else {
+        expect(bumps).toBeLessThanOrEqual(20);
+        expect(each).toBeLessThanOrEqual(25);
+      }
+      expect((await list(runtime)).map(([, n]) => n)).toEqual(Array.from({ length: 100 }, (_, n) => n + (n < 40 ? 6 : 0) + 6));
+    }, 20_000);
+  }
+
+  test("what a mutation gets by an id in its arguments is what a query finds, whatever the ones before it did", async () => {
+    const { runtime } = await start(() => createDriver(URL_!));
+    const other = await another(runtime, () => createDriver(URL_!));
+    let seed = 99;
+    const random = (n: number) => (seed = (seed * 48271) % 2147483647) % n;
+    const ids: string[] = [];
+    const results = new Map<string, number>();
+    for (let round = 0; round < 25; round++) {
+      while (ids.length < 12) ids.push((await runtime.runMutation("notes:add", { text: "x", n: 0 })) as string);
+      await Promise.all(
+        Array.from({ length: 24 }, async (_, i) => {
+          const args = { ids: Array.from({ length: 3 }, () => ids[random(ids.length)]!), steps: Array.from({ length: 1 + random(4) }, () => random(1000)), depth: 2 };
+          const said = await (i % 6 ? runtime : other).runMutation("byId:compare", args).then(() => "saved", (err: Error) => err.message);
+          results.set(said, (results.get(said) ?? 0) + 1);
+        }),
+      );
+      ids.splice(0, 2);
+    }
+    expect([...results.keys()].sort()).toEqual(["saved", "undone"]);
+  }, 60_000);
+
+  test("a document is as it was once the nested mutation that changed it is undone", async () => {
+    const { runtime } = await start(() => createDriver(URL_!));
+    const id = await runtime.runMutation("notes:add", { text: "x", n: 1 });
+    // The first loads it when it's asked for, the others before they run.
+    for (let i = 0; i < 3; i++) expect(await runtime.runMutation("byId:undone", { id, depth: 1 })).toEqual([1, [1, 100], 1]);
+    const together = await Promise.all(Array.from({ length: 10 }, (_, i) => runtime.runMutation(i % 2 ? "byId:undone" : "byId:bump", i % 2 ? { id, depth: 2 } : { id })));
+    expect(together.filter((_, i) => i % 2)).toEqual(Array.from({ length: 5 }, (_, i) => [i + 2, i + 2]));
+  });
+
+  test("one that refuses its caller does so as before, and an id that names nothing finds nothing", async () => {
+    const { runtime } = await start(() => createDriver(URL_!));
+    const id = (await runtime.runMutation("notes:add", { text: "mine", n: 7 })) as string;
+    const counter = await runtime.runMutation("counters:increment", {}).then(() => id.slice(0, 16) + "0000");
+    for (let i = 0; i < 6; i++) expect(await runtime.runMutation("byId:mine", { id, who: "owner" })).toBe(7);
+    const results = await Promise.allSettled([
+      ...Array.from({ length: 5 }, () => runtime.runMutation("byId:mine", { id, who: "somebody" })),
+      runtime.runMutation("byId:mine", { id: "00000000000000000000", who: "owner" }),
+      runtime.runMutation("byId:mine", { id: counter, who: "owner" }),
+      runtime.runMutation("byId:mine", { id, who: "owner" }),
+    ]);
+    expect(results.slice(0, 5).map((r) => (r as PromiseRejectedResult).reason.message)).toEqual(Array(5).fill("not yours"));
+    expect((results[7] as PromiseFulfilledResult<unknown>).value).toBe(7);
+    for (const r of results.slice(5, 7)) expect(r.status === "rejected" ? r.reason.message : r.value).toMatch(/nothing|id/i);
+  });
+
   test("they run in the order they were asked for", async () => {
     const { runtime } = await start(() => createDriver(URL_!));
     await Promise.all(Array.from({ length: 150 }, (_, n) => runtime.runMutation("notes:add", { text: "in order", n })));
@@ -264,7 +432,7 @@ describe.skipIf(!URL_)("postgres: writes share transactions", () => {
     const random = (n: number) => (seed = (seed * 48271) % 2147483647) % n;
     const steps = (depth: number): Step[] =>
       Array.from({ length: 1 + random(4) }, () => {
-        const ops = ["add", "add", "add", "bump", "drop", "read", "fail", "edit", "edit", "together", "byId", ...(depth ? ["nested", "swallow", "swallow"] : [])] as Step["op"][];
+        const ops = ["add", "add", "add", "bump", "drop", "read", "fail", "edit", "edit", "together", "byId", "each", ...(depth ? ["nested", "swallow", "swallow"] : [])] as Step["op"][];
         const op = ops[random(ops.length)]!;
         return { op, at: random(1000), ...(op === "nested" || op === "swallow" ? { steps: steps(depth - 1) } : {}) };
       });
@@ -411,6 +579,120 @@ describe.skipIf(!URL_)("postgres: writes share transactions", () => {
     expect(value).toBeGreaterThanOrEqual(counted);
     expect(value).toBeLessThanOrEqual(counted + unsure);
   }, 30_000);
+
+  const states = async (runtime: Runtime) =>
+    Object.fromEntries((await runtime.withReader((tx) => tx.all("SELECT state, COUNT(*) AS n FROM _scheduled GROUP BY state"))).map((r) => [r.state, Number(r.n)]));
+  const settled = async (runtime: Runtime, end = Date.now() + 20_000) => {
+    for (;;) {
+      const now = await states(runtime);
+      if (!now.pending && !now.running) return now;
+      if (Date.now() > end) throw new Error(`Still waiting for jobs: ${JSON.stringify(now)}`);
+      await Bun.sleep(10);
+    }
+  };
+
+  /** The jobs that wait, as if this server had claimed them. */
+  const claimed = (runtime: Runtime) =>
+    runtime.withWriter(async (tx) => {
+      const jobs = await tx.all("SELECT id, fn, args FROM _scheduled WHERE state = 'pending'");
+      await tx.run("UPDATE _scheduled SET state = 'running' WHERE state = 'pending'");
+      return jobs;
+    });
+
+  test("jobs that run together take a few trips together", async () => {
+    const proxy = await between(URL_!);
+    cleanup.push(proxy.close);
+    process.env.ONEBASE_DB_POOL = "2";
+    const { runtime } = await start(() => createDriver(proxy.url)).finally(() => delete process.env.ONEBASE_DB_POOL);
+    const scheduler = (runtime as any).scheduler;
+    const ids: string[] = [];
+    for (let i = 0; i < 20; i++) ids.push((await runtime.runMutation("notes:add", { text: "one", n: 0 })) as string);
+    scheduler.lookForNext = () => {}; // only the jobs that are run here
+    const trips = async (fn: string, from: number, count: number) => {
+      const at = Date.now() + 1e9;
+      await runtime.runMutation("jobs:plan", { fn, from, count, at, ...(fn === "jobs:bump" ? { ids } : {}) });
+      const jobs = await claimed(runtime);
+      const before = proxy.state.trips;
+      await Promise.all(jobs.map((job) => scheduler.runJob(job)));
+      expect((await states(runtime)).running).toBeUndefined();
+      return proxy.state.trips - before;
+    };
+    for (let i = 0; i < 6; i++) for (const fn of ["jobs:add", "jobs:bump"]) await trips(fn, -1, 20);
+    // The first goes alone, then 19 of them. When each one waited to be marked, they took 25 and more.
+    expect(await trips("jobs:add", 100, 20)).toBeLessThanOrEqual(12);
+    expect(await trips("jobs:bump", 200, 20)).toBeLessThanOrEqual(14);
+    expect((await list(runtime)).filter(([text, n]) => text === "job" && n >= 100)).toHaveLength(40);
+    expect((await list(runtime)).filter(([text]) => text === "one").map(([, n]) => n)).toEqual(ids.map(() => 7));
+  });
+
+  test("a job isn't saved before the name of its transaction is known, by which to ask whether it was", async () => {
+    // Everything a job sends may go together with COMMIT. If the connection is lost then, a job would be marked failed that has run.
+    const proxy = await between(URL_!);
+    cleanup.push(proxy.close);
+    const { runtime: direct } = await start(() => createDriver(URL_!));
+    (direct as any).scheduler.drain();
+    process.env.ONEBASE_DB_POOL = "2";
+    const runtime = await another(direct, () => createDriver(proxy.url)).finally(() => delete process.env.ONEBASE_DB_POOL);
+    const scheduler = (runtime as any).scheduler;
+    scheduler.lookForNext = () => {};
+    let planned = 0;
+    const plan = async () => {
+      await direct.runMutation("jobs:plan", { fn: "jobs:add", from: planned++, count: 1, at: Date.now() + 1e9 });
+      return (await claimed(direct))[0]!;
+    };
+    for (let round = 0; round < 6; round++) {
+      // Only what a connection has prepared goes together, and each round ends with a new connection.
+      for (let i = 0; i < 12; i++) await scheduler.runJob(await plan());
+      Object.assign(proxy.state, { early: round % 2 === 0, mute: round % 2 === 1 });
+      const job = await plan();
+      proxy.state.cutAt = job.id; // it's in the statement that marks the job
+      await scheduler.runJob(job);
+      expect(proxy.state.cuts).toBe(round + 1);
+      expect(await states(direct)).toEqual({ done: planned });
+      expect((await list(direct)).map(([, n]) => n)).toEqual(Array.from({ length: planned }, (_, n) => n));
+    }
+  }, 30_000);
+
+  test("jobs that another server took meanwhile are undone, and the ones they share a transaction with aren't", async () => {
+    const { runtime } = await start(() => createDriver(URL_!));
+    const scheduler = (runtime as any).scheduler;
+    scheduler.lookForNext = () => {};
+    await runtime.runMutation("jobs:plan", { fn: "jobs:add", from: 0, count: 30, at: Date.now() + 1e9 });
+    const jobs = (await claimed(runtime)).sort((a, b) => JSON.parse(a.args).n - JSON.parse(b.args).n);
+    for (const [n, state] of [[4, "done"], [5, "pending"], [17, "canceled"], [29, "failed"]] as const) await runtime.withWriter((tx) => tx.run("UPDATE _scheduled SET state = ? WHERE id = ?", [state, jobs[n]!.id]));
+    await Promise.all([...jobs.map((job) => scheduler.runJob(job)), runtime.runMutation("notes:add", { text: "with them", n: 100 })]);
+    expect((await list(runtime)).map(([, n]) => n).sort((a, b) => a - b)).toEqual([...Array.from({ length: 30 }, (_, n) => n).filter((n) => ![4, 5, 17, 29].includes(n)), 100]);
+    expect(await states(runtime)).toEqual({ done: 27, pending: 1, canceled: 1, failed: 1 });
+  });
+
+  test("jobs of servers whose connections are lost run once, and one that's given up hasn't run", async () => {
+    const proxy = await between(URL_!);
+    cleanup.push(proxy.close);
+    const { runtime: direct } = await start(() => createDriver(URL_!));
+    (direct as any).scheduler.drain();
+    const id = (await direct.runMutation("notes:add", { text: "one", n: 0 })) as string;
+    const { heartbeatMs, jobLeaseMs } = Scheduler;
+    [Scheduler.heartbeatMs, Scheduler.jobLeaseMs] = [100, 1500];
+    cleanup.push(() => ([Scheduler.heartbeatMs, Scheduler.jobLeaseMs] = [heartbeatMs, jobLeaseMs]));
+    for (let i = 0; i < 2; i++) await (await another(direct, () => createDriver(proxy.url))).startScheduler();
+    const until = performance.now() + 3000;
+    let planned = 0;
+    while (performance.now() < until) {
+      await direct.runMutation("jobs:plan", { fn: "jobs:add", from: planned, count: 5 });
+      await direct.runMutation("jobs:plan", { fn: "jobs:bump", from: planned + 5, count: 5, ids: [id] });
+      planned += 10;
+      await Bun.sleep(Math.random() * 60);
+      proxy.cutOne();
+    }
+    await settled(direct);
+    const jobs = await direct.withReader((tx) => tx.all("SELECT fn, args, state FROM _scheduled"));
+    expect(jobs).toHaveLength(planned);
+    const notes = await list(direct);
+    const ran = notes.filter(([text]) => text === "job").map(([, n]) => n).sort((a, b) => a - b);
+    const done = jobs.filter((j) => j.state === "done");
+    expect(ran).toEqual(done.map((j) => JSON.parse(j.args).n).sort((a, b) => a - b));
+    expect(notes.find(([text]) => text === "one")![1]).toBe(done.filter((j) => j.fn === "jobs:bump").length);
+  }, 40_000);
 
   test("a quick write doesn't wait for a slow one that was asked for after it", async () => {
     const { driver } = await start(() => createDriver(URL_!));

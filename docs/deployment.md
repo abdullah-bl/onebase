@@ -147,6 +147,7 @@ Every flag also has an environment variable, and environment variables can come 
 | | `ONEBASE_DB_POOL` | `10`; Postgres connections each instance may hold |
 | | `ONEBASE_READ_GROUP` | `32`; Postgres only: how many queries that wait for a connection may share one read-only transaction (`1`: none) |
 | | `ONEBASE_WRITE_CONCURRENCY` | `1`; Postgres only: mutations one instance runs side by side, which then no longer share transactions (see [Databases](./databases.md#several-instances)) |
+| | `ONEBASE_READ_AHEAD=off` | on; Postgres only: `off` reads what a mutation or query asks for when it asks, and no sooner (see [Databases](./databases.md#several-instances)) |
 | | `ONEBASE_SHARED_WRITES=off` | on; Postgres only: `off` saves every mutation in a transaction of its own (see [Databases](./databases.md#several-instances)) |
 | | `ONEBASE_INDEX_STATS=off` | on; Postgres only: `off` leaves it to Postgres alone which index a query reads. onebase otherwise looks at what `ANALYZE` found out about your indexes, once a minute at most, and rules out those that would be slow. A new index on a large table that rarely changes gets there sooner if you run `ANALYZE documents` once |
 | | `ONEBASE_LOG_FORMAT=json` | coloured text; `json` writes one JSON object per line (`time`, `level`, `msg`) |
@@ -239,6 +240,8 @@ WorkingDirectory=/srv/app
 ExecStart=/usr/local/bin/onebase serve
 Restart=always
 User=onebase
+# How many requests to other services may be open at once (Bun's default is 256). Bun doesn't read it from .env.
+Environment=BUN_CONFIG_MAX_HTTP_REQUESTS=1024
 
 [Install]
 WantedBy=multi-user.target
@@ -274,6 +277,22 @@ COPY public/ ./public/
 Pass settings with `docker run --env-file .env`, or mount a `.env` into `/app`. A pushed deployment lives in the database on the volume, so it survives a new container.
 
 The restart policy brings the server back when it runs out of memory, or when its [watchdog](./functions.md#time-limits) stops it because a function never came back.
+
+## Calls to slow services
+
+Bun sends at most 256 HTTP requests at a time for the whole server. When 256 actions are waiting for a slow service, such as an AI model, the next `fetch()` waits until one of them has its answer, even if it goes to another service that would answer at once. Uploads to S3 wait too. Queries and mutations don't, nor do actions that call nothing outside.
+
+`BUN_CONFIG_MAX_HTTP_REQUESTS` sets the number, from 1 to 65535. The Docker image sets it to 1024, and so does the [systemd](#systemd) unit above. Anywhere else, set it where the server is started:
+
+```bash
+BUN_CONFIG_MAX_HTTP_REQUESTS=1024 onebase serve
+```
+
+Bun reads it only as the process starts, so it can't be in `.env` (for the binary) or set with `onebase env set`, and a change needs a restart. The server logs a warning once as many actions are running as it can send requests.
+
+- **Open files:** each waiting request takes a file descriptor, and so does each client. Past the limit on open files, requests fail instead of waiting. systemd and Docker normally allow 524,288. If yours allows fewer than about 4,096 (`ulimit -Hn`), raise that first or stay at 256.
+- **Memory:** in a container with 512 MB, 1,000 actions waiting on HTTPS requests took 82 MB in all, against 67 MB when 256 at a time were sent.
+- **The other service:** it now gets up to 1,024 requests from you at once. If it allows fewer, set a lower number, or hold calls back with the [rate limiter](./components.md). Scheduled actions run at most 20 at a time anyway.
 
 ## Small servers
 

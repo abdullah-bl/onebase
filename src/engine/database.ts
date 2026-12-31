@@ -38,7 +38,12 @@ export type Write = {
   after: Doc | null;
   /** The document holds totals: which item came and went, for a `cover`. */
   items?: ItemChange;
+  /** Fields that `before` and `after` leave out, whether or not they have them: too long to tell another server (see shortWrite). */
+  cut?: string[];
 };
+
+/** Whether a write says nothing about `path`: then it may have been, or become, any value. */
+export const isCut = ({ cut }: { cut?: string[] }, path: string) => cut !== undefined && cut.includes(path.split(".", 1)[0]!);
 
 export type DbOptions = {
   tx: Exec;
@@ -87,6 +92,16 @@ export function getPath(doc: Record<string, unknown>, path: string): unknown {
   return cur;
 }
 
+/** What Postgres finds at a path, undefined if nothing: unlike getPath(), no `length` of an array and no `constructor`. */
+function storedAt(doc: Record<string, unknown>, path: string): unknown {
+  let cur: any = doc;
+  for (const part of path.split(".")) {
+    if (cur === null || typeof cur !== "object" || Array.isArray(cur) || !Object.hasOwn(cur, part)) return undefined;
+    cur = cur[part];
+  }
+  return cur;
+}
+
 function sameValue(a: unknown, b: unknown): boolean {
   if (a === b) return true;
   if ((a === undefined || a === null) && (b === undefined || b === null)) return true;
@@ -106,15 +121,16 @@ function compareKeys(a: unknown[], b: unknown[], paths: string[], d: Dialect): n
 }
 
 /** Could `doc` be part of what the query read? Anything undecidable counts as yes. */
-function inRange(range: ReadRange, doc: Doc | null, d: Dialect): boolean {
+function inRange(range: ReadRange, doc: Doc | null, d: Dialect, write: Write): boolean {
   if (!doc) return false;
-  if (!range.eq.every(([p, v]) => sameValue(getPath(doc, p), v))) return false;
+  if (!range.eq.every(([p, v]) => isCut(write, p) || sameValue(getPath(doc, p), v))) return false;
   for (const b of range.bounds ?? []) {
+    if (isCut(write, b.field)) continue;
     const c = d.compare(getPath(doc, b.field), b.value, systemKind(b.field) ?? "json");
     if (c !== null && !BOUND_OK[b.op](c)) return false;
   }
   const w = range.window;
-  if (w && (w.after || w.until)) {
+  if (w && (w.after || w.until) && !w.keys.some((k) => isCut(write, k))) {
     const key = w.keys.map((k) => getPath(doc, k));
     const dir = w.order === "asc" ? 1 : -1;
     if (w.after) {
@@ -133,7 +149,20 @@ function inRange(range: ReadRange, doc: Doc | null, d: Dialect): boolean {
 export function writeAffects(range: ReadRange, write: Write, dialect: Dialect): boolean {
   if (range.table !== write.table) return false;
   if (range.cover && write.items && !changesCovered(range.cover, write.items)) return false;
-  return inRange(range, write.before, dialect) || inRange(range, write.after, dialect);
+  return inRange(range, write.before, dialect, write) || inRange(range, write.after, dialect, write);
+}
+
+/** Longer fields than this (as JSON) are left out of a write that is told to other servers without them. */
+const TOLD_CHARS = 200;
+const isLong = (value: unknown) => (typeof value === "string" ? value : typeof value === "object" && value ? JSON.stringify(value) : "").length > TOLD_CHARS;
+
+/** The write without its long fields. What it's for, finding the live queries it may affect, rarely depends on those. */
+export function shortWrite(write: Write): Write {
+  const cut = new Set<string>();
+  for (const doc of [write.before, write.after]) for (const k in doc) if (!cut.has(k) && isLong(doc[k])) cut.add(k);
+  if (!cut.size) return write;
+  const short = (doc: Doc | null) => doc && (Object.fromEntries(Object.entries(doc).filter(([k]) => !cut.has(k))) as Doc);
+  return { ...write, before: short(write.before), after: short(write.after), cut: [...cut] };
 }
 
 /** How many arrays and objects may sit inside each other, the document itself included: SQLite's limit for JSON. */
@@ -886,7 +915,11 @@ class QueryImpl {
     }
 
     const keys = this.keys().map((k, i) => ({ ...k, alias: `k${i}` }));
-    const select = keys.map((k) => `${k.sql} AS ${k.alias}`).join(", ");
+    // On Postgres, keyAt() finds these in the document. As columns, it would unpack every large document that matches for them
+    // before it sorts, also those past the LIMIT. Only where the parts of a UNION ALL are sorted by them they have to be columns.
+    const inDoc = (k: Key) => d.name === "postgres" && k.kind === "json";
+    const columns = (of: typeof keys) => of.map((k) => `${k.sql} AS ${k.alias}`).join(", ");
+    const select = columns(keys.filter((k) => !inDoc(k)));
     // A field pinned by q.eq() is the same in every row, so it can't change the order; leaving it
     // out lets the planner read the index in order (with it SQLite sorts the rows instead).
     const pinned = new Set(this.rangeConds.filter((c) => c.op === "eq").map((c) => c.field));
@@ -923,15 +956,15 @@ class QueryImpl {
     const inOrder = (by: "sql" | "alias", fixed = 0) => ` ORDER BY ${ordering.slice(fixed).map((k) => `${k[by]} ${dir}`).join(", ")}`;
     const sorted = (by: "sql" | "alias", fixed = 0) =>
       `${inOrder(by, fixed)}${limit === undefined ? "" : ` LIMIT ${Math.floor(limit)}${skip ? ` OFFSET ${skip}` : ""}`}`;
-    const rows = (range?: Part) =>
-      `SELECT id, ct, doc, ${select} FROM documents WHERE ${[...where, ...(range ? [range.sql] : [])].join(" AND ")}${sorted("sql", range?.fixed)}`;
+    const rows = (range?: Part, selected = select) =>
+      `SELECT id, ct, doc, ${selected} FROM documents WHERE ${[...where, ...(range ? [range.sql] : [])].join(" AND ")}${sorted("sql", range?.fixed)}`;
     let sql: string;
     if (ranges.length > 1 && d.name !== "mysql") {
       const each = [...params];
       params.splice(0, params.length, ...ranges.flatMap((r) => [...each, ...r.params]));
       if (d.name === "postgres") {
         // Given an OR, Postgres reads the index from its start on every page. Read apart, each range starts at its key.
-        sql = `SELECT * FROM (${ranges.map((r) => `(${rows(r)})`).join(" UNION ALL ")}) AS ranges${sorted("alias")}`;
+        sql = `SELECT * FROM (${ranges.map((r) => `(${rows(r, columns(keys))})`).join(" UNION ALL ")}) AS ranges${sorted("alias")}`;
       } else {
         // SQLite answers a UNION ALL one part after the other and stops at the LIMIT, so stretches past the end of the
         // page aren't read. The LIMIT in each part keeps its ORDER BY, which SQLite may drop from a subquery without one.
@@ -950,7 +983,7 @@ class QueryImpl {
       // Sorted by every key: Postgres knows that = leaves a field one value, but not that IS NULL does.
       const inOrder = `ORDER BY ${keys.map((k) => `${k.sql} ${dir}`).join(", ")} LIMIT ${Math.floor(limit!)}`;
       const apart = picks.flatMap((pick) =>
-        stretches.map((r) => `(SELECT id, ct, doc, ${select} FROM documents WHERE ${[...where.map((w) => pick.get(w) ?? w), r.sql].filter(Boolean).join(" AND ")} ${inOrder})`),
+        stretches.map((r) => `(SELECT id, ct, doc, ${columns(keys)} FROM documents WHERE ${[...where.map((w) => pick.get(w) ?? w), r.sql].filter(Boolean).join(" AND ")} ${inOrder})`),
       );
       sql = `SELECT * FROM (${apart.join(" UNION ALL ")}) AS ranges${sorted("alias")}`;
       params.splice(0, params.length, ...picks.flatMap(() => stretches.flatMap((r) => [...shared, ...r.params])));
@@ -978,6 +1011,7 @@ class QueryImpl {
     const keyAt = (i: number): unknown[] => {
       if (this.sortField) return ["search", skip + i + 1];
       return keys.map((k) => {
+        if (inDoc(k)) return storedAt(docs[i]!, k.field!);
         const value = raw[i]![k.alias];
         if (k.kind === "ct") return Number(value);
         // Databases sort a missing field apart from a JSON null, but drivers return null for both.
@@ -1698,11 +1732,18 @@ export class DatabaseImpl {
     await this.writeDoc(table, doc, this.patched(table, doc, rest[1]));
   }
 
-  /** patch() of a document that holds totals, saying which item came and went (see totals.ts). */
-  async patchTotals(id: string, value: unknown, items: ItemChange): Promise<void> {
+  /**
+   * patch() of a document that holds totals, saying which item came and went (see totals.ts). For
+   * several at once it's written once, and told as one write for each, as if they came one by one.
+   */
+  async patchTotals(id: string, value: unknown, items: ItemChange | ItemChange[]): Promise<void> {
     await this.patch(id, value);
     const write = this.writes?.findLast((w) => w.id === id);
-    if (write) write.items = items;
+    if (!write) return;
+    const [first, ...rest] = Array.isArray(items) ? items : [items];
+    write.items = first;
+    const { table, before, after } = write;
+    for (const more of rest) this.writes!.push({ table, id, before, after, items: more });
   }
 
   async replace(...args: unknown[]): Promise<void> {

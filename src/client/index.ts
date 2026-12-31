@@ -589,8 +589,11 @@ export class OnebaseClient {
       for (const p of lost) p.reject(new Error("Connection lost before the server replied; the call may or may not have run."));
       if (this.closed) return this.setState("closed");
       this.setState("connecting");
-      this.retryTimer = setTimeout(() => this.connect(), this.retryMs);
-      this.retryMs = Math.min(this.retryMs * 2, 10_000);
+      // Four quick attempts, as a plain restart is over by then. The waits after them grow slowly, so that
+      // nobody stays away long once the server is back, and are random, so that not everyone returns at once.
+      const late = this.retryMs > 1000;
+      this.retryTimer = setTimeout(() => this.connect(), late ? this.retryMs * (0.5 + Math.random() / 2) : this.retryMs);
+      this.retryMs = Math.min(this.retryMs * (late ? 1.2 : 2), 10_000);
     };
   }
 

@@ -10,6 +10,7 @@
 //   useQuery(api.components.here.list, { room: "lobby" }) // [{ id, user, online, lastActive }]
 
 import { componentServer, defineComponent, splitMountOptions, type ComponentFn, type Mount, type MountOptions } from "..";
+import { CLEANUP_MS, deletePortion, PORTION_PAUSE_MS } from "../portions";
 import { defineSchema, defineTable, type DataModelFromSchema } from "../../schema";
 import { OneBaseError, v } from "../../values";
 
@@ -284,13 +285,13 @@ const list = query({
   },
 });
 
-/** Every minute: forgets sessions that have been offline past the retention window. */
+/** Every minute: forgets sessions that have been offline past the retention window, a portion at a time (`until`: a later one). */
 const prune = internalMutation({
-  args: {},
-  handler: async (ctx) => {
+  args: { until: v.optional(v.number()) },
+  handler: async (ctx, { until = Date.now() + CLEANUP_MS }) => {
     const before = Date.now() - (ctx.config.offlineRetentionMs ?? 3_600_000);
-    const old = await ctx.db.query("presence").withIndex("by_online_disconnectedAt", (q: any) => q.eq("online", false).lt("disconnectedAt", before)).take(500);
-    for (const row of old) await ctx.db.delete(row._id);
+    const old = () => ctx.db.query("presence").withIndex("by_online_disconnectedAt", (q: any) => q.eq("online", false).lt("disconnectedAt", before));
+    if (Date.now() < until && (await deletePortion(ctx.db, (n) => old().take(n)))) await ctx.scheduler.runAfter(PORTION_PAUSE_MS, prune, { until });
     return null;
   },
 });

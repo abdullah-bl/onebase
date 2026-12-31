@@ -17,6 +17,7 @@
 
 import type { FunctionHandle, FunctionReference, FunctionType } from "../../api";
 import { componentServer, defineComponent, splitMountOptions, type ComponentFn, type Mount, type MountOptions } from "..";
+import { deleteAll } from "../portions";
 import { paginationOptsValidator } from "../../server";
 import { defineSchema, defineTable, type DataModelFromSchema } from "../../schema";
 import { v, type GenericId } from "../../values";
@@ -255,17 +256,15 @@ export function agent<const E extends keyof AgentApi = never>(opts: Config & Mou
   /** Deletes up to one transaction's worth of a thread's messages and streams, and schedules the rest. */
   async function purgeThread(ctx: { db: any; scheduler: any }, threadId: string): Promise<void> {
     let left = PURGE_BATCH;
-    for (const m of await ctx.db.query("messages").withIndex("by_thread_order", (q: any) => q.eq("threadId", threadId)).take(left)) {
-      await ctx.db.delete(m._id);
-      left--;
-    }
+    const messages = await ctx.db.query("messages").withIndex("by_thread_order", (q: any) => q.eq("threadId", threadId)).take(left);
+    await deleteAll(ctx.db, messages);
+    left -= messages.length;
     while (left > 0) {
       const stream = await ctx.db.query("streams").withIndex("by_thread", (q: any) => q.eq("threadId", threadId)).first();
       if (!stream) return;
-      for (const d of await ctx.db.query("deltas").withIndex("by_stream_ordinal", (q: any) => q.eq("streamId", stream._id)).take(left)) {
-        await ctx.db.delete(d._id);
-        left--;
-      }
+      const deltas = await ctx.db.query("deltas").withIndex("by_stream_ordinal", (q: any) => q.eq("streamId", stream._id)).take(left);
+      await deleteAll(ctx.db, deltas);
+      left -= deltas.length;
       if (left > 0) await ctx.db.delete(stream._id); // the page wasn't full, so no deltas remain
     }
     await ctx.scheduler.runAfter(0, purgeRest, { threadId });

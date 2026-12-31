@@ -1669,7 +1669,7 @@ export class Runtime {
     return {
       getUserIdentity: async () => {
         if (reads) reads.identity = true;
-        return identity;
+        return identity && structuredClone(identity); // the connection's later calls run as this one too, so a function may change only its own copy
       },
     };
   }
@@ -2612,6 +2612,11 @@ export class Runtime {
   /** Dashboard reads: a snapshot `db` that can read any table, including ones no longer in schema.ts. */
   adminRead<T>(body: (db: DatabaseImpl, tx: Exec) => Promise<T>): Promise<T> {
     return this.driver.read((tx) => body(this.newDb(tx, {}, TableScope.admin), tx));
+  }
+
+  /** A count that reads a whole table, for the dashboard: on a thread of its own where that's worth one. */
+  async adminCount(sql: string): Promise<Record<string, any>[]> {
+    return (await this.driver.countAside?.(sql)) ?? this.adminRead((_db, tx) => tx.all(sql));
   }
 
   /** adminRead(), as withSharedReader(). */

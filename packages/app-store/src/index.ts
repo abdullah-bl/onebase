@@ -214,7 +214,7 @@ const pruneEvents = mutation({
       .query("billing_events")
       .withIndex("by_recorded", (q: any) => q.lt("recordedAtMs", beforeMs))
       .take(Math.min(Math.max(limit ?? 500, 1), 1000));
-    for (const row of rows) await ctx.db.delete(row._id);
+    await Promise.all(rows.map((row: any) => ctx.db.delete(row._id)));
     return { deleted: rows.length };
   },
 });

@@ -784,6 +784,20 @@ class QueryImpl {
     return condSql(this.db.dialect, cond, params);
   }
 
+  /**
+   * To read a whole range with one end, like q.gt("score", 5), Postgres may read the table instead: it has no statistics for
+   * an index of one table's documents, and guesses that a third of them match. Of a range with two ends it expects 0.5%, and
+   * reads the index. So this gives it the other one: the last value in the index, which nothing in the range can be beyond.
+   */
+  private otherEnd(): string[] {
+    const { dialect: d } = this.db;
+    const [cond, ...more] = this.rangeConds;
+    if (d.name !== "postgres" || !cond || more.length || cond.op === "eq" || systemKind(cond.field)) return [];
+    const col = d.field(cond.field);
+    const [op, dir] = cond.op.startsWith("g") ? ["<=", "DESC"] : [">=", "ASC"];
+    return [`${col} ${op} (SELECT ${col} FROM documents WHERE tbl = ${tableLiteral(this.table)} AND ${col} IS NOT NULL ORDER BY ${col} ${dir} LIMIT 1)`];
+  }
+
   /** `skip`: leaves out as many documents from the start, instead of those up to a cursor. `later`: more of a query that ran already. */
   private async run(opts: { limit?: number; cursor?: string | null; endCursor?: string | null; skip?: number; later?: boolean }) {
     if (this.search) return this.runSearch(this.search, opts);
@@ -796,6 +810,7 @@ class QueryImpl {
       const cursor = cond.op !== "eq" && (cond.op.startsWith("g") === asc ? opts.cursor : opts.endCursor);
       where.push(`${cursor && d.name === "sqlite" ? "+" : ""}${this.condSql(cond, params)}`);
     }
+    if (opts.limit === undefined) where.push(...this.otherEnd());
     const compiler = new ExprCompiler(d, params);
     for (const f of this.filters) where.push(compiler.bool(f));
 

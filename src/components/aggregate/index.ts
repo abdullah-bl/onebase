@@ -19,10 +19,11 @@ import {
   type Mount,
   type MountOptions,
 } from "..";
+import { deleteAll } from "../portions";
 import { defineSchema, defineTable, type DataModelFromSchema } from "../../schema";
 import { v } from "../../values";
 import type { Cover, ItemChange } from "../../engine/totals";
-import { at, before, compareItems, countBefore, insert, remove, type Edge, type Item, type NodeDoc, type Store } from "./btree";
+import { at, before, compareItems, countBefore, insert, remove, type Edge, type Item, type NodeDoc, type NodeFields, type Store } from "./btree";
 
 export { compareKeys } from "./btree";
 
@@ -57,7 +58,7 @@ type Ctx = { db: any; config: Config };
  */
 type Totals<T> = { totals: T };
 type TotalsReader = { read<T>(read: (db: any) => Promise<{ value: T; covers?: Cover[] }>): Promise<T> };
-type TotalsWriter = { patch(id: string, value: object, items: ItemChange): Promise<void> };
+type TotalsWriter = { patch(id: string, value: object, items: ItemChange | ItemChange[]): Promise<void> };
 
 /** Node reads cached for the length of one call: a query walks the same top nodes again and again. */
 function store(db: any): Store {
@@ -88,6 +89,43 @@ function store(db: any): Store {
   };
 }
 
+/**
+ * Many changes at once. They work on the nodes in memory, one after the other, and what they
+ * changed is written at the end: each node once, however many of them it holds.
+ */
+class Batch implements Store {
+  private readonly stored: Store;
+  private readonly changed = new Map<string, NodeDoc>();
+  /** The namespaces' trees as they are now, and which items came and went. */
+  readonly trees = new Map<string, { tree: Tree; moves: ItemChange[] }>();
+
+  constructor(private readonly ctx: Ctx) {
+    this.stored = store(ctx.db);
+  }
+
+  async node(id: string) {
+    return this.changed.get(id) ?? this.stored.node(id);
+  }
+  newNode(fields: NodeFields) {
+    return this.stored.newNode(fields); // written now, since the database gives it its id
+  }
+  async saveNode(id: string, fields: Partial<NodeFields>) {
+    this.changed.set(id, { ...(await this.node(id)), ...fields });
+  }
+  deleteNode(id: string) {
+    this.changed.delete(id);
+    return this.stored.deleteNode(id);
+  }
+
+  async write() {
+    for (const [id, { leaf, items, children }] of this.changed) await this.stored.saveNode(id, { leaf, items, children });
+    for (const { tree, moves } of this.trees.values()) await saveTree(this.ctx, tree, moves);
+  }
+}
+
+const saveTree = (ctx: Ctx, { _id, root, count, sum }: Tree, items: ItemChange | ItemChange[]) =>
+  (ctx as unknown as Totals<TotalsWriter>).totals.patch(_id, { root, count, sum }, items);
+
 const nsKey = (namespace: unknown) => JSON.stringify(namespace ?? null);
 
 /** A key as stored: undefined becomes null, and it must be plain data. */
@@ -108,9 +146,11 @@ async function getTree(db: any, namespace: unknown): Promise<Tree | null> {
  * Takes an item out of a namespace, puts one in, or both: a changed document is one change, so that
  * live queries can tell when it makes no difference to them. Returns whether it found the one to take out.
  */
-async function update(ctx: Ctx, namespace: unknown, out: { k: unknown; id: string } | null, added: Item | null): Promise<boolean> {
-  const s = store(ctx.db);
-  let tree = await getTree(ctx.db, namespace);
+async function update(ctx: Ctx, namespace: unknown, out: { k: unknown; id: string } | null, added: Item | null, batch?: Batch): Promise<boolean> {
+  const s = batch ?? store(ctx.db);
+  const ns = nsKey(namespace);
+  const known = batch?.trees.get(ns);
+  let tree = known?.tree ?? (await getTree(ctx.db, namespace));
   let removed: Item | null = null;
   if (tree && out) {
     const r = await remove(s, tree.root, out);
@@ -120,15 +160,17 @@ async function update(ctx: Ctx, namespace: unknown, out: { k: unknown; id: strin
   if (added) {
     if (!tree) {
       const root = await s.newNode({ leaf: true, items: [], children: [] });
-      const id = await ctx.db.insert("trees", { ns: nsKey(namespace), root, count: 0, sum: 0 });
+      const id = await ctx.db.insert("trees", { ns, root, count: 0, sum: 0 });
       tree = { _id: id, root, count: 0, sum: 0 };
     }
     const root = await insert(s, tree.root, added, ctx.config.maxNodeSize ?? DEFAULT_NODE_SIZE);
     tree = { ...tree, root, count: tree.count + 1, sum: tree.sum + added.s };
   }
   if (tree && (removed || added)) {
-    const { root, count, sum } = tree;
-    await (ctx as unknown as Totals<TotalsWriter>).totals.patch(tree._id, { root, count, sum }, { removed: removed ?? undefined, added: added ?? undefined });
+    const move: ItemChange = { removed: removed ?? undefined, added: added ?? undefined };
+    if (known) Object.assign(known, { tree }).moves.push(move);
+    else if (batch) batch.trees.set(ns, { tree, moves: [move] });
+    else await saveTree(ctx, tree, move);
   }
   return removed !== null;
 }
@@ -317,17 +359,19 @@ const replaceItem = mutation({
 const onChange = internalMutation({
   args: tableChangesValidator,
   handler: async (ctx, { changes }) => {
+    const batch = new Batch(ctx);
     for (const change of changes) {
       const before = change.before ? itemOf(ctx.config, change.before) : null;
       const after = change.after ? itemOf(ctx.config, change.after) : null;
       if (before && after && nsKey(before.namespace) === nsKey(after.namespace)) {
         if (compareItems(before.item, after.item) === 0 && before.item.s === after.item.s) continue;
-        await update(ctx, after.namespace, before.item, after.item);
+        await update(ctx, after.namespace, before.item, after.item, batch);
         continue;
       }
-      if (before) await update(ctx, before.namespace, before.item, null);
-      if (after) await update(ctx, after.namespace, null, after.item);
+      if (before) await update(ctx, before.namespace, before.item, null, batch);
+      if (after) await update(ctx, after.namespace, null, after.item, batch);
     }
+    await batch.write();
     return null;
   },
 });
@@ -337,7 +381,7 @@ const reset = internalMutation({
   args: {},
   handler: async (ctx) => {
     const batch = [...(await ctx.db.query("nodes").take(200)), ...(await ctx.db.query("trees").take(200))];
-    for (const doc of batch) await ctx.db.delete(doc._id);
+    await deleteAll(ctx.db, batch);
     return { done: batch.length === 0 };
   },
 });

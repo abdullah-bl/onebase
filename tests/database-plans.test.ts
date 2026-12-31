@@ -1,7 +1,7 @@
 // What Postgres and MySQL read to answer a query: a page of an index, not everything that matches. Checked by
 // counting the rows they read for the SQL a runtime sends. (For SQLite's plans, see index-plans.test.ts.)
 
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -19,6 +19,7 @@ const schema = defineSchema({
   posts: defineTable(fields).index("by_team", ["team", "deletedAt"]),
   replies: defineTable(fields).index("by_team_parent", ["team", "deletedAt", "parent"]),
   ranked: defineTable(fields).index("by_team_rank", ["team", "deletedAt", "rank"]),
+  scores: defineTable({ value: v.optional(v.any()), at: v.object({ x: v.optional(v.any()) }), text: v.string() }).index("by_value", ["value"]).index("by_x", ["at.x"]),
 });
 type Table = "posts" | "replies" | "ranked";
 
@@ -88,7 +89,7 @@ for (const D of DRIVERS) describe(`${D.name}: reading an index in order`, () => 
     if (driver.dialect.name !== "sqlite") await driver.write((tx) => tx.all(driver.dialect.name === "mysql" ? "ANALYZE TABLE documents" : "ANALYZE documents"));
     const original = driver.read.bind(driver);
     driver.read = ((fn: any, ...rest: any[]) =>
-      (original as any)((tx: Exec) => fn({ ...tx, all: (sql: string, params: unknown[]) => (/FROM documents .*ORDER BY/.test(sql) ? counted(tx, sql, params) : tx.all(sql, params)) }), ...rest)) as typeof driver.read;
+      (original as any)((tx: Exec) => fn({ ...tx, all: (sql: string, params: unknown[]) => (/FROM documents .*ORDER BY|^SELECT COUNT/.test(sql) ? counted(tx, sql, params) : tx.all(sql, params)) }), ...rest)) as typeof driver.read;
   }, 60_000);
 
   afterAll(async () => {
@@ -178,6 +179,60 @@ for (const D of DRIVERS) describe(`${D.name}: reading an index in order`, () => 
     }
     expect(seen).toEqual(expected);
   }, 30_000);
+
+  if (D.name === "postgres") describe("ranges with one end", () => {
+    const OPS = ["gt", "gte", "lt", "lte"] as const;
+    const ODD = [
+      undefined, null, true, false, 0, -1, 2.5, 5e-324, 1.7976931348623157e308, -1.7976931348623157e308, 2 ** 53, 2 ** 53 + 2, 1e21,
+      "", "a", "A", "é", "e\u0301", "\u{1F600}", "10", "9", "a".repeat(3000), [], [null], [1], [1, 2], ["a"], [[]], {}, { a: 1 }, { b: 1 }, { a: null, b: 2 },
+    ];
+    const inRange = (db: any, index: string, op: string, value: unknown, dir: string) =>
+      db.query("scores").withIndex(index, (q: any) => q[op](index === "by_x" ? "at.x" : "value", value)).order(dir);
+    const insert = (values: unknown[]) =>
+      driver.write(async (tx) => {
+        const docs = values.map((value) => JSON.stringify({ value, at: { x: value }, text: "n".repeat(200) }));
+        await tx.run(
+          `INSERT INTO documents (id, tbl, ct, doc) VALUES ${docs.map(() => `(?, 'scores', ?, ${driver.dialect.docPlaceholder})`).join(", ")}`,
+          docs.flatMap((doc, i) => [newId("scores"), T0 + i, doc]),
+        );
+      });
+    afterEach(() => driver.write((tx) => tx.run("DELETE FROM documents WHERE tbl = 'scores'")));
+
+    test("read what they find, not the table", async () => {
+      // Most of all documents, and in no order: else Postgres may take the index by itself.
+      await driver.write((tx) =>
+        tx.run(
+          `INSERT INTO documents (id, tbl, ct, doc) SELECT i || '_many', 'scores', i, jsonb_build_object('value', x, 'at', jsonb_build_object('x', x), 'text', repeat('n', 200))
+           FROM (SELECT i, i::bigint * 7919 % 40000 AS x FROM generate_series(1, 40000) i) AS made`,
+        ),
+      );
+      await driver.write((tx) => tx.all("ANALYZE documents"));
+      for (const index of ["by_value", "by_x"]) for (const dir of ["asc", "desc"]) {
+        for (const [op, value, count] of [["gt", 39_980, 19], ["gte", 39_980, 20], ["lt", 20, 20], ["lte", 20, 21], ["gt", 39_999, 0], ["lt", 0, 0], ["gt", true, 0]] as const) {
+          expect(await run((db) => inRange(db, index, op, value, dir).collect())).toHaveLength(count);
+          expect(read[0]).toBeLessThanOrEqual(2 * count + 1); // in the index and in the table, and the last entry
+          expect(await run((db) => inRange(db, index, op, value, dir).count())).toBe(count);
+          expect(read[0]).toBeLessThanOrEqual(2 * count + 1);
+        }
+      }
+    }, 30_000);
+
+    test("find the same documents all at once and in pages, whatever the values", async () => {
+      // Few at first, so that each value is once the largest or the smallest one there is.
+      for (const values of [[], [undefined], ...ODD.slice(1).map((value) => [value, undefined]), ODD, [...ODD, ...ODD]]) {
+        if (values.length) await insert(values);
+        const few = values.length < ODD.length;
+        for (const op of OPS) for (const value of few ? [values[0], 0, null] : ODD) for (const dir of ["asc", "desc"]) {
+          const all = ids(await run((db) => inRange(db, "by_value", op, value, dir).collect()));
+          expect(await run((db) => inRange(db, "by_value", op, value, dir).count())).toBe(all.length);
+          // A page has no second end.
+          expect(all).toEqual(ids((await run((db) => inRange(db, "by_value", op, value, dir).paginate({ numItems: 100, cursor: null }))).page));
+          if (values.length && value === values[0] && value !== undefined && op.endsWith("e")) expect(all).not.toBeEmpty();
+        }
+        await driver.write((tx) => tx.run("DELETE FROM documents WHERE tbl = 'scores'"));
+      }
+    }, 60_000);
+  });
 
   test("checking documents against a changed schema reads each of them once", async () => {
     const all: number[] = [];

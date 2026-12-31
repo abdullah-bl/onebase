@@ -147,7 +147,9 @@ Every flag also has an environment variable, and environment variables can come 
 | | `ONEBASE_DB_POOL` | `10`; Postgres connections each instance may hold |
 | | `ONEBASE_READ_GROUP` | `32`; Postgres only: how many queries that wait for a connection may share one read-only transaction (`1`: none) |
 | | `ONEBASE_WRITE_CONCURRENCY` | `1`; Postgres only: mutations one instance runs side by side, which then no longer share transactions (see [Databases](./databases.md#several-instances)) |
+| | `ONEBASE_READ_AHEAD=off` | on; Postgres only: `off` reads what a mutation or query asks for when it asks, and no sooner (see [Databases](./databases.md#several-instances)) |
 | | `ONEBASE_SHARED_WRITES=off` | on; Postgres only: `off` saves every mutation in a transaction of its own (see [Databases](./databases.md#several-instances)) |
+| | `ONEBASE_INDEX_STATS=off` | on; Postgres only: `off` leaves it to Postgres alone which index a query reads. onebase otherwise looks at what `ANALYZE` found out about your indexes, once a minute at most, and rules out those that would be slow. A new index on a large table that rarely changes gets there sooner if you run `ANALYZE documents` once |
 | | `ONEBASE_LOG_FORMAT=json` | coloured text; `json` writes one JSON object per line (`time`, `level`, `msg`) |
 | `--no-deploy` | `ONEBASE_DEPLOY=off` | deploys on (see [onebase deploy](#onebase-deploy)) |
 | `--no-update-check` | `ONEBASE_UPDATE_CHECK=off` | on in the binary; a daily look at GitHub's latest release for the dashboard's notice (see [Upgrading onebase](#upgrading-onebase)) |
@@ -238,6 +240,8 @@ WorkingDirectory=/srv/app
 ExecStart=/usr/local/bin/onebase serve
 Restart=always
 User=onebase
+# How many requests to other services may be open at once (Bun's default is 256). Bun doesn't read it from .env.
+Environment=BUN_CONFIG_MAX_HTTP_REQUESTS=1024
 
 [Install]
 WantedBy=multi-user.target
@@ -274,12 +278,29 @@ Pass settings with `docker run --env-file .env`, or mount a `.env` into `/app`. 
 
 The restart policy brings the server back when it runs out of memory, or when its [watchdog](./functions.md#time-limits) stops it because a function never came back.
 
+## Calls to slow services
+
+Bun sends at most 256 HTTP requests at a time for the whole server. When 256 actions are waiting for a slow service, such as an AI model, the next `fetch()` waits until one of them has its answer, even if it goes to another service that would answer at once. Uploads to S3 wait too. Queries and mutations don't, nor do actions that call nothing outside.
+
+`BUN_CONFIG_MAX_HTTP_REQUESTS` sets the number, from 1 to 65535. The Docker image sets it to 1024, and so does the [systemd](#systemd) unit above. Anywhere else, set it where the server is started:
+
+```bash
+BUN_CONFIG_MAX_HTTP_REQUESTS=1024 onebase serve
+```
+
+Bun reads it only as the process starts, so it can't be in `.env` (for the binary) or set with `onebase env set`, and a change needs a restart. The server logs a warning once as many actions are running as it can send requests.
+
+- **Open files:** each waiting request takes a file descriptor, and so does each client. Past the limit on open files, requests fail instead of waiting. systemd and Docker normally allow 524,288. If yours allows fewer than about 4,096 (`ulimit -Hn`), raise that first or stay at 256.
+- **Memory:** in a container with 512 MB, 1,000 actions waiting on HTTPS requests took 82 MB in all, against 67 MB when 256 at a time were sent.
+- **The other service:** it now gets up to 1,024 requests from you at once. If it allows fewer, set a lower number, or hold calls back with the [rate limiter](./components.md). Scheduled actions run at most 20 at a time anyway.
+
 ## Small servers
 
 In a load test, one container with 2 CPU cores and 512 MB of memory took 43,000 clients watching the same query, or 32,000 each watching their own, and refused the rest (small results, no TLS). Memory runs out long before the CPU does, at about 5 to 9 KB per client. This is what the server does as it gets near its limits:
 
 - **Memory:** with a memory limit on the container or service (`docker run --memory`, Compose's `mem_limit`, systemd's `MemoryMax`), it stops accepting new connections before the limit is reached, so that the ones it has aren't lost. The refused clients keep retrying. Above three quarters of the limit it also disconnects clients that aren't reading what they are sent, the ones furthest behind in time first. Without a limit it can't tell how much it may use, so set one. This needs cgroup v2, which current Linux distributions use.
-- **Slow clients:** Linux keeps up to 4 MB of unsent data for each client that isn't reading, before the server can tell that it isn't. In the same container, 50 such clients did no harm and 200 used up the memory. If anyone can open connections to a small server, lower that with `docker run --sysctl net.ipv4.tcp_wmem="4096 16384 262144"` (`sysctls` in Compose), with which it survived 1,000. The price is slower downloads for clients far away, since each connection has less data under way.
+- **Uploads into S3:** a file on its way to the bucket is collected in parts of 5 MB, and up to 25 MB of each may be in memory. Together they may take a quarter of the memory limit (or of the machine's memory, without one). The uploads beyond that go to the bucket as they come, in one request each. That needs their size beforehand, which browsers send with every file. A streamed upload isn't tried again if the bucket is busy: the client gets an error and has to upload it again. [Direct uploads](./file-storage.md#uploading-straight-to-the-bucket) don't pass through the server at all.
+- **Slow clients:** a phone that goes to sleep or loses its network stays connected and stops reading, and Linux keeps up to 4 MB of unsent data for each one. Once connections hold a quarter of the memory limit that way, a client gets a new result of a live query only after it has read the last ones, and then only the newest. The server learns how far a client has read by sending it a WebSocket ping, which browsers and libraries answer by themselves. In a container with 512 MB, 2,000 clients on a 187 KB live query stopped reading at once and the server went on, with at most 261 MB in use. This doesn't hold back answers to calls, or a client that never answers a ping: 200 of those can still use up the memory. If anyone can open connections to a small server, also lower what Linux keeps with `docker run --sysctl net.ipv4.tcp_wmem="4096 16384 262144"` (`sysctls` in Compose). The price is slower downloads for clients far away, since each connection has less data under way.
 - **Disk:** it keeps 64 MB of the disk free (a tenth of a disk smaller than 640 MB). When only that is left, new data and uploads are refused, while reads and deletes keep working, so you can make room. `GET /api/health` then has a `warning`, still with status 200: the server can answer reads, and restarting it wouldn't free any space. Watch for the warning, or for `onebase_storage_full` in the [metrics](#production-checklist).
 
 `ONEBASE_MEMORY_GUARD` and `ONEBASE_DISK_RESERVE_MB` [change these](./cli.md#environment-variables).

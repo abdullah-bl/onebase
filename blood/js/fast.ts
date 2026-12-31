@@ -358,6 +358,8 @@ export function record(k: Known, source: CallSource, at: number, start: number, 
 /** Why a mutation that waited behind a deploy ends here: with the new code it's one for onebase's own code, for example because tables have hooks now, or it's gone. */
 const MOVED = new Error("moved");
 
+const NO_JOBS: never[] = [];
+
 /** A mutation that the engine doesn't run, or no longer: what onebase calls TxState, what the driver runs, and what the time limit stops. */
 class Mutation implements Write {
   declare readonly name: string;
@@ -437,6 +439,8 @@ class Mutation implements Write {
   }
   /** What onebase calls TxState: its own, or for one that another called, the outermost's. */
   get state(): Mutation { return this; }
+  /** The jobs that run without being claimed: none. */
+  get direct() { return NO_JOBS; }
   /** Its function's promise has, or `how` it ended without one. */
   settled(value: unknown, how: 0 | 1 | 2 | 3) {
     const failed = (err: unknown) => this.undo(err);

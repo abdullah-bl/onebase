@@ -18,6 +18,9 @@ RUN useradd --system --create-home --home-dir /app onebase \
 COPY --from=build /src/dist/onebase /usr/local/bin/onebase
 USER onebase
 WORKDIR /app
+# Bun sends 256 HTTP requests at a time unless this says otherwise, and reads it only as it starts: with
+# 256 actions waiting for a slow service, everyone else's would wait for one of them to end.
+ENV BUN_CONFIG_MAX_HTTP_REQUESTS=1024
 VOLUME /app/onebase_data
 EXPOSE 8090
 # The image has no curl, so the check speaks HTTP over bash's /dev/tcp. /api/health answers 200

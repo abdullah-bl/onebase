@@ -167,12 +167,13 @@ for (const D of DRIVERS) describe(`${D.name}: vector indexes`, () => {
     driver = D.make(dir);
     const { Runtime } = await import("../src/engine/runtime");
     runtime = new Runtime({ driver, schema, modules, log: runtime.log });
-    expect((await runtime.init()).created).toEqual(["vx_foods__by_embedding"]);
+    const indexes = ["vx_foods__by_embedding", ...(D.name === "postgres" ? ["vf_foods__by_embedding.kind"] : [])];
+    expect((await runtime.init()).created).toEqual(indexes);
     expect((await similar({ vector: [0, 0, 1] })).map((r) => r._id)).toEqual([old]);
     runtime.stop();
 
     runtime = new Runtime({ driver, schema: plain, modules, log: runtime.log });
-    expect((await runtime.init()).dropped).toEqual(["vx_foods__by_embedding"]);
+    expect((await runtime.init()).dropped).toEqual(indexes);
   });
 });
 

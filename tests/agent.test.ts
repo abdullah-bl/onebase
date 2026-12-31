@@ -166,7 +166,7 @@ for (const D of DRIVERS) describe(`${D.name}: agent`, () => {
     await runtime.runAction("admin:generate", { threadId, prompt: "will it rain tomorrow" });
     const other = await thread();
     await runtime.runAction("admin:generate", { threadId: other.threadId, prompt: "sunny skies" });
-    await until(async () => ((await runtime.runAction("admin:searchMessages", { threadId, query: "rain" })) as any[]).length > 0);
+    await until(async () => ((await runtime.runAction("admin:searchMessages", { threadId, query: "rain" })) as any[]).length === 2);
     const hits = (await runtime.runAction("admin:searchMessages", { threadId, query: "rain" })) as any[];
     // The prompt and its echo both mention rain and both got embedded.
     expect(hits).toHaveLength(2);

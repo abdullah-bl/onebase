@@ -20,7 +20,7 @@ await ctx.scheduler.cancel(jobId);
 
 - **From a mutation:** the job is created only if the mutation commits. Throw, and nothing is scheduled.
 - **Storage:** jobs are kept in the database, so they survive restarts. A job that was running when the server stopped runs again on the next start. On a shared database, the instance running a job renews its claim every 30 seconds, and a job whose instance went away runs again once the claim runs out (two and a half minutes).
-- **Mutations run exactly once:** a scheduled mutation is marked done inside its own transaction.
+- **Mutations run exactly once:** a scheduled mutation is marked done inside its own transaction. If the connection to Postgres is lost before that's saved, it runs again. After the fifth time it counts as failed.
 - **Actions and queries run at most once,** unless the server stops or crashes mid-run (then the job is retried).
 - **Failures:** a failed job is logged and kept with its error for 7 days.
 - **Several instances:** each job is claimed by exactly one instance.
@@ -38,6 +38,8 @@ export const requestSummary = mutation({
 ```
 
 Scheduled mutations start when they're due, however many actions are running or waiting. Each instance runs up to 20 scheduled actions at once, and the others wait their turn in the order they were due. Failed jobs aren't retried. For many jobs at once, a limit on how many run together, retries or a callback when each finishes, use the [work queue](./work-queue.md).
+
+Don't count on the order of two jobs that are due at about the same time, above all with several instances: they run jobs side by side. When one has to come after another, let the first schedule the second.
 
 ## Cron jobs
 

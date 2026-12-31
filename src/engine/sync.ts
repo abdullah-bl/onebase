@@ -1,7 +1,7 @@
 import type { FunctionLike } from "../api";
 import type { UserIdentity } from "../server";
 import type { CallSource } from "./calllog";
-import { getPath, MAX_NESTING, NESTING_ERROR, OnebaseError, writeAffects, type ReadSet } from "./database";
+import { getPath, isCut, MAX_NESTING, NESTING_ERROR, OnebaseError, writeAffects, type ReadSet } from "./database";
 import { LiveResult } from "./delta";
 import { envNumber } from "./driver";
 import type { CommitEvent, Runtime } from "./runtime";
@@ -109,11 +109,13 @@ type Entry = {
   ok: boolean;
   running: Promise<void> | null;
   dirty: boolean;
-  /** Someone waits for the run in progress (or the next): it runs on the main thread, not behind a query worker's queue. */
+  /** Someone waits for the run in progress (or the next): it isn't queued behind re-runs on a query worker. */
   urgent: boolean;
   /** The execution in progress, and the commits made since it started. */
   execution: Promise<Run> | null;
   pending: CommitEvent[];
+  /** Where rehome() put its subscriptions. */
+  moved: Entry[];
   /** Index keys this entry is filed under (see SubscriptionIndex). */
   keys: string[];
   /** What this entry counts for in the cache. */
@@ -196,14 +198,17 @@ class SubscriptionIndex {
     entry.keys = [];
   }
 
-  candidates(writes: { table: string; id: string; before: Record<string, unknown> | null; after: Record<string, unknown> | null }[]) {
+  candidates(writes: { table: string; id: string; before: Record<string, unknown> | null; after: Record<string, unknown> | null; cut?: string[] }[]) {
     const out = new Set<Entry>(this.always);
+    /** What the keys start with that a write may affect whatever value they are for. */
+    const anyValue = new Set<string>();
     const take = (k: string) => this.byKey.get(k)?.forEach((e) => out.add(e));
     for (const w of writes) {
       take(`id|${w.id}`);
       take(`tbl|${w.table}`);
       const used = this.paths.get(w.table);
       if (!used) continue;
+      if (w.cut) for (const [fields, { paths }] of used) if (paths.some((path) => isCut(w, path))) anyValue.add(`eq|${w.table}|${fields}|`);
       for (const doc of [w.before, w.after]) {
         if (!doc) continue;
         for (const [fields, { paths }] of used) {
@@ -213,6 +218,7 @@ class SubscriptionIndex {
         }
       }
     }
+    if (anyValue.size) for (const k of this.byKey.keys()) for (const start of anyValue) if (k.startsWith(start)) take(k);
     return out;
   }
 }
@@ -296,6 +302,18 @@ export class SubscriptionManager {
   private personal = new Set<string>();
   private subscribed = 0;
   private texts = new SharedText();
+  /**
+   * Entries waiting for their first run: thousands of clients come back at once after a restart.
+   * And the same ones by who asked for them.
+   */
+  private arrivals = new Set<Entry>();
+  private inLine = new Map<object, Set<Entry>>();
+  /** Whether those are being served. */
+  welcoming = false;
+  /** The turn of the event loop that began with a first run: when, and null once it's over. */
+  private turn: { started: number } | null = null;
+  /** The turn in which each owner first asked for a query that had to run. */
+  private readonly cameIn = new WeakMap<object, { started: number }>();
   /** Entries waiting for a background re-run. */
   private backlog = new Set<Entry>();
   private pumping = false;
@@ -337,16 +355,67 @@ export class SubscriptionManager {
     return `${name}|${stableStringify(args ?? {})}|${this.anonymous.has(name) ? "*" : stableStringify(identity)}`;
   }
 
-  private create(key: string, name: string, args: unknown, identity: UserIdentity | null, source: CallSource) {
+  /** `owner`: the subscriber it's for, who may have to wait in line. */
+  private create(key: string, name: string, args: unknown, identity: UserIdentity | null, source: CallSource, owner?: object) {
     const entry: Entry = {
       cached: false, older: null, newer: null,
       key, name, args, identity, shared: this.anonymous.has(name), source, listeners: new Map(), owners: new Map(), stale: false, ranAt: 0,
-      readSet: null, lastJson: null, result: null, ok: false, running: null, dirty: false, urgent: false, execution: null, pending: [], keys: [], bytes: 0,
+      readSet: null, lastJson: null, result: null, ok: false, running: null, dirty: false, urgent: false, execution: null, pending: [], moved: [], keys: [], bytes: 0,
     };
     this.entries.set(key, entry);
+    if (owner && this.mustWait(owner)) {
+      this.arrivals.add(entry);
+      if (!this.welcoming) void this.welcome();
+      return entry; // no commit concerns it: it's in the index once it runs
+    }
     this.index.add(entry);
     void this.refresh(entry);
     return entry;
+  }
+
+  /**
+   * Whether a live query's first run waits in line: when this turn of the event loop has gone to first
+   * runs for long enough, or others wait already. Only what someone asks for as they come: another page
+   * that they open after that, even while the first one waits, is run at once.
+   * On a shared database a run mostly waits for the database, and lets others go on meanwhile.
+   */
+  private mustWait(owner: object): boolean {
+    if (this.runtime.driver.shared) return false;
+    const now = performance.now();
+    if (!this.turn) {
+      this.turn = { started: now };
+      setImmediate(() => (this.turn = null));
+    }
+    if (!this.cameIn.has(owner)) this.cameIn.set(owner, this.turn);
+    return this.cameIn.get(owner) === this.turn && (this.arrivals.size > 0 || now - this.turn.started >= BACKGROUND_SLICE_MS);
+  }
+
+  /** Makes the first runs that wait, in the order they were asked for, giving way to other work every few milliseconds. */
+  private async welcome() {
+    this.welcoming = true;
+    try {
+      await new Promise((resolve) => setImmediate(resolve));
+      let since = performance.now();
+      // One pass gets to entries added meanwhile. Starting over for each would get past all those deleted before.
+      for (const waiting of this.arrivals) {
+        // It may have turned out to be the same for everyone, and then most likely has a result.
+        const entry = !waiting.shared && this.anonymous.has(waiting.name) ? this.rehome(waiting)! : waiting;
+        const run = this.arrivals.has(entry) ? this.refresh(entry) : entry.running;
+        if (run && !this.runtime.isSlow(entry.name)) await run; // one on a query worker holds nobody up
+        if (performance.now() - since < BACKGROUND_SLICE_MS) continue;
+        await new Promise((resolve) => setImmediate(resolve));
+        since = performance.now();
+      }
+    } finally {
+      this.welcoming = false;
+      if (this.arrivals.size) void this.welcome();
+    }
+  }
+
+  /** An entry no longer waits for its first run, or not for this owner. */
+  private leaveLine(entry: Entry, owner: object) {
+    const theirs = this.inLine.get(owner);
+    if (theirs?.delete(entry) && !theirs.size) this.inLine.delete(owner);
   }
 
   /** `owner` groups a caller's subscriptions (a connection, say), so its mutations can wait for just those. */
@@ -366,7 +435,7 @@ export class SubscriptionManager {
     const key = this.key(name, args, sub.identity);
     let entry = this.entries.get(key);
     if (!entry) {
-      entry = this.create(key, name, args, sub.identity, "subscription");
+      entry = this.create(key, name, args, sub.identity, "subscription", sub.owner);
     } else {
       this.uncache(entry);
       entry.source = "subscription";
@@ -377,13 +446,18 @@ export class SubscriptionManager {
         if (!entry.running) void this.refresh(entry);
       } else if (entry.stale) {
         this.later(entry); // someone new doesn't wait out the second (see soon)
+      } else if (this.arrivals.has(entry) && !(sub.owner && this.mustWait(sub.owner))) {
+        void this.refresh(entry); // whoever asked first waits in line, but this one needn't
       }
       const json = entry.lastJson;
       if (json !== null) entry.ok ? listener(jsonUpdate(json), (entry.result ??= new LiveResult(json))) : listener(JSON.parse(json));
     }
     if (entry.listeners.size === 0) this.subscribed++;
     entry.listeners.set(listener, sub);
-    if (sub.owner) entry.owners.set(sub.owner, (entry.owners.get(sub.owner) ?? 0) + 1);
+    if (sub.owner) {
+      entry.owners.set(sub.owner, (entry.owners.get(sub.owner) ?? 0) + 1);
+      if (this.arrivals.has(entry)) (this.inLine.get(sub.owner) ?? this.inLine.set(sub.owner, new Set()).get(sub.owner)!).add(entry);
+    }
     sub.entry = entry;
     return entry;
   }
@@ -393,8 +467,10 @@ export class SubscriptionManager {
     if (!e.listeners.delete(listener)) return false;
     if (sub.owner) {
       const n = (e.owners.get(sub.owner) ?? 1) - 1;
-      if (n <= 0) e.owners.delete(sub.owner);
-      else e.owners.set(sub.owner, n);
+      if (n <= 0) {
+        e.owners.delete(sub.owner);
+        this.leaveLine(e, sub.owner);
+      } else e.owners.set(sub.owner, n);
     }
     if (e.listeners.size === 0) this.subscribed--;
     return true;
@@ -406,7 +482,7 @@ export class SubscriptionManager {
     for (const [listener, sub] of subs) this.detach(listener, sub);
     this.discard(entry);
     let last: Entry | null = null;
-    for (const [listener, sub] of subs) last = this.join(entry.name, entry.args, listener, sub);
+    for (const [listener, sub] of subs) entry.moved.push((last = this.join(entry.name, entry.args, listener, sub)));
     return last;
   }
 
@@ -416,7 +492,11 @@ export class SubscriptionManager {
    */
   async query(ref: FunctionLike, args: unknown, identity: UserIdentity | null, source: CallSource): Promise<string> {
     const { name } = this.runtime.resolve(ref, "query", false);
-    const run = async () => valueJson((await this.runtime.runQuery(name, args, { identity, source })).value);
+    const run = async (): Promise<string> => {
+      const slow = this.runtime.runSlowQuery(name, args, { identity, source });
+      if (!slow) return valueJson((await this.runtime.runQuery(name, args, { identity, source })).value);
+      return (await slow)?.json ?? run(); // the code was replaced while it ran
+    };
     if (!this.cacheBytes || this.impure.has(name)) return run();
     const key = this.key(name, args, identity);
     const entry = this.entries.get(key);
@@ -464,6 +544,7 @@ export class SubscriptionManager {
     this.uncache(entry);
     if (this.entries.get(entry.key) === entry) this.entries.delete(entry.key);
     this.index.remove(entry);
+    this.arrivals.delete(entry);
     this.keep(entry, null);
     this.upToDate(entry);
   }
@@ -483,37 +564,45 @@ export class SubscriptionManager {
 
   /** `background`: nobody waits for this run, so it may go to a query worker. */
   private refresh(entry: Entry, background = false): Promise<void> {
+    if (this.arrivals.delete(entry)) {
+      for (const owner of entry.owners.keys()) this.leaveLine(entry, owner);
+      if (this.entries.get(entry.key) === entry) this.index.add(entry); // from now on commits concern it
+    }
     if (!background) entry.urgent = true;
     if (entry.running) {
       entry.dirty = true;
       return entry.running;
     }
     entry.running = (async () => {
-      do {
-        entry.dirty = false;
-        await this.execute(entry, !entry.urgent);
-      } while (entry.dirty && entry.listeners.size > 0);
-    })().finally(() => {
-      entry.running = null;
-      entry.urgent = false;
-      if (entry.listeners.size === 0 && this.entries.get(entry.key) === entry) this.park(entry);
-    });
+      try {
+        do {
+          entry.dirty = false;
+          await this.execute(entry, !entry.urgent);
+        } while (entry.dirty && entry.listeners.size > 0);
+      } finally {
+        // Not in a .finally(): that's a moment later, and a commit in between would only mark a run that's over as dirty.
+        entry.running = null;
+        entry.urgent = false;
+        if (entry.listeners.size === 0 && this.entries.get(entry.key) === entry) this.park(entry);
+      }
+    })();
     return entry.running;
   }
 
   /**
    * `reads` is filled in as the query runs, so what it read is known even when it throws. A
-   * background run goes to a query worker when there is one.
+   * background run goes to a query worker when there is one, and so does any run of a slow query.
    */
   private async run(entry: Entry, reads: ReadSet, background: boolean): Promise<Run> {
     const generation = this.runtime.codeGeneration;
     const opts = { identity: entry.identity, source: entry.source, readSet: reads };
-    const onWorker = background && this.offloading ? this.runtime.runQueryOnWorker(entry.name, entry.args, opts) : null;
+    const onWorker = background && this.offloading ? this.runtime.runQueryOnWorker(entry.name, entry.args, opts) : this.runtime.runSlowQuery(entry.name, entry.args, opts);
     if (onWorker) {
-      const { json, readSet } = await onWorker;
-      return { update: jsonUpdate(json), readSet, json, generation };
+      const json = (await onWorker)?.json ?? "null"; // stopped by a deploy: nobody gets a run of the old generation
+      return { update: jsonUpdate(json), readSet: reads, json, generation };
     }
-    const { value, readSet } = await this.runtime.runQuery(entry.name, entry.args, opts);
+    // A copy, as on a worker: the next run, maybe for another user, mustn't see what this one changes in it.
+    const { value, readSet } = await this.runtime.runQuery(entry.name, structuredClone(entry.args), { ...opts, before: entry.readSet });
     return { update: { ok: true, value }, readSet, json: valueJson(value), generation };
   }
 
@@ -601,7 +690,7 @@ export class SubscriptionManager {
     if (!rs) return true;
     if (rs.ranges.length === 0 && rs.ids.size === 0) return true;
     // Only table names are known (a large commit from another instance): re-run anything that read them.
-    if (event.tables) return rs.ids.size > 0 || rs.ranges.some((r) => event.tables.includes(r.table));
+    if (event.tables) return event.missed || rs.ids.size > 0 || rs.ranges.some((r) => event.tables.includes(r.table));
     const dialect = this.runtime.driver.dialect;
     return event.writes.some((w) => rs.ids.has(w.id) || rs.ranges.some((r) => writeAffects(r, w, dialect)));
   }
@@ -655,13 +744,26 @@ export class SubscriptionManager {
         this.counts.shared++;
         started = target.running;
       }
-      if (settle === "all" || (settle && target.owners.has(settle))) waiting.push(started ?? this.refresh(target));
+      if (settle === "all" || (settle && target.owners.has(settle))) waiting.push(this.delivered(target, settle, started ?? this.refresh(target)));
       else if (!started) this.soon(target);
     }
     // What the old code read doesn't tell what the new code reads: a caller waits for all of its
     // queries that haven't run on the new code yet, whatever it wrote.
-    if (settle) for (const e of this.outdated) if (settle === "all" || e.owners.has(settle)) waiting.push(e.running ?? this.refresh(e));
+    // The same goes for its queries that wait for their first run.
+    const first = settle === "all" ? this.arrivals : settle && this.inLine.get(settle);
+    if (first) for (const e of [...first]) waiting.push(this.delivered(e, settle!, this.refresh(e)));
+    if (settle) for (const e of this.outdated) if (settle === "all" || e.owners.has(settle)) waiting.push(this.delivered(e, settle, e.running ?? this.refresh(e)));
     await Promise.all(waiting);
+  }
+
+  /** Resolves once `run`, a run of `entry`, has told those it's for, also where its subscriptions have moved meanwhile. */
+  private async delivered(entry: Entry, settle: object | "all", run: Promise<void> | null): Promise<void> {
+    await run;
+    for (const to of new Set(entry.moved)) {
+      if (settle !== "all" && !to.owners.has(settle)) continue;
+      const due = to.stale || this.arrivals.has(to) || this.outdated.has(to);
+      await this.delivered(to, settle, to.running ?? (due ? this.refresh(to) : null));
+    }
   }
 
   /**
@@ -689,6 +791,7 @@ export class SubscriptionManager {
 
   /** Marks an entry out of date and queues its re-run. */
   private later(entry: Entry) {
+    if (this.arrivals.has(entry)) return; // its first run is still to come
     if (entry.running) return void this.refresh(entry, true); // re-runs as soon as the run in progress ends
     entry.stale = true;
     this.backlog.add(entry);

@@ -500,6 +500,33 @@ describe("it has already run out", () => {
     expect(client.authState.isAuthenticated).toBe(false);
   });
 
+  test("closed meanwhile, though the socket still says it's open: nothing goes on", async () => {
+    let socket: any;
+    const Scripted = class {
+      readyState = 1;
+      sent = 0;
+      constructor() {
+        socket = this;
+      }
+      send() {
+        this.sent++;
+      }
+      close() {}
+    } as any;
+    const token = jwt("ann");
+    const client = new OnebaseClient(url, { authStorage: null, webSocketConstructor: Scripted });
+    client.setAuth(() => token);
+    socket.onopen();
+    await Bun.sleep(1);
+    socket.onmessage({ data: JSON.stringify({ type: "auth", ok: true, identity: { subject: "ann" } }) });
+    socket.onmessage({ data: JSON.stringify({ type: "auth", ok: false, ended: true, unasked: true, error: "Expired." }) });
+    client.close();
+    const { sent } = socket;
+    await Bun.sleep(5);
+    expect(socket.sent).toBe(sent);
+    expect(timers().filter((t) => t.delay < 10_000)).toEqual([]); // it doesn't ask again
+  });
+
   test("while a new sign-in is on its way: that one counts", async () => {
     let token = "";
     const { client, seen, states } = await start(() => (token = jwt("ann")));

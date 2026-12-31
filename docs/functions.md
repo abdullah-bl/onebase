@@ -47,7 +47,7 @@ After a write, every live query it affects runs again (after a deploy, every liv
 
 On SQLite, a large fan-out moves to worker threads. A round of background re-runs starts on the main thread; if it is still going after 4 milliseconds, the rest of it is sent to query workers. So a write that a handful of queries depend on is handled exactly as before, with no thread in between and no worker started, while one that thousands depend on stops taking the main thread's time. The first worker starts the first time a round runs that long, and the main thread carries on until it has loaded your code.
 
-Each worker loads its own copy of your code and opens its own read-only connection to the database file. A re-run is sent to a worker only after the write that caused it has committed, so it always sees that write. Everything else still runs on the main thread:
+Each worker loads its own copy of your code and opens its own read-only connection to the database file. A re-run is sent to a worker only after the write that caused it has committed, so it always sees that write. Everything else still runs on the main thread, unless the query is [a slow one](#slow-queries-on-worker-threads):
 
 - a subscription's first result
 - the queries a write waits for
@@ -58,6 +58,19 @@ Each worker loads its own copy of your code and opens its own read-only connecti
 A query on a worker can do everything a query can, with the same results and errors. Like action workers, each has its own copy of your modules, so a module-level variable a query reads isn't shared with the main thread. It also gets the same read limit and the same time limit. One that runs past its time limit is stopped with its worker, even in the middle of `while (true) {}`. A new worker takes its place.
 
 The dashboard uses a query worker too, to [sort or filter a large table](./dashboard.md#finding-data), one page at a time.
+
+### Slow queries on worker threads
+
+While a query runs on the main thread, everyone else waits. So on SQLite, a query that has proved slow runs on a query worker from then on, whoever asks for it: one-off reads (`client.query()` and `POST /api/query`), a subscription's first result, and every re-run. A query has proved slow when two runs in a row took 2 milliseconds or more, or when its very first run took 20. One or two quick runs bring it back to the main thread. An app whose queries are all quick never starts a worker for this.
+
+- **A client sees no difference.** A read still includes every write that was answered before it was sent, each run reads one snapshot, and calls on one connection are answered in the order they were made. So what a client calls right after its own slow query waits for that query, as before. Its live queries, and everyone else, don't. Only HTTP requests sent at the same time may now be answered in another order.
+- **When the workers are busy,** a slow query waits for about three times as long as it usually takes. Then the main thread runs it after all.
+- **Module-level variables:** each worker has its own copy, so a slow query may see another value than a mutation or a quick query does. Keep what functions share in the database. If a query relies on such a variable, turn this off.
+- **Not covered:** queries called with `ctx.runQuery` from actions, HTTP routes and MCP tools, and `POST /api/run`, run on the main thread, and so do all queries on Postgres, MySQL and Turso.
+
+`ONEBASE_SLOW_QUERY_MS` sets from how many milliseconds on a run counts as slow (default `2`). `0` turns this off, and leaves the workers to live queries.
+
+### When queries stay on the main thread
 
 Two cases run on the main thread from then on: a query that uses a function handle, and every query if the workers can't load your code (with a warning). After a deploy, or a change to environment variables, no result from the old code is delivered: queries running on the old code's workers run again on the new code.
 
@@ -105,6 +118,8 @@ Inside a mutation you can use:
 
 **Await every `ctx` call.** A write or nested mutation that began before the function returned still finishes with it. Anything a function tries after it has returned or thrown is refused with an error, since its transaction has ended. An error nobody handled, such as a rejected promise that wasn't awaited, is logged with the function's name and doesn't stop the server.
 
+**Write many documents at the same time**, with `await Promise.all(docs.map((doc) => ctx.db.patch(doc._id, { done: true })))`. A loop that awaits each one takes at least one round trip per document with a database on another machine, and other writes wait for the mutation meanwhile.
+
 ## Actions
 
 Actions are for side effects: calling APIs, sending email, running AI models. They don't have `ctx.db`. Read with `ctx.runQuery` and write with `ctx.runMutation`.
@@ -131,7 +146,7 @@ Every function runs in Bun, so `node:*` modules and npm packages work in queries
 
 Actions, including [HTTP actions](./http-actions.md), run on worker threads, so a CPU-heavy action doesn't hold up other requests. Queries and mutations run on the main thread. There is one worker per CPU core, up to 8. They start with the first action, and extra workers stop after 30 seconds without work. `ONEBASE_ACTION_WORKERS` sets how many there are, and `0` runs actions on the main thread.
 
-A worker runs several actions at once, since most of them spend their time waiting on `fetch()`. A new action goes to an idle worker while there are fewer than the maximum.
+A worker runs several actions at once, since most of them spend their time waiting on `fetch()`. A new action goes to an idle worker while there are fewer than the maximum. All workers together send a limited number of requests at a time: see [Calls to slow services](./deployment.md#calls-to-slow-services).
 
 Each worker loads its own copy of your code: the functions folder, or the bundle from `onebase deploy`. So:
 
@@ -176,7 +191,7 @@ A query or mutation may run for 10 seconds, and an action (including an HTTP act
 
 An action's worker is stopped when its time is up, even in the middle of `while (true) {}`. Other actions running on the same worker finish first if the worker still responds. If it doesn't, they fail too, since they were stuck behind it.
 
-Queries and mutations run on the main thread, and JavaScript can't stop a function in the middle of an `await`. So a query or mutation keeps running until it next yields. Anything it then tries fails with the same error, so it can't read or write any more, call other functions, or schedule them. Code that never yields, such as `while (true) {}`, can't be stopped this way and blocks the whole server. (A background re-run on a [query worker](#live-queries-on-worker-threads) is the exception: its worker is stopped.) The same goes for actions with `ONEBASE_ACTION_WORKERS=0`.
+Queries and mutations run on the main thread, and JavaScript can't stop a function in the middle of an `await`. So a query or mutation keeps running until it next yields. Anything it then tries fails with the same error, so it can't read or write any more, call other functions, or schedule them. Code that never yields, such as `while (true) {}`, can't be stopped this way and blocks the whole server. (On a [query worker](#slow-queries-on-worker-threads) it can: the worker is stopped.) The same goes for actions with `ONEBASE_ACTION_WORKERS=0`.
 
 **The watchdog.** For that last case, `onebase serve` runs a second thread that only watches whether the main one is still turning. When it has been stuck for 30 seconds, the process prints which function started last and stops itself, so whatever runs it (systemd, Docker, Fly) starts a fresh one: a server that would have hung until someone noticed is back in seconds. It stops with `SIGKILL` (as a container's main process, which can't be killed that way, it exits with the same code, 137), since a stuck server can't shut down politely; nothing committed is lost. Docker only starts it again if the container has a [restart policy](./deployment.md#docker). `ONEBASE_WATCHDOG` sets the wait (`2m`) or turns it off (`off`). Under `onebase dev` the server stops and comes back the next time you save a file.
 
@@ -211,7 +226,7 @@ One query or mutation may read and write only so much. The defaults are far abov
 
 Set any of them to `off` to remove it. Sizes are of the document as stored JSON.
 
-- **Reads** are the documents `db.get()` and `db.query()` hand your function. Unlike Convex, documents that `.filter()` leaves out don't count, because the database drops them before your code sees them. The [time limit](#time-limits) covers a slow scan. A query never loads more rows than it has left, so `.collect()` on a huge table fails without loading the whole table into memory.
+- **Reads** are the documents `db.get()` and `db.query()` hand your function. Unlike Convex, documents that `.filter()` leaves out don't count, because the database drops them before your code sees them. `.count()` counts as reading every document it counts, though it loads none. The [time limit](#time-limits) covers a slow scan. A query never loads more rows than it has left, so `.collect()` on a huge table fails without loading the whole table into memory.
 - **Writes** are every insert, patch, replace and delete, including those made by mutations called with `ctx.runMutation()`, components and table hooks in the same transaction.
 - **Going over a total fails the call.** The error is thrown again on every later read or write and when the function returns, so catching it doesn't help. A mutation's writes are rolled back.
 - **A document over the size limit** is refused like an invalid one. Nothing is written, and the function may catch the error and carry on.

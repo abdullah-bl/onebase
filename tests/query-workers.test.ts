@@ -387,7 +387,8 @@ test("a deploy while a worker runs the query: the old code's result is never del
 
 test("by default a small fan-out stays on the main thread and starts no worker; a large one moves to the workers", async () => {
   // As `onebase serve` runs it: workers allowed, but only used once a round of re-runs has gone on for a few milliseconds.
-  const app = await start("adaptive", FILES, { queryWorkersAfterMs: undefined });
+  // Without the rule for slow queries: those go to a worker at once (see slow-queries.test.ts).
+  const app = await start("adaptive", FILES, { queryWorkersAfterMs: undefined, slowQueryMs: 0 });
   const pool = app.runtime.queryPool!;
   expect(pool).not.toBeNull();
   const watchAs = (name: string, args: Record<string, unknown>, who: string) => {

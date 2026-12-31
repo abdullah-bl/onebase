@@ -4,6 +4,7 @@
 
 import type { VectorIndexDef } from "../schema";
 import type { Exec } from "./driver";
+import type { IndexStats } from "./index-stats";
 import type { VectorScan } from "./vector-scan";
 
 export const IDENT = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -55,6 +56,8 @@ export interface Dialect {
    * planner would rather sort the table). The query fails when that index doesn't exist.
    */
   indexedBy?(name: string): string;
+  /** What the database knows about the values in each index, where its planner doesn't use that (Postgres). */
+  indexStats?: IndexStats;
   /** Drops an index made by createIndex() or searchIndex(). */
   dropIndex(name: string): string;
   /** Statements that create a search index and fill it from existing documents; `def` changes when they do. */
@@ -167,6 +170,7 @@ const authDdl = (time: string) => [
   "CREATE INDEX IF NOT EXISTS _auth_codes_kind ON _auth_codes(kind, expires)",
   "CREATE INDEX IF NOT EXISTS _auth_codes_expires ON _auth_codes(expires)",
   `CREATE TABLE IF NOT EXISTS _auth_attempts ("key" TEXT PRIMARY KEY, count INTEGER NOT NULL, window_start ${time} NOT NULL)`,
+  "CREATE INDEX IF NOT EXISTS _auth_attempts_window ON _auth_attempts(window_start)",
   // MCP: registered agents, approved connections, and their tokens (hashed).
   `CREATE TABLE IF NOT EXISTS _mcp_clients (id TEXT PRIMARY KEY, data TEXT NOT NULL, created ${time} NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS _mcp_connections (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, client_id TEXT, kind TEXT NOT NULL, data TEXT NOT NULL, created ${time} NOT NULL, last_used ${time} NOT NULL)`,
@@ -378,7 +382,7 @@ const pgSearchVector = (field: string) =>
   `to_tsvector('simple'::regconfig, coalesce(doc #>> '{${checkPath(field).split(".").join(",")}}', ''))`;
 
 /** pgvector's HNSW index takes vectors of up to 2000 dimensions; larger ones are searched without an index. */
-const PG_HNSW_MAX_DIMENSIONS = 2000;
+export const PG_HNSW_MAX_DIMENSIONS = 2000;
 
 /**
  * The document's vector as a pgvector value, or NULL when the field isn't an array of the right
@@ -494,6 +498,7 @@ export const MYSQL_ADDED_INDEXES = [
   { table: "_auth_sessions", name: "_auth_sessions_expires", columns: "expires" },
   { table: "_auth_codes", name: "_auth_codes_kind", columns: "kind, expires" },
   { table: "_auth_codes", name: "_auth_codes_expires", columns: "expires" },
+  { table: "_auth_attempts", name: "_auth_attempts_window", columns: "window_start" },
 ];
 
 /**

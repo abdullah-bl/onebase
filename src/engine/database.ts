@@ -7,6 +7,7 @@ import type { IndexBuild } from "./index-build";
 import { indexIdent, TableScope, tableMount, validatesTable, type Catalog } from "./catalog";
 import { unguardedNow } from "./guard";
 import type { CallBudget } from "./limits";
+import { searchFiltered, vectorFilterIndexes } from "./postgres-vectors";
 import { changesCovered, type Cover, type ItemChange } from "./totals";
 
 export type Doc = Record<string, unknown> & { _id: string; _creationTime: number };
@@ -38,7 +39,12 @@ export type Write = {
   after: Doc | null;
   /** The document holds totals: which item came and went, for a `cover`. */
   items?: ItemChange;
+  /** Fields that `before` and `after` leave out, whether or not they have them: too long to tell another server (see shortWrite). */
+  cut?: string[];
 };
+
+/** Whether a write says nothing about `path`: then it may have been, or become, any value. */
+export const isCut = ({ cut }: { cut?: string[] }, path: string) => cut !== undefined && cut.includes(path.split(".", 1)[0]!);
 
 export type DbOptions = {
   tx: Exec;
@@ -87,6 +93,16 @@ export function getPath(doc: Record<string, unknown>, path: string): unknown {
   return cur;
 }
 
+/** What Postgres finds at a path, undefined if nothing: unlike getPath(), no `length` of an array and no `constructor`. */
+function storedAt(doc: Record<string, unknown>, path: string): unknown {
+  let cur: any = doc;
+  for (const part of path.split(".")) {
+    if (cur === null || typeof cur !== "object" || Array.isArray(cur) || !Object.hasOwn(cur, part)) return undefined;
+    cur = cur[part];
+  }
+  return cur;
+}
+
 function sameValue(a: unknown, b: unknown): boolean {
   if (a === b) return true;
   if ((a === undefined || a === null) && (b === undefined || b === null)) return true;
@@ -106,15 +122,16 @@ function compareKeys(a: unknown[], b: unknown[], paths: string[], d: Dialect): n
 }
 
 /** Could `doc` be part of what the query read? Anything undecidable counts as yes. */
-function inRange(range: ReadRange, doc: Doc | null, d: Dialect): boolean {
+function inRange(range: ReadRange, doc: Doc | null, d: Dialect, write: Write): boolean {
   if (!doc) return false;
-  if (!range.eq.every(([p, v]) => sameValue(getPath(doc, p), v))) return false;
+  if (!range.eq.every(([p, v]) => isCut(write, p) || sameValue(getPath(doc, p), v))) return false;
   for (const b of range.bounds ?? []) {
+    if (isCut(write, b.field)) continue;
     const c = d.compare(getPath(doc, b.field), b.value, systemKind(b.field) ?? "json");
     if (c !== null && !BOUND_OK[b.op](c)) return false;
   }
   const w = range.window;
-  if (w && (w.after || w.until)) {
+  if (w && (w.after || w.until) && !w.keys.some((k) => isCut(write, k))) {
     const key = w.keys.map((k) => getPath(doc, k));
     const dir = w.order === "asc" ? 1 : -1;
     if (w.after) {
@@ -133,7 +150,20 @@ function inRange(range: ReadRange, doc: Doc | null, d: Dialect): boolean {
 export function writeAffects(range: ReadRange, write: Write, dialect: Dialect): boolean {
   if (range.table !== write.table) return false;
   if (range.cover && write.items && !changesCovered(range.cover, write.items)) return false;
-  return inRange(range, write.before, dialect) || inRange(range, write.after, dialect);
+  return inRange(range, write.before, dialect, write) || inRange(range, write.after, dialect, write);
+}
+
+/** Longer fields than this (as JSON) are left out of a write that is told to other servers without them. */
+const TOLD_CHARS = 200;
+const isLong = (value: unknown) => (typeof value === "string" ? value : typeof value === "object" && value ? JSON.stringify(value) : "").length > TOLD_CHARS;
+
+/** The write without its long fields. What it's for, finding the live queries it may affect, rarely depends on those. */
+export function shortWrite(write: Write): Write {
+  const cut = new Set<string>();
+  for (const doc of [write.before, write.after]) for (const k in doc) if (!cut.has(k) && isLong(doc[k])) cut.add(k);
+  if (!cut.size) return write;
+  const short = (doc: Doc | null) => doc && (Object.fromEntries(Object.entries(doc).filter(([k]) => !cut.has(k))) as Doc);
+  return { ...write, before: short(write.before), after: short(write.after), cut: [...cut] };
 }
 
 /** How many arrays and objects may sit inside each other, the document itself included: SQLite's limit for JSON. */
@@ -456,6 +486,13 @@ const allOf = (...parts: Part[]): Part => ({
   sql: parts.map((p) => p.sql).filter(Boolean).join(" AND "),
   params: parts.flatMap((p) => p.params),
 });
+
+/** Up to this part of a table is few documents: an index that finds more isn't sure to be the best way. */
+const FEW = 0.05;
+/** How many times more documents another index has to have for Postgres not to be offered it. */
+const MANY_TIMES = 4;
+/** A query that was to find few documents and took longer than this may have found many. */
+const SLOW_MS = 5;
 
 /** Postgres reads at most this many stretches of an index apart: each may read a whole page, and takes time to plan. */
 const MAX_APART = 16;
@@ -784,6 +821,79 @@ class QueryImpl {
     return condSql(this.db.dialect, cond, params);
   }
 
+  /**
+   * To read a whole range with one end, like q.gt("score", 5), Postgres may read the table instead: it has no statistics for
+   * an index of one table's documents, and guesses that a third of them match. Of a range with two ends it expects 0.5%, and
+   * reads the index. So this gives it the other one: the last value in the index, which nothing in the range can be beyond.
+   */
+  private otherEnd(): string[] {
+    const { dialect: d } = this.db;
+    const [cond, ...more] = this.rangeConds;
+    if (d.name !== "postgres" || !cond || more.length || cond.op === "eq" || systemKind(cond.field)) return [];
+    // For this much, reading the table is as good or better.
+    if ((d.indexStats?.part(indexIdent("cl", this.table, this.indexName!), cond.field, [cond]) ?? 0) > 0.07) return [];
+    const col = d.field(cond.field);
+    const [op, dir] = cond.op.startsWith("g") ? ["<=", "DESC"] : [">=", "ASC"];
+    return [`${col} ${op} (SELECT ${col} FROM documents WHERE tbl = ${tableLiteral(this.table)} AND ${col} IS NOT NULL ORDER BY ${col} ${dir} LIMIT 1)`];
+  }
+
+  /**
+   * For Postgres, which can't tell what a condition leaves (see index-stats.ts): the fields whose .filter() it shouldn't look
+   * up in an index of theirs. That's when .withIndex() finds few documents, and those indexes have many times more to go
+   * through. Null when that isn't certain for every index it could take: then it decides alone. `most`: with more documents
+   * than that, it wouldn't have been so.
+   */
+  private filtersAside(): { fields: Set<string>; index: string; most: number } | null {
+    const { indexStats: stats } = this.db.dialect;
+    if (!stats || !this.indexName || !this.rangeConds.length || !this.filters.length || this.sortField) return null;
+    const conditions = this.filters.flatMap(conditionsIn);
+    const conds = [...this.rangeConds, ...conditions.flatMap(asCond)];
+    const others = this.db.indexesOf(this.table).filter((i) => i.name !== this.indexName && !this.rangeConds.some((c) => c.field === i.fields[0]));
+    const leads = (f: string) => systemKind(f) !== null || others.some((i) => i.fields[0] === f);
+    if (!conditions.flatMap(comparedFields).some(leads)) return null;
+    if (conds.some((c) => systemKind(c.field)) || conditions.some((e) => !asCond(e).length && comparedFields(e).some(leads))) return null;
+    /** The part of an index that these conditions, on its first fields, leave to go through. */
+    const part = (name: string, fields: string[], conds: Cond[]) => {
+      let left = 1;
+      for (const field of fields) {
+        const on = conds.filter((c) => c.field === field);
+        if (!on.length) break;
+        const met = stats.part(indexIdent("cl", this.table, name), field, on);
+        if (met === null) return null;
+        left *= met;
+        if (!on.some((c) => c.op === "eq")) break;
+      }
+      return left;
+    };
+    const own = part(this.indexName, this.indexFields, this.rangeConds);
+    if (own === null || own > FEW) return null;
+    const aside = new Set<string>();
+    const keep = new Set<string>();
+    let most = FEW;
+    for (const { name, fields } of others) {
+      if (!conds.some((c) => c.field === fields[0])) continue;
+      const left = part(name, fields, conds);
+      if (left === null) return null;
+      if (left < own * MANY_TIMES) keep.add(fields[0]!);
+      else {
+        aside.add(fields[0]!);
+        most = Math.min(most, left / MANY_TIMES);
+      }
+    }
+    for (const field of keep) aside.delete(field);
+    const index = indexIdent("cl", this.table, this.indexName);
+    most = Math.ceil(most * stats.rows(index, this.indexFields[0]!));
+    return aside.size && !stats.wrong(index, this.rangeConds, most) ? { fields: aside, index, most } : null;
+  }
+
+  /** After a query that took long: has Postgres count, in the background, whether .withIndex() finds as few documents as it should. */
+  private checkFound({ index, most }: { index: string; most: number }) {
+    const params: unknown[] = [];
+    const conds = [`tbl = ${tableLiteral(this.table)}`, ...this.rangeConds.map((c) => this.condSql(c, params)), ...this.otherEnd()];
+    const sql = `SELECT COUNT(*) AS n FROM (SELECT 1 FROM documents WHERE ${conds.join(" AND ")} LIMIT ${most + 1}) AS found`;
+    this.db.dialect.indexStats!.check(index, this.rangeConds, most, async (tx) => Number((await tx.all(sql, params))[0]!.n));
+  }
+
   /** `skip`: leaves out as many documents from the start, instead of those up to a cursor. `later`: more of a query that ran already. */
   private async run(opts: { limit?: number; cursor?: string | null; endCursor?: string | null; skip?: number; later?: boolean }) {
     if (this.search) return this.runSearch(this.search, opts);
@@ -796,11 +906,21 @@ class QueryImpl {
       const cursor = cond.op !== "eq" && (cond.op.startsWith("g") === asc ? opts.cursor : opts.endCursor);
       where.push(`${cursor && d.name === "sqlite" ? "+" : ""}${this.condSql(cond, params)}`);
     }
+    if (opts.limit === undefined) where.push(...this.otherEnd());
     const compiler = new ExprCompiler(d, params);
-    for (const f of this.filters) where.push(compiler.bool(f));
+    const aside = this.filtersAside();
+    for (const f of this.filters) {
+      if (!aside) where.push(compiler.bool(f));
+      // Written like this, Postgres can't look it up in an index.
+      else for (const e of conditionsIn(f)) where.push(aside.fields.has(asCond(e)[0]?.field ?? "") ? `COALESCE(${compiler.bool(e)}, FALSE)` : compiler.bool(e));
+    }
 
     const keys = this.keys().map((k, i) => ({ ...k, alias: `k${i}` }));
-    const select = keys.map((k) => `${k.sql} AS ${k.alias}`).join(", ");
+    // On Postgres, keyAt() finds these in the document. As columns, it would unpack every large document that matches for them
+    // before it sorts, also those past the LIMIT. Only where the parts of a UNION ALL are sorted by them they have to be columns.
+    const inDoc = (k: Key) => d.name === "postgres" && k.kind === "json";
+    const columns = (of: typeof keys) => of.map((k) => `${k.sql} AS ${k.alias}`).join(", ");
+    const select = columns(keys.filter((k) => !inDoc(k)));
     // A field pinned by q.eq() is the same in every row, so it can't change the order; leaving it
     // out lets the planner read the index in order (with it SQLite sorts the rows instead).
     const pinned = new Set(this.rangeConds.filter((c) => c.op === "eq").map((c) => c.field));
@@ -837,15 +957,15 @@ class QueryImpl {
     const inOrder = (by: "sql" | "alias", fixed = 0) => ` ORDER BY ${ordering.slice(fixed).map((k) => `${k[by]} ${dir}`).join(", ")}`;
     const sorted = (by: "sql" | "alias", fixed = 0) =>
       `${inOrder(by, fixed)}${limit === undefined ? "" : ` LIMIT ${Math.floor(limit)}${skip ? ` OFFSET ${skip}` : ""}`}`;
-    const rows = (range?: Part) =>
-      `SELECT id, ct, doc, ${select} FROM documents WHERE ${[...where, ...(range ? [range.sql] : [])].join(" AND ")}${sorted("sql", range?.fixed)}`;
+    const rows = (range?: Part, selected = select) =>
+      `SELECT id, ct, doc, ${selected} FROM documents WHERE ${[...where, ...(range ? [range.sql] : [])].join(" AND ")}${sorted("sql", range?.fixed)}`;
     let sql: string;
     if (ranges.length > 1 && d.name !== "mysql") {
       const each = [...params];
       params.splice(0, params.length, ...ranges.flatMap((r) => [...each, ...r.params]));
       if (d.name === "postgres") {
         // Given an OR, Postgres reads the index from its start on every page. Read apart, each range starts at its key.
-        sql = `SELECT * FROM (${ranges.map((r) => `(${rows(r)})`).join(" UNION ALL ")}) AS ranges${sorted("alias")}`;
+        sql = `SELECT * FROM (${ranges.map((r) => `(${rows(r, columns(keys))})`).join(" UNION ALL ")}) AS ranges${sorted("alias")}`;
       } else {
         // SQLite answers a UNION ALL one part after the other and stops at the LIMIT, so stretches past the end of the
         // page aren't read. The LIMIT in each part keeps its ORDER BY, which SQLite may drop from a subquery without one.
@@ -864,7 +984,7 @@ class QueryImpl {
       // Sorted by every key: Postgres knows that = leaves a field one value, but not that IS NULL does.
       const inOrder = `ORDER BY ${keys.map((k) => `${k.sql} ${dir}`).join(", ")} LIMIT ${Math.floor(limit!)}`;
       const apart = picks.flatMap((pick) =>
-        stretches.map((r) => `(SELECT id, ct, doc, ${select} FROM documents WHERE ${[...where.map((w) => pick.get(w) ?? w), r.sql].filter(Boolean).join(" AND ")} ${inOrder})`),
+        stretches.map((r) => `(SELECT id, ct, doc, ${columns(keys)} FROM documents WHERE ${[...where.map((w) => pick.get(w) ?? w), r.sql].filter(Boolean).join(" AND ")} ${inOrder})`),
       );
       sql = `SELECT * FROM (${apart.join(" UNION ALL ")}) AS ranges${sorted("alias")}`;
       params.splice(0, params.length, ...picks.flatMap(() => stretches.flatMap((r) => [...shared, ...r.params])));
@@ -883,13 +1003,16 @@ class QueryImpl {
     // Looked up by a field, the index leaves few documents for the filter: nothing to warn about. Awaited all the same, so
     // that every read takes as many turns: reads side by side end in the order they began.
     await this.db.checkPlan(sql, params, this.table, opts.later || index?.fields.length ? [] : this.filters);
+    const began = aside ? unguardedNow() : 0;
     const raw = await this.rows(sql, params, index?.name, choose);
+    if (aside && unguardedNow() - began > SLOW_MS) this.checkFound(aside);
     const docs = raw.map((row) => ({ _id: row.id, _creationTime: Number(row.ct), ...d.parseDoc(row.doc) }) as Doc);
     // Only the last row's key is ever needed (for a cursor or the read window), so keys are decoded
     // on demand rather than for every row: a full scan would otherwise build one array per document.
     const keyAt = (i: number): unknown[] => {
       if (this.sortField) return ["search", skip + i + 1];
       return keys.map((k) => {
+        if (inDoc(k)) return storedAt(docs[i]!, k.field!);
         const value = raw[i]![k.alias];
         if (k.kind === "ct") return Number(value);
         // Databases sort a missing field apart from a JSON null, but drivers return null for both.
@@ -1072,6 +1195,39 @@ class QueryImpl {
 
   async collect(): Promise<Doc[]> {
     return (await this.run({})).docs;
+  }
+
+  /**
+   * How many documents .collect() would return, counted by the database instead of loaded. In everything else it's like
+   * .collect(): they count towards the read limit, and the same writes re-run a live query.
+   */
+  async count(): Promise<number> {
+    // A search returns 1,024 documents at most: few enough to load.
+    if (this.search || this.sortField) return (await this.collect()).length;
+    const { dialect: d, budget } = this.db;
+    const params: unknown[] = [];
+    const where = [`tbl = ${tableLiteral(this.table)}`, ...this.rangeConds.map((c) => this.condSql(c, params)), ...this.otherEnd()];
+    const compiler = new ExprCompiler(d, params);
+    // Both as in run(): what Postgres shouldn't look up in an index is written so that it can't, and one more than the call may
+    // still read is enough to know it's over.
+    const aside = this.filtersAside();
+    for (const e of aside ? this.filters.flatMap(conditionsIn) : this.filters) {
+      const sql = compiler.bool(e);
+      where.push(aside?.fields.has(asCond(e)[0]?.field ?? "") ? `COALESCE(${sql}, FALSE)` : sql);
+    }
+    const left = budget?.readsLeft() ?? Infinity;
+    const matches = `FROM documents WHERE ${where.join(" AND ")}`;
+    const sql = left === Infinity ? `SELECT COUNT(*) AS n ${matches}` : `SELECT COUNT(*) AS n FROM (SELECT 1 ${matches} LIMIT ${left + 1}) AS matches`;
+    const index = this.indexToRead(false);
+    const choose = !index && d.indexedBy && this.filters.length ? shorterWay(d, () => this.waysToRead(undefined), sql, params, null, false) : undefined;
+    await this.db.checkPlan(sql, params, this.table, index?.fields.length ? [] : this.filters);
+    const began = aside ? unguardedNow() : 0;
+    const [row] = await this.rows(sql, params, index?.name, choose);
+    if (aside && unguardedNow() - began > SLOW_MS) this.checkFound(aside);
+    const n = Number(row!.n);
+    budget?.read(n);
+    this.recordRead({ keys: [] });
+    return n;
   }
 
   async take(n: number): Promise<Doc[]> {
@@ -1371,6 +1527,19 @@ export class DatabaseImpl {
       const scanned = await d.scanVectors(this.tx, { name: vectorIndexName(t, index.name), vector: vector as number[], limit: limit as number, filter });
       if (scanned) return scanned;
     }
+    if (match && d.name === "postgres") {
+      const any = (f: VectorFilter): { field: string; value: unknown }[] => (f.op === "eq" ? [f] : f.args.flatMap(any));
+      const rows = await searchFiltered(this.tx, {
+        name: t,
+        table: this.tableDef(t),
+        index,
+        vector: vector as number[],
+        limit: limit as number,
+        any: any(match),
+        filter: { sql: conds.at(-1)!, params: params.slice(1) },
+      });
+      return { results: Promise.resolve(rows.map((row) => ({ _id: row.id, _score: 1 - Number(row.distance) }))) };
+    }
     params.push(params[0]); // the distance again, for ORDER BY
     await d.vectorSetup?.(this.tx, limit as number);
     const rows = await this.tx.all(
@@ -1440,7 +1609,10 @@ export class DatabaseImpl {
 
   private async loadRaw(id: string): Promise<{ table: string; doc: Doc } | null> {
     const row = await this.tx.get("SELECT id, tbl, ct, doc FROM documents WHERE id = ?", [id]);
-    if (!row) return null;
+    return row && this.rawOf(row);
+  }
+
+  private rawOf(row: Row): { table: string; doc: Doc } {
     return { table: row.tbl, doc: { _id: row.id, _creationTime: Number(row.ct), ...this.dialect.parseDoc(row.doc) } };
   }
 
@@ -1475,8 +1647,29 @@ export class DatabaseImpl {
     const raw = await this.loadRaw(docId);
     this.budget?.read(raw ? 1 : 0);
     if (raw && table && raw.table !== table) throw new OnebaseError(`db.get("${args[0]}", id): "${docId}" is a "${raw.table}" document.`);
-    // Another component's (or the app's) documents don't exist as far as this scope is concerned.
+    return this.owned(raw);
+  }
+
+  /** Another component's (or the app's) documents don't exist as far as this scope is concerned. */
+  private owned(raw: { table: string; doc: Doc } | null): Doc | null {
     return raw && this.scope.owns(raw.table) ? raw.doc : null;
+  }
+
+  /**
+   * For built-in auth: a row of `table`, and the user it belongs to as get() gives it, or null.
+   * On Postgres that's one trip to the database instead of two. The document's columns keep their names
+   * there, so none of `columns` may be called one of those.
+   */
+  async rowAndUser(table: "_auth_sessions" | "_auth_accounts", columns: string[], where: string, params: unknown[]): Promise<{ row: Row; user: Doc | null } | null> {
+    if (this.dialect.name !== "postgres") {
+      const row = await this.tx.get(`SELECT ${columns.join(", ")} FROM ${table} WHERE ${where}`, params);
+      return row && { row, user: await this.get(row.user_id) };
+    }
+    const row = await this.tx.get(
+      `SELECT d.id, d.tbl, d.ct, d.doc, a.* FROM (SELECT ${columns.join(", ")} FROM ${table} WHERE ${where}) a LEFT JOIN documents d ON d.id = a.user_id`,
+      params,
+    );
+    return row && { row, user: this.owned(row.id === null ? null : this.rawOf(row)) };
   }
 
   query(table: unknown) {
@@ -1577,11 +1770,18 @@ export class DatabaseImpl {
     await this.writeDoc(table, doc, this.patched(table, doc, rest[1]));
   }
 
-  /** patch() of a document that holds totals, saying which item came and went (see totals.ts). */
-  async patchTotals(id: string, value: unknown, items: ItemChange): Promise<void> {
+  /**
+   * patch() of a document that holds totals, saying which item came and went (see totals.ts). For
+   * several at once it's written once, and told as one write for each, as if they came one by one.
+   */
+  async patchTotals(id: string, value: unknown, items: ItemChange | ItemChange[]): Promise<void> {
     await this.patch(id, value);
     const write = this.writes?.findLast((w) => w.id === id);
-    if (write) write.items = items;
+    if (!write) return;
+    const [first, ...rest] = Array.isArray(items) ? items : [items];
+    write.items = first;
+    const { table, before, after } = write;
+    for (const more of rest) this.writes!.push({ table, id, before, after, items: more });
   }
 
   async replace(...args: unknown[]): Promise<void> {
@@ -1704,6 +1904,9 @@ export function wantedIndexes(dialect: Dialect, schema: SchemaDefinition<any> | 
     for (const index of ((def as any).vectorIndexes ?? []) as VectorIndexDef[]) {
       const name = vectorIndexName(table, index.name);
       wanted.set(name, dialect.vectorIndex(name, table, index));
+      for (const filter of dialect.name === "postgres" ? vectorFilterIndexes(table, def as any, index) : []) {
+        wanted.set(filter.name, { def: filter.sql, create: [filter.sql] });
+      }
     }
   }
   return wanted;

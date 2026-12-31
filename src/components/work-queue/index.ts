@@ -9,6 +9,7 @@
 
 import type { FunctionHandle, FunctionReference } from "../../api";
 import { componentServer, defineComponent, splitMountOptions, type ComponentFn, type Mount, type MountOptions } from "..";
+import { CLEANUP_MS, deletePortion, PORTION_PAUSE_MS } from "../portions";
 import { defineSchema, defineTable, type DataModelFromSchema } from "../../schema";
 import { paginationOptsValidator } from "../../server";
 import { v, type AnyValidator, type GenericId, type Validator } from "../../values";
@@ -219,6 +220,27 @@ const runAction = internalAction({
   },
 });
 
+/** Deletes a portion of the items that finished too long ago, and has the next one follow until `until` while there are more. */
+async function forgetOld(ctx: Ctx, until: number) {
+  const before = Date.now() - (ctx.config.retentionMs ?? 7 * DAY);
+  const more = await deletePortion(ctx.db, async (n) => {
+    for (const s of ["succeeded", "failed", "canceled"]) {
+      const old = await ctx.db.query("items").withIndex("by_state_finishedAt", (q: any) => q.eq("state", s).lt("finishedAt", before)).take(n);
+      if (old.length) return old;
+    }
+    return [];
+  });
+  if (more) await ctx.scheduler.runAfter(PORTION_PAUSE_MS, forget, { until });
+}
+
+const forget = internalMutation({
+  args: { until: v.number() },
+  handler: async (ctx, { until }) => {
+    if (Date.now() < until) await forgetOld(ctx, until);
+    return null;
+  },
+});
+
 /** Every minute: fails attempts that ran too long (say, on an instance that went away) and forgets old items. */
 const sweep = internalMutation({
   args: {},
@@ -232,14 +254,7 @@ const sweep = internalMutation({
     for (const item of running) {
       if ((item.startedAt ?? 0) < now - timeout) await finish(ctx, item, { ok: false, error: `Timed out after ${Math.round(timeout / 1000)}s.` });
     }
-    const before = now - (ctx.config.retentionMs ?? 7 * DAY);
-    for (const s of ["succeeded", "failed", "canceled"] as const) {
-      const old = await ctx.db
-        .query("items")
-        .withIndex("by_state_finishedAt", (q) => q.eq("state", s).lt("finishedAt", before))
-        .take(500);
-      for (const item of old) await ctx.db.delete(item._id);
-    }
+    await forgetOld(ctx, now + CLEANUP_MS);
     await wake(ctx, now);
     return null;
   },
@@ -327,7 +342,7 @@ const list = query({
 export const definition = defineComponent({
   name: "workQueue",
   schema,
-  functions: { enqueueAction, enqueueMutation, cancel, status, list, pump, runAction, runMutation, runningItem, complete, sweep },
+  functions: { enqueueAction, enqueueMutation, cancel, status, list, pump, runAction, runMutation, runningItem, complete, sweep, forget },
   checkConfig: (config: Config) => {
     const n = parallelism(config);
     if (!Number.isInteger(n) || n < 1 || n > 1000) throw new Error("workQueue(): maxParallelism must be a whole number from 1 to 1000.");

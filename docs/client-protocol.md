@@ -17,8 +17,9 @@ anything else on every (re)connect: the server runs subscriptions under the iden
 when they (re)start.
 
 The server closes idle connections after 120 seconds, so a client pings (WebSocket ping frames
-are fine; the server answers them) at least once a minute, reconnects with backoff, and
-re-sends its auth token, subscriptions and queued calls in that order.
+are fine; the server answers them) at least once a minute, reconnects with backoff (after
+the first tries at random moments, or all clients return at once), and re-sends its auth token,
+subscriptions and queued calls in that order.
 
 A client that can't send ping frames, like a browser, can find out whether an open connection
 still works with `{ "type": "sub", "id": 0, "path": "" }`: every server answers it with an error
@@ -26,7 +27,10 @@ for `id` 0. The answer comes after anything already on its way, which can take a
 
 A client that reads more slowly than its live queries change doesn't get every result in between:
 while messages to it are waiting to be sent, the server keeps only the newest result of each query
-and sends it once the client has caught up. Results never go backwards, and an answer to a call
+and sends it once the client has caught up. When connections hold much of the server's memory (see
+[Small servers](./deployment.md#small-servers)), that includes a client that hasn't read the last
+results yet. The server finds out with a WebSocket ping, whose payload the pong must repeat;
+WebSocket libraries do that by themselves. Results never go backwards, and an answer to a call
 never arrives before the updates that came ahead of it.
 
 It closes the connection of a client that stops reading in three cases: more than 16 MB is waiting

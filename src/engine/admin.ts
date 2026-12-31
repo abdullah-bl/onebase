@@ -92,6 +92,9 @@ const HTML = (version: string, font?: string) => `<!doctype html>
 
 type Handler = (body: any) => Promise<unknown> | unknown;
 
+/** What may wait for a slow reader of the event stream, in bytes. */
+const MAX_UNREAD_EVENTS = 256 * 1024;
+
 /** A pending job this late means the scheduler isn't keeping up (or nothing is running it). */
 const OVERDUE_MS = 60_000;
 
@@ -141,11 +144,14 @@ export function createAdmin(opts: {
   const json = (body: unknown, status = 200, headers: Record<string, string> = {}) =>
     new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...headers } });
 
-  const tableCounts = () =>
-    runtime.adminRead(async (_db, tx) => {
-      const rows = await tx.all("SELECT tbl, COUNT(*) AS n FROM documents GROUP BY tbl");
-      return new Map(rows.map((r) => [r.tbl as string, Number(r.n)]));
-    });
+  const tableCounts = async () => {
+    const rows = await runtime.adminCount("SELECT tbl, COUNT(*) AS n FROM documents GROUP BY tbl");
+    return new Map(rows.map((r) => [r.tbl as string, Number(r.n)]));
+  };
+  const jobCounts = async (): Promise<Record<string, number>> => {
+    const rows = await runtime.adminCount("SELECT state, COUNT(*) AS n FROM _scheduled GROUP BY state");
+    return Object.fromEntries(rows.map((r) => [r.state, Number(r.n)]));
+  };
 
   const tables = async () => {
     const counts = await tableCounts();
@@ -218,8 +224,8 @@ export function createAdmin(opts: {
     overview: async () => {
       const mem = process.memoryUsage();
       const t = await tables();
-      const files = await runtime.adminRead(async (_db, tx) => tx.get("SELECT COUNT(*) AS n, COALESCE(SUM(size), 0) AS bytes FROM _storage"));
-      const jobs = await runtime.adminRead(async (_db, tx) => tx.all("SELECT state, COUNT(*) AS n FROM _scheduled GROUP BY state"));
+      const [files] = await runtime.adminCount("SELECT COUNT(*) AS n, COALESCE(SUM(size), 0) AS bytes FROM _storage");
+      const jobs = await jobCounts();
       return {
         version: opts.version,
         instanceId: runtime.instanceId,
@@ -233,7 +239,7 @@ export function createAdmin(opts: {
           return acc;
         }, {}),
         crons: runtime.cronJobs.length,
-        jobs: Object.fromEntries(jobs.map((j) => [j.state, Number(j.n)])),
+        jobs,
         connections: runtime.stats.connections,
         subscriptions: runtime.stats.subscriptions(),
         totals: runtime.calls.totals,
@@ -260,7 +266,11 @@ export function createAdmin(opts: {
     replace: ({ id, doc }) => runtime.adminWrite((db) => db.replace(id, doc)),
     delete: ({ ids }) =>
       runtime.adminWrite(async (db) => {
-        for (const id of Array.isArray(ids) ? ids : [ids]) await db.delete(id);
+        const all: string[] = Array.isArray(ids) ? ids : [ids];
+        const once = [...new Set(all)];
+        await Promise.all(once.map((id) => db.delete(id)));
+        // One that was given twice is gone by now, which is an error, as always.
+        if (once.length < all.length) await db.delete(all.find((id, i) => all.indexOf(id) !== i));
         return null;
       }),
 
@@ -272,7 +282,7 @@ export function createAdmin(opts: {
       for (;;) {
         const n = await runtime.adminWrite(async (db) => {
           const docs = await db.query(table).take(500);
-          for (const doc of docs) await db.delete(doc._id);
+          await Promise.all(docs.map((doc) => db.delete(doc._id)));
           return docs.length;
         });
         deleted += n;
@@ -349,14 +359,13 @@ export function createAdmin(opts: {
     scheduler: async () => {
       const now = Date.now();
       const summary = await runtime.adminRead(async (_db, tx) => {
-        const states = await tx.all("SELECT state, COUNT(*) AS n FROM _scheduled GROUP BY state");
         const overdue = await tx.get("SELECT COUNT(*) AS n, MIN(run_at) AS oldest FROM _scheduled WHERE state = 'pending' AND run_at < ?", [now - OVERDUE_MS]);
         const upcoming = await tx.all("SELECT id, fn, run_at FROM _scheduled WHERE state = 'pending' ORDER BY run_at LIMIT 6");
         const failed = await tx.all("SELECT fn, run_at, error FROM _scheduled WHERE state = 'failed' ORDER BY run_at DESC LIMIT 1");
-        return { states, overdue, upcoming, failed };
+        return { overdue, upcoming, failed };
       });
       return {
-        jobs: Object.fromEntries(summary.states.map((j) => [j.state, Number(j.n)])),
+        jobs: await jobCounts(),
         overdue: { count: Number(summary.overdue?.n ?? 0), oldest: summary.overdue?.oldest ? Number(summary.overdue.oldest) : null },
         upcoming: summary.upcoming.map((j) => ({ id: j.id, fn: j.fn, runAt: Number(j.run_at) })),
         lastFailed: summary.failed[0] ? { fn: summary.failed[0].fn, runAt: Number(summary.failed[0].run_at), error: summary.failed[0].error } : null,
@@ -401,13 +410,22 @@ export function createAdmin(opts: {
       }),
   };
 
-  /** Server-sent events: each call, each commit (tables touched) and stats every few seconds. */
+  /**
+   * Server-sent events: each call, each commit (tables touched) and stats every few seconds.
+   * A reader too slow for all of it misses calls and stats, so that they don't pile up in memory;
+   * the tables that changed meanwhile are sent once it has caught up.
+   */
   const events = (req: Request) => {
     const encoder = new TextEncoder();
     let cleanup = () => {};
+    const missed = new Set<string>();
     const stream = new ReadableStream<Uint8Array>({
       start(controller) {
         const send = (event: string, data: unknown) => {
+          if (controller.desiredSize! <= 0) {
+            if (event === "commit") for (const table of (data as { tables: string[] }).tables) missed.add(table);
+            return;
+          }
           try {
             controller.enqueue(encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`));
           } catch {
@@ -448,10 +466,15 @@ export function createAdmin(opts: {
         });
         stats();
       },
+      pull(controller) {
+        if (!missed.size) return;
+        controller.enqueue(encoder.encode(`event: commit\ndata: ${JSON.stringify({ tables: [...missed] })}\n\n`));
+        missed.clear();
+      },
       cancel() {
         cleanup();
       },
-    });
+    }, { highWaterMark: MAX_UNREAD_EVENTS, size: (chunk) => chunk!.byteLength });
     return new Response(stream, {
       headers: { "Content-Type": "text/event-stream", "Cache-Control": "no-store", Connection: "keep-alive", "X-Accel-Buffering": "no" },
     });
@@ -478,7 +501,7 @@ export function createAdmin(opts: {
   /** GET /_admin/api/metrics: counters and gauges in the Prometheus text format. */
   const metrics = async () => {
     watchLag();
-    const jobs = await runtime.adminRead(async (_db, tx) => tx.all("SELECT state, COUNT(*) AS n FROM _scheduled GROUP BY state"));
+    const jobs = await jobCounts();
     const sync = runtime.stats.sync();
     const lines: string[] = [];
     const add = (name: string, type: "counter" | "gauge", help: string, value: number, labels = "") => {
@@ -495,7 +518,7 @@ export function createAdmin(opts: {
     add("call_errors_total", "counter", "Function calls that failed.", runtime.calls.totals.errors);
     add("query_runs_total", "counter", "Runs of live and cached queries.", sync.runs);
     add("query_background_runs_total", "counter", "Live-query re-runs done after the write that caused them had returned.", sync.background);
-    add("query_worker_runs_total", "counter", "Live-query re-runs done on a query worker thread (ONEBASE_QUERY_WORKERS).", runtime.queryWorkerRuns);
+    add("query_worker_runs_total", "counter", "Queries run on a query worker thread: slow ones and re-runs of live ones (ONEBASE_QUERY_WORKERS).", runtime.queryWorkerRuns);
     add("query_workers", "gauge", "Query worker threads running now.", runtime.queryPool?.size ?? 0);
     add("queries_shared_total", "counter", "Per-user live queries merged into one shared between users.", sync.shared);
     add("queries_split_total", "counter", "Shared live queries split per user after reading the caller's identity.", sync.split);
@@ -507,8 +530,7 @@ export function createAdmin(opts: {
     add("event_loop_lag_seconds", "gauge", "Longest the server's thread was held up since the last scrape.", lagMax / 1000);
     lagMax = 0;
     for (const state of ["pending", "running", "failed"]) {
-      const n = Number(jobs.find((j) => j.state === state)?.n ?? 0);
-      add("scheduled_jobs", "gauge", "Scheduled jobs by state.", n, `{state="${state}"}`);
+      add("scheduled_jobs", "gauge", "Scheduled jobs by state.", jobs[state] ?? 0, `{state="${state}"}`);
     }
     return new Response(lines.join("\n") + "\n", { headers: { "Content-Type": "text/plain; version=0.0.4; charset=utf-8", "Cache-Control": "no-store" } });
   };

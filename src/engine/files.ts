@@ -5,7 +5,9 @@ import { join } from "node:path";
 import { OnebaseError } from "./database";
 import { newId } from "./dialect";
 import { describeFullDisk, diskRoom, StorageFullError } from "./disk";
-import type { Exec } from "./driver";
+import { envNumber, type Exec } from "./driver";
+import { resign } from "./s3-url";
+import { unguardedFetch } from "./guard";
 
 /** `sha256` is null for a file uploaded straight to the bucket (`generateUploadUrl({ direct: true })`): the server never saw its bytes. */
 export type FileMetadata = { _id: string; _creationTime: number; sha256: string | null; size: number; contentType: string | null };
@@ -17,14 +19,15 @@ export interface BlobBackend {
   readonly description: string;
   /** Its files are on another machine: deleting one takes a while, and may fail. */
   readonly remote?: boolean;
-  put(id: string, body: ReadableStream<Uint8Array>, contentType: string | null): Promise<void>;
+  /** `size`: how many bytes `body` has, when that's known beforehand. */
+  put(id: string, body: ReadableStream<Uint8Array>, contentType: string | null, size?: number): Promise<void>;
   /**
    * The file as a Blob of its size and `contentType`. It has to survive postMessage: actions run on
    * worker threads (see action-pool.ts). Throws when the bytes can't be read.
    */
   get(id: string, contentType: string | null): Promise<Blob>;
   /** Response for GET /api/storage/<id>. */
-  serve(id: string, meta: FileMetadata): Response;
+  serve(id: string, meta: FileMetadata, request?: Request): Response;
   remove(id: string): Promise<void>;
   /** Size and type of the stored bytes, or null when there are none. */
   stat(id: string): Promise<BlobStat | null>;
@@ -141,6 +144,17 @@ export class LocalBlobs implements BlobBackend {
   }
 }
 
+/** For this long everyone gets the same link to a file in S3, so that browsers find the file in their cache ($ONEBASE_FILE_LINK_HOURS). */
+const LINK_HOURS = 12;
+/** How long a link works at least: for this long after those hours. A redirect to it is cached for a little less. */
+const LINK_SECONDS = 3600;
+/** S3 takes no link that works for more than 7 days. */
+const MAX_LINK_HOURS = 7 * 24 - 1;
+/** What Bun's S3 client may keep of an upload: five parts of 5 MB. A smaller one it keeps whole, to send it again if S3 is busy. */
+const S3_BUFFER = 25 * 1024 * 1024;
+/** The largest object that S3 takes in one request. */
+const S3_MAX_PUT = 5_000_000_000;
+
 /** Reading a file from S3 fails once the store has sent nothing for this long. */
 const S3_STALL_MS = 30_000;
 
@@ -190,7 +204,7 @@ export async function postableBlob(blob: Blob): Promise<Blob> {
   }
 }
 
-export type S3Location = { client: InstanceType<typeof Bun.S3Client>; bucket: string; prefix: string; description: string };
+export type S3Location = { client: InstanceType<typeof Bun.S3Client>; bucket: string; prefix: string; description: string; secretAccessKey?: string };
 
 /**
  * Parses s3://bucket/prefix. Credentials and endpoint come from the usual env vars
@@ -205,26 +219,35 @@ export function parseS3Url(url: string): S3Location {
   const bucket = u.hostname;
   const path = u.pathname.replace(/^\/+|\/+$/g, "");
   const prefix = path ? `${path}/` : "";
+  const secretAccessKey = q("secretAccessKey") ?? env.S3_SECRET_ACCESS_KEY ?? env.AWS_SECRET_ACCESS_KEY;
   const client = new Bun.S3Client({
     bucket,
     endpoint: q("endpoint") ?? env.S3_ENDPOINT ?? env.AWS_ENDPOINT_URL_S3 ?? env.AWS_ENDPOINT_URL,
     region: q("region") ?? env.S3_REGION ?? env.AWS_REGION,
     accessKeyId: q("accessKeyId") ?? env.S3_ACCESS_KEY_ID ?? env.AWS_ACCESS_KEY_ID,
-    secretAccessKey: q("secretAccessKey") ?? env.S3_SECRET_ACCESS_KEY ?? env.AWS_SECRET_ACCESS_KEY,
+    secretAccessKey,
   });
-  return { client, bucket, prefix, description: `s3://${bucket}/${prefix}` };
+  return { client, bucket, prefix, description: `s3://${bucket}/${prefix}`, secretAccessKey };
 }
 
 /**
  * Files in any S3-compatible store (AWS S3, R2, MinIO, B2, Spaces, Wasabi…). Downloads redirect to
- * short-lived presigned URLs, and direct uploads PUT to presigned URLs, so bytes don't pass through
- * the server. Only plain S3 calls are used: PUT, GET, HEAD and DELETE of single objects.
+ * presigned URLs that work for some hours, and direct uploads PUT to presigned URLs, so bytes don't pass
+ * through the server. Only plain S3 calls are used: PUT, GET, HEAD and DELETE of single objects.
  */
 export class S3Blobs implements BlobBackend {
   readonly remote = true;
+  /** 0: a new link each time. */
+  private readonly sameLinkSeconds = Math.floor(Math.min(envNumber("ONEBASE_FILE_LINK_HOURS") ?? LINK_HOURS, MAX_LINK_HOURS) * 3600);
+  /** What Bun's client may hold for the uploads going on. */
+  private buffered = 0;
+  /** Whether the store takes uploads as they come. */
+  private streams = true;
+  /** `memory`: how much of that there may be, in bytes. Uploads beyond it go to S3 as they come. */
   constructor(
     private readonly loc: S3Location,
     private readonly stallMs = S3_STALL_MS,
+    private readonly memory = Infinity,
   ) {}
   get description() {
     return this.loc.description;
@@ -232,8 +255,28 @@ export class S3Blobs implements BlobBackend {
   private key(id: string) {
     return this.loc.prefix + checkId(id);
   }
-  async put(id: string, body: ReadableStream<Uint8Array>, contentType: string | null) {
-    await this.loc.client.write(this.key(id), new Response(body), contentType ? { type: contentType } : undefined);
+  async put(id: string, body: ReadableStream<Uint8Array>, contentType: string | null, size?: number) {
+    const holds = Math.min(size ?? Infinity, S3_BUFFER);
+    // S3 has to know the size beforehand. Without it, Bun's client collects parts.
+    if (size && size <= S3_MAX_PUT && this.streams && this.buffered + holds > this.memory) return this.stream(id, body, contentType, size);
+    this.buffered += holds;
+    try {
+      await this.loc.client.write(this.key(id), new Response(body), contentType ? { type: contentType } : undefined);
+    } finally {
+      this.buffered -= holds;
+    }
+  }
+  /** Sends an upload on as it comes, in one request like a direct upload's, and keeps nothing of it. So it can't be sent again if S3 refuses it. */
+  private async stream(id: string, body: ReadableStream<Uint8Array>, contentType: string | null, size: number) {
+    const url = this.loc.client.presign(this.key(id), { method: "PUT", expiresIn: 24 * 3600 });
+    const headers = { "Content-Length": String(size), ...(contentType ? { "Content-Type": contentType } : {}) };
+    const res = await unguardedFetch(url, { method: "PUT", headers, body, duplex: "half", redirect: "manual" } as RequestInit);
+    if (res.ok) return;
+    const said = (await res.text()).slice(0, 300);
+    // It may be busy, or the client was too slow for it. Anything else may mean that this store doesn't take uploads so: the next ones go through Bun's client again.
+    const passes = [408, 429, 500, 502, 503, 504].includes(res.status) || /RequestTimeout|IncompleteBody/.test(said);
+    if (!passes) this.streams = false;
+    throw new Error(`${this.description} answered an upload with ${res.status}: ${said}`);
   }
   /**
    * Reads the whole file into memory. Bun's own S3 file would read it lazily, but it isn't a Blob
@@ -247,16 +290,31 @@ export class S3Blobs implements BlobBackend {
       throw new OnebaseError(`Couldn't read file "${id}" from ${this.description}: ${(err as Error).message}`, "A stored file couldn't be read.");
     }
   }
-  serve(id: string, meta: FileMetadata) {
+  serve(id: string, meta: FileMetadata, request?: Request) {
     // The type and disposition the bucket answers with are pinned here (response-content-type /
     // response-content-disposition, plain S3 GET parameters), not taken from the stored object:
     // a client that uploaded directly chose the object's own Content-Type.
     const url = this.loc.client.presign(this.key(id), {
-      expiresIn: 3600,
+      expiresIn: LINK_SECONDS,
       type: singleType(meta.contentType) ? meta.contentType! : "application/octet-stream",
       ...(isInline(meta.contentType) ? {} : { contentDisposition: "attachment" }),
     });
-    return new Response(null, { status: 302, headers: { Location: url, "Cache-Control": "private, max-age=3000" } });
+    // Asked for with CORS (fetch, <img crossorigin>), a file has a link of its own: S3 only sends the CORS headers when it's asked
+    // that way, and a browser would take the copy without them from its cache, and fail.
+    const cors = request?.headers.get("Sec-Fetch-Mode") === "cors" || Boolean(request?.headers.has("Origin"));
+    return new Response(null, {
+      status: 302,
+      headers: { Location: this.lasting(url, cors) ?? url, "Cache-Control": "private, max-age=3000", Vary: "Origin, Sec-Fetch-Mode" },
+    });
+  }
+  /** `url` as everyone gets it for some hours: signed when they began, and valid for LINK_SECONDS after they end. */
+  private lasting(url: string, cors: boolean): string | null {
+    const { sameLinkSeconds } = this;
+    if (!sameLinkSeconds || !this.loc.secretAccessKey) return null;
+    const began = Math.floor(Date.now() / 1000 / sameLinkSeconds) * sameLinkSeconds;
+    const seconds = sameLinkSeconds + LINK_SECONDS;
+    // Signed a second earlier, it's another link.
+    return resign(url, this.loc.secretAccessKey, (cors ? began - 1 : began) * 1000, seconds, `private, max-age=${seconds}, immutable`);
   }
   async remove(id: string) {
     await this.loc.client.delete(this.key(id));
@@ -344,8 +402,8 @@ export class FileStore {
     return (await tx.run("DELETE FROM _upload_tokens WHERE token = ?", [token])).changes > 0;
   }
 
-  /** Streams the body to the backend, hashing it on the way (never buffers the whole file). */
-  async write(body: ReadableStream<Uint8Array>, contentType: string | null, id: string = newId("_storage")): Promise<FileMetadata> {
+  /** Streams the body to the backend, hashing it on the way (never buffers the whole file). `length`: its size, if known. */
+  async write(body: ReadableStream<Uint8Array>, contentType: string | null, id: string = newId("_storage"), length?: number): Promise<FileMetadata> {
     const hasher = new Bun.CryptoHasher("sha256");
     let size = 0;
     const counted = body.pipeThrough(
@@ -358,7 +416,7 @@ export class FileStore {
       }),
     );
     try {
-      await this.backend.put(id, counted, contentType || null);
+      await this.backend.put(id, counted, contentType || null, length);
     } catch (err) {
       // Say, the upload went over the size limit or the client went away: drop what was written.
       await this.backend.remove(id).catch(() => {});

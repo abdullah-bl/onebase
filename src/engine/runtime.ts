@@ -11,20 +11,21 @@ import { OneBaseError, describeValue, isPlainObject, validate, type AnyValidator
 import { ActionPool, defaultActionWorkers, defaultWorkerEntry } from "./action-pool";
 import { AfterCommit } from "./after-commit";
 import { documentsPage, readsWholeTable, type DocumentsArgs } from "./admin-documents";
-import { defaultQueryWorkers, QUERY_WORKERS_AFTER_MS, QueryPool, type QueryOutcome } from "./query-pool";
+import { defaultQueryWorkers, QUERY_WORKERS_AFTER_MS, QueryPool, SLOW_QUERY_MS, type QueryOutcome } from "./query-pool";
 import type { CodeSource } from "./action-wire";
 import { checkArgs, checkReturn, indexCode, lookupFunction, lookupRoute, type MountCode } from "./code";
 import { buildCatalog, covers, TableScope, tableMount, validatesTable, type Catalog } from "./catalog";
 import { CronRunner } from "./crons";
-import { Scheduler } from "./scheduler";
+import { QueriesAhead, ReadAhead, type EarlyReads } from "./read-ahead";
+import { type DirectJob, Scheduler } from "./scheduler";
 import type { Watchdog } from "./watchdog";
 import { BACKFILL_BATCH, backfilled, coalesce, hookState, readProgress, writeProgress, type HookProgress, type ResolvedHook } from "./hooks";
 import { StorageFullError } from "./disk";
-import { applySchema, DatabaseImpl, newestCreationTime, OnebaseError, readerView, writerView, type ReadSet, type VectorSearchQuery, type Write } from "./database";
+import { applySchema, DatabaseImpl, newestCreationTime, OnebaseError, readerView, shortWrite, writerView, type ReadSet, type VectorSearchQuery, type Write } from "./database";
 import { besideCreation, isIdForTable, newId } from "./dialect";
 import { IndexBuilds } from "./index-build";
 import { Turns } from "./turns";
-import { envNumber, PostgresDriver, savepoint, Semaphore, SerialQueue, SqliteDriver, type Driver, type Exec, type Row } from "./driver";
+import { envNumber, PostgresDriver, savepoint, Semaphore, SerialQueue, SqliteDriver, type Ahead, type Driver, type Exec, type Row } from "./driver";
 import { PostgresIndexes } from "./postgres-indexes";
 import {
   CONFIRMED,
@@ -44,8 +45,9 @@ import { DEFAULT_MAX_BODY_BYTES } from "./http";
 import { addLine, CallLog, callLines, type CallSource } from "./calllog";
 import { CallBudget, DEFAULT_CALL_LIMITS, TimeLimitError, type CallLimits } from "./limits";
 import { MAX_READ_GROUP, ReadGroups } from "./read-groups";
+import { UploadCopies, type Confirming } from "./upload-copies";
 import { currentFunction, installGuards } from "./guard";
-import { AuthError, AuthService, SESSION_PREFIX } from "./auth";
+import { AuthError, AuthService, expired, SESSION_PREFIX } from "./auth";
 import { DeviceService } from "./device";
 import { checkStorage } from "./storage";
 import { compareVersions, compatibleVersions, VERSION } from "../version";
@@ -172,8 +174,8 @@ export type RuntimeOptions = {
   /** The workers' program (default: onebase's own; a binary from `onebase build` has its own). */
   actionWorkerEntry?: string | URL;
   /**
-   * Worker threads that re-run live queries in the background, each with its own read-only
-   * connection (default: $ONEBASE_QUERY_WORKERS, else up to 2, by the machine's cores). 0 keeps
+   * Worker threads that run slow queries and re-run live ones in the background, each with its own
+   * read-only connection (default: $ONEBASE_QUERY_WORKERS, else up to 2, by the machine's cores). 0 keeps
    * every query on the main thread. Only for SQLite on a file, outside dev mode, and code with a
    * `source`. See query-pool.ts.
    */
@@ -184,6 +186,11 @@ export type RuntimeOptions = {
    * worker, even while the first one is still loading the code.
    */
   queryWorkersAfterMs?: number;
+  /**
+   * A query whose runs take this many ms runs on a query worker from then on (default:
+   * $ONEBASE_SLOW_QUERY_MS, else SLOW_QUERY_MS). 0: only background re-runs do.
+   */
+  slowQueryMs?: number;
   /** How much one query or mutation may read and write (default: DEFAULT_CALL_LIMITS). */
   callLimits?: Partial<CallLimits>;
   /** Applies stored environment variables to process.env (default: the process's one). */
@@ -278,7 +285,7 @@ class Deadline {
 
   /** `tx`, refused once the deadline has passed. */
   exec(tx: Exec): Exec {
-    return { all: this.guard(tx.all.bind(tx)), get: this.guard(tx.get.bind(tx)), run: this.guard(tx.run.bind(tx)) };
+    return { all: this.guard(tx.all.bind(tx)), get: this.guard(tx.get.bind(tx)), run: this.guard(tx.run.bind(tx)), early: tx.early && this.guard(tx.early.bind(tx)) };
   }
 }
 
@@ -330,8 +337,8 @@ const FEW_WRITES = 500;
 /** From this many documents on (about 10 ms to scan), the dashboard's scans of a table run on a query worker. */
 const LARGE_TABLE = 20_000;
 
-/** What changed in a commit: exact writes, or (when too large to broadcast) just the tables. */
-export type CommitEvent = ({ writes: Write[]; tables?: undefined } | { tables: string[]; writes?: undefined }) & { settle?: Settle };
+/** What changed in a commit: exact writes, or (when too large to broadcast) just the tables. `missed`: not even those are known. */
+export type CommitEvent = ({ writes: Write[]; tables?: undefined } | { tables: string[]; missed?: boolean; writes?: undefined }) & { settle?: Settle };
 
 /** `idle`: whether it has nothing to do about any commit at the moment. */
 export type CommitListener = ((event: CommitEvent) => Promise<void>) & { idle?: () => boolean };
@@ -378,6 +385,12 @@ type TxState = {
   lost?: { error: unknown };
   writes: Write[];
   scheduled: boolean;
+  /** Of those jobs, the one that this instance runs as soon as this is saved (see Scheduler.reserve). */
+  direct: DirectJob[];
+  /** Whether a mutation that's due went into the queue. */
+  queued: boolean;
+  /** What confirmUpload() asks for the copies of direct uploads, made before the transaction. */
+  confirming?: Confirming;
   /** The bytes to delete after the commit, in the background: see finish(). */
   afterCommit: Leftover[];
   /** Auth sessions ended in this transaction; connections using them are signed out after commit. */
@@ -386,8 +399,11 @@ type TxState = {
   hookCursors: Map<string, number>;
 };
 
-/** Commit broadcasts above this size only list the tables (Postgres NOTIFY caps payloads at 8000 bytes). */
+/** Commit broadcasts take up to this many bytes: Postgres refuses a NOTIFY of 8000, and the write with it. A commit that needs more: see largeCommit(). */
 const MAX_BROADCAST = 7000;
+/** A commit with more writes than this, or that needs more messages, only lists its tables. */
+const MAX_TOLD = 200;
+const MAX_PARTS = 8;
 /** Ended sessions per broadcast message; more go in extra messages, so the cap above holds. */
 const REVOKED_PER_MESSAGE = 100;
 
@@ -444,12 +460,13 @@ export class Runtime {
   actionPool: ActionPool | null = null;
   private readonly actionWorkers: number;
   private readonly actionWorkerEntry: string | URL;
-  /** Re-runs the current code's live queries on worker threads; null: on the main thread. */
+  /** Runs the current code's slow queries, and re-runs its live ones, on worker threads; null: on the main thread. */
   queryPool: QueryPool | null = null;
   private readonly queryWorkers: number;
   /** See RuntimeOptions.queryWorkersAfterMs. */
   readonly queryWorkersAfterMs: number;
-  /** Live-query re-runs answered by a query worker, for /api/metrics. */
+  private readonly slowQueryMs: number;
+  /** Queries answered by a query worker, for /api/metrics. */
   queryWorkerRuns = 0;
   /**
    * Goes up each time the code is replaced (deploy, rollback, environment variables). A query
@@ -466,6 +483,9 @@ export class Runtime {
   private readonly scheduler = new Scheduler(this);
   private uploadSweeper: ReturnType<typeof setInterval> | null = null;
   private readonly afterCommit = new AfterCommit();
+  private readonly copies: UploadCopies;
+  private readonly readAhead = new ReadAhead();
+  private readonly queriesAhead = new QueriesAhead();
   /** Calls of finish() still at it. */
   private finishing = 0;
   private sweeping = false;
@@ -527,6 +547,7 @@ export class Runtime {
     this.actionWorkerEntry = opts.actionWorkerEntry ?? defaultWorkerEntry();
     this.queryWorkers = Math.floor(opts.queryWorkers ?? envNumber("ONEBASE_QUERY_WORKERS") ?? defaultQueryWorkers());
     this.queryWorkersAfterMs = opts.queryWorkersAfterMs ?? QUERY_WORKERS_AFTER_MS;
+    this.slowQueryMs = opts.slowQueryMs ?? envNumber("ONEBASE_SLOW_QUERY_MS") ?? SLOW_QUERY_MS;
     this.timeLimits = { ...DEFAULT_TIME_LIMITS };
     for (const [key, ms] of Object.entries(opts.timeLimits ?? {}) as [keyof TimeLimits, number | undefined][]) {
       if (ms === undefined) continue; // unset: keep the default
@@ -540,6 +561,7 @@ export class Runtime {
       this.callLimits[key] = n;
     }
     this.files = new FileStore(opts.blobs ?? new LocalBlobs(mkdtempSync(join(tmpdir(), "onebase-files-"))), () => this.nextCreationTime());
+    this.copies = new UploadCopies(this.files.backend);
     this.siteUrl = (opts.siteUrl ?? "http://localhost:8090").replace(/\/$/, "");
     this.maxUploadBytes = opts.maxUploadBytes ?? DEFAULT_MAX_BODY_BYTES;
     const code = {
@@ -602,7 +624,10 @@ export class Runtime {
     const newest = await this.driver.read((tx) => newestCreationTime(tx, this.driver.dialect));
     this.lastCreationTime = Math.max(this.lastCreationTime, newest);
     if (this.driver.shared && this.driver.subscribe) {
-      await this.driver.subscribe((message) => void this.onRemoteCommit(message));
+      await this.driver.subscribe(
+        (message) => void this.onRemoteCommit(message),
+        () => void this.afterMissed(),
+      );
       // A deploy that committed before we were listening was never announced to us.
       await this.syncDeployment();
     }
@@ -1079,10 +1104,12 @@ export class Runtime {
             path: driver.path,
             siteUrl: () => this.siteUrl,
             callLimits: this.callLimits,
+            slowMs: this.slowQueryMs,
             log: this.log,
             functions: () => prepared.functions.keys(),
           })
         : null;
+    if (driver instanceof SqliteDriver) driver.onStatistics = () => this.queryPool?.reopen();
   }
 
   /** Swaps in new code, restarts crons, and lets the HTTP layer re-run live queries. */
@@ -1419,11 +1446,11 @@ export class Runtime {
   }
 
   /** Runs `fn` in a write transaction, queued behind this process's mutations. */
-  withWriter<T>(fn: (tx: Exec) => Promise<T>): Promise<T> {
+  withWriter<T>(fn: (tx: Exec) => Promise<T>, ahead?: Ahead): Promise<T> {
     const timed = this.timedWrite(fn);
     // A pipelined driver keeps the order itself, and lets queued writes share a commit.
-    if (this.driver.pipelined) return this.driver.write(timed);
-    return this.mutations.run(() => this.driver.write(timed));
+    if (this.driver.pipelined) return this.driver.write(timed, undefined, ahead);
+    return this.mutations.run(() => this.driver.write(timed, undefined, ahead));
   }
 
   /**
@@ -1484,7 +1511,7 @@ export class Runtime {
   }
 
   private async onRemoteCommit(message: string) {
-    let parsed: { o: string; w?: Write[]; t?: string[]; s?: boolean; r?: string[]; d?: string; e?: boolean };
+    let parsed: { o: string; w?: Write[]; c?: Write[]; t?: string[]; s?: boolean; r?: string[]; d?: string; e?: boolean };
     try {
       parsed = JSON.parse(message);
     } catch {
@@ -1492,10 +1519,28 @@ export class Runtime {
     }
     if (parsed.o === this.instanceId) return;
     if (parsed.d) return this.onRemoteDeploy(parsed.d);
-    if (parsed.e) return void this.refreshEnv().catch((err) => this.log.error(`Couldn't apply environment variables from another instance: ${err instanceof Error ? err.message : String(err)}`));
-    if (parsed.s) this.pokeScheduler();
+    if (parsed.e) return void this.refreshOthersEnv();
+    if (parsed.s) this.othersScheduled();
     if (parsed.r?.length) this.notifyRevoked(parsed.r);
-    if (parsed.w || parsed.t) await this.notifyCommit(parsed.w ? { writes: parsed.w } : { tables: parsed.t ?? [] });
+    const writes = parsed.w ?? parsed.c;
+    if (writes || parsed.t) await this.notifyCommit(writes ? { writes } : { tables: parsed.t ?? [] });
+  }
+
+  private refreshOthersEnv() {
+    return this.refreshEnv().catch((err) => this.log.error(`Couldn't apply environment variables from another instance: ${err instanceof Error ? err.message : String(err)}`));
+  }
+
+  private othersScheduled() {
+    this.scheduler.unclear(); // so that what's scheduled here next doesn't overtake it
+    this.pokeScheduler();
+  }
+
+  /** Catches up with whatever other instances said while nobody could hear it here (sessions are checked every minute anyway). */
+  private async afterMissed() {
+    this.othersScheduled();
+    void this.refreshOthersEnv();
+    void this.syncDeployment();
+    await this.notifyCommit({ tables: Object.keys(this.catalog?.tables ?? {}), missed: true });
   }
 
   /** Calls `listener` with the ids of auth sessions that end (sign-out here or on another instance). */
@@ -1530,7 +1575,7 @@ export class Runtime {
    */
   private readonly authCtx: AuthenticateCtx = (() => {
     const read = <T>(fn: (db: ReturnType<typeof readerView>) => Promise<T>) => this.withReader((tx) => fn(readerView(this.newDb(tx, {}))));
-    const terminal = new Set(["collect", "take", "first", "unique", "paginate"]);
+    const terminal = new Set(["collect", "count", "take", "first", "unique", "paginate"]);
     const query = (table: string) => {
       const steps: [string, unknown[]][] = [];
       const replay = (db: any) => steps.reduce((q, [method, args]) => q[method](...args), db.query(table));
@@ -1655,7 +1700,7 @@ export class Runtime {
     return {
       getUserIdentity: async () => {
         if (reads) reads.identity = true;
-        return identity;
+        return identity && structuredClone(identity); // the connection's later calls run as this one too, so a function may change only its own copy
       },
     };
   }
@@ -1724,12 +1769,18 @@ export class Runtime {
       const { name } = this.resolve(ref, null, true, caller);
       const id = newId();
       const json = JSON.stringify(args ?? {});
-      const insert = (tx: Exec) => tx.run("INSERT INTO _scheduled (id, fn, args, run_at, state) VALUES (?, ?, ?, ?, 'pending')", [id, name, json, runAt]);
+      const insert = (tx: Exec, at = runAt) => tx.run("INSERT INTO _scheduled (id, fn, args, run_at, state) VALUES (?, ?, ?, ?, 'pending')", [id, name, json, at]);
       if (within) {
         const { state, turns } = within;
         await turns.write(async () => {
-          await insert(state.tx);
-          state.scheduled = true;
+          // One at most: when there are more, instances share them.
+          const due = runAt <= Date.now();
+          const job = due && !state.direct.length ? this.scheduler.reserve(id, name, json) : null;
+          // Before the insert: should the mutation fail meanwhile, its slot is given back with the others.
+          if (job) state.direct.push(job);
+          else if (due && this.scheduler.queued(name)) state.queued = true;
+          await insert(state.tx, job?.until);
+          if (!job) state.scheduled = true;
         });
       } else {
         await this.withWriter(insert);
@@ -1894,31 +1945,9 @@ export class Runtime {
   }
 
   /**
-   * Copies a direct upload's staged bytes to the file's own key and returns what is there now (null:
-   * nothing was staged). The copy is what gets checked, not the staged object: the client can PUT
-   * to that again at any time, but only the server writes the file's key.
-   */
-  private async promoteUpload(id: string): Promise<BlobStat | null> {
-    const direct = this.files.backend.direct!;
-    const staged = await direct.stat(id);
-    if (!staged) return null;
-    await direct.promote(id, staged.contentType);
-    const copied = await this.files.backend.stat(id);
-    // The size is the copy's; the type is the one the copy was written with (the store may add a
-    // charset to what it reports, and downloads are served with the recorded type anyway).
-    return copied && { size: copied.size, contentType: staged.contentType };
-  }
-
-  /** Deletes an unconfirmed upload's bytes, wherever they are. */
-  private async removeUpload(id: string) {
-    await Promise.all([this.files.backend.direct?.remove(id), this.files.backend.remove(id)]);
-  }
-
-  /**
    * ctx.storage.confirmUpload(): turns a reservation into a file once its bytes check out. A file
    * already confirmed is returned if it meets these limits too, so calling it again is safe. `stat`
-   * is passed in when it was looked up before the transaction (actions): for a staged direct
-   * upload, what promoteUpload() found.
+   * is passed in when it was looked up before the transaction (actions, with files on disk).
    */
   private async confirmUpload(state: TxState, id: unknown, opts: unknown, stat?: BlobStat | null): Promise<FileMetadata> {
     if (typeof id !== "string" || !/^[0-9a-z]+$/.test(id)) throw new OnebaseError(`confirmUpload(): expected a storage id, got ${describeValue(id)}.`);
@@ -1949,14 +1978,12 @@ export class Runtime {
     if (r.size === -1) throw new OnebaseError(`confirmUpload(): upload "${id}" is still in progress.`);
     if (r.expires + RESERVATION_GRACE_MS < Date.now()) {
       await this.files.dropReservation(state.tx, id);
-      await this.removeUpload(id).catch(() => {});
+      await this.copies.remove(id).catch(() => {});
       throw new OnebaseError(`confirmUpload(): upload "${id}" expired. Get a new URL from generateUploadUrl({ direct: true }).`);
     }
     const direct = this.files.backend.direct;
     const found = direct
-      ? stat !== undefined
-        ? stat
-        : await this.promoteUpload(id)
+      ? await (state.confirming ? state.confirming.copied(id) : this.copies.now(id))
       : stat !== undefined && r.size === null
         ? stat
         : await this.uploadedStat(id, r);
@@ -1966,7 +1993,7 @@ export class Runtime {
     const why = problem(found);
     if (why) {
       await this.files.dropReservation(state.tx, id);
-      await this.removeUpload(id).catch(() => {});
+      await this.copies.remove(id).catch(() => {});
       throw new OnebaseError(`confirmUpload(): ${why} The upload was deleted.`);
     }
     const meta: FileMetadata = { _id: id, _creationTime: this.nextCreationTime(), sha256: r.sha256, size: found.size, contentType: found.contentType };
@@ -1998,7 +2025,7 @@ export class Runtime {
         try {
           // A confirmed file stays; only what was PUT to its staging object since goes.
           if (confirmed) await this.files.backend.direct?.remove(id);
-          else await this.removeUpload(id);
+          else await this.copies.remove(id);
           gone.push(id);
         } catch (err) {
           this.log.warn(`Uploads: couldn't delete unconfirmed upload ${id}: ${err instanceof Error ? err.message : String(err)}`);
@@ -2042,11 +2069,12 @@ export class Runtime {
       getUrl: async (id: string) => ((await read((tx) => this.files.metadata(tx, id))) ? this.fileUrl(id) : null),
       getMetadata: (id: string) => read((tx) => this.files.metadata(tx, id)),
       generateUploadUrl: (opts?: unknown) => this.withWriter((tx) => this.uploadUrl(tx, opts)),
-      /** Asks the bucket before taking the write lock, so the lock isn't held over a network call. */
       confirmUpload: async (id: unknown, opts?: unknown) => {
+        // S3 is asked without the write lock: see upload-copies.ts.
+        if (this.files.backend.direct) return this.copies.run(undefined, (confirming) => this.transact((state) => this.confirmUpload(state, id, opts), { confirming }));
         const pending = typeof id === "string" && /^[0-9a-z]+$/.test(id) ? await read((tx) => this.files.reservation(tx, id)) : null;
         const waiting = pending && pending.size === null;
-        const stat = waiting ? await (this.files.backend.direct ? this.promoteUpload(id as string) : this.files.backend.stat(id as string)) : undefined;
+        const stat = waiting ? await this.files.backend.stat(id as string) : undefined;
         return this.transact((state) => this.confirmUpload(state, id, opts, stat));
       },
       delete: (id: string) => this.transact((state) => this.removeFile(state, id)),
@@ -2076,7 +2104,9 @@ export class Runtime {
       throw new OnebaseError("Upload URL is invalid or expired. Get a fresh one from ctx.storage.generateUploadUrl() (each works once, for 1 hour).");
     }
     if (!request.body) throw new OnebaseError("Upload body is empty. POST the file as the request body.");
-    const meta = await this.files.write(request.body, request.headers.get("Content-Type"));
+    // Set by the client or by nobody: without it the body comes in chunks. The server takes no more bytes than it says.
+    const length = Number(request.headers.get("Content-Length")) || undefined;
+    const meta = await this.files.write(request.body, request.headers.get("Content-Type"), undefined, length);
     await this.withWriter((tx) => this.files.insert(tx, meta));
     return meta._id;
   }
@@ -2087,7 +2117,7 @@ export class Runtime {
     const meta = await this.withReader((tx) => this.files.metadata(tx, id));
     if (!meta) return null;
     if (meta.sha256 && request.headers.get("If-None-Match") === `"${meta.sha256}"`) return new Response(null, { status: 304 });
-    return this.files.backend.serve(id, meta);
+    return this.files.backend.serve(id, meta, request);
   }
 
   /** A component sees the caller's identity only when mounted with `auth: true`. */
@@ -2151,7 +2181,7 @@ export class Runtime {
     const db = writerView(reader.withScope(scope), state.db.withScope(scope), (write) => turns.write(write));
     const scheduler = this.schedulerFor(within, mount);
     if (mount) {
-      const totals = { patch: (id: string, value: unknown, items: ItemChange) => turns.write(() => state.db.withScope(scope).patchTotals(id, value, items)) };
+      const totals = { patch: (id: string, value: unknown, items: ItemChange | ItemChange[]) => turns.write(() => state.db.withScope(scope).patchTotals(id, value, items)) };
       return { db, totals, ...this.componentBase(mount, id, reads), scheduler, runQuery, runMutation };
     }
     return {
@@ -2175,6 +2205,7 @@ export class Runtime {
     const commitMark = state.afterCommit.length;
     const revokedMark = state.revoked.length;
     const scheduled = state.scheduled;
+    const direct = state.direct.length;
     const cursors = new Map(state.hookCursors);
     const turns = outer.begin();
     const run = async () => {
@@ -2199,6 +2230,7 @@ export class Runtime {
       state.afterCommit.length = commitMark;
       state.revoked.length = revokedMark; // those sessions are back, so nobody is signed out
       state.scheduled = scheduled;
+      this.scheduler.release(state.direct.splice(direct));
       // What table hooks wrote inside this savepoint went too, also about writes from before it: they get those again.
       state.hookCursors = cursors;
       throw err;
@@ -2403,35 +2435,74 @@ export class Runtime {
   // ---- Entry points ----
 
   /** Runs a query against a committed snapshot and reports what it read. */
-  async runQuery(ref: FunctionLike, args: unknown, opts: CallOptions & { /** Filled in as the query runs, so it's known even if the query throws. */ readSet?: ReadSet } = {}): Promise<{ value: unknown; readSet: ReadSet }> {
+  async runQuery(
+    ref: FunctionLike,
+    args: unknown,
+    opts: CallOptions & { /** Filled in as the query runs, so it's known even if the query throws. */ readSet?: ReadSet; /** What the same query read the last time. */ before?: ReadSet | null } = {},
+  ): Promise<{ value: unknown; readSet: ReadSet }> {
     const { name, fn, mount } = this.resolve(ref, "query", opts.allowInternal ?? false, this.callerOf(opts));
     return this.calls.track(name, "query", opts.source ?? "function", () => this.queryHere(name, fn, mount, args, opts), fn.expectedMs);
   }
 
   /** runQuery() without the call record, on this thread's reader connection. */
-  private queryHere(name: string, fn: RegisteredFunction, mount: MountRuntime | null, args: unknown, opts: CallOptions & { readSet?: ReadSet }) {
+  private queryHere(name: string, fn: RegisteredFunction, mount: MountRuntime | null, args: unknown, opts: CallOptions & { readSet?: ReadSet; before?: ReadSet | null }) {
     const lines = callLines();
     const before = lines?.length;
+    let early: EarlyReads | null = null;
     // The limit starts once the query has a snapshot: time spent waiting for one isn't its fault.
-    return this.withSharedReader(name, (tx) =>
+    const run = (tx: Exec, ahead: boolean) =>
       this.withinLimit("query", name, async (deadline) => {
         if (lines) lines.length = before!; // a second run's lines replace the first's
-        const readSet: ReadSet = opts.readSet ?? { ids: new Set(), ranges: [] };
-        const budget = new CallBudget(name, "query", this.callLimits);
-        const db = this.newDb(deadline.exec(tx), { readSet, budget });
-        const value = await this.invoke(name, fn, this.queryCtx(db, opts.identity ?? null, mount), args, readSet);
-        budget.check(); // a limit error the function caught still fails the query
-        return { value, readSet };
-      }),
+        const started = performance.now();
+        try {
+          const readSet: ReadSet = opts.readSet ?? { ids: new Set(), ranges: [] };
+          const budget = new CallBudget(name, "query", this.callLimits);
+          const own = deadline.exec(tx);
+          early = ahead ? this.queriesAhead.start(own, name, args, opts.identity?.subject, opts.before?.ids) : null;
+          const db = this.newDb(early?.exec ?? own, { readSet, budget });
+          const value = await this.invoke(name, fn, this.queryCtx(db, opts.identity ?? null, mount), args, readSet);
+          budget.check(); // a limit error the function caught still fails the query
+          return { value, readSet };
+        } finally {
+          early?.done();
+          this.queryPool?.took(name, performance.now() - started);
+        }
+      });
+    if (!this.driver.readsAhead || !this.queriesAhead.worth(name)) return this.withSharedReader(name, (tx) => run(tx, false));
+    // What was asked early must never be why a query fails. Should it be, it runs again without.
+    const alone = () => this.driver.read((tx) => run(tx, false));
+    return this.withSharedReader(name, (tx) => run(tx, true)).then(
+      (result) => (early?.failed ? alone() : result),
+      (err) => {
+        if (early?.failed || (early?.unasked.size && err instanceof TimeLimitError)) return alone();
+        throw err;
+      },
     );
   }
 
+  /** Whether this query has proved slow, so that its next run goes to a query worker. */
+  isSlow(path: string): boolean {
+    return !!this.queryPool?.size && this.queryPool.isSlow(getFunctionName(path));
+  }
+
   /**
-   * Runs a live query's background re-run on a query worker (see query-pool.ts), answering with its
-   * value as JSON. Null when it runs on the main thread instead: there are no query workers, or this
-   * query was seen needing the main thread. `opts.readSet` is filled in as by runQuery().
+   * Runs a query that has proved slow on a query worker, so that it doesn't hold up everything else
+   * on the main thread. Null for any other: it runs on the main thread. As runQueryOnWorker().
    */
-  runQueryOnWorker(name: string, args: unknown, opts: CallOptions & { readSet: ReadSet }): Promise<{ json: string; readSet: ReadSet }> | null {
+  runSlowQuery(name: string, args: unknown, opts: CallOptions & { readSet?: ReadSet }) {
+    if (this.draining) return null; // clients that keep asking would keep a stopping server waiting
+    const patience = this.queryPool?.patience(name) ?? null;
+    return patience === null ? null : this.runQueryOnWorker(name, args, { ...opts, readSet: opts.readSet ?? { ids: new Set(), ranges: [] } }, patience);
+  }
+
+  /**
+   * Runs a query on a query worker (see query-pool.ts): a live query's background re-run, or a slow
+   * one (`patience`: see QueryPool.run). Answers with its value as JSON, or with null if the code was
+   * replaced while it ran. Null right away when it runs on the main thread instead: there are no
+   * query workers, or this query was seen needing the main thread. `opts.readSet` is filled in as by
+   * runQuery().
+   */
+  runQueryOnWorker(name: string, args: unknown, opts: CallOptions & { readSet: ReadSet }, patience: number | null = null): Promise<{ json: string; readSet: ReadSet } | null> | null {
     const pool = this.queryPool;
     if (!pool || !pool.accepts(name)) return null;
     // Loading the code takes a worker tens of milliseconds. Unless told to always use workers,
@@ -2443,11 +2514,11 @@ export class Runtime {
     const generation = this.codeGeneration;
     const { fn, mount } = this.resolve(name, "query", opts.allowInternal ?? false, this.callerOf(opts));
     return this.calls.track(name, "query", opts.source ?? "function", async () => {
-      const outcome = await pool.run({ name, args, identity: opts.identity ?? null }, this.timeLimits.queryMs);
+      const outcome = await pool.run({ name, args, identity: opts.identity ?? null }, this.timeLimits.queryMs, patience);
       const lines = callLines();
       if (lines) for (const line of outcome.lines) addLine(lines, line.level, line.text);
       if ("mainThread" in outcome) {
-        if (generation !== this.codeGeneration) throw new OnebaseError(`${name} was stopped: the code was replaced while it ran.`);
+        if (generation !== this.codeGeneration) return null;
         const { value, readSet } = await this.queryHere(name, fn, mount, args, opts);
         return { json: JSON.stringify(value) ?? "null", readSet };
       }
@@ -2484,9 +2555,10 @@ export class Runtime {
     const generation = this.codeGeneration;
     const called = this.resolve(ref, "mutation", opts.allowInternal ?? false, this.callerOf(opts));
     const { name } = called;
-    return this.calls.track(name, "mutation", opts.source ?? "function", () =>
+    const once = (confirming?: Confirming) =>
       this.transact(
         async (state) => {
+          if (confirming) callLines()?.splice(0); // a second run's lines replace the first's
           // A deploy went first while this was queued: the new code runs on the new tables.
           const { fn, mount } = generation === this.codeGeneration ? called : this.resolveAgain(ref, name, opts);
           const value = await this.invoke(name, fn, this.mutationCtx(state, state.turns, opts.identity ?? null, mount), args);
@@ -2494,10 +2566,11 @@ export class Runtime {
           await opts.inTransaction?.(state.tx);
           return value;
         },
-        { beforeCommit: opts.beforeCommit, limit: name, settle: opts.settle === "none" ? undefined : (opts.settle ?? "all") },
-      ),
-      called.fn.expectedMs,
-    );
+        { beforeCommit: opts.beforeCommit, limit: name, ahead: this.driver.readsAhead ? this.readAhead.for(name, args) : undefined, settle: opts.settle === "none" ? undefined : (opts.settle ?? "all"), confirming },
+      );
+    // With S3, one that confirms uploads runs again once they're copied: see upload-copies.ts.
+    const run = this.files.backend.direct ? () => this.copies.run(typeof opts.settle === "object" ? opts.settle : undefined, once) : () => once();
+    return this.calls.track(name, "mutation", opts.source ?? "function", run, called.fn.expectedMs);
   }
 
   /** The mutation resolve() found before the code was replaced, in the code running now. */
@@ -2518,43 +2591,57 @@ export class Runtime {
       scope?: TableScope;
       /** The function this runs, under the mutation time limit; none for the system's own writes. */
       limit?: string;
+      ahead?: Ahead;
       settle?: Settle;
+      confirming?: Confirming;
     } = {},
   ): Promise<T> {
-    const { beforeCommit, scope = TableScope.app, limit } = opts;
+    const { beforeCommit, scope = TableScope.app, limit, confirming } = opts;
     // The driver may run this more than once if another instance conflicts; each attempt starts fresh.
+    const direct: DirectJob[] = [];
     const attempt = async (tx: Exec) => {
-      const state: TxState = { tx, db: undefined as any, turns: new Turns(), writes: [], scheduled: false, afterCommit: [], revoked: [], hookCursors: new Map() };
+      this.scheduler.release(direct.splice(0));
+      const state: TxState = { tx, db: undefined as any, turns: new Turns(), writes: [], scheduled: false, direct, queued: false, confirming, afterCommit: [], revoked: [], hookCursors: new Map() };
       // The system's own writes (dashboard, auth) have no budget; a function's count from scratch on each attempt.
       const budget = limit ? new CallBudget(limit, "mutation", this.callLimits) : undefined;
       state.db = this.newDb(tx, { writes: state.writes, budget, revokeSessions: (ids) => void state.revoked.push(...ids) }, scope);
       let value: T;
       try {
+        confirming?.begin();
         value = await body(state);
         // Nothing commits before every table hook has seen every write.
         await this.flushHooks(state, state.turns);
       } catch (err) {
+        // It may confirm several uploads together: the others say what they lack too, so that they're copied at the same time.
+        if (confirming?.early) await state.turns.close();
         state.turns.abort();
         throw state.lost ? state.lost.error : err;
       }
       if (state.lost) throw state.lost.error;
       budget?.check(); // a limit error the function caught still rolls the mutation back
+      confirming?.check(); // likewise when an upload has to be copied first
       // Before the commit, in the writer: a deploy's transaction, queued behind this one, sees every id.
       const precheck = this.precheck;
       if (precheck && state.writes.length) {
         if (precheck.touched.size + state.writes.length > MAX_PRECHECK_WRITES) precheck.overflowed = true;
         else for (const w of state.writes) precheck.touched.add(w.id);
       }
-      if (this.driver.shared && this.driver.publish && (state.writes.length || state.scheduled || state.revoked.length)) {
+      if (this.driver.shared && this.driver.publish && (state.writes.length || state.scheduled || direct.length || state.revoked.length)) {
         for (const message of this.broadcastMessages(state)) await this.driver.publish(tx, message);
       }
       beforeCommit?.();
-      return { value, writes: state.writes, scheduled: state.scheduled, afterCommit: state.afterCommit, revoked: state.revoked };
+      return { value, writes: state.writes, scheduled: state.scheduled, queued: state.queued, afterCommit: state.afterCommit, revoked: state.revoked };
     };
-    const { value, writes, scheduled, afterCommit, revoked } = await this.withWriter((tx) =>
+    const { value, writes, scheduled, queued, afterCommit, revoked } = await this.withWriter((tx) =>
       // Each attempt gets the whole time limit, counted from when it has the write lock.
       limit ? this.withinLimit("mutation", limit, (deadline) => attempt(deadline.exec(tx))) : attempt(tx),
-    );
+      opts.ahead,
+    ).catch((err) => {
+      this.scheduler.release(direct);
+      throw err;
+    });
+    this.scheduler.runDirect(direct);
+    if (queued) this.scheduler.unclear(); // what was looked up before this was saved doesn't have it
     if (revoked.length) this.notifyRevoked(revoked);
     if (scheduled) this.pokeScheduler();
     const told = writes.length ? this.notifyCommit({ writes, settle: opts.settle }) : null;
@@ -2590,6 +2677,11 @@ export class Runtime {
   /** Dashboard reads: a snapshot `db` that can read any table, including ones no longer in schema.ts. */
   adminRead<T>(body: (db: DatabaseImpl, tx: Exec) => Promise<T>): Promise<T> {
     return this.driver.read((tx) => body(this.newDb(tx, {}, TableScope.admin), tx));
+  }
+
+  /** A count that reads a whole table, for the dashboard: on a thread of its own where that's worth one. */
+  async adminCount(sql: string): Promise<Record<string, any>[]> {
+    return (await this.driver.countAside?.(sql)) ?? this.adminRead((_db, tx) => tx.all(sql));
   }
 
   /** adminRead(), as withSharedReader(). */
@@ -2642,11 +2734,37 @@ export class Runtime {
   private broadcastMessages(state: TxState): string[] {
     const revoked: string[][] = [];
     for (let i = 0; i < state.revoked.length; i += REVOKED_PER_MESSAGE) revoked.push(state.revoked.slice(i, i + REVOKED_PER_MESSAGE));
-    const extra = { s: state.scheduled || undefined, r: revoked[0] };
+    const extra = { s: state.scheduled || state.direct.length > 0 || undefined, r: revoked[0] };
     const full = JSON.stringify({ o: this.instanceId, w: state.writes, ...extra });
-    const first = full.length <= MAX_BROADCAST ? full : JSON.stringify({ o: this.instanceId, t: [...new Set(state.writes.map((w) => w.table))], ...extra });
+    const commit = Buffer.byteLength(full) <= MAX_BROADCAST ? [full] : this.largeCommit(state.writes, extra);
     // Signing out a user with many sessions ends them all; the rest of the ids follow on their own.
-    return [first, ...revoked.slice(1).map((r) => JSON.stringify({ o: this.instanceId, r }))];
+    return [...commit, ...revoked.slice(1).map((r) => JSON.stringify({ o: this.instanceId, r }))];
+  }
+
+  /**
+   * The messages for a commit that doesn't fit in one as it is. The first lists its tables (`t`): that's
+   * all an older version reads, and it re-runs every query on them. On Postgres they also have the
+   * writes (`c`), without their long fields. Each write is whole in one message, so a message means
+   * the same whatever comes before or after it, or doesn't come. Older versions ignore the further ones.
+   */
+  private largeCommit(writes: Write[], extra: object): string[] {
+    const tables = JSON.stringify({ o: this.instanceId, t: [...new Set(writes.map((w) => w.table))], ...extra });
+    if (this.driver.kind !== "postgres" || writes.length > MAX_TOLD) return [tables];
+    const parts: string[] = [];
+    let part = `${tables.slice(0, -1)},"c":[`;
+    let empty = true;
+    for (const w of writes) {
+      const text = JSON.stringify(shortWrite(w));
+      if (!empty && Buffer.byteLength(part) + Buffer.byteLength(text) + 3 > MAX_BROADCAST) {
+        parts.push(`${part}]}`);
+        part = `{"o":${JSON.stringify(this.instanceId)},"c":[`;
+        empty = true;
+      }
+      part += empty ? text : `,${text}`;
+      empty = false;
+      if (Buffer.byteLength(part) + 2 > MAX_BROADCAST || parts.length === MAX_PARTS) return [tables];
+    }
+    return [...parts, `${part}]}`];
   }
 
   async runAction(ref: FunctionLike, args: unknown, opts: CallOptions = {}): Promise<unknown> {
@@ -2780,7 +2898,7 @@ export class Runtime {
     this.cronRunner?.stop();
     this.scheduler.drain();
     const from = Date.now();
-    while (this.calls.active > 0 || this.scheduler.running > 0) {
+    while (this.calls.active > 0 || this.scheduler.busy) {
       if (Date.now() - from >= (this.calls.mutating > 0 ? ms : othersMs)) return false;
       await new Promise((r) => setTimeout(r, 20));
     }
@@ -2793,6 +2911,11 @@ export class Runtime {
   /** Re-arms the scheduler's timer: call it after a job was added or made due. */
   pokeScheduler() {
     this.scheduler.poke();
+  }
+
+  /** Deletes what sign-in no longer needs (see `expired`), in the background: nobody waits for it, not even whoever asks. */
+  forgetExpired() {
+    void this.scheduler.forget("expired sessions and codes", [expired()]);
   }
 
   /** Puts jobs a stopped server left running back in the queue (see Scheduler.recoverInterrupted). */

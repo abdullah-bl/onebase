@@ -140,6 +140,8 @@ async function people(s: Server, steps: Step[], raw: (path: string, args?: unkno
   await said("signed in again", as(last));
   await call("ways:removeMe", {}, last);
   await said("whose account is gone", as(last));
+  for (const [email, password] of [["eve@example.com", "correct horse battery"], ["eve@example.com", "wrong wrong wrong"], ["nobody@example.com", "correct horse battery"]] as const)
+    steps.push({ name: `a password of an account that's gone or never was: ${email}`, answer: normal(await auth(s, "signin", { provider: "password", params: { flow: "signIn", email, password } })) });
 }
 
 async function run(s: Server): Promise<Step[]> {
@@ -167,7 +169,10 @@ async function run(s: Server): Promise<Step[]> {
       if ((how === "ask" && /^(waits|never)/.test(way)) || (how !== "change" && /^(too|never)/.test(way))) continue;
       await call(`ways:${how}`, { way });
       if (way === "keepsCtx") await call("ways:useKept");
-      if (way === "schedules") await Bun.sleep(50);
+      if (way !== "schedules") continue;
+      await Bun.sleep(50); // for one that was canceled and runs all the same
+      const jobs = how === "viaAction" ? 2 : 1; // stored so far (a query schedules none); a busy machine takes longer now and then
+      for (const end = Date.now() + 5000; Date.now() < end && (await raw("chains:all"))[1].value.length < jobs; ) await Bun.sleep(10);
     }
     await docs(way);
   }
@@ -269,7 +274,7 @@ async function run(s: Server): Promise<Step[]> {
     const field = fields[roll(12) ? Math.min(eq, fields.length - 1) : 0]!;
     if (!roll(3)) range.push([["gt", "gte"][roll(2)]!, field, roll(23)]);
     if (!roll(3)) range.push([["lt", "lte"][roll(2)]!, field, roll(23)]);
-    return { index, ...(roll(6) && { range }), ...(roll(2) && { order: ["asc", "desc"][roll(2)] }), end: ["collect", "take", "first", "unique"][roll(4)]!, n: roll(12), ...(!roll(5) && { filter: roll(3) }) };
+    return { index, ...(roll(6) && { range }), ...(roll(2) && { order: ["asc", "desc"][roll(2)] }), end: ["collect", "take", "first", "unique", "count"][roll(5)]!, n: roll(12), ...(!roll(5) && { filter: roll(3) }) };
   };
   for (let i = 0; i < MANY * 2; i++) await call(`queries:${["ask", "askThere", "askNested", "askInside", "askInsideThere"][i % 5]}`, { q: made() });
   // Whatever changes, who follows a query hears of it.

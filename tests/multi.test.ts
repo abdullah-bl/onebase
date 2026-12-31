@@ -32,6 +32,9 @@ const modules = {
         else await ctx.db.insert("counters", { name, value: 1 });
       },
     }),
+    names: query({ args: {}, handler: async (ctx) => (await ctx.db.query("counters").collect()).map((d) => [d.name.length, d.value]) }),
+    add: mutation({ args: { name: v.string() }, handler: (ctx, { name }) => ctx.db.insert("counters", { name, value: 0 }) }),
+    set: mutation({ args: { id: v.id("counters"), value: v.number() }, handler: (ctx, { id, value }) => ctx.db.patch(id, { value }) }),
   },
   ticks: {
     count: query({ args: {}, handler: async (ctx) => (await ctx.db.query("ticks").collect()).length }),
@@ -112,6 +115,28 @@ for (const [name, url] of URLS) {
       while (seen.at(-1) !== 2 && Date.now() < deadline) await Bun.sleep(25);
       expect(seen.at(-1)).toBe(2);
     });
+
+    // Told to the others, a letter takes 2 bytes in Arabic, 3 in Chinese. Postgres allows 8,000 bytes, and refuses the whole write above that.
+    test("text of any length is saved in any script, and the others hear of it", async () => {
+      const a = await instance();
+      const b = await instance();
+      await a.driver.write((tx) => tx.run("DELETE FROM documents"));
+      const seen: unknown[] = [];
+      new SubscriptionManager(b).subscribe("counters:names", {}, null, (u) => seen.push(u.ok ? u.value : u));
+      await Bun.sleep(100);
+      const sizes: number[] = [];
+      for (const letter of ["a", "ب", "好", "😀"]) {
+        for (let n = 1000; n <= 9000; n += 1000) {
+          const id = await a.runMutation("counters:add", { name: letter.repeat(n / letter.length) });
+          await a.runMutation("counters:set", { id, value: n }); // the others are told how it was and how it is
+          sizes.push(n);
+        }
+      }
+      const deadline = Date.now() + 5000;
+      const want = JSON.stringify(sizes.map((n) => [n, n]));
+      while (JSON.stringify(seen.at(-1)) !== want && Date.now() < deadline) await Bun.sleep(25);
+      expect(JSON.stringify(seen.at(-1))).toBe(want);
+    }, 30_000);
 
     test("concurrent increments from two instances don't lose updates", async () => {
       const a = await instance();

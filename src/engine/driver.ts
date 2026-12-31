@@ -7,10 +7,13 @@ import { mkdirSync, statSync } from "node:fs";
 import os from "node:os";
 import { dirname } from "node:path";
 import { CheckpointThread } from "./checkpoint";
+import { Counts } from "./count";
 import { describeFullDisk, diskRoom, StorageFullError } from "./disk";
 import { MYSQL_ADDED_INDEXES, mysqlDialect, newId, postgresDialect, sqliteDialect, vector32, vectorDistanceCos, type Dialect } from "./dialect";
 import { alreadyFinished, unguardedFetch, unguardedNow } from "./guard";
+import { IndexStats } from "./index-stats";
 import { memoryGauge } from "./memory";
+import { comesEarly, LOAD_DOCUMENT, LOAD_DOCUMENT_TEXT, LOAD_SMALL_DOCUMENT, LoadedDocuments } from "./loaded-documents";
 import type { Logger } from "./runtime";
 import { copyDatabase, findDamage, LogBudget, snapshotOnThread } from "./snapshot";
 import { VectorScanner, type VectorScan } from "./vector-scan";
@@ -33,10 +36,15 @@ export interface Exec {
   all(sql: string, params?: unknown[], choose?: Choose): Promise<Row[]>;
   get(sql: string, params?: unknown[]): Promise<Row | null>;
   run(sql: string, params?: unknown[]): Promise<{ changes: number }>;
+  /** all(), for what may turn out not to be needed: a read ends without waiting for it, or minding that it failed (Postgres only). */
+  early?(sql: string, params: unknown[]): Promise<Row[]>;
 }
 
 /** A connection of its own, outside any transaction (PostgresDriver.connect). */
 export type Connection = Exec & { close(): Promise<void> };
+
+/** The documents a write will probably load. It's told which ones it did (`loaded`), unless they're too large for that, and after each time it ran. */
+export type Ahead = { ids: string[]; loaded(id: string): void; done(): void };
 
 export interface Driver {
   readonly dialect: Dialect;
@@ -50,6 +58,8 @@ export interface Driver {
    * it, so callers may queue the next write before the last one commits.
    */
   readonly pipelined?: boolean;
+  /** True when it's worth running a due job without claiming it first: see Scheduler.reserve. */
+  readonly directJobs?: boolean;
   init(): Promise<void>;
   /** Runs `fn` on a consistent read-only snapshot. */
   read<T>(fn: (tx: Exec) => Promise<T>): Promise<T>;
@@ -58,15 +68,19 @@ export interface Driver {
    * `committed` (pipelined drivers only) is called once it has committed, before the next write
    * starts; if it throws, so does the write, which stays committed.
    */
-  write<T>(fn: (tx: Exec) => Promise<T>, committed?: (result: T) => void): Promise<T>;
+  write<T>(fn: (tx: Exec) => Promise<T>, committed?: (result: T) => void, ahead?: Ahead): Promise<T>;
+  /** It makes use of `ahead`. */
+  readonly readsAhead?: boolean;
   /** Sends a message to other instances once the transaction commits. */
   publish?(tx: Exec, message: string): Promise<void>;
-  /** Receives messages published by any instance (including this one). */
-  subscribe?(onMessage: (message: string) => void): Promise<void>;
+  /** Receives messages published by any instance (including this one). `onMissed`: some may have been lost. */
+  subscribe?(onMessage: (message: string) => void, onMissed?: () => void): Promise<void>;
   /** Query plan lines, used for missing-index warnings (SQLite only). */
   explain?(tx: Exec, sql: string, params: unknown[]): Promise<string[]>;
   /** Refreshes the planner's statistics (SQLite only); called after indexes are created. */
   optimize?(): Promise<void>;
+  /** Runs a count that reads a whole table where it holds nobody up, or gives null: then read() does (SQLite only). */
+  countAside?(sql: string): Promise<Row[] | null>;
   /** Remembers this moment, for writtenSince() (Postgres only). */
   moment?(): Promise<string>;
   /** Ids of the documents that any instance wrote since then, `limit` at most, with maybe some from just before. */
@@ -195,6 +209,7 @@ export async function whileOpen<T>(tx: Exec, fn: (tx: Exec) => Promise<T>): Prom
       all: (sql, params, choose) => (open ? tx.all(sql, params, choose) : Promise.reject(alreadyFinished())),
       get: (sql, params) => (open ? tx.get(sql, params) : Promise.reject(alreadyFinished())),
       run: (sql, params) => (open ? tx.run(sql, params) : Promise.reject(alreadyFinished())),
+      early: tx.early && ((sql, params) => (open ? tx.early!(sql, params) : Promise.reject(alreadyFinished()))),
     });
   } finally {
     open = false;
@@ -277,8 +292,13 @@ const VECTOR_MEMORY_MB = 2048;
 /** On a small server they leave this much for everything else: a server that runs out of memory is killed. */
 const OTHER_MEMORY_MB = 192;
 
+/** How much memory the server may use, in bytes: the machine's, or less where a limit is set on it. */
+export function memoryLimit(gauge = memoryGauge()): number {
+  return Math.min(os.totalmem(), gauge?.()?.limit ?? Infinity);
+}
+
 /** The default, in MB: `limit` is the machine's memory in bytes, or less where a limit is set on the server. */
-export function defaultVectorMemory(limit = Math.min(os.totalmem(), memoryGauge()?.()?.limit ?? Infinity)): number {
+export function defaultVectorMemory(limit = memoryLimit()): number {
   const mb = limit / 2 ** 20;
   return Math.min(VECTOR_MEMORY_MB, Math.max(mb - OTHER_MEMORY_MB, mb / 4));
 }
@@ -298,8 +318,24 @@ export function envNumber(name: string): number | null {
  * failing the call, so set 0 for a database on a network filesystem.
  */
 const SQLITE_MMAP_MB = 256;
+/**
+ * With up to this much memory each connection maps less, an eighth of it. The OS can take mapped
+ * pages back at any time, but they count as the process's own, and JavaScriptCore goes by that to
+ * decide how hard to collect garbage: with 512 MB, two connections mapping 256 MB each made that
+ * stop the server for three times as long. From 900 MB on it made no difference, and reading a
+ * whole big table is a little slower with less mapped.
+ */
+const SMALL_MEMORY_MB = 768;
 
-const mmapSize = () => Math.floor((envNumber("ONEBASE_SQLITE_MMAP_MB") ?? SQLITE_MMAP_MB) * 2 ** 20);
+/** The default, in bytes: `limit` is the machine's memory, or less where a limit is set on the server. */
+export function defaultMmapSize(limit = memoryLimit()): number {
+  return limit > SMALL_MEMORY_MB * 2 ** 20 ? SQLITE_MMAP_MB * 2 ** 20 : Math.floor(limit / 8);
+}
+
+const mmapSize = (byDefault = defaultMmapSize()) => {
+  const mb = envNumber("ONEBASE_SQLITE_MMAP_MB");
+  return mb === null ? byDefault : Math.floor(mb * 2 ** 20);
+};
 
 /** Turns on memory-mapped reads for one connection (see SQLITE_MMAP_MB). */
 function useMmap(db: Database) {
@@ -329,6 +365,9 @@ function canReadLog(db: Database): boolean {
   const { version } = db.query("SELECT sqlite_version() AS version").get() as { version: string };
   return Bun.semver.order(version, "3.51.0") >= 0;
 }
+
+/** In a smaller file than this a count takes about a millisecond, so it isn't worth a thread. */
+const COUNT_ASIDE_BYTES = 16 << 20;
 
 export type SqliteSpace = { pages: number; free: number; pageSize: number; autoVacuum: "none" | "full" | "incremental" };
 
@@ -364,6 +403,8 @@ export class SqliteDriver implements Driver {
   /** The SQLite synchronous mode the writer runs with (ONEBASE_SYNCHRONOUS). */
   readonly synchronous: string;
   reader: Database;
+  /** Told when the planner's statistics changed, for connections elsewhere (the query workers'). */
+  onStatistics: (() => void) | null = null;
   private readonly reads = new SerialQueue();
   private readonly writes = new SerialQueue();
   /** Writes queued but not started: while there are any, the open group keeps going. */
@@ -382,6 +423,8 @@ export class SqliteDriver implements Driver {
   private nearlyFull = false;
   /** When a write last failed for lack of room. */
   private lastFull = -Infinity;
+  /** Null for a database in memory: only this connection can read it. */
+  readonly counts: Counts | null;
   /** Backups reading the database now: meanwhile their threads look after the log (see snapshot.ts). */
   private copying = 0;
   /** Ends the watch on the log that those backups share. */
@@ -404,12 +447,15 @@ export class SqliteDriver implements Driver {
     const vectorWorkers = envNumber("ONEBASE_VECTOR_WORKERS") ?? undefined;
     this.vectors = vectorMb > 0 ? new VectorCache(vectorMb * 2 ** 20, vectorWorkers) : null;
     this.scanner = path === ":memory:" || vectorWorkers === 0 ? null : new VectorScanner(path, mmapSize(), () => this.checkpoint());
+    this.counts = path === ":memory:" ? null : new Counts(path);
     this.dialect = {
       ...(this.vectors ? withVectorCache(this.vectors) : sqliteDialect),
       scanVectors: (tx, scan) => this.scanVectors(tx, scan),
     };
     if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
     this.writer = new Database(path, { create: true, strict: true });
+    // First: the statements below fail at once if another process holds the database, as a server that is just stopping does.
+    this.writer.run("PRAGMA busy_timeout = 5000");
     // What a killed server left in the log can be a lot: not for the first commit below to move.
     this.writer.run("PRAGMA wal_autocheckpoint = 0");
     // Only takes effect before the first table exists; `onebase vacuum` turns it on for older files.
@@ -422,7 +468,6 @@ export class SqliteDriver implements Driver {
       ? process.env.ONEBASE_SYNCHRONOUS!
       : "NORMAL";
     this.writer.run(`PRAGMA synchronous = ${this.synchronous}`);
-    this.writer.run("PRAGMA busy_timeout = 5000");
     if (path !== ":memory:") useMmap(this.writer);
     addVectorFunctions(this.writer);
     for (const sql of this.dialect.ddl) this.writer.run(sql);
@@ -584,6 +629,7 @@ export class SqliteDriver implements Driver {
       this.reader.close();
       this.reader = this.openReader();
     });
+    this.onStatistics?.();
   }
 
   /** Page counts behind `onebase doctor`'s free-space warning and the vacuum below. */
@@ -868,7 +914,8 @@ export class SqliteDriver implements Driver {
    * and writes go on meanwhile. Without a thread it's done on this one, and `log` says so.
    */
   async snapshot(path: string, opts: { signal?: AbortSignal; log?: Logger } = {}): Promise<void> {
-    const mmapBytes = mmapSize();
+    // The usual size on a small server too. It's mapped only while the copy is made, and that takes about a quarter less time.
+    const mmapBytes = mmapSize(SQLITE_MMAP_MB * 2 ** 20);
     // Another connection to an in-memory database would find it empty.
     const noThread = this.path === ":memory:" ? "in memory" : await this.snapshotAside(path, mmapBytes, opts.signal);
     if (noThread === null) return;
@@ -901,6 +948,11 @@ export class SqliteDriver implements Driver {
 
   private logBytes(): number {
     return statSync(`${this.path}-wal`, { throwIfNoEntry: false })?.size ?? 0;
+  }
+
+  async countAside(sql: string): Promise<Row[] | null> {
+    if (!this.counts || (statSync(this.path, { throwIfNoEntry: false })?.size ?? 0) + this.logBytes() < COUNT_ASIDE_BYTES) return null;
+    return this.counts.run(sql);
   }
 
   /** Holds writes back when they make the log grow too fast for a backup, until the returned function is called. */
@@ -943,6 +995,7 @@ export class SqliteDriver implements Driver {
     if (this.optimizeTimer) clearInterval(this.optimizeTimer);
     if (this.maintainTimer) clearInterval(this.maintainTimer);
     this.stopPacing?.(); // a copy still being made has a connection of its own, and can finish
+    this.counts?.close();
     try {
       await this.optimize();
     } catch {}
@@ -982,10 +1035,14 @@ const PG_SLOW_MS = 250;
 /** How long to go on asking whether a transaction was saved, when the connection was lost while saving it. */
 const PG_UNSURE_MS = 2000;
 /** Changes whose answer the engine doesn't look at, so nothing waits for it (see PgWrites). */
-const PG_UNSEEN = /^(INSERT INTO documents|UPDATE documents|DELETE FROM documents|INSERT INTO _scheduled|SELECT pg_notify)\b/;
+const PG_UNSEEN = /^(INSERT INTO documents|UPDATE documents|DELETE FROM documents|INSERT INTO _scheduled|UPDATE _scheduled SET state = 'done|SELECT pg_notify|INSERT INTO _auth_sessions|(INSERT INTO|UPDATE) _auth_attempts|DELETE FROM _auth_attempts(?! WHERE "key" IN))\b/;
+/** The one of them that counts all the same: a scheduled mutation has run, if the job was still this server's (see Scheduler.runJob). */
+const PG_JOB_DONE = /^UPDATE _scheduled SET state = 'done\b/;
 /** After this many of them, or this much, a write waits for the database to catch up. */
 const PG_UNSEEN_MAX = 256;
 const PG_UNSEEN_CHARS = 1 << 20;
+/** A nested mutation's savepoint, as savepoint() names it. */
+const PG_SAVEPOINT = /^(SAVEPOINT|RELEASE SAVEPOINT|ROLLBACK TO SAVEPOINT) (sp_\w+)$/;
 
 const converted = new Map<string, string>();
 /** Converts `?` placeholders to $1, $2... (our SQL never has `?` inside literals). */
@@ -1004,10 +1061,24 @@ const PG_LOCK_TIMEOUT = "55P03";
 /** Another transaction touched the same rows, or kept its lock for too long, so Postgres refused this one. It can be done again. */
 const pgConflict = (err: any) => err?.errno === "40001" || err?.errno === "40P01" || err?.errno === PG_LOCK_TIMEOUT;
 
+const lostConnections = new WeakSet<object>();
+/**
+ * Whether a write failed because its connection to Postgres was lost, or there was none. Only this driver says so of its own errors:
+ * a function may throw one that looks the same, about another database. The write may have been saved all the same.
+ */
+export const connectionLost = (err: unknown) => typeof err === "object" && err !== null && lostConnections.has(err);
+const pgCutOff = (err: any) => /^(57P|08)/.test(err?.errno) || /^ERR_POSTGRES_CONNECTION_/.test(err?.code);
+/** For an error that is the driver's own. */
+function noteLost(err: any, lost = pgCutOff(err)) {
+  if (lost && typeof err === "object" && err !== null) lostConnections.add(err);
+  return err;
+}
+
 type PgOutcome = { value: unknown } | { err: unknown };
 type PgWrite = {
   fn: (tx: Exec) => Promise<unknown>;
   committed?: (result: any) => void;
+  ahead?: Ahead;
   answer: (outcome: PgOutcome) => void;
   /** Conflicts it had in a transaction of its own. */
   conflicts: number;
@@ -1054,13 +1125,14 @@ class PgWrites {
     private readonly sql: any,
     private readonly rest: { until: number; older: number },
     private readonly apart: PostgresDriver["apart"],
+    private readonly readsAhead: boolean,
   ) {}
 
-  add<T>(fn: (tx: Exec) => Promise<T>, committed?: (result: T) => void): Promise<T> {
+  add<T>(fn: (tx: Exec) => Promise<T>, committed?: (result: T) => void, ahead?: Ahead): Promise<T> {
     return new Promise<T>((resolve, reject) => {
       const answer = (o: PgOutcome) => ("err" in o ? reject(o.err) : resolve(o.value as T));
       // Whoever's write starts the queue, each runs as the call it belongs to (its log lines, say).
-      this.queue.push({ fn: AsyncResource.bind(fn), committed, answer, conflicts: 0, careful: false, slow: false });
+      this.queue.push({ fn: AsyncResource.bind(fn), committed, ahead, answer, conflicts: 0, careful: false, slow: false });
       if (!this.busy) void this.run();
     });
   }
@@ -1152,6 +1224,7 @@ class PgWrites {
       conn = await this.sql.reserve();
     } catch (err) {
       group.push(...this.take());
+      noteLost(err, true);
       return group.map(() => ({ err }));
     }
     const outcomes: PgOutcome[] = [];
@@ -1182,7 +1255,7 @@ class PgWrites {
       if (hurried) tell(conn`SET LOCAL lock_timeout = '50ms'`);
       let running = group[0]!;
       let began = 0;
-      const exec = this.exec(conn, running.careful, failed, () => {
+      const exec = this.exec(conn, running.careful, failed, (id) => running.ahead?.loaded(id), () => {
         const took = performance.now() - began;
         if (inTurn && !outcomes.length && took > PG_TURN_MS && running.conflicts < PG_ATTEMPTS / 2) {
           // The others have waited enough. It goes on next to them, until it has lost too often.
@@ -1193,6 +1266,7 @@ class PgWrites {
         running.slow = true;
         throw new Error("This write runs again, in a transaction of its own.");
       });
+      exec.loadEarly(group.flatMap((w) => w.ahead?.ids ?? []));
       const started = performance.now();
       let until = Infinity;
       for (const w of group) {
@@ -1200,11 +1274,13 @@ class PgWrites {
         running = w;
         const point: Promise<unknown> | null = shared ? conn`SAVEPOINT onebase_write`.execute().catch(failed) : null;
         let outcome: PgOutcome;
+        exec.begin();
         try {
           outcome = { value: await whileOpen(exec, w.fn) };
         } catch (err) {
           outcome = { err };
         }
+        w.ahead?.done();
         check();
         if ("err" in outcome || (w.slow && outcomes.length)) {
           if (!shared) {
@@ -1223,6 +1299,12 @@ class PgWrites {
         outcomes.push(outcome);
         if (until === Infinity) until = performance.now() + PG_GROUP_MS;
       }
+      // One wait for all the jobs in it. By then the transaction's name is known too: should the connection be lost while saving, only
+      // that can tell whether they have run, and nobody is there to ask for them again.
+      if (exec.job()) {
+        await exec.job();
+        check();
+      }
       // COMMIT waits for others that are sending a notice, however long they take to save.
       if (hurried) tell(conn`SET LOCAL lock_timeout TO DEFAULT`);
       const took = performance.now() - started;
@@ -1234,7 +1316,7 @@ class PgWrites {
         // The connection was lost, say. It mustn't run again unless it's certain that it wasn't saved.
         const saved = name && (await this.saved(name));
         if (saved === false) throw err;
-        if (!saved) return outcomes.map(() => ({ err }));
+        if (!saved) return outcomes.map(() => ({ err: noteLost(err) }));
         command = "COMMIT";
       }
       // That's how Postgres answers when something before it had failed.
@@ -1246,7 +1328,7 @@ class PgWrites {
       return outcomes;
     } catch (err) {
       tell(conn`ROLLBACK`);
-      throw broken?.err ?? err;
+      throw noteLost(broken?.err ?? err);
     } finally {
       conn.release();
     }
@@ -1268,38 +1350,107 @@ class PgWrites {
     }
   }
 
-  /** `next` is called before every statement, and may throw. */
-  private exec(conn: any, careful: boolean, failed: (err: unknown) => void, next: () => void): Exec {
+  /**
+   * `next` is called before every statement, and may throw. `useful` is told which documents were loaded by id, and are small enough to load ahead.
+   * `begin` has to be called before each write, and `loadEarly` may be, before the first.
+   * `job`: the answer for the last job that was marked done without waiting for it.
+   */
+  private exec(conn: any, careful: boolean, failed: (err: unknown) => void, useful: (id: string) => void, next: () => void): Exec & { begin(): void; loadEarly(ids: string[]): void; job(): Promise<void> | undefined } {
     /** Reads that aren't answered yet. */
     let asking = 0;
-    const ask = async (sql: string, params: unknown[] = []) => {
+    const ask = async (sql: string, params: unknown[] = [], write = false) => {
       next();
+      loaded.sending(sql, params, write);
       asking++;
       try {
         return await conn.unsafe(numbered(sql), params);
       } catch (err) {
         // A handler may catch this and go on, but its transaction can't be saved any more.
-        if (pgConflict(err)) failed(err);
+        if (pgConflict(err) || pgCutOff(err)) failed(err);
         throw err;
       } finally {
         asking--;
       }
     };
+    const loaded = new LoadedDocuments(
+      async (id) => {
+        const [row] = await ask(LOAD_DOCUMENT_TEXT, [id]);
+        return row ?? null;
+      },
+      this.readsAhead && !careful
+        ? async (id) => {
+            try {
+              return (await conn.unsafe(numbered(LOAD_SMALL_DOCUMENT), [id]))[0] ?? null;
+            } catch (err) {
+              failed(err); // whether anybody loads it or not: nothing works in this transaction any more
+              throw err;
+            }
+          }
+        : undefined,
+    );
+    /**
+     * The savepoints that are open, by name. In the database they're numbered: Bun overlaps a statement
+     * without parameters with others only if it's prepared, and a name of its own each time would be
+     * prepared each time. They end in the opposite order (see turns.ts), so a number is free again then.
+     */
+    let open: string[] = [];
+    const savepoint = async (verb: string, name: string) => {
+      const points = open; // this write's: the next one starts with none
+      if (verb === "SAVEPOINT") points.push(name);
+      const at = points.indexOf(name);
+      const sql = `${verb} onebase_nested_${at + 1}`;
+      // Whether undoing worked is what savepoint() goes by. The others fail only after another failure, and then nothing is saved.
+      if (careful || asking || verb.startsWith("ROLLBACK")) await ask(sql, [], true);
+      else {
+        next();
+        await unwaited(conn(Object.defineProperty([sql], "raw", { value: [sql] })));
+      }
+      if (verb === "RELEASE SAVEPOINT") points.splice(at);
+      return { changes: 0 };
+    };
     let unseen = 0;
     let chars = 0;
+    let job: Promise<void> | undefined;
+    /** Sends a statement without waiting for its answer, unless the database has too many to catch up with. */
+    const unwaited = async (query: any, params: unknown[] = [], answered?: (result: { count: number }) => void) => {
+      const sent = query.execute().then(answered, failed);
+      if (answered) job = sent;
+      for (const p of params) if (typeof p === "string") chars += p.length;
+      if (++unseen >= PG_UNSEEN_MAX || chars >= PG_UNSEEN_CHARS) {
+        unseen = chars = 0;
+        await sent;
+      }
+    };
     return {
-      all: async (sql, params) => [...(await ask(sql, params))],
-      get: async (sql, params) => (await ask(sql, params))[0] ?? null,
-      run: async (sql, params = []) => {
-        // While a call that the handler may not wait for is reading, the handler's own writes give it the time they take.
-        if (careful || asking || !PG_UNSEEN.test(sql)) return { changes: (await ask(sql, params)).count ?? 0 };
+      begin: () => {
+        loaded.begin();
+        open = [];
+      },
+      loadEarly: (ids) => loaded.loadEarly(ids),
+      job: () => job,
+      all: async (sql, params) => {
+        const found = loaded.finding(sql);
+        const rows = [...(await ask(sql, params))];
+        found(rows);
+        return rows;
+      },
+      get: async (sql, params) => {
+        if (careful || sql !== LOAD_DOCUMENT || typeof params?.[0] !== "string") return (await ask(sql, params))[0] ?? null;
         next();
-        const sent = conn.unsafe(numbered(sql), params).execute().catch(failed);
-        for (const p of params) if (typeof p === "string") chars += p.length;
-        if (++unseen >= PG_UNSEEN_MAX || chars >= PG_UNSEEN_CHARS) {
-          unseen = chars = 0;
-          await sent;
-        }
+        const row = await loaded.load(params[0]);
+        if (comesEarly(row)) useful(params[0]);
+        return row;
+      },
+      run: async (sql, params = []) => {
+        const [, verb, name] = PG_SAVEPOINT.exec(sql) ?? [];
+        if (verb) return savepoint(verb, name!);
+        // While a call that the handler may not wait for is reading, the handler's own writes give it the time they take.
+        if (careful || asking || !PG_UNSEEN.test(sql)) return { changes: (await ask(sql, params, true)).count ?? 0 };
+        next();
+        loaded.sending(sql, params, true);
+        // Then it all runs again, waiting for each answer, and the job's own mutation hears of it.
+        const lost = ({ count }: { count: number }) => void (count || failed(new Error("A job in this transaction was no longer this server's.")));
+        await unwaited(conn.unsafe(numbered(sql), params), params, PG_JOB_DONE.test(sql) ? lost : undefined);
         return { changes: 1 };
       },
     };
@@ -1307,12 +1458,18 @@ class PgWrites {
 }
 
 export class PostgresDriver implements Driver {
-  readonly dialect = postgresDialect;
+  /** $ONEBASE_INDEX_STATS=off: Postgres alone decides which index a query reads. */
+  readonly dialect: Dialect = ["0", "false", "no", "off"].includes(process.env.ONEBASE_INDEX_STATS?.toLowerCase() ?? "")
+    ? postgresDialect
+    : { ...postgresDialect, indexStats: new IndexStats((fn) => this.read(fn)) };
   readonly kind = "postgres";
   readonly shared = true;
   /** $ONEBASE_SHARED_WRITES=off: one transaction per write, as before there were shared ones. */
   protected readonly sharing: boolean = !["0", "false", "no", "off"].includes(process.env.ONEBASE_SHARED_WRITES?.toLowerCase() ?? "");
+  /** $ONEBASE_READ_AHEAD=off: a mutation's documents are loaded when it asks for them, and no sooner. */
+  readonly readsAhead: boolean = this.sharing && !["0", "false", "no", "off"].includes(process.env.ONEBASE_READ_AHEAD?.toLowerCase() ?? "");
   readonly pipelined: boolean = this.sharing && !((envNumber("ONEBASE_WRITE_CONCURRENCY") ?? 1) >= 2);
+  readonly directJobs: boolean = this.pipelined;
   private readonly sql: InstanceType<typeof Bun.SQL>;
   /** Shared by all writes, also those that run side by side. */
   private readonly rest = { until: 0, older: 0 };
@@ -1321,7 +1478,7 @@ export class PostgresDriver implements Driver {
   constructor(private readonly url: string) {
     // $ONEBASE_DB_POOL: connections this instance may hold. Reads, writes and live-query re-runs share them.
     this.sql = new Bun.SQL(url, { max: Math.max(2, envNumber("ONEBASE_DB_POOL") ?? 10) });
-    this.writes = new PgWrites(this.sql, this.rest, this.apart);
+    this.writes = new PgWrites(this.sql, this.rest, this.apart, this.readsAhead);
   }
 
   get description() {
@@ -1377,18 +1534,30 @@ export class PostgresDriver implements Driver {
     let beginning = 1;
     const begun = conn`BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY`.execute().then(() => (open--, (beginning = 0)));
     begun.catch(() => {});
+    /** Statements sent with early() that aren't answered yet. */
+    let early = 0;
+    // Bun doesn't overlap a statement that has no parameters with others, unless it's prepared.
+    const beside = (sql: string) => conn(Object.defineProperty([sql], "raw", { value: [sql] }));
     const unsafe = async (sql: string, params: unknown[]) => {
-      // Bun doesn't overlap a statement that has no parameters with others, unless it's prepared.
-      const beside = open > beginning && !params.length;
+      const overlaps = (open > beginning || early > 0) && !params.length;
       open++;
-      const rows = await (beside ? conn(Object.defineProperty([sql], "raw", { value: [sql] })) : conn.unsafe(sql, params));
+      const rows = await (overlaps ? beside(sql) : conn.unsafe(sql, params));
       open--;
       return rows;
+    };
+    // Not in `open`: if it fails, every statement after it fails too, and what came before it stands.
+    const sendEarly = async (sql: string, params: unknown[]) => {
+      early++;
+      try {
+        return [...(await (params.length ? conn.unsafe(numbered(sql), params) : beside(sql)))];
+      } finally {
+        early--;
+      }
     };
     let ended: Promise<{ command: string }>;
     let result: T;
     try {
-      result = await whileOpen(this.exec({ unsafe }), fn);
+      result = await whileOpen({ ...this.exec({ unsafe }), early: sendEarly }, fn);
     } finally {
       // The next one to use the connection gets it once all of this has been answered.
       ended = conn`COMMIT`.execute();
@@ -1409,20 +1578,33 @@ export class PostgresDriver implements Driver {
   }
 
   /** With $ONEBASE_WRITE_CONCURRENCY the caller decides how many run side by side, each in a transaction of its own. */
-  write<T>(fn: (tx: Exec) => Promise<T>, committed?: (result: T) => void): Promise<T> {
+  write<T>(fn: (tx: Exec) => Promise<T>, committed?: (result: T) => void, ahead?: Ahead): Promise<T> {
     if (!this.sharing) return this.apart(fn);
-    return (this.pipelined ? this.writes : new PgWrites(this.sql, this.rest, this.apart)).add(fn, committed);
+    return (this.pipelined ? this.writes : new PgWrites(this.sql, this.rest, this.apart, this.readsAhead)).add(fn, committed, ahead);
   }
 
   /** One write in a transaction of its own that waits for every answer. */
   readonly apart = <T>(fn: (tx: Exec) => Promise<T>): Promise<T> =>
     // Serialization failures (another instance touched the same rows) are retried.
     retrying(
-      () =>
-        this.sql.begin(async (tx: any) => {
-          await tx.unsafe("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE");
-          return whileOpen(this.exec(tx), fn);
-        }) as Promise<T>,
+      () => {
+        let cut = false;
+        let thrown: unknown; // by `fn`: whatever else fails is the driver's own
+        const unsafe = (tx: any) => async (sql: string, params: unknown[]) => {
+          try {
+            return await tx.unsafe(sql, params);
+          } catch (err) {
+            cut ||= pgCutOff(err);
+            throw err;
+          }
+        };
+        return this.sql
+          .begin(async (tx: any) => {
+            await tx.unsafe("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE");
+            return whileOpen(this.exec({ unsafe: unsafe(tx) }), fn).catch((err) => Promise.reject((thrown = err)));
+          })
+          .catch((err: unknown) => Promise.reject(noteLost(err, cut || (err !== thrown && pgCutOff(err))))) as Promise<T>;
+      },
       (err: any) => err?.errno === "40001" || err?.errno === "40P01",
     );
 
@@ -1447,11 +1629,17 @@ export class PostgresDriver implements Driver {
     await tx.run("SELECT pg_notify(?, ?)", [CHANNEL, this.sharing ? message + PG_TAKES_TURNS : message]);
   }
 
-  async subscribe(onMessage: (message: string) => void) {
-    await this.sql.listen(CHANNEL, (message: string) => {
+  async subscribe(onMessage: (message: string) => void, onMissed?: () => void) {
+    const heard = (message: string) => {
       if (message.endsWith(PG_TAKES_TURNS)) return onMessage(message.slice(0, -1));
       this.rest.older = performance.now() + PG_OLDER_MS;
       onMessage(message);
+    };
+    let before = false;
+    // Bun connects again by itself when the connection is lost, but nobody keeps what was said meanwhile.
+    await this.sql.listen(CHANNEL, heard, () => {
+      if (before) onMissed?.();
+      before = true;
     });
   }
 
@@ -1620,6 +1808,11 @@ const MYSQL_DEADLOCK = 1213;
 const MYSQL_DUPLICATE_INDEX = 1061;
 const MYSQL_NO_PRIVILEGE = 1142;
 
+/** Statements that change nothing, so it does no harm if one runs outside of the transaction it was meant for. */
+const MYSQL_READS = /^\s*(SELECT|WITH)\b/i;
+/** A transaction's own state: the deadlock that undid it, the statements that aren't answered yet, and the last write. */
+type MysqlOwn = { lost?: unknown; asked: Set<Promise<void>>; write: Promise<void> | null };
+
 /** Deadlocks and lock wait timeouts: MySQL rolled the transaction back (or can be retried). */
 function mysqlRetryable(err: any): boolean {
   return err?.errno === MYSQL_DEADLOCK || err?.errno === 1205;
@@ -1651,19 +1844,33 @@ export class MysqlDriver implements Driver {
   }
 
   /**
-   * `own`: one transaction's own state. A deadlock makes MySQL undo the whole transaction, and a
-   * handler that caught it would go on writing outside of any. So from then on everything it tries
-   * fails with that same error.
+   * `own`: one transaction's own state. A deadlock makes MySQL undo the whole transaction, and
+   * whatever it's sent after that is saved outside of any. So from then on everything the handler
+   * tries fails with that same error, and a write isn't sent before all that came before it is
+   * answered: with Promise.all, those already on their way would be saved, and the handler run again.
    */
-  private exec(conn: any, own: { lost?: unknown } = {}): Exec {
-    const run = async (sql: string, params: unknown[] = []) => {
-      if (own.lost) throw own.lost;
+  private exec(conn: any, own?: MysqlOwn): Exec {
+    const send = async (sql: string, params: unknown[]) => {
+      if (own?.lost) throw own.lost;
       try {
         return await conn.unsafe(onDuplicateKey(sql), params);
       } catch (err) {
-        if ((err as any)?.errno === MYSQL_DEADLOCK) own.lost = err;
+        if (own && (err as any)?.errno === MYSQL_DEADLOCK) own.lost = err;
         throw err;
       }
+    };
+    const run = (sql: string, params: unknown[] = []): Promise<any> => {
+      if (!own) return send(sql, params);
+      const reads = MYSQL_READS.test(sql);
+      const before = reads ? own.write : own.asked.size ? Promise.allSettled(own.asked) : null;
+      const answer = before ? before.then(() => send(sql, params)) : send(sql, params);
+      const over = answer.then(
+        () => void own.asked.delete(over),
+        () => void own.asked.delete(over),
+      );
+      own.asked.add(over);
+      if (!reads) own.write = over;
+      return answer;
     };
     return {
       all: async (sql, params) => [...(await run(sql, params))],
@@ -1677,13 +1884,15 @@ export class MysqlDriver implements Driver {
     try {
       await conn.unsafe(`SET SESSION sql_mode = '${MYSQL_MODE}', SESSION time_zone = '+00:00', SESSION transaction_isolation = '${isolation}'`);
       await conn.unsafe(start);
+      const own: MysqlOwn = { asked: new Set(), write: null };
       try {
-        const own: { lost?: unknown } = {};
         const result = await whileOpen(this.exec(conn, own), fn);
+        while (own.asked.size) await Promise.all(own.asked); // what the handler didn't wait for is part of it too
         if (own.lost) throw own.lost;
         await conn.unsafe("COMMIT");
         return result;
       } catch (err) {
+        own.lost ??= err; // for writes that still wait to be sent
         await conn.unsafe("ROLLBACK").catch(() => {});
         throw err;
       }

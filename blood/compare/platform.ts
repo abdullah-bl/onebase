@@ -206,7 +206,9 @@ async function run(which: (typeof SERVERS)[number], port: number): Promise<Step[
   await call("jobs:plan");
   await s.crash();
   s = await start(which, port, s.data, "platform");
-  note("what was planned before a crash still runs", (await until(log, (l) => l.filter((d) => d[0] === "later").length >= 2)).filter((d) => d[0] === "later" || d[0] === "now").length);
+  // Not in order: onebase runs a job that was due when it crashed up to a second later.
+  const planned = async () => (await log()).filter((d) => d[0] === "later" || d[0] === "now").length;
+  note("what was planned before a crash still runs", await until(planned, (n) => n >= 4));
   await call("outside:env");
   await call("notes:mine", {}, ada);
   await s.crash();

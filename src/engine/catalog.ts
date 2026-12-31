@@ -25,7 +25,7 @@ const MAX_IDENT = 63;
  * component table's dot becomes `$`); longer ones are cut and end in a hash, so two can't clash.
  * Changing this renames, and so rebuilds, every index: keep it stable.
  */
-export function indexIdent(prefix: "cl" | "sx" | "sf" | "vx", table: string, index: string): string {
+export function indexIdent(prefix: "cl" | "sx" | "sf" | "vf" | "vx", table: string, index: string): string {
   const name = `${prefix}_${table.replace(/\./g, "$")}__${index}`;
   if (Buffer.byteLength(name) <= MAX_IDENT) return name;
   const hash = new Bun.CryptoHasher("sha256").update(name).digest("hex").slice(0, 8);

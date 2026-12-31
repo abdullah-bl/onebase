@@ -12,6 +12,7 @@
 
 import type { FunctionHandle, FunctionReference } from "../../api";
 import { componentServer, defineComponent, splitMountOptions, type ComponentFn, type Mount, type MountOptions } from "..";
+import { CLEANUP_MS, deleteAll, deletePortion, PORTION_PAUSE_MS } from "../portions";
 import { defineSchema, defineTable, type DataModelFromSchema } from "../../schema";
 import { v } from "../../values";
 
@@ -126,14 +127,9 @@ const invalidate = mutation({
     const rows = key !== undefined
       ? [await ctx.db.query("entries").withIndex("by_key", (q: any) => q.eq("key", key)).first()]
       : await withPrefix(ctx, prefix!);
-    let n = 0;
-    for (const row of rows) {
-      if (row && (prefix === undefined || row.key.startsWith(prefix))) {
-        await ctx.db.delete(row._id);
-        n++;
-      }
-    }
-    return n;
+    const found = rows.filter((row: any) => row && (prefix === undefined || row.key.startsWith(prefix)));
+    await deleteAll(ctx.db, found);
+    return found.length;
   },
 });
 
@@ -147,13 +143,13 @@ const peek = query({
   },
 });
 
-/** Every minute: forgets expired entries. */
+/** Every minute: forgets expired entries, a portion at a time (`until`: a later one). */
 const cleanup = internalMutation({
-  args: {},
-  handler: async (ctx) => {
+  args: { until: v.optional(v.number()) },
+  handler: async (ctx, { until = Date.now() + CLEANUP_MS }) => {
     const now = Date.now();
-    const old = await ctx.db.query("entries").withIndex("by_expiresAt", (q: any) => q.lt("expiresAt", now)).take(500);
-    for (const row of old) await ctx.db.delete(row._id);
+    const old = () => ctx.db.query("entries").withIndex("by_expiresAt", (q: any) => q.lt("expiresAt", now));
+    if (now < until && (await deletePortion(ctx.db, (n) => old().take(n)))) await ctx.scheduler.runAfter(PORTION_PAUSE_MS, cleanup, { until });
     return null;
   },
 });

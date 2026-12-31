@@ -266,7 +266,11 @@ export function createAdmin(opts: {
     replace: ({ id, doc }) => runtime.adminWrite((db) => db.replace(id, doc)),
     delete: ({ ids }) =>
       runtime.adminWrite(async (db) => {
-        for (const id of Array.isArray(ids) ? ids : [ids]) await db.delete(id);
+        const all: string[] = Array.isArray(ids) ? ids : [ids];
+        const once = [...new Set(all)];
+        await Promise.all(once.map((id) => db.delete(id)));
+        // One that was given twice is gone by now, which is an error, as always.
+        if (once.length < all.length) await db.delete(all.find((id, i) => all.indexOf(id) !== i));
         return null;
       }),
 
@@ -278,7 +282,7 @@ export function createAdmin(opts: {
       for (;;) {
         const n = await runtime.adminWrite(async (db) => {
           const docs = await db.query(table).take(500);
-          for (const doc of docs) await db.delete(doc._id);
+          await Promise.all(docs.map((doc) => db.delete(doc._id)));
           return docs.length;
         });
         deleted += n;

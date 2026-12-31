@@ -75,7 +75,7 @@ const st = await ctx.components.jobs.status({ id });
 - **A failed step fails the workflow** unless it has a retry policy; the error is on the workflow and the step. Fix the cause and start the workflow again — completed steps re-run from their journals, so keep their functions idempotent.
 - **Steps should be idempotent.** If the process dies mid-run, the whole run's transaction rolls back and the steps of that run execute again.
 - **`args` pass through as-is** and must be storable JSON; validate them in your own start wrapper.
-- **The sweep** (a cron the component runs every minute) fails actions that ran too long, re-kicks workflows whose continuation went missing, and forgets finished workflows after `retentionMs` (default 7 days).
+- **The sweep** (a cron the component runs every minute) fails actions that ran too long, re-kicks workflows whose continuation went missing, and forgets finished workflows after `retentionMs` (default 7 days). It deletes a few hundred documents at a time, so other writes go on in between; `status` may show a workflow with 10 steps or more without some of them for a moment before it's gone.
 
 ## Coming from Convex
 

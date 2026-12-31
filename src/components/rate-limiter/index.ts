@@ -9,6 +9,7 @@
 //   await ctx.components.limiter.limit({ name: "sendMessage", key: userId, throws: true });
 
 import { componentServer, defineComponent, splitMountOptions, type ComponentFn, type MountOptions, type Mount } from "..";
+import { deleteAll } from "../portions";
 import { defineSchema, defineTable, type DataModelFromSchema } from "../../schema";
 import { OneBaseError, v } from "../../values";
 import { checkRateLimitConfig, currentValue, shardConfig, take, type RateLimitConfig, type RateLimitResult, type RateLimitState } from "./algorithm";
@@ -111,7 +112,7 @@ const reset = mutation({
       .query("rateLimits")
       .withIndex("by_name_key_shard", (q) => q.eq("name", args.name).eq("key", args.key))
       .collect();
-    for (const row of rows) await ctx.db.delete(row._id);
+    await deleteAll(ctx.db, rows);
     return null;
   },
 });

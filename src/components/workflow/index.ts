@@ -22,6 +22,7 @@
 import type { FunctionReference } from "../../api";
 import type { GenericId } from "../../values";
 import { componentServer, defineComponent, splitMountOptions, type ComponentFn, type Mount, type MountOptions } from "..";
+import { CLEANUP_MS, deletePortion, PORTION_PAUSE_MS } from "../portions";
 import { paginationOptsValidator } from "../../server";
 import { defineSchema, defineTable, type DataModelFromSchema } from "../../schema";
 import { v } from "../../values";
@@ -257,29 +258,62 @@ const actionDone = internalMutation({
   },
 });
 
+/** A workflow with fewer steps than this is forgotten in one go, with others like it. */
+const SHORT = 10;
+/** Workflows looked at together when the sweep checks on those that are running. */
+const CHECKED_TOGETHER = 20;
+
+/** Deletes a portion of what ended too long ago, and has the next one follow until `until` while there's more. */
+async function forgetOld(ctx: Ctx, until: number) {
+  const before = Date.now() - (ctx.config.retentionMs ?? 7 * DAY);
+  const steps = (wf: any, n: number): Promise<any[]> => ctx.db.query("steps").withIndex("by_workflow_number", (q: any) => q.eq("workflowId", wf._id)).take(n);
+  const more = await deletePortion(ctx.db, async (n) => {
+    for (const state of ["completed", "failed", "canceled"]) {
+      const old: any[] = await ctx.db.query("workflows").withIndex("by_status_updatedAt", (q: any) => q.eq("status", state).lt("updatedAt", before)).take(Math.ceil(n / SHORT));
+      const found = await Promise.all(old.map((wf) => steps(wf, SHORT)));
+      const whole = old.flatMap((wf, i) => (found[i]!.length < SHORT ? [...found[i]!, wf] : []));
+      if (whole.length) return whole;
+      // A long one loses its steps first, maybe over several portions. One at a time: status() shows it without them meanwhile.
+      if (old.length) return steps(old[0], Math.max(n, SHORT));
+    }
+    return [];
+  });
+  if (more) await ctx.scheduler.runAfter(PORTION_PAUSE_MS, forget, { until });
+}
+
+const forget = internalMutation({
+  args: { until: v.number() },
+  handler: async (ctx, { until }) => {
+    if (Date.now() < until) await forgetOld(ctx, until);
+    return null;
+  },
+});
+
 /** Every minute: fails lost actions, re-kicks workflows whose continuation went missing, and forgets old runs. */
 const sweep = internalMutation({
   args: {},
   handler: async (ctx) => {
     const now = Date.now();
     const timeout = ctx.config.timeoutMs ?? 15 * 60_000;
-    for (const step of await ctx.db.query("steps").withIndex("by_state", (q: any) => q.eq("state", "inProgress")).take(500)) {
-      const wf = await ctx.db.get(step.workflowId as GenericId<"workflows">);
-      if (!wf || wf.status !== "running" || (wf.updatedAt ?? 0) >= now - timeout) continue;
+    const workflowOf = (step: any) => ctx.db.get(step.workflowId as GenericId<"workflows">);
+    const lost = (wf: any) => wf && wf.status === "running" && (wf.updatedAt ?? 0) < now - timeout;
+    const inProgress = await ctx.db.query("steps").withIndex("by_state", (q: any) => q.eq("state", "inProgress")).take(500);
+    const theirs = await Promise.all(inProgress.map(workflowOf));
+    for (const step of inProgress.filter((_, i) => lost(theirs[i]))) {
+      const wf = await workflowOf(step); // as it is after the ones before it
+      if (!lost(wf)) continue;
       await applyOutcome(ctx, wf, step, { ok: false, error: `Timed out after ${Math.round(timeout / 1000)}s.` });
     }
-    for (const wf of await ctx.db.query("workflows").withIndex("by_status_updatedAt", (q: any) => q.eq("status", "running").lt("updatedAt", now - timeout)).take(200)) {
-      const rows = await rowsFor(ctx, wf._id as string);
-      if (rows.some((s) => s.state === "inProgress")) continue;
-      await kick(ctx, wf._id as string, 0);
+    const quiet = await ctx.db.query("workflows").withIndex("by_status_updatedAt", (q: any) => q.eq("status", "running").lt("updatedAt", now - timeout)).take(200);
+    for (let i = 0; i < quiet.length; i += CHECKED_TOGETHER) {
+      await Promise.all(
+        quiet.slice(i, i + CHECKED_TOGETHER).map(async (wf) => {
+          const rows = await rowsFor(ctx, wf._id as string);
+          if (!rows.some((s) => s.state === "inProgress")) await kick(ctx, wf._id as string, 0);
+        }),
+      );
     }
-    const before = now - (ctx.config.retentionMs ?? 7 * DAY);
-    for (const state of ["completed", "failed", "canceled"] as const) {
-      for (const wf of await ctx.db.query("workflows").withIndex("by_status_updatedAt", (q: any) => q.eq("status", state).lt("updatedAt", before)).take(200)) {
-        for (const step of await rowsFor(ctx, wf._id as string)) await ctx.db.delete(step._id);
-        await ctx.db.delete(wf._id);
-      }
-    }
+    await forgetOld(ctx, now + CLEANUP_MS);
     return null;
   },
 });
@@ -363,7 +397,7 @@ const cancel = mutation({
 export const definition = defineComponent({
   name: "workflow",
   schema,
-  functions: { start, status, list, cancel, run, runActionStep, actionDone, stepRow, sweep },
+  functions: { start, status, list, cancel, run, runActionStep, actionDone, stepRow, sweep, forget },
   checkConfig: (config: Config) => {
     if (config.retry?.maxAttempts !== undefined && !(Number.isInteger(config.retry.maxAttempts) && config.retry.maxAttempts >= 1)) {
       throw new Error("workflow(): retry.maxAttempts must be a whole number of at least 1.");

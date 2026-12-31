@@ -185,7 +185,7 @@ const deleteTeam = mutation({
     const acting = await actingRole(ctx, ctx.config, teamId, by);
     if (rankOf(ctx.config, acting) !== 0) throw new OneBaseError(`Only the ${rolesOf(ctx.config)[0]} can delete a team.`);
     const rows = await ctx.db.query("members").withIndex("by_team_user", (q: any) => q.eq("teamId", teamId)).collect();
-    for (const row of rows) await ctx.db.delete(row._id);
+    await Promise.all(rows.map((row: any) => ctx.db.delete(row._id)));
     await ctx.db.delete(team._id);
     return null;
   },

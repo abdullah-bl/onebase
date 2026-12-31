@@ -9,6 +9,7 @@
 //   const views = await ctx.components.counter.count({ name: "pageViews" });
 
 import { componentServer, defineComponent, splitMountOptions, type ComponentFn, type Mount, type MountOptions } from "..";
+import { deleteAll } from "../portions";
 import { defineSchema, defineTable, type DataModelFromSchema } from "../../schema";
 import { v } from "../../values";
 
@@ -96,7 +97,7 @@ const reset = mutation({
       .query("counters")
       .withIndex("by_name_shard", (q) => q.eq("name", name))
       .collect();
-    for (const row of rows) await ctx.db.delete(row._id);
+    await deleteAll(ctx.db, rows);
     return null;
   },
 });

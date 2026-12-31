@@ -92,6 +92,9 @@ const HTML = (version: string, font?: string) => `<!doctype html>
 
 type Handler = (body: any) => Promise<unknown> | unknown;
 
+/** What may wait for a slow reader of the event stream, in bytes. */
+const MAX_UNREAD_EVENTS = 256 * 1024;
+
 /** A pending job this late means the scheduler isn't keeping up (or nothing is running it). */
 const OVERDUE_MS = 60_000;
 
@@ -401,13 +404,22 @@ export function createAdmin(opts: {
       }),
   };
 
-  /** Server-sent events: each call, each commit (tables touched) and stats every few seconds. */
+  /**
+   * Server-sent events: each call, each commit (tables touched) and stats every few seconds.
+   * A reader too slow for all of it misses calls and stats, so that they don't pile up in memory;
+   * the tables that changed meanwhile are sent once it has caught up.
+   */
   const events = (req: Request) => {
     const encoder = new TextEncoder();
     let cleanup = () => {};
+    const missed = new Set<string>();
     const stream = new ReadableStream<Uint8Array>({
       start(controller) {
         const send = (event: string, data: unknown) => {
+          if (controller.desiredSize! <= 0) {
+            if (event === "commit") for (const table of (data as { tables: string[] }).tables) missed.add(table);
+            return;
+          }
           try {
             controller.enqueue(encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`));
           } catch {
@@ -448,10 +460,15 @@ export function createAdmin(opts: {
         });
         stats();
       },
+      pull(controller) {
+        if (!missed.size) return;
+        controller.enqueue(encoder.encode(`event: commit\ndata: ${JSON.stringify({ tables: [...missed] })}\n\n`));
+        missed.clear();
+      },
       cancel() {
         cleanup();
       },
-    });
+    }, { highWaterMark: MAX_UNREAD_EVENTS, size: (chunk) => chunk!.byteLength });
     return new Response(stream, {
       headers: { "Content-Type": "text/event-stream", "Cache-Control": "no-store", Connection: "keep-alive", "X-Accel-Buffering": "no" },
     });
@@ -495,7 +512,7 @@ export function createAdmin(opts: {
     add("call_errors_total", "counter", "Function calls that failed.", runtime.calls.totals.errors);
     add("query_runs_total", "counter", "Runs of live and cached queries.", sync.runs);
     add("query_background_runs_total", "counter", "Live-query re-runs done after the write that caused them had returned.", sync.background);
-    add("query_worker_runs_total", "counter", "Live-query re-runs done on a query worker thread (ONEBASE_QUERY_WORKERS).", runtime.queryWorkerRuns);
+    add("query_worker_runs_total", "counter", "Queries run on a query worker thread: slow ones and re-runs of live ones (ONEBASE_QUERY_WORKERS).", runtime.queryWorkerRuns);
     add("query_workers", "gauge", "Query worker threads running now.", runtime.queryPool?.size ?? 0);
     add("queries_shared_total", "counter", "Per-user live queries merged into one shared between users.", sync.shared);
     add("queries_split_total", "counter", "Shared live queries split per user after reading the caller's identity.", sync.split);

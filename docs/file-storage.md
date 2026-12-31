@@ -79,7 +79,7 @@ The presigned URL points at a staging object (`<prefix>uploads/<storageId>`), ne
 
 A rejection throws, which rolls back the rest of the mutation. The reservation lasts until its URL expires, so the client can send another file to the same URL.
 
-Mutations and actions can both call it. In an action, the copy and the `HEAD` happen before the write lock is taken.
+Mutations and actions can both call it, and other writes don't wait for S3 meanwhile. **A mutation that confirms an upload runs twice:** it stops at `confirmUpload`, nothing of it is saved, the file is copied, and it runs again from the start. Only the second run counts, as when a mutation is retried after a conflict, and S3's time isn't part of the mutation time limit. Later mutations of the same client wait for it, so they're still saved in the order they were called. To confirm several files in one mutation, call `confirmUpload` for all of them at once with `Promise.all`: one after another, the mutation runs again for each, and after 20 times the rest are copied while other writes wait.
 
 **Cleanup.** A reservation nobody confirms is deleted, bytes and all, two hours after its URL expires. For a confirmed one, the staging object is deleted on confirm, and again at that point in case the URL was used after the confirm. The server sweeps at startup and every 10 minutes, so you don't need a bucket lifecycle rule. Confirming still works for an hour after expiry, for an upload that started just in time.
 

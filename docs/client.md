@@ -103,6 +103,13 @@ function Tasks() {
 - **Signing in or out** ends all of them at once, and so does a dropped connection.
 - **Subscriptions of your own** (`client.onUpdate`) end when you stop them.
 
+**Opening a page again** is faster when it loads step by step (who is signed in, then a list, then one entry). The client remembers which queries a page used, and the next time asks for all of them together with the sign-in. They are ordinary live queries that start early: the server checks the token first, and nothing is shown from an old copy.
+
+- **What is remembered:** function names and arguments, next to the session token, for the last 20 addresses. Never results. Of the arguments only ids, numbers, flags and `null` are written down. Text isn't, as a person could have typed it: a query with text in its arguments is remembered only if that text is part of the page's address (`/channel/general`), and then as its place in the address.
+- **When it's wrong:** a query nothing uses ends after 10 seconds and isn't asked for again. Arguments that change every time, like the current time, are left out after the first wrong guess. With `--rate-limit`, queries asked for early count like any other.
+- **Signing out**, a session that ends, or another user signing in clears what was remembered for the last user.
+- **To turn it off:** `new OnebaseClient(url, { rememberQueries: false })`. It's also off without `authStorage`, outside a browser, and with tokens from `setAuth` that aren't JWTs.
+
 **Porting from Convex:** the aliases `ConvexProvider` and `ConvexReactClient` are exported too, so code written for Convex works after changing the import path.
 
 ## Optimistic updates
@@ -146,7 +153,7 @@ const client = new OnebaseClient("https://api.example.com", { offline: true });
 
 | | |
 |---|---|
-| Cached results | the newest 100 query results (set `offline: { maxCachedQueries }`) are kept in `localStorage`, so a reload while offline shows them immediately; live data replaces them when it arrives |
+| Cached results | the newest 100 query results (set `offline: { maxCachedQueries }`) are kept in `localStorage`, so a reload while offline shows them immediately; live data replaces them when it arrives. A change writes only the results that changed, within 0.3 seconds |
 | Queued mutations | mutations made while disconnected are stored and sent, in the order they were made, once the connection returns — across reloads too |
 | `client.queuedMutations` | how many are still queued |
 | `client.clearQueuedMutations()` | drops them (the promises from when they were made reject) |
@@ -157,7 +164,7 @@ Details worth knowing:
 - **Cached results belong to the signed-in user.** With a token configured they're held back until the server confirms the same user is asking, and the cache is cleared when the user changes: one user never sees another's data.
 - **Queued mutations belong to the user who made them.** They're sent only once the server confirms that same user is asking; if someone else is signed in by then they're dropped, never sent as the new user. (One made before the server ever confirmed who is asking is sent for whoever is confirmed first.)
 - **Optimistic updates don't survive a reload.** They cover what happens while the page is open.
-- Pass `offline: { storage }` to store elsewhere (any object with `getItem`/`setItem`/`removeItem`); in browsers the default is `localStorage`. The [Swift client](./swift.md) works the same way with a directory on disk.
+- Pass `offline: { storage }` to store elsewhere (any object with `getItem`/`setItem`/`removeItem`); in browsers the default is `localStorage`. If it can also list its keys, as `localStorage` does with `length` and `key(index)`, every cached result gets a key of its own; otherwise all of them are written together each time one changes. The [Swift client](./swift.md) works the same way with a directory on disk.
 
 ## Authentication
 

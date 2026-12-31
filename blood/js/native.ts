@@ -89,6 +89,13 @@ export type Native = {
   hurry(ms: number, others: boolean): void;
   /** ctx.db.query() of a table by its number: see engines/hot.c. */
   query(db: object, table: number): unknown;
+  /** Values as text that sorts as the database sorts them. undefined: one can't be told. For an `edge` of a part of an index, it's as far as that can be. */
+  order(values: unknown[], edge: false, postgres: boolean): string | undefined;
+  order(values: unknown[], edge: true, postgres: boolean): string;
+  /** An index's name in the keys of what's read and written, for a text with all that makes it another one. */
+  token(name: string): string;
+  /** Whether a live query has read a part of this index, by its token. Without one, of any. */
+  asks(token?: string): boolean;
   /** The app's tables, as JSON, and what those queries need from fast.ts. false: the engine can't take queries of them. */
   tables(json: string, limits: object, ...hosts: ((...args: any[]) => unknown)[]): boolean;
   /** Rejects a promise of the engine's with an error, after some rounds. */

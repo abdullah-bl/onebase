@@ -290,7 +290,8 @@ describe.skipIf(!URL_)("postgres: queries of many users at once", () => {
 
   async function start() {
     const { driver, runtime } = await openRuntime(() => createDriver(URL_!), { schema, modules: { m }, auth: { methods: [password()] }, actionWorkers: 0, queryWorkers: 0, log: quiet });
-    cleanup.push(() => driver.close(), () => runtime.stop());
+    // Files share the database, and the next one may have other fields in a table of the same name.
+    cleanup.push(() => driver.close(), () => runtime.stop(), () => driver.write((tx) => tx.run("DELETE FROM documents")));
     (runtime as { readGroups: ReadGroups }).readGroups = eager(driver);
     const users = (await runtime.runMutation("m:seed", {})) as string[];
     const as = (i: number) => ({ subject: users[i]!, issuer: "onebase", tokenIdentifier: `onebase|${users[i]}` });

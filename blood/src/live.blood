@@ -1,6 +1,7 @@
 /// Live queries, and the cache of repeated ones. Everyone asking for the same query and arguments
-/// shares one result, and a commit re-runs or forgets only what read something it wrote. A query that asks
-/// who is calling has a result for each person instead, which is found out by running it.
+/// shares one result, and a commit re-runs or forgets only what read something it wrote, or the part of an index
+/// where that stands. A query that asks who is calling has a result for each person instead, which is found out by
+/// running it.
 namespace onebase.live
 
 /// Results are also kept while nobody is subscribed to them, for whoever asks once. One may take this part of the room.
@@ -13,6 +14,8 @@ const MAX_SEEN: u64 = 20_000
 const MAX_PERSONAL: u64 = 100_000
 /// How many places to look at for each new result, once there's no room. What's then still too much goes with the next round.
 const LOOK_AT: u64 = 32
+/// As many readers of one key are only gone through once for all commits that are seen together.
+const MANY: u64 = 64
 /// Among a query's reads: it also read the clock or a random number.
 const IMPURE: str = "!"
 /// ...or asked who is calling.
@@ -26,11 +29,121 @@ pub struct Watcher {
     pub who: str
 }
 
+/// What a read's text consists of. It's a key, which whoever writes to what was read has too. If only a part of an index was read, this
+/// comes before the key: `w|`, the index's token, `|`, where the part begins and `!|`, where it ends and `!|`. Places in an index are text
+/// that sorts as the index does, see hot.c. It doesn't have `!|` in it.
+@derive(Copy)
+priv struct Part {
+    /// Where in the text these begin. All 0: it's only a key.
+    from: u64
+    to: u64
+    key: u64
+}
+const TOKEN: u64 = 11
+
+priv fn part_of(read: str) -> Part {
+    let all = Part { from: 0, to: 0, key: 0 }
+    if !read.starts_with("w|") { return all }
+    let from = 2 + TOKEN + 1
+    let to = (try read.find_from("!|", from)).ok() ?? return all
+    let key = (try read.find_from("!|", to + 2)).ok() ?? return all
+    Part { from, to: to + 2, key: key + 2 }
+}
+
+/// The key in what an engine says it has read.
+pub fn key_of(read: str) -> str {
+    let part = part_of(read)
+    read[part.key..].clone()
+}
+
+/// The bit for a token: its first letter is one of 64.
+priv fn bit_of(text: str) -> u64 { (text.byte(2) - '0').to_u64() & 63 }
+
+/// Where documents stand in an index, or did before they were written.
+priv struct Places {
+    token: str
+    /// In their order.
+    at: Vec<str>
+    /// One of them can be anywhere.
+    any: bool
+}
+
+/// What has been written, as the engines say it, sorted out.
+pub struct Written {
+    /// As in what was read.
+    pub keys: Vec<str>
+    priv places: Vec<Places>
+    /// Tables, as their key, for which some write doesn't say where its document stands.
+    priv untold: Vec<str>
+}
+
+/// `lines`: keys, and for each document `T|` and its table instead of `t|` if where it stands is said too. For every index of that table there's
+/// a line then, or two if the write has moved it: `p|`, the index's token, `|` and the place, or `*` for anywhere.
+pub fn Written.of(move lines: Vec<str>) -> Written {
+    let w = Written { keys: [], places: [], untold: [] }
+    Vec.drain_with<str>(move lines) { move line =>
+        if line.starts_with("p|") {
+            w.note(line)
+        } else if line.starts_with("T|") {
+            w.keys.push("t${line[1..]}")
+        } else {
+            if line.starts_with("t|") && !w.untold.contains(line) { w.untold.push(line.clone()) }
+            w.keys.push(move line)
+        }
+    }
+    for p in mut w.places { p.at.sort_unstable() }
+    w
+}
+
+priv fn Written.note(mut w: Written, line: str) {
+    let token: view str = line[2..2 + TOKEN]
+    let place: view str = line[2 + TOKEN + 1..]
+    let i: u64 = 0
+    while i < w.places.len() && w.places[i].token != token { i += 1 }
+    if i == w.places.len() { w.places.push(Places { token: token.to_owned(), at: [], any: false }) }
+    if place == "*" { w.places[i].any = true } else { w.places[i].at.push(place.to_owned()) }
+}
+
+/// Whether all writes to the table of this key say where their documents stand.
+priv fn Written.tells(w: Written, key: str) -> bool {
+    if w.places.is_empty() || key.starts_with("i|") { return false }
+    let end = (try key.find_from("|", 2)).ok() ?? key.len()
+    let table: view str = key[2..end]
+    for t in w.untold {
+        let untold: view str = t[2..]
+        if untold == table { return false }
+    }
+    true
+}
+
+/// Whether any of it may be in the part of an index that was read.
+priv fn Written.touches(w: Written, read: str, part: Part) -> bool {
+    let token: view str = read[2..2 + TOKEN]
+    for p in w.places {
+        if p.token != token { continue }
+        if p.any { return true }
+        let from: view str = read[part.from..part.to - 2]
+        let to: view str = read[part.to..part.key - 2]
+        // The first one that isn't before it.
+        let low: u64 = 0
+        let high = p.at.len()
+        while low < high {
+            let middle = (low + high) / 2
+            if p.at[middle] < from { low = middle + 1 } else { high = middle }
+        }
+        return low < p.at.len() && p.at[low] < to
+    }
+    // Written by code that doesn't know this index.
+    true
+}
+
 pub struct Query {
     /// What to run. `who`: whoever it was last run for.
     priv ask: onebase.app.Ask
     pub key: str = ""
     priv reads: Vec<str>
+    /// For each of them.
+    priv parts: Vec<Part> = []
     /// The end of the answer, from `"ok"` on: the value or the error.
     pub tail: str = ""
     /// Where `tail` is on its way to somebody, if it's large.
@@ -50,11 +163,19 @@ pub struct Query {
     priv new: bool = false
 }
 
+/// One of what a query has read.
+@derive(Copy)
+priv struct Reader { query: u64, read: u64 }
+
 pub struct Hub {
     pub queries: Vec<Query>
     priv free: Vec<u64>
     priv by_key: std.SecureMap<str, u64>
-    priv by_read: std.SecureMap<str, Vec<u64>>
+    /// Under the key in each read.
+    priv by_read: std.SecureMap<str, Vec<Reader>>
+    /// How many parts of an index have been read, by the bit for its token. Writes only say where they are in the indexes of `asks`.
+    priv asked: Vec<u64>
+    pub asks: u64
     /// Calls, as `path|args`, known to have a result for each person.
     priv personal: std.SecureMap<str, bool>
     /// Functions that read the clock or a random number: everyone who asks once gets a result of their own.
@@ -72,7 +193,7 @@ pub struct Hub {
 
 /// `room`: how many bytes the results that nobody watches may take.
 pub fn Hub.new(room: u64) -> Hub needs { std.sys.Random } fails { std.sys.IoError } {
-    Hub { queries: [], free: [], by_key: std.SecureMap.new()?, by_read: std.SecureMap.new()?, personal: std.SecureMap.new()?, impure: std.SecureMap.new()?, seen: std.SecureMap.new()?, kept: 0, room, hand: 0, watched: 0, round: 1 }
+    Hub { queries: [], free: [], by_key: std.SecureMap.new()?, by_read: std.SecureMap.new()?, asked: Vec.filled(64, 0), asks: 0, personal: std.SecureMap.new()?, impure: std.SecureMap.new()?, seen: std.SecureMap.new()?, kept: 0, room, hand: 0, watched: 0, round: 1 }
 }
 
 pub fn ask(path: str, args: str, who: str) -> onebase.app.Ask {
@@ -247,39 +368,84 @@ priv fn Hub.forget(mut h: Hub, q: u64) {
 
 /// Notes what a query read, to find it again when that is written.
 priv fn Hub.file(mut h: Hub, q: u64, move reads: Vec<str>) {
-    for r in reads {
-        let at = h.by_read.ensure_str(r, [])
-        h.by_read.push_at(at, q)
+    let parts: Vec<Part> = []
+    for i in 0..reads.len() {
+        let part = part_of(reads[i])
+        let at = h.by_read.ensure_str(reads[i][part.key..], [])
+        h.by_read.push_at(at, Reader { query: q, read: i })
+        parts.push(part)
+    }
+    h.note(q, move reads, move parts)
+}
+
+/// Keeps them, and counts which indexes they ask for.
+priv fn Hub.note(mut h: Hub, q: u64, move reads: Vec<str>, move parts: Vec<Part>) {
+    for i in 0..reads.len() {
+        if parts[i].key == 0 { continue }
+        let bit = bit_of(reads[i])
+        h.asked[bit] += 1
+        h.asks = h.asks | (1u64 << bit)
+    }
+    for i in 0..h.queries[q].reads.len() {
+        if h.queries[q].parts[i].key == 0 { continue }
+        let bit = bit_of(h.queries[q].reads[i])
+        h.asked[bit] -= 1
+        if h.asked[bit] == 0 { h.asks = h.asks & ~(1u64 << bit) }
     }
     h.queries[q].reads = move reads
+    h.queries[q].parts = move parts
 }
 
 priv fn Hub.refile(mut h: Hub, q: u64, reads: Vec<str>) {
     if reads == h.queries[q].reads { return }
+    // Often it's another part under the same key: then it stays where it is, among everybody else who has read there.
+    if reads.len() == h.queries[q].reads.len() {
+        let parts: Vec<Part> = []
+        for i in 0..reads.len() {
+            let part = part_of(reads[i])
+            let key: view str = reads[i][part.key..]
+            let before: view str = h.queries[q].reads[i][h.queries[q].parts[i].key..]
+            if key != before { break }
+            parts.push(part)
+        }
+        if parts.len() == reads.len() {
+            h.note(q, reads.clone(), move parts)
+            return
+        }
+    }
     h.unfile(q)
     h.file(q, reads.clone())
 }
 
 priv fn Hub.unfile(mut h: Hub, q: u64) {
-    let reads = std.mem.take(mut h.queries[q].reads)
-    for r in reads {
-        if h.by_read.remove(r) is .Some(list) {
-            list.retain { at => at != q }
-            if !list.is_empty() { h.by_read.insert(r.clone(), move list) }
+    for i in 0..h.queries[q].reads.len() {
+        let key = h.queries[q].reads[i][h.queries[q].parts[i].key..].clone()
+        if h.by_read.remove(key) is .Some(list) {
+            list.retain { r => r.query != q }
+            if !list.is_empty() { h.by_read.insert(move key, move list) }
         }
     }
+    h.note(q, [], [])
 }
 
-/// After a commit: the watched queries that read any of `writes`, which have to run again. Forgets the others.
-pub fn Hub.stale(mut h: Hub, writes: Vec<str>) -> Vec<u64> {
+/// After a commit: the watched queries that read any of what was written, which have to run again. Forgets the others.
+pub fn Hub.stale(mut h: Hub, written: Written) -> Vec<u64> {
     let marked: Vec<u64> = []
-    for w in writes {
+    // Keys with many readers. Several commits may have written to the same.
+    let seen: Vec<str> = []
+    for w in written.keys {
         if h.by_read.get_view(w) is .Some(list) {
-            for q in list.view_of() {
-                if !h.queries[q].dirty {
-                    h.queries[q].dirty = true
-                    marked.push(q)
-                }
+            if list.len() >= MANY {
+                if seen.contains(w) { continue }
+                seen.push(w.clone())
+            }
+            let tells = written.tells(w)
+            for r in list.view_of() {
+                if h.queries[r.query].dirty { continue }
+                let part = h.queries[r.query].parts[r.read]
+                if tells && part.key > 0 && !written.touches(h.queries[r.query].reads[r.read], part) { continue }
+                h.queries[r.query].dirty = true
+                marked.push(r.query)
             }
         }
     }

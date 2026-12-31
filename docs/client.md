@@ -146,7 +146,7 @@ const client = new OnebaseClient("https://api.example.com", { offline: true });
 
 | | |
 |---|---|
-| Cached results | the newest 100 query results (set `offline: { maxCachedQueries }`) are kept in `localStorage`, so a reload while offline shows them immediately; live data replaces them when it arrives |
+| Cached results | the newest 100 query results (set `offline: { maxCachedQueries }`) are kept in `localStorage`, so a reload while offline shows them immediately; live data replaces them when it arrives. A change writes only the results that changed, within 0.3 seconds |
 | Queued mutations | mutations made while disconnected are stored and sent, in the order they were made, once the connection returns — across reloads too |
 | `client.queuedMutations` | how many are still queued |
 | `client.clearQueuedMutations()` | drops them (the promises from when they were made reject) |
@@ -157,7 +157,7 @@ Details worth knowing:
 - **Cached results belong to the signed-in user.** With a token configured they're held back until the server confirms the same user is asking, and the cache is cleared when the user changes: one user never sees another's data.
 - **Queued mutations belong to the user who made them.** They're sent only once the server confirms that same user is asking; if someone else is signed in by then they're dropped, never sent as the new user. (One made before the server ever confirmed who is asking is sent for whoever is confirmed first.)
 - **Optimistic updates don't survive a reload.** They cover what happens while the page is open.
-- Pass `offline: { storage }` to store elsewhere (any object with `getItem`/`setItem`/`removeItem`); in browsers the default is `localStorage`. The [Swift client](./swift.md) works the same way with a directory on disk.
+- Pass `offline: { storage }` to store elsewhere (any object with `getItem`/`setItem`/`removeItem`); in browsers the default is `localStorage`. If it can also list its keys, as `localStorage` does with `length` and `key(index)`, every cached result gets a key of its own; otherwise all of them are written together each time one changes. The [Swift client](./swift.md) works the same way with a directory on disk.
 
 ## Authentication
 

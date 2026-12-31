@@ -39,6 +39,8 @@ export type ServeOptions = {
   adminHost?: string;
   /** How often open connections re-check their auth token, in ms (default 60s; 0 disables). */
   sessionRecheckMs?: number;
+  /** The longest a request to /api/first may take (default 10,000 ms). */
+  firstMs?: number;
   /** Memory in use against its limit (default: the container's or service's own limit; null: don't look). */
   memoryUse?: (() => MemoryUse | null) | null;
   /** Largest request body, in bytes: uploads and everything else (default DEFAULT_MAX_BODY_BYTES, 1 GB). */
@@ -86,9 +88,23 @@ export function networkKey(address: string): string {
 
 /** The largest request body (and so upload) a server accepts unless told otherwise: 1 GB. */
 export const DEFAULT_MAX_BODY_BYTES = 2 ** 30;
-/** At most this many queries in one POST /api/first, and this many bytes. */
-const MAX_FIRST_SUBS = 100;
-const MAX_FIRST_BYTES = 64 * 1024;
+/** POST /api/first (see handleFirst): each limit is far above what a page needs. */
+const FIRST = {
+  bytes: 64 * 1024,
+  queries: 100,
+  /** Of one request, running at the same time. */
+  queriesAtOnce: 8,
+  /** What the client sends at most while a page opens. */
+  requestsPerPage: 4,
+  /** Being answered at the same time: in all, and for one address, behind which may be a whole office. */
+  requests: 200,
+  requestsPerIp: 20,
+  /** From the request to the last byte of the answer. */
+  ms: 10_000,
+};
+/** How long the WebSocket has to ask for the same without it being counted again, and for how many this is remembered. */
+const COUNTED_MS = 15_000;
+const MAX_COUNTED = 20_000;
 
 /**
  * How long an upload may go without a byte arriving before the server gives up on it (Bun's
@@ -284,7 +300,10 @@ export function serve(opts: ServeOptions): Server<SocketData> {
   const sockets = new Set<ServerWebSocket<SocketData>>();
   const origins = opts.cors?.length && !opts.cors.includes("*") ? new Set(opts.cors.map((o) => o.replace(/\/$/, ""))) : null;
   const limiter = opts.rateLimit ? new RateLimiter(opts.rateLimit) : null;
-  const firstLimiter = opts.rateLimit ? new RateLimiter(opts.rateLimit) : null;
+  /** Requests to /api/first being answered, each by the function that ends it, and how many are from one address. */
+  const firsts = { all: new Set<() => void>(), perIp: new Map<string, number>() };
+  /** What /api/first has counted toward the rate limit and the page's WebSocket will ask for again: oldest first. */
+  const counted = new Map<number | bigint, { at: number; times: number }>();
   const signInLimiter = new RateLimiter(SIGN_IN_LIMIT);
   const anonymousLimiters = Object.fromEntries(
     Object.entries(ANONYMOUS_LIMITS).map(([what, { each, total }]) => [what, { each: new RateLimiter(each), total: new RateLimiter(total) }]),
@@ -362,6 +381,28 @@ export function serve(opts: ServeOptions): Server<SocketData> {
     const retryMs = limiter?.take(ip) ?? 0;
     if (!retryMs) return null;
     return { message: `Too many requests (limit: ${limiter!.describe()}). Try again in ${Math.ceil(retryMs / 1000)}s.`, retryMs };
+  };
+
+  /** Counted now: the next `times` that the same address asks for the same, as the same user, are free. */
+  const countNoMore = (times: number, ...what: unknown[]) => {
+    if (!limiter) return;
+    const key = Bun.hash(JSON.stringify(what));
+    const now = Date.now();
+    times += counted.get(key)?.times ?? 0;
+    counted.delete(key); // to the end
+    counted.set(key, { at: now, times });
+    for (const [old, { at }] of counted) {
+      if (now - at < COUNTED_MS && counted.size <= MAX_COUNTED) break;
+      counted.delete(old);
+    }
+  };
+  const countedBefore = (...what: unknown[]): boolean => {
+    if (!counted.size) return false;
+    const key = Bun.hash(JSON.stringify(what));
+    const entry = counted.get(key);
+    if (!entry) return false;
+    if (!--entry.times) counted.delete(key);
+    return Date.now() - entry.at < COUNTED_MS;
   };
 
   /** The same for what stores a row without an account. One that its address's limit refuses doesn't count toward the total. */
@@ -501,7 +542,7 @@ export function serve(opts: ServeOptions): Server<SocketData> {
   };
 
   /** `sent` is for a subscription the client (re)starts; one the server restarts goes on from what that client has. */
-  const subscribe = (ws: ServerWebSocket<SocketData>, id: number, path: string, args: unknown, counted = true, sent = ws.data.subs.get(id)?.sent ?? null) => {
+  const subscribe = (ws: ServerWebSocket<SocketData>, id: number, path: string, args: unknown, counts = true, sent = ws.data.subs.get(id)?.sent ?? null) => {
     if (ws.readyState !== 1) return; // closed while this waited: nothing would ever unsubscribe it
     const by = {};
     const push = (update: object, result?: LiveResult) => pushUpdate(ws, { id, update, result, sent, by });
@@ -510,7 +551,7 @@ export function serve(opts: ServeOptions): Server<SocketData> {
     if (!ws.data.subs.has(id) && ws.data.subs.size >= MAX_SUBS_PER_SOCKET) {
       return push({ ok: false, error: `Too many live queries on one connection (limit: ${MAX_SUBS_PER_SOCKET}). Unsubscribe from some first.` });
     }
-    const limit = counted ? limited(ws.data.ip) : null;
+    const limit = counts && !countedBefore(ws.data.ip, ws.data.token, path, args) ? limited(ws.data.ip) : null;
     if (limit) {
       // Try again once a token is free, so the query starts on its own (the client keeps showing
       // the error until then). Unsubscribing, a new sub with this id, or closing cancels the retry.
@@ -607,7 +648,7 @@ export function serve(opts: ServeOptions): Server<SocketData> {
     if (msg.type === "auth") {
       // Each one re-runs every query on the connection, so with a rate limit set it counts like a call.
       // Signing out (no token) always goes through: a refused one would leave the connection signed in.
-      const limit = msg.token ? limited(ws.data.ip) : null;
+      const limit = msg.token && !countedBefore(ws.data.ip, msg.token) ? limited(ws.data.ip) : null;
       if (limit) return send(ws, { type: "auth", ok: false, ended: false, error: limit.message });
       const token = msg.token ?? null;
       // After the auth messages before it, however long their checks take: otherwise a slow check
@@ -619,7 +660,7 @@ export function serve(opts: ServeOptions): Server<SocketData> {
           const identity = await identifySocket(token);
           ws.data.token = token;
           ws.data.identity = identity;
-          send(ws, { type: "auth", ok: true, identity: ws.data.identity ? { subject: ws.data.identity.subject } : null });
+          send(ws, { type: "auth", ok: true, identity: ws.data.identity ? { subject: ws.data.identity.subject } : null, first: true });
         } catch (err) {
           ws.data.token = null;
           ws.data.identity = null;
@@ -675,48 +716,105 @@ export function serve(opts: ServeOptions): Server<SocketData> {
    * Body: { token, subs: [{ id, path, args }] }. Answers with the messages the WebSocket would send,
    * one per line: who is asking, then each result as it's ready. A query that fails, or that isn't
    * allowed, has no line: the client subscribes to all of them on its WebSocket, which says why.
+   * So whatever is too much here is just refused: the page goes on without it.
    */
   const handleFirst = async (req: Request, ip: string) => {
     const refuse = (error: string, status: number) => json(req, { status: "error", errorMessage: error }, status, { "Cache-Control": "no-store" });
     if (!originAllowed(req)) return refuse("Origin not allowed", 403);
-    if (refusing) return refuse("The server has no room for more connections right now.", 503);
-    if (!(Number(req.headers.get("Content-Length") ?? NaN) <= MAX_FIRST_BYTES)) return refuse(`The body can have ${formatBytes(MAX_FIRST_BYTES)} at most, and needs a Content-Length.`, 413);
-    const body = await req.json().catch(() => null);
-    if (!isPlainObject(body) || !Array.isArray(body.subs) || body.subs.length > MAX_FIRST_SUBS) {
-      return refuse(`Body must be JSON: { "token": null, "subs": [{ "id": 1, "path": "messages:list", "args": {} }] }, with ${MAX_FIRST_SUBS} at most.`, 400);
-    }
-    // Counted apart from calls: the same queries come again on the WebSocket, and must not find the limit used up.
-    const allowed = () => !firstLimiter?.take(ip);
-    if (!allowed()) return refuse("Too many requests.", 429);
-    const line = (text: string) => new TextEncoder().encode(`${text}\n`);
-    const headers = { "Content-Type": "application/x-ndjson", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "X-Accel-Buffering": "no", ...cors(req) };
-    let identity: UserIdentity | null;
+    const { all, perIp } = firsts;
+    if (refusing || all.size >= FIRST.requests || (perIp.get(ip) ?? 0) >= FIRST.requestsPerIp) return refuse("The server has no room for this right now.", 503);
+    if (!(Number(req.headers.get("Content-Length") ?? NaN) <= FIRST.bytes)) return refuse(`The body can have ${formatBytes(FIRST.bytes)} at most, and needs a Content-Length.`, 413);
+    let out: ReadableStreamDefaultController<Uint8Array> | undefined;
+    let ended = false;
+    /** Called when there may be room for another line, or no use for one. */
+    let wake = () => {};
+    const end = () => {
+      if (ended) return;
+      ended = true;
+      clearTimeout(timer);
+      all.delete(end);
+      const left = perIp.get(ip)! - 1;
+      if (left) perIp.set(ip, left);
+      else perIp.delete(ip);
+      wake();
+    };
+    all.add(end);
+    perIp.set(ip, (perIp.get(ip) ?? 0) + 1);
+    let late!: (body: null) => void;
+    const tooLate = new Promise<null>((resolve) => (late = resolve));
+    // Whoever sends the body or takes the answer this slowly gains nothing from it.
+    const timer = setTimeout(() => {
+      end();
+      late(null);
+      out?.close();
+    }, opts.firstMs ?? FIRST.ms);
     try {
-      identity = await identifySocket(typeof body.token === "string" ? body.token : null);
-    } catch {
-      return new Response(line(JSON.stringify({ type: "auth", ok: false })), { headers });
+      const body = await Promise.race([req.json().catch(() => null), tooLate]);
+      if (ended) return refuse("The body took too long.", 408);
+      if (!isPlainObject(body) || !Array.isArray(body.subs) || body.subs.length > FIRST.queries) {
+        return refuse(`Body must be JSON: { "token": null, "subs": [{ "id": 1, "path": "messages:list", "args": {} }] }, with ${FIRST.queries} at most.`, 400);
+      }
+      const token = typeof body.token === "string" ? body.token : null;
+      // A page's requests and its WebSocket's auth message count once together.
+      if (token && !countedBefore("again", ip, token)) {
+        if (limited(ip)) return refuse("Too many requests.", 429);
+        countNoMore(FIRST.requestsPerPage - 1, "again", ip, token);
+        countNoMore(1, ip, token);
+      }
+      const line = (text: string) => new TextEncoder().encode(`${text}\n`);
+      const headers = { "Content-Type": "application/x-ndjson", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "X-Accel-Buffering": "no", ...cors(req) };
+      let identity: UserIdentity | null;
+      try {
+        identity = await identifySocket(token);
+      } catch {
+        return new Response(line(JSON.stringify({ type: "auth", ok: false })), { headers });
+      }
+      if (ended) return refuse("Took too long.", 408);
+      // One after another, each once the client has taken what came before.
+      let writing = Promise.resolve();
+      const write = (text: string) =>
+        (writing = writing.then(async () => {
+          while (!ended && out!.desiredSize! <= 0) await new Promise<void>((resolve) => (wake = resolve));
+          if (!ended && text) out!.enqueue(line(text));
+        }));
+      const subs = (body.subs as { id?: unknown; path?: unknown; args?: unknown }[]).values();
+      const answerSome = async () => {
+        for (const sub of subs) {
+          if (ended) return;
+          if (typeof sub?.path !== "string" || typeof sub.id !== "number") continue;
+          // The WebSocket would have to run it again (on Postgres, always): with a limit, that's two runs counted as one.
+          if (limiter && !subscriptions.reusable(sub.path)) continue;
+          if (limited(ip)) return;
+          countNoMore(1, ip, token, sub.path, sub.args);
+          try {
+            const result = new LiveResult(await subscriptions.query(sub.path, sub.args, identity, "client"));
+            await write(new Sent(null).message(sub.id, result, {}));
+          } catch {
+            countedBefore(ip, token, sub.path, sub.args); // the WebSocket runs it again, and says what's wrong
+          }
+        }
+      };
+      const lines = new ReadableStream<Uint8Array>(
+        {
+          start(controller) {
+            out = controller;
+            out.enqueue(line(JSON.stringify({ type: "auth", ok: true, identity: identity ? { subject: identity.subject } : null })));
+            void Promise.all(Array.from({ length: FIRST.queriesAtOnce }, answerSome))
+              .then(() => write(""))
+              .then(() => {
+                if (!ended) out!.close();
+                end();
+              });
+          },
+          pull: () => wake(),
+          cancel: end,
+        },
+        { highWaterMark: 64 * 1024, size: (chunk) => chunk!.byteLength },
+      );
+      return new Response(lines, { headers });
+    } finally {
+      if (!out) end();
     }
-    const subs = body.subs as { id?: unknown; path?: unknown; args?: unknown }[];
-    let gone = false;
-    const lines = new ReadableStream<Uint8Array>({
-      async start(to) {
-        to.enqueue(line(JSON.stringify({ type: "auth", ok: true, identity: identity ? { subject: identity.subject } : null })));
-        await Promise.all(
-          subs.map(async (sub) => {
-            if (typeof sub?.path !== "string" || typeof sub.id !== "number" || !allowed()) return;
-            try {
-              const result = new LiveResult(await subscriptions.query(sub.path, sub.args, identity, "client"));
-              if (!gone) to.enqueue(line(new Sent(null).message(sub.id, result, {})));
-            } catch {} // the WebSocket says what's wrong
-          }),
-        );
-        if (!gone) to.close();
-      },
-      cancel() {
-        gone = true;
-      },
-    });
-    return new Response(lines, { headers });
   };
 
   const handleHttpApi = async (req: Request, kind: string) => {

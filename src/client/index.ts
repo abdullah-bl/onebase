@@ -125,7 +125,8 @@ export type ClientOptions = {
   /**
    * In a browser, while the WebSocket is being opened, the first results are fetched over the HTTP
    * connection the page already has, which takes fewer round trips (default true). Live updates come
-   * over the WebSocket as always. Not used with `offline`, or with a token from setAuth().
+   * over the WebSocket as always. It starts with a browser's second page, once the server has said
+   * that it can. Not used with `offline`, or with a token from setAuth().
    */
   firstOverHttp?: boolean;
   /**
@@ -330,6 +331,8 @@ const FIRST = {
   waitMs: 150,
   /** The same once the answer has begun: what isn't in it by then is a slow query. */
   restMs: 20,
+  /** Not asked again for this long after such a wait for nothing, or after something else answered. */
+  pauseMs: 600_000,
 };
 
 /** One request for first results. */
@@ -402,6 +405,8 @@ export class OnebaseClient {
   private readonly earlier = new WeakSet<QueryResult>();
   /** While the page's first WebSocket is being opened: what is fetched over HTTP. */
   private first: { asked: Set<Sub>; waiting: Map<Sub, FirstRequest>; requests: FirstRequest[]; timer?: ReturnType<typeof setTimeout>; ended: AbortController } | null = null;
+  /** Null: not used. Otherwise where it's kept from when on the server may be asked; `from` is null until a server has said that it answers. */
+  private readonly firstUse: { key: string; from: string | null } | null = null;
   private readonly url: string;
   private readonly WS: typeof WebSocket;
 
@@ -428,9 +433,13 @@ export class OnebaseClient {
     }
     void this.completeRedirect();
     if (opts.firstOverHttp !== false && !this.offline && browserLocation && browserEvents.document) {
-      this.first = { asked: new Set(), waiting: new Map(), requests: [], ended: new AbortController() };
-      // Many pages use no query before they know that someone is signed in.
-      if (saved) void this.fetchFirst();
+      const key = `onebase:first:${this.httpUrl}`;
+      this.firstUse = { key, from: this.readStorage(key) };
+      if (this.firstUse.from !== null && Number(this.firstUse.from) <= Date.now()) {
+        this.first = { asked: new Set(), waiting: new Map(), requests: [], ended: new AbortController() };
+        // Many pages use no query before they know that someone is signed in.
+        if (saved) void this.fetchFirst();
+      }
     }
     this.connect();
     browserEvents.addEventListener?.("online", this.onOnline);
@@ -557,7 +566,8 @@ export class OnebaseClient {
     if (run !== this.authRun || this.ws?.readyState !== 1) return;
     // Offline support always sends it: the answer says who is asking, which decides whose cached
     // results may be shown and whose queued mutations may be sent.
-    if (token !== null || this.authSent || this.offline) {
+    // So does a page that doesn't know yet whether this server answers first queries over HTTP: the answer says so.
+    if (token !== null || this.authSent || this.offline || this.firstUse?.from === null) {
       this.authAcks++;
       this.raw({ type: "auth", token });
     }
@@ -609,8 +619,11 @@ export class OnebaseClient {
       // As text, with the token inside: a page on another origin needs no extra request to ask whether it may.
       // With the default credentials: without, the browser would open a new connection for it.
       const res = await fetch(`${this.httpUrl}/api/first`, { method: "POST", body, signal: first.ended.signal, cache: "no-store" });
-      // An older server, or one that has no room.
-      if (!res.ok || !res.body || !res.headers.get("Content-Type")?.startsWith("application/x-ndjson")) return this.endFirst(first);
+      if (!res.ok || !res.body || !res.headers.get("Content-Type")?.startsWith("application/x-ndjson")) {
+        // No room right now, or something in between that doesn't let it through.
+        if (![408, 429, 503].includes(res.status)) this.pauseFirst();
+        return this.endFirst(first);
+      }
       const reader = res.body.getReader();
       const decoder = new TextDecoder();
       for (let rest = ""; ; ) {
@@ -654,7 +667,10 @@ export class OnebaseClient {
     for (const request of new Set(first.waiting.values())) {
       if (request.wait && !request.begun) continue;
       clearTimeout(request.wait);
-      request.wait = setTimeout(() => this.giveUp(request), request.begun ? FIRST.restMs : FIRST.waitMs);
+      request.wait = setTimeout(() => {
+        if (!request.begun) this.pauseFirst();
+        this.giveUp(request);
+      }, request.begun ? FIRST.restMs : FIRST.waitMs);
     }
   }
 
@@ -668,6 +684,20 @@ export class OnebaseClient {
       if (this.ready && !sub.sent && this.subs.get(sub.key) === sub) this.sendSub(sub);
     }
     if (this.ready && !first.waiting.size) this.endFirst();
+  }
+
+  /** It didn't work here just now: the next pages do without. */
+  private pauseFirst() {
+    if (this.firstUse) this.writeStorage(this.firstUse.key, String(Date.now() + FIRST.pauseMs));
+  }
+
+  /** Whether this server answers first queries over HTTP. Kept for the next page: an older one would answer 404. */
+  private learnFirst(answers: boolean) {
+    const use = this.firstUse;
+    if (!use || answers === (use.from !== null)) return;
+    use.from = answers ? "0" : null;
+    if (answers) this.writeStorage(use.key, "0");
+    else this.removeStorage(use.key);
   }
 
   private endFirst(first = this.first) {
@@ -713,7 +743,8 @@ export class OnebaseClient {
     } else if (msg.type === "auth") this.onAuthAnswer(msg as any);
   }
 
-  private onAuthAnswer(msg: { ok: boolean; ended?: boolean; identity?: unknown; error?: string }) {
+  private onAuthAnswer(msg: { ok: boolean; ended?: boolean; identity?: unknown; error?: string; first?: boolean }) {
+    if (msg.ok) this.learnFirst(msg.first === true);
     if (this.authAcks > 0) this.authAcks--;
     if (this.authAcks > 0) return; // a newer token is on the way
     if (!msg.ok) this.endFirst();

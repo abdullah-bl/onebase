@@ -103,7 +103,7 @@ function Tasks() {
 - **Signing in or out** ends all of them at once, and so does a dropped connection.
 - **Subscriptions of your own** (`client.onUpdate`) end when you stop them.
 
-**Opening a page:** the first results come over the HTTP connection the browser already has, while the WebSocket is still being opened. That saves a round trip or two; live updates come over the WebSocket as always. `new OnebaseClient(url, { firstOverHttp: false })` turns it off. It isn't used with `offline`, or with a token from `setAuth`.
+**Opening a page:** the first results come over the HTTP connection the browser already has, while the WebSocket is still being opened. That saves a round trip or two; live updates come over the WebSocket as always. It starts with a browser's second page, once the server has said that it can (kept in `authStorage`). Where a proxy doesn't let it through, one page waits up to 150 ms longer, then none for ten minutes. `new OnebaseClient(url, { firstOverHttp: false })` turns it off. It isn't used with `offline`, or with a token from `setAuth`.
 
 **Porting from Convex:** the aliases `ConvexProvider` and `ConvexReactClient` are exported too, so code written for Convex works after changing the import path.
 

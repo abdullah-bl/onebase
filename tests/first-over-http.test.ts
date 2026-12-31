@@ -21,6 +21,7 @@ let app: App;
 let url: string;
 const dirs: string[] = [];
 let slow: Promise<void> | null = null;
+let ran = 0;
 const who = async (ctx: any) => (await ctx.auth.getUserIdentity())?.subject ?? null;
 const start = async (opts: object = {}) => {
   const dataDir = mkdtempSync(join(tmpdir(), "onebase-first-"));
@@ -35,6 +36,9 @@ const start = async (opts: object = {}) => {
         long: query({ args: {}, handler: async (ctx) => ({ who: await who(ctx), text: "x".repeat(6000) }) }),
         echo: query({ args: { n: v.number() }, handler: async (_ctx, { n }) => n }),
         slow: query({ args: {}, handler: async () => (await slow, "slow") }),
+        clock: query({ args: {}, handler: async () => (ran++, Date.now()) }),
+        costly: query({ args: { n: v.number() }, handler: async () => (ran++, await slow, 1) }),
+        large: query({ args: { n: v.number() }, handler: async () => (ran++, "x".repeat(1_000_000)) }),
         broken: query({ args: {}, handler: async () => { throw new Error("no"); } }),
         secret: internalQuery({ args: {}, handler: async () => "secret" }),
         add: mutation({ args: { text: v.string() }, handler: async (ctx, { text }) => ctx.db.insert("notes", { text }) }),
@@ -90,6 +94,7 @@ describe("POST /api/first", () => {
     for (const sub of subs) ws.send(JSON.stringify({ type: "sub", delta: true, ...sub }));
     await until(() => got.length === 4);
     ws.close();
+    expect(got[0]).toEqual({ ...lines[0], first: true }); // which tells the next page that it may ask
     expect(byId(lines)).toEqual(byId(got));
     expect((await post({ token: null, subs })).lines.find((l) => l.id === 1).value).toBeNull();
   });
@@ -133,16 +138,145 @@ describe("POST /api/first", () => {
     }
   });
 
-  test("a rate limit counts them apart: the page's own calls and queries keep all of theirs", async () => {
-    const own = await start({ rateLimit: { max: 3, windowMs: 600_000 } });
+  /** A WebSocket that says who it is, if anyone, and subscribes; what it's answered. */
+  const socket = async (at: string, token: string | null, subs: { id: number; path: string; args: object }[]) => {
+    const ws = new WebSocket(`${at.replace("http", "ws")}/api/sync`);
+    const got: any[] = [];
+    ws.onmessage = (e) => got.push(JSON.parse(String(e.data)));
+    await new Promise((r) => (ws.onopen = r));
+    ws.send(JSON.stringify({ type: "auth", token }));
+    for (const sub of subs) ws.send(JSON.stringify({ type: "sub", ...sub }));
+    await until(() => got.length === subs.length + 1);
+    ws.close();
+    return got.filter((m) => m.ok).length;
+  };
+  const limitedApp = async (max: number, test: (at: string, left: () => Promise<number>) => Promise<void>, opts: object = {}) => {
+    const own = await start({ rateLimit: { max, windowMs: 600_000_000 }, ...opts });
     const at = `http://127.0.0.1:${own.server.port}`;
+    /** Uses up what's left of the limit. */
+    const left = async () => {
+      for (let n = 0; ; n++) if ((await fetch(`${at}/api/query`, { method: "POST", body: JSON.stringify({ path: "t:me", args: {} }) })).status === 429) return n;
+    };
     try {
-      const subs = [1, 2, 3, 4].map((id) => ({ id, path: "t:me", args: {} }));
-      expect((await post({ token: "ann", subs }, {}, at)).lines.length).toBe(3); // the request itself, then two queries
-      expect((await post({ token: "ann", subs }, {}, at)).res.status).toBe(429);
-      const call = async () => (await fetch(`${at}/api/query`, { method: "POST", body: JSON.stringify({ path: "t:me", args: {} }) })).status;
-      expect([await call(), await call(), await call(), await call()]).toEqual([200, 200, 200, 429]);
+      await test(at, left);
     } finally {
+      await own.close();
+    }
+  };
+  const echoes = (...ns: number[]) => ns.map((n) => ({ id: n, path: "t:echo", args: { n } }));
+
+  test("a rate limit counts a query once, here and on the WebSocket together", async () => {
+    await limitedApp(20, async (at, left) => {
+      // A page: who is asking, then its queries in two requests, then all of it on the WebSocket.
+      expect((await post({ token: "ann", subs: [] }, {}, at)).lines.length).toBe(1);
+      expect((await post({ token: "ann", subs: echoes(1, 2, 3) }, {}, at)).lines.length).toBe(4);
+      expect((await post({ token: "ann", subs: echoes(4) }, {}, at)).lines.length).toBe(2);
+      expect(await socket(at, "ann", echoes(1, 2, 3, 4))).toBe(5);
+      expect(await left()).toBe(20 - 1 - 4); // as if only the WebSocket had asked
+    });
+    await limitedApp(20, async (at, left) => {
+      expect((await post({ token: null, subs: echoes(1, 2) }, {}, at)).lines.length).toBe(3);
+      expect(await socket(at, null, echoes(1, 2))).toBe(3);
+      expect(await left()).toBe(18);
+    });
+  });
+
+  test("a rate limit: only the same query of the same user is free, and only once", async () => {
+    await limitedApp(20, async (at, left) => {
+      await post({ token: "ann", subs: echoes(1) }, {}, at); // 2
+      expect(await socket(at, "bob", echoes(1))).toBe(2); // 2
+      expect(await socket(at, "ann", echoes(2))).toBe(2); // 1
+      expect(await socket(at, "ann", echoes(1))).toBe(2); // 1
+      expect(await socket(at, "ann", echoes(1))).toBe(2); // 2
+      expect(await left()).toBe(12);
+    });
+  });
+
+  test("a rate limit that's used up: no lines, and the page's own calls count as always", async () => {
+    await limitedApp(3, async (at) => {
+      expect((await post({ token: "ann", subs: echoes(1, 2, 3, 4) }, {}, at)).lines.length).toBe(3);
+      expect(await socket(at, "ann", echoes(1, 2, 3, 4))).toBe(3); // the same two, and who is asking
+      expect((await post({ token: "bob", subs: [] }, {}, at)).res.status).toBe(429);
+      expect((await post({ token: null, subs: echoes(9) }, {}, at)).lines.length).toBe(1);
+    });
+  });
+
+  test("a rate limit: what would run twice, or fails, is counted as if it hadn't been asked for here", async () => {
+    await limitedApp(20, async (at, left) => {
+      const subs = [{ id: 1, path: "t:broken", args: {} }];
+      expect((await post({ token: null, subs }, {}, at)).lines.length).toBe(1);
+      expect(await socket(at, null, subs)).toBe(1);
+      expect(await left()).toBe(18); // two runs, both counted
+    });
+    await limitedApp(20, async (at, left) => {
+      ran = 0;
+      const subs = [{ id: 1, path: "t:clock", args: {} }];
+      await post({ token: null, subs }, {}, at); // now it's known to read the clock
+      for (let i = 0; i < 5; i++) expect((await post({ token: null, subs }, {}, at)).lines.length).toBe(1);
+      expect(ran).toBe(1);
+      expect(await left()).toBe(19);
+    });
+  });
+
+  test("a costly request: a few queries at a time, and none after the client has left", async () => {
+    let done!: () => void;
+    slow = new Promise((r) => (done = r));
+    ran = 0;
+    const gone = new AbortController();
+    const res = await fetch(`${url}/api/first`, { method: "POST", signal: gone.signal, body: JSON.stringify({ token: null, subs: Array.from({ length: 100 }, (_, id) => ({ id, path: "t:costly", args: { n: id } })) }) });
+    await res.body!.getReader().read();
+    await until(() => ran > 0);
+    gone.abort();
+    await Bun.sleep(50);
+    done();
+    await Bun.sleep(100);
+    expect(ran).toBeLessThanOrEqual(8);
+    slow = null;
+  });
+
+  test("a client that never takes its answer: the server stops, and lets go after a while", async () => {
+    const own = await start({ firstMs: 700 });
+    ran = 0;
+    let bytes = 0;
+    const body = JSON.stringify({ token: null, subs: Array.from({ length: 100 }, (_, id) => ({ id, path: "t:large", args: { n: id } })) });
+    let closed = false;
+    const open = (data: string) =>
+      Bun.connect({ hostname: "127.0.0.1", port: own.server.port!, socket: { open: (s) => void (s.write(data), s.pause()), data: (_s, d) => void (bytes += d.length), close: () => void (closed = true), error() {} } });
+    try {
+      const s = await open(`POST /api/first HTTP/1.1\r\nHost: x\r\nContent-Length: ${body.length}\r\n\r\n${body}`);
+      await until(() => ran > 0);
+      await Bun.sleep(300);
+      const soFar = ran; // 1 MB each: what fits in the network's buffers, and a few more
+      expect(soFar).toBeLessThan(40);
+      await Bun.sleep(1000);
+      expect(ran).toBe(soFar);
+      s.resume();
+      await Bun.sleep(200);
+      expect(ran).toBe(soFar);
+      expect(bytes).toBeLessThan(soFar * 1_100_000);
+      s.end();
+    } finally {
+      await own.close();
+    }
+  });
+
+  test("many at once from one address: refused past 20, also while bodies are only trickling in, and given back", async () => {
+    const own = await start({ firstMs: 600 });
+    const at = `http://127.0.0.1:${own.server.port}`;
+    const answers: string[] = [];
+    const sockets = [];
+    try {
+      for (let i = 0; i < 25; i++) {
+        sockets.push(await Bun.connect({ hostname: "127.0.0.1", port: own.server.port!, socket: { open: (s) => void s.write("POST /api/first HTTP/1.1\r\nHost: x\r\nContent-Length: 500\r\n\r\n{"), data: (_s, d) => void answers.push(String(d).split("\r\n")[0]!), error() {} } }));
+      }
+      await until(() => answers.length === 5);
+      expect(answers.every((a) => a.includes(" 503 "))).toBe(true);
+      expect((await post({ token: null, subs: [] }, {}, at)).res.status).toBe(503);
+      await until(() => answers.length === 25);
+      expect(answers.filter((a) => a.includes(" 408 ")).length).toBe(20);
+      expect((await post({ token: null, subs: echoes(1) }, {}, at)).lines.length).toBe(2);
+    } finally {
+      for (const s of sockets) s.end();
       await own.close();
     }
   });
@@ -174,7 +308,7 @@ describe("the client", () => {
   });
 
   /** A page whose WebSocket opens, and whose HTTP answers arrive, when the test says so. */
-  const page = (user: string | null, opts: object = {}, at = url) => {
+  const page = (user: string | null, opts: object = {}, at = url, kept: Record<string, string> = {}) => {
     const sent: any[] = [];
     const requests: { body: any; res: Promise<Response>; pass: () => void; fail: () => void; signal: AbortSignal }[] = [];
     let openSocket!: () => void;
@@ -212,12 +346,12 @@ describe("the client", () => {
       await go;
       return res;
     }) as any;
-    const storage: Record<string, string> = user ? { [`onebase:auth:${at}`]: user } : {};
+    const storage: Record<string, string> = { [`onebase:first:${at}`]: "0", ...(user && { [`onebase:auth:${at}`]: user }), ...kept };
     const client = new OnebaseClient(at, { authStorage: { getItem: (k) => storage[k] ?? null, setItem: (k, value) => void (storage[k] = value), removeItem: (k) => void delete storage[k] }, webSocketConstructor: Later as any, ...opts });
     open.push(client);
     const seen: any[] = [];
     const uses = (path: string, args: object = {}) => client.subscribe(path, args, (r) => seen.push(r.ok ? r.value : r.error.message));
-    return { client, sent, requests, seen, uses, openSocket, subs: () => sent.filter((m) => m.type === "sub").map((m) => m.path) };
+    return { client, sent, requests, seen, uses, openSocket, may: () => storage[`onebase:first:${at}`], subs: () => sent.filter((m) => m.type === "sub").map((m) => m.path) };
   };
   const answered = async (p: ReturnType<typeof page>, i: number) => (await p.requests[i]!.res, p.requests[i]!.pass());
 
@@ -349,6 +483,57 @@ describe("the client", () => {
     p.openSocket();
     await until(() => p.seen.length === 1 && !p.client.authState.isLoading);
     expect([p.seen[0], p.client.authState.isAuthenticated]).toEqual([null, false]);
+  });
+
+  test("only a server that has said so is asked; one that no longer says so isn't again", async () => {
+    const none = { getItem: () => null, setItem() {}, removeItem() {} };
+    const p = page(null, { authStorage: none });
+    p.uses("t:me");
+    p.openSocket();
+    await until(() => p.seen.length === 1);
+    expect([p.requests.length, p.sent[0]]).toEqual([0, { type: "auth", token: null }]); // its answer says it
+    const kept: Record<string, string> = {};
+    const storage = { getItem: (k: string) => kept[k] ?? null, setItem: (k: string, value: string) => void (kept[k] = value), removeItem: (k: string) => void delete kept[k] };
+    for (const [says, asks] of [[false, 0], [true, 0], [true, 1], [false, 1], [false, 0]] as const) {
+      const p = page(null, { authStorage: storage });
+      p.uses("t:me");
+      await Bun.sleep(5);
+      expect(p.requests.length).toBe(asks);
+      p.openSocket();
+      await until(() => p.client.connectionState === "open");
+      (p.client as any).onAuthAnswer({ ok: true, identity: null, ...(says && { first: true }) });
+      expect(Object.values(kept)).toEqual(says ? ["0"] : []);
+      p.client.close();
+    }
+  });
+
+  test("where it doesn't work, the pages of the next ten minutes do without", async () => {
+    for (const [answer, pauses] of [
+      [() => new Response(null, { status: 404 }), true],
+      [() => new Response("<html>"), true],
+      [() => new Response(null, { status: 429 }), false],
+      [() => new Response(null, { status: 503 }), false],
+      [() => new Promise<Response>(() => {}), true], // none while the WebSocket was opened, and a moment more
+    ] as const) {
+      const p = page(null);
+      let asked = 0;
+      globalThis.fetch = (async () => (asked++, answer())) as any;
+      p.uses("t:me");
+      await until(() => asked === 1);
+      p.openSocket();
+      await until(() => p.client.connectionState === "open");
+      await Bun.sleep(5);
+      fire();
+      await until(() => p.seen.length === 1);
+      const until10 = Number(p.may()) - Date.now();
+      expect(pauses ? until10 > 590_000 && until10 <= 600_000 : p.may() === "0").toBe(true);
+      const next = page(null, {}, url, { [`onebase:first:${url}`]: p.may()! });
+      next.uses("t:me");
+      await Bun.sleep(5);
+      expect(next.requests.length).toBe(pauses ? 0 : 1);
+      p.client.close();
+      next.client.close();
+    }
   });
 
   test("an older server, no answer at all, or something else that answers: as without it", async () => {

@@ -410,6 +410,15 @@ export class SubscriptionManager {
     return last;
   }
 
+  /** Whether a result of this query may answer the next one who asks. Not yet known: yes. */
+  reusable(ref: string): boolean {
+    try {
+      return this.cacheBytes > 0 && !this.impure.has(this.runtime.resolve(ref, "query", false).name);
+    } catch {
+      return false; // no such query
+    }
+  }
+
   /**
    * Answers a one-off read with its value as JSON: from a current result when there is one,
    * otherwise by running the query. Errors are thrown as runQuery() throws them.

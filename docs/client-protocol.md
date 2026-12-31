@@ -193,8 +193,13 @@ soon as it's ready. First `auth`, then an `update` per query. A token that isn't
   query only after its line has arrived, or ignore the line. A result with a `tag` can be named in
   `have`.
 - What the WebSocket says about the token and about errors decides.
-- `--rate-limit` counts these apart, by the same limit, so they take nothing from the page's calls.
-- Older servers answer `404`: go on with the WebSocket alone.
+- Ask only a server that has said it answers: its `auth` message on the WebSocket has `"first": true`.
+  Remember that for the next page. To learn it while signed out, send `auth` with a `null` token.
+- With `--rate-limit`, a query counts once, here and on the WebSocket together, if the same address
+  subscribes to it as the same user within 15 seconds. Queries whose results can't be reused
+  (they read the clock, or the database is Postgres) have no line then, so that they don't run twice.
+- The server may refuse at any time, with `429` over the limit and `503` when it's busy: at most 20
+  of these at once for one address, 200 in all, and 10 seconds for each. Go on with the WebSocket.
 
 ## Offline support (a client convention, not a protocol feature)
 

@@ -78,6 +78,7 @@ export type AppOptions = {
   maxBodyBytes?: number;
   /** How often open connections re-check their auth token, in ms (default 60s; 0 disables). */
   sessionRecheckMs?: number;
+  firstMs?: number;
   /** Memory in use against its limit, to refuse connections before it runs out (default: read from the system; null: off). */
   memoryUse?: (() => MemoryUse | null) | null;
   /** Refuse a pushed bundle that takes longer than this to load (default 30s). */
@@ -216,6 +217,7 @@ async function start(opts: AppOptions, log: Logger, closed: () => void) {
     trustProxy: opts.trustProxy,
     maxBodyBytes: opts.maxBodyBytes,
     sessionRecheckMs: opts.sessionRecheckMs,
+    firstMs: opts.firstMs,
     memoryUse: opts.memoryUse,
     adminHost: opts.adminHost,
     admin: adminKey ? createAdmin({ runtime, key: adminKey.key, assets: dashboardAssets, version: VERSION, update: () => updates?.latest() ?? null }) : null,

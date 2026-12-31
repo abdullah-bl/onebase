@@ -1669,7 +1669,7 @@ export class Runtime {
     return {
       getUserIdentity: async () => {
         if (reads) reads.identity = true;
-        return identity;
+        return identity && structuredClone(identity); // the connection's later calls run as this one too, so a function may change only its own copy
       },
     };
   }

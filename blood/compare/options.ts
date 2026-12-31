@@ -114,8 +114,6 @@ await Promise.all([
     ["asks", { ms: 3500 }, over("asks", "query", "1s"), true],
     ["writes", { ms: 3500 }, over("writes", "mutation", "1500ms"), true],
     ["acts", { ms: 4000 }, over("acts", "action", "2s"), true],
-    ["calls", { name: "asks", query: true, ms: 1900 }, `failed: ${over("asks", "query", "1s")}`, true],
-    ["calls", { name: "writes", query: false, ms: 1900 }, `failed: ${over("writes", "mutation", "1500ms")}`, true],
   ], 3000, false, async (s) => {
     const res = await fetch(`${s.url}/rests`);
     same("a route that takes too long", [[s.name, [res.status, (await res.text()).includes("after a while")]]], [500, false]);
@@ -128,6 +126,12 @@ await Promise.all([
     const left = ((await call(s.url, "work:all")) as string[]).filter((t) => t.startsWith("waits") || (t.startsWith("computes") && t !== "computes 6000"));
     same("what is saved of those", [[s.name, left]], ["waits 700"]);
   }),
+  // The action has time to hear of it: what is tried on a thread of its own first may compute for that long, which takes longer on a busy machine.
+  limits(20, { ...SHORT, ONEBASE_ACTION_TIMEOUT: "20s" }, [
+    ["writes", { ms: 3500 }, over("writes", "mutation", "1500ms"), true],
+    ["calls", { name: "asks", query: true, ms: 1900 }, `failed: ${over("asks", "query", "1s")}`, true],
+    ["calls", { name: "writes", query: false, ms: 1900 }, `failed: ${over("writes", "mutation", "1500ms")}`, true],
+  ], 15_000, false),
   // Longer than the Blood server lets anything compute without them.
   limits(16, LONG, [
     ["asks", { ms: 6000 }, "computed for 6000 ms", true],

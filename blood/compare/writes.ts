@@ -167,7 +167,10 @@ async function run(s: Server): Promise<Step[]> {
       if ((how === "ask" && /^(waits|never)/.test(way)) || (how !== "change" && /^(too|never)/.test(way))) continue;
       await call(`ways:${how}`, { way });
       if (way === "keepsCtx") await call("ways:useKept");
-      if (way === "schedules") await Bun.sleep(50);
+      if (way !== "schedules") continue;
+      await Bun.sleep(50); // for one that was canceled and runs all the same
+      const jobs = how === "viaAction" ? 2 : 1; // stored so far (a query schedules none); a busy machine takes longer now and then
+      for (const end = Date.now() + 5000; Date.now() < end && (await raw("chains:all"))[1].value.length < jobs; ) await Bun.sleep(10);
     }
     await docs(way);
   }

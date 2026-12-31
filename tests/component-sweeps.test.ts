@@ -170,6 +170,7 @@ for (const D of DRIVERS) describe(`${D.name}: clean-ups of components`, () => {
   });
 
   test("what follows ends in time for the next clean-up, and nothing follows the last portion", async () => {
+    (runtime as any).scheduler.stop(); // a write wakes it, and it would run what waits here if the database takes its time
     await put("queue.items", times(400, (i) => item(i)));
     const waiting = async () => (await driver.read((tx) => tx.all("SELECT fn FROM _scheduled WHERE fn LIKE '%:forget' AND state = 'pending'"))).length;
     await run("queue:forget", { until: Date.now() - 1 });

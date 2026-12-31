@@ -85,7 +85,7 @@ int main(int count, char **args) {
     if (ob_js_load(e, script, n) || !ob_js_ready(e)) return fprintf(stderr, "The bundle doesn't load.\n"), 1;
 
     char message[2000], channel[100], sent[100];
-    snprintf(message, sizeof message, "{\"boot\":{\"path\":\"%s\",\"site\":\"http://localhost:1\",\"public\":\"\",\"reader\":false,\"long\":%s,\"ms\":10000,\"mb\":256}}", args[2], count > 4 ? "true" : "false");
+    snprintf(message, sizeof message, "{\"boot\":{\"path\":\"%s\",\"site\":\"http://localhost:1\",\"public\":\"\",\"reader\":false,\"long\":%s,\"ms\":10000,\"mb\":256,\"limits\":{\"query\":null,\"mutation\":null,\"action\":null}}}", args[2], count > 4 ? "true" : "false");
     step(message);
     settle();
     step("{\"id\":1,\"call\":\"channels:getOrCreate\",\"kind\":\"mutation\",\"args\":{\"name\":\"g\"},\"who\":null,\"from\":\"client\"}");

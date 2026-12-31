@@ -19,7 +19,7 @@ const schema = defineSchema({
   posts: defineTable(fields).index("by_team", ["team", "deletedAt"]),
   replies: defineTable(fields).index("by_team_parent", ["team", "deletedAt", "parent"]),
   ranked: defineTable(fields).index("by_team_rank", ["team", "deletedAt", "rank"]),
-  scores: defineTable({ value: v.optional(v.any()), at: v.object({ x: v.optional(v.any()) }) }).index("by_value", ["value"]).index("by_x", ["at.x"]),
+  scores: defineTable({ value: v.optional(v.any()), at: v.object({ x: v.optional(v.any()) }), text: v.string() }).index("by_value", ["value"]).index("by_x", ["at.x"]),
 });
 type Table = "posts" | "replies" | "ranked";
 
@@ -190,7 +190,7 @@ for (const D of DRIVERS) describe(`${D.name}: reading an index in order`, () => 
       db.query("scores").withIndex(index, (q: any) => q[op](index === "by_x" ? "at.x" : "value", value)).order(dir);
     const insert = (values: unknown[]) =>
       driver.write(async (tx) => {
-        const docs = values.map((value) => JSON.stringify({ value, at: { x: value } }));
+        const docs = values.map((value) => JSON.stringify({ value, at: { x: value }, text: "n".repeat(200) }));
         await tx.run(
           `INSERT INTO documents (id, tbl, ct, doc) VALUES ${docs.map(() => `(?, 'scores', ?, ${driver.dialect.docPlaceholder})`).join(", ")}`,
           docs.flatMap((doc, i) => [newId("scores"), T0 + i, doc]),
@@ -199,10 +199,16 @@ for (const D of DRIVERS) describe(`${D.name}: reading an index in order`, () => 
     afterEach(() => driver.write((tx) => tx.run("DELETE FROM documents WHERE tbl = 'scores'")));
 
     test("read what they find, not the table", async () => {
-      await insert(Array.from({ length: 5000 }, (_, i) => i));
+      // Most of all documents, and in no order: else Postgres may take the index by itself.
+      await driver.write((tx) =>
+        tx.run(
+          `INSERT INTO documents (id, tbl, ct, doc) SELECT i || '_many', 'scores', i, jsonb_build_object('value', x, 'at', jsonb_build_object('x', x), 'text', repeat('n', 200))
+           FROM (SELECT i, i::bigint * 7919 % 40000 AS x FROM generate_series(1, 40000) i) AS made`,
+        ),
+      );
       await driver.write((tx) => tx.all("ANALYZE documents"));
       for (const index of ["by_value", "by_x"]) for (const dir of ["asc", "desc"]) {
-        for (const [op, value, count] of [["gt", 4980, 19], ["gte", 4980, 20], ["lt", 20, 20], ["lte", 20, 21], ["gt", 4999, 0], ["lt", 0, 0], ["gt", true, 0]] as const) {
+        for (const [op, value, count] of [["gt", 39_980, 19], ["gte", 39_980, 20], ["lt", 20, 20], ["lte", 20, 21], ["gt", 39_999, 0], ["lt", 0, 0], ["gt", true, 0]] as const) {
           expect(await run((db) => inRange(db, index, op, value, dir).collect())).toHaveLength(count);
           expect(read[0]).toBeLessThanOrEqual(2 * count + 1); // in the index and in the table, and the last entry
         }

@@ -28,6 +28,10 @@ export const FORGET_SQL = forgetSql("_scheduled", "id", "run_at", "state = ? AND
 export type Forget = { sql: string; params: unknown[] };
 
 type Job = { id: string; fn: string; args: string };
+/** Whether the connection to Postgres was lost, or the database closed it. */
+const cutOff = (err: any) => /^(57P|08)/.test(err?.errno) || /^ERR_POSTGRES_CONNECTION_/.test(err?.code);
+/** A job that loses the connection this often fails: it may be the reason. */
+const MAX_CUTS = 5;
 type Kind = "mutation" | "other";
 /** When the next job is due. `only`: the functions to take it from, while the other kind's slots are taken. */
 type Next = { at: number; only?: { kind: Kind; fns: { fn: string; at: number }[] } };
@@ -51,6 +55,8 @@ export class Scheduler {
   private claiming = false;
   /** Jobs that ended and wait for the writer to be marked, by their error (null: done). */
   private readonly ending = new Map<string | null, { ids: string[]; marked: Promise<void> }>();
+  /** How often jobs that wait to run again have lost the connection. */
+  private readonly cuts = new Map<string, number>();
   /** Pokes so far, and the latest one whose answer set the timer: an older answer that arrives later is out of date. */
   private pokes = 0;
   private answered = 0;
@@ -350,7 +356,9 @@ export class Scheduler {
       const mark = async (tx: Exec) => {
         close();
         const { where, params } = withIds(ids);
-        await tx.run(`UPDATE ${BY_ID} _scheduled SET state = ?, error = ? WHERE ${where}`, [error === null ? "done" : "failed", error, ...params]);
+        // One that failed may have been saved all the same: its answer was lost with the connection, say.
+        const unsaved = error === null ? "" : " AND LOWER(state) <> 'done'";
+        await tx.run(`UPDATE ${BY_ID} _scheduled SET state = ?, error = ? WHERE ${where}${unsaved}`, [error === null ? "done" : "failed", error, ...params]);
       };
       group = { ids, marked: Promise.resolve().then(() => this.runtime.withWriter(mark)).finally(close) };
       this.ending.set(error, group);
@@ -362,10 +370,12 @@ export class Scheduler {
   private async runJob(job: Job) {
     const { runtime } = this;
     let lost = false;
+    let atomic = false;
     try {
       const args = JSON.parse(job.args);
       const fn = runtime.functions.get(job.fn);
       if (fn?.type === "mutation") {
+        atomic = true;
         // Exactly once: the job is marked done in the mutation's own transaction. If this process was paused until its lease
         // ran out (renewLeases), another instance has the job or has run it, and nothing of this run is saved.
         const inTransaction = async (tx: Exec) => {
@@ -373,14 +383,27 @@ export class Scheduler {
           if (lost) throw new Error("Another server took this job.");
         };
         await runtime.runMutation(job.fn, args, { allowInternal: true, source: "scheduler", settle: "none", inTransaction });
+        this.cuts.delete(job.id);
       } else {
         await runtime.call(job.fn, args, { allowInternal: true, source: "scheduler" });
-        await this.end(job.id, null);
+        await this.end(job.id, null).catch((err) => {
+          if (!cutOff(err)) throw err;
+          return this.end(job.id, null); // it has run: only that wasn't saved
+        });
       }
     } catch (err) {
       if (lost) return;
       if (this.stopped) return; // cut off by the shutdown: it stays `running`, so it runs again (recoverInterrupted)
       const message = err instanceof Error ? err.message : String(err);
+      const cuts = (this.cuts.get(job.id) ?? 0) + 1;
+      this.cuts.delete(job.id);
+      if (atomic && cutOff(err) && cuts < MAX_CUTS) {
+        // Not the job's fault, and nothing of it was saved if it's still `running`: it goes back into the queue. If that fails too,
+        // its lease runs out (renewLeases). An action isn't run again: nobody knows how far it got.
+        const back = await runtime.withWriter((tx) => tx.run("UPDATE _scheduled SET state = 'pending', error = NULL WHERE id = ? AND state = 'running'", [job.id])).catch(() => null);
+        if (back?.changes) this.cuts.set(job.id, cuts);
+        return;
+      }
       runtime.logFailure(`Scheduled ${job.fn} failed`, err);
       await this.end(job.id, message).catch(() => {});
     }

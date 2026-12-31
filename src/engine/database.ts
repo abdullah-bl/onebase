@@ -1171,17 +1171,24 @@ class QueryImpl {
     if (this.search || this.sortField) return (await this.collect()).length;
     const { dialect: d, budget } = this.db;
     const params: unknown[] = [];
-    const where = [`tbl = ${tableLiteral(this.table)}`, ...this.rangeConds.map((c) => this.condSql(c, params))];
+    const where = [`tbl = ${tableLiteral(this.table)}`, ...this.rangeConds.map((c) => this.condSql(c, params)), ...this.otherEnd()];
     const compiler = new ExprCompiler(d, params);
-    for (const f of this.filters) where.push(compiler.bool(f));
-    // As in run(): one more than the call may still read is enough to know it's over.
+    // Both as in run(): what Postgres shouldn't look up in an index is written so that it can't, and one more than the call may
+    // still read is enough to know it's over.
+    const aside = this.filtersAside();
+    for (const e of aside ? this.filters.flatMap(conditionsIn) : this.filters) {
+      const sql = compiler.bool(e);
+      where.push(aside?.fields.has(asCond(e)[0]?.field ?? "") ? `COALESCE(${sql}, FALSE)` : sql);
+    }
     const left = budget?.readsLeft() ?? Infinity;
     const matches = `FROM documents WHERE ${where.join(" AND ")}`;
     const sql = left === Infinity ? `SELECT COUNT(*) AS n ${matches}` : `SELECT COUNT(*) AS n FROM (SELECT 1 ${matches} LIMIT ${left + 1}) AS matches`;
     const index = this.indexToRead(false);
     const choose = !index && d.indexedBy && this.filters.length ? shorterWay(d, () => this.waysToRead(undefined), sql, params, null, false) : undefined;
     await this.db.checkPlan(sql, params, this.table, index?.fields.length ? [] : this.filters);
+    const began = aside ? unguardedNow() : 0;
     const [row] = await this.rows(sql, params, index?.name, choose);
+    if (aside && unguardedNow() - began > SLOW_MS) this.checkFound(aside);
     const n = Number(row!.n);
     budget?.read(n);
     this.recordRead({ keys: [] });

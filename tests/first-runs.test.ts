@@ -161,6 +161,92 @@ for (const D of DRIVERS) {
       await until(() => all.every((a, i) => i % 5 !== 2 || a.list.at(-1).length === 1));
     });
 
+    test("its write is answered after its live query's first run, when that has begun before the write", async () => {
+      // Holds back what that run found, as a query worker does that takes its time.
+      const gate = Promise.withResolvers<void>();
+      let begun = false;
+      const runQuery = runtime.runQuery;
+      runtime.runQuery = (async (...args: Parameters<typeof runQuery>) => {
+        const result = await runQuery(...args);
+        if (args[0] !== "notes:mine" || (args[1] as any).topic !== 3 || begun) return result;
+        begun = true;
+        await gate.promise;
+        return result;
+      }) as typeof runQuery;
+      await busy();
+      const all = Array.from({ length: 5 }, (_, i) => connect(`u${i}`)).map((c, i) => ({ c, mine: c.watch("mine", i) }));
+      const { c, mine } = all[3]!;
+      await until(() => begun);
+      const seen = c.add(3, "own").then(() => mine.at(-1));
+      await until(async () => (JSON.parse(await subs.query("notes:list", { topic: 3 }, null, "client")) as string[]).length === 1);
+      await settle();
+      gate.resolve();
+      expect(await seen).toEqual({ me: "u3", texts: ["own"] });
+      await until(() => all.every((a) => a.mine.length > 0));
+    });
+
+    test("its write waits for its live query also when that moves to the one that everyone shares", async () => {
+      // Nobody knows yet that `list` is the same for everyone, so these are two queries. Each of their runs is held back.
+      const runQuery = runtime.runQuery;
+      const held: { name: string; go: () => void }[] = [];
+      runtime.runQuery = (async (...args: Parameters<typeof runQuery>) => {
+        const result = await runQuery(...args);
+        await new Promise<void>((go) => held.push({ name: args[2]!.identity!.subject, go }));
+        return result;
+      }) as typeof runQuery;
+      const release = async (name: string) => {
+        await until(() => held.some((h) => h.name === name));
+        held.splice(held.findIndex((h) => h.name === name), 1)[0]!.go();
+        await settle();
+      };
+      const [a, b] = [connect("a"), connect("b")];
+      const lists = [a.watch("list", 7), b.watch("list", 7)];
+      await until(() => held.length === 2);
+      let seen: string[] | null | undefined = null;
+      const added = b.add(7, "own").then(() => void (seen = lists[1]!.at(-1) ?? []));
+      await until(() => [...(subs as any).entries.values()].every((e: any) => e.dirty || e.pending.length === 1));
+      await release("a"); // now it's known, and the other one moves there with the next commit
+      await runtime.runMutation("notes:add", { topic: 7, text: "other" }, { identity: user("c"), settle: "none" });
+      await until(() => (subs as any).entries.size === 1);
+      await release("b"); // what ran for it alone is over
+      expect(seen).toBeNull();
+      runtime.runQuery = runQuery;
+      await release("a");
+      await added;
+      expect(seen!).toContain("own");
+      await until(() => lists.every((list) => list.at(-1)?.length === 2));
+    });
+
+    test("a commit isn't lost whenever it comes, also right at the end of a run", async () => {
+      const page = connect("u1");
+      for (let ticks = 0; ticks < 30; ticks++) {
+        let now = 0;
+        const runQuery = runtime.runQuery;
+        runtime.runQuery = (async (...args: Parameters<typeof runQuery>) => ({ ...(await runQuery(...args)), value: now })) as typeof runQuery;
+        const got = page.watch("list", ticks);
+        await until(() => got.length === 1);
+        const entry = [...(subs as any).entries.values()].find((e: any) => e.args.topic === ticks);
+        const done = Promise.withResolvers<void>();
+        // The next run's result, and so many microtasks later the next commit.
+        got.push = (value: any) => {
+          const length = Array.prototype.push.call(got, value);
+          if (value === 1) void (async () => {
+            for (let i = 0; i < ticks; i++) await null;
+            now = 2;
+            await (subs as any).refresh(entry);
+            done.resolve();
+          })();
+          return length;
+        };
+        now = 1;
+        await (subs as any).refresh(entry);
+        await done.promise;
+        expect([ticks, got.at(-1)]).toEqual([ticks, 2]);
+        runtime.runQuery = runQuery;
+        got.stop();
+      }
+    });
+
     test("a write from elsewhere while they wait isn't missed", async () => {
       await busy();
       const all = Array.from({ length: 50 }, (_, i) => connect(`u${i}`).watch("mine", i));

@@ -58,6 +58,8 @@ export interface Driver {
    * it, so callers may queue the next write before the last one commits.
    */
   readonly pipelined?: boolean;
+  /** True when it's worth running a due job without claiming it first: see Scheduler.reserve. */
+  readonly directJobs?: boolean;
   init(): Promise<void>;
   /** Runs `fn` on a consistent read-only snapshot. */
   read<T>(fn: (tx: Exec) => Promise<T>): Promise<T>;
@@ -1059,6 +1061,19 @@ const PG_LOCK_TIMEOUT = "55P03";
 /** Another transaction touched the same rows, or kept its lock for too long, so Postgres refused this one. It can be done again. */
 const pgConflict = (err: any) => err?.errno === "40001" || err?.errno === "40P01" || err?.errno === PG_LOCK_TIMEOUT;
 
+const lostConnections = new WeakSet<object>();
+/**
+ * Whether a write failed because its connection to Postgres was lost, or there was none. Only this driver says so of its own errors:
+ * a function may throw one that looks the same, about another database. The write may have been saved all the same.
+ */
+export const connectionLost = (err: unknown) => typeof err === "object" && err !== null && lostConnections.has(err);
+const pgCutOff = (err: any) => /^(57P|08)/.test(err?.errno) || /^ERR_POSTGRES_CONNECTION_/.test(err?.code);
+/** For an error that is the driver's own. */
+function noteLost(err: any, lost = pgCutOff(err)) {
+  if (lost && typeof err === "object" && err !== null) lostConnections.add(err);
+  return err;
+}
+
 type PgOutcome = { value: unknown } | { err: unknown };
 type PgWrite = {
   fn: (tx: Exec) => Promise<unknown>;
@@ -1209,6 +1224,7 @@ class PgWrites {
       conn = await this.sql.reserve();
     } catch (err) {
       group.push(...this.take());
+      noteLost(err, true);
       return group.map(() => ({ err }));
     }
     const outcomes: PgOutcome[] = [];
@@ -1300,7 +1316,7 @@ class PgWrites {
         // The connection was lost, say. It mustn't run again unless it's certain that it wasn't saved.
         const saved = name && (await this.saved(name));
         if (saved === false) throw err;
-        if (!saved) return outcomes.map(() => ({ err }));
+        if (!saved) return outcomes.map(() => ({ err: noteLost(err) }));
         command = "COMMIT";
       }
       // That's how Postgres answers when something before it had failed.
@@ -1312,7 +1328,7 @@ class PgWrites {
       return outcomes;
     } catch (err) {
       tell(conn`ROLLBACK`);
-      throw broken?.err ?? err;
+      throw noteLost(broken?.err ?? err);
     } finally {
       conn.release();
     }
@@ -1350,7 +1366,7 @@ class PgWrites {
         return await conn.unsafe(numbered(sql), params);
       } catch (err) {
         // A handler may catch this and go on, but its transaction can't be saved any more.
-        if (pgConflict(err)) failed(err);
+        if (pgConflict(err) || pgCutOff(err)) failed(err);
         throw err;
       } finally {
         asking--;
@@ -1453,6 +1469,7 @@ export class PostgresDriver implements Driver {
   /** $ONEBASE_READ_AHEAD=off: a mutation's documents are loaded when it asks for them, and no sooner. */
   readonly readsAhead: boolean = this.sharing && !["0", "false", "no", "off"].includes(process.env.ONEBASE_READ_AHEAD?.toLowerCase() ?? "");
   readonly pipelined: boolean = this.sharing && !((envNumber("ONEBASE_WRITE_CONCURRENCY") ?? 1) >= 2);
+  readonly directJobs: boolean = this.pipelined;
   private readonly sql: InstanceType<typeof Bun.SQL>;
   /** Shared by all writes, also those that run side by side. */
   private readonly rest = { until: 0, older: 0 };
@@ -1570,11 +1587,24 @@ export class PostgresDriver implements Driver {
   readonly apart = <T>(fn: (tx: Exec) => Promise<T>): Promise<T> =>
     // Serialization failures (another instance touched the same rows) are retried.
     retrying(
-      () =>
-        this.sql.begin(async (tx: any) => {
-          await tx.unsafe("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE");
-          return whileOpen(this.exec(tx), fn);
-        }) as Promise<T>,
+      () => {
+        let cut = false;
+        let thrown: unknown; // by `fn`: whatever else fails is the driver's own
+        const unsafe = (tx: any) => async (sql: string, params: unknown[]) => {
+          try {
+            return await tx.unsafe(sql, params);
+          } catch (err) {
+            cut ||= pgCutOff(err);
+            throw err;
+          }
+        };
+        return this.sql
+          .begin(async (tx: any) => {
+            await tx.unsafe("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE");
+            return whileOpen(this.exec({ unsafe: unsafe(tx) }), fn).catch((err) => Promise.reject((thrown = err)));
+          })
+          .catch((err: unknown) => Promise.reject(noteLost(err, cut || (err !== thrown && pgCutOff(err))))) as Promise<T>;
+      },
       (err: any) => err?.errno === "40001" || err?.errno === "40P01",
     );
 

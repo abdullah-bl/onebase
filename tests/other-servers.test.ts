@@ -92,8 +92,8 @@ describe("a write without its long fields", () => {
 });
 
 describe("what other servers are told", () => {
-  const messages = (writes: Write[], { kind = "postgres", revoked = [] as string[] } = {}): string[] =>
-    (Runtime.prototype as any).broadcastMessages.call({ instanceId: "11111111-2222-3333-4444-555555555555", driver: { kind }, largeCommit: (Runtime.prototype as any).largeCommit }, { writes, revoked, scheduled: false });
+  const messages = (writes: Write[], { kind = "postgres", revoked = [] as string[], direct = [] as unknown[] } = {}): string[] =>
+    (Runtime.prototype as any).broadcastMessages.call({ instanceId: "11111111-2222-3333-4444-555555555555", driver: { kind }, largeCommit: (Runtime.prototype as any).largeCommit }, { writes, revoked, scheduled: false, direct });
 
   test("fits a notice, has each write once, and names every table in what an older server reads", () => {
     const seen = { whole: 0, parts: 0, tables: 0 };
@@ -124,6 +124,8 @@ describe("what other servers are told", () => {
   test("is what it was for a small commit, and on databases that are polled", () => {
     const small = [{ table: "docs", id: "d1", before: null, after: { _id: "d1", _creationTime: 1, text: "x".repeat(3000) } }] as Write[];
     expect(messages(small).map((m) => JSON.parse(m))).toEqual([{ o: expect.any(String), w: small }]);
+    // A job that this server runs itself is announced like any other, should it not get to it.
+    expect(messages(small, { direct: [{}] }).map((m) => JSON.parse(m))).toEqual([{ o: expect.any(String), w: small, s: true }]);
     const large = [{ table: "docs", id: "d1", before: null, after: { _id: "d1", _creationTime: 1, text: "x".repeat(9000) } }] as Write[];
     expect(messages(large, { kind: "mysql" }).map((m) => JSON.parse(m))).toEqual([{ o: expect.any(String), t: ["docs"] }]);
   });

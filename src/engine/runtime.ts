@@ -44,6 +44,7 @@ import { DEFAULT_MAX_BODY_BYTES } from "./http";
 import { addLine, CallLog, callLines, type CallSource } from "./calllog";
 import { CallBudget, DEFAULT_CALL_LIMITS, TimeLimitError, type CallLimits } from "./limits";
 import { MAX_READ_GROUP, ReadGroups } from "./read-groups";
+import { UploadCopies, type Confirming } from "./upload-copies";
 import { currentFunction, installGuards } from "./guard";
 import { AuthError, AuthService, SESSION_PREFIX } from "./auth";
 import { DeviceService } from "./device";
@@ -378,6 +379,8 @@ type TxState = {
   lost?: { error: unknown };
   writes: Write[];
   scheduled: boolean;
+  /** What confirmUpload() asks for the copies of direct uploads, made before the transaction. */
+  confirming?: Confirming;
   /** The bytes to delete after the commit, in the background: see finish(). */
   afterCommit: Leftover[];
   /** Auth sessions ended in this transaction; connections using them are signed out after commit. */
@@ -466,6 +469,7 @@ export class Runtime {
   private readonly scheduler = new Scheduler(this);
   private uploadSweeper: ReturnType<typeof setInterval> | null = null;
   private readonly afterCommit = new AfterCommit();
+  private readonly copies: UploadCopies;
   /** Calls of finish() still at it. */
   private finishing = 0;
   private sweeping = false;
@@ -540,6 +544,7 @@ export class Runtime {
       this.callLimits[key] = n;
     }
     this.files = new FileStore(opts.blobs ?? new LocalBlobs(mkdtempSync(join(tmpdir(), "onebase-files-"))), () => this.nextCreationTime());
+    this.copies = new UploadCopies(this.files.backend);
     this.siteUrl = (opts.siteUrl ?? "http://localhost:8090").replace(/\/$/, "");
     this.maxUploadBytes = opts.maxUploadBytes ?? DEFAULT_MAX_BODY_BYTES;
     const code = {
@@ -1894,31 +1899,9 @@ export class Runtime {
   }
 
   /**
-   * Copies a direct upload's staged bytes to the file's own key and returns what is there now (null:
-   * nothing was staged). The copy is what gets checked, not the staged object: the client can PUT
-   * to that again at any time, but only the server writes the file's key.
-   */
-  private async promoteUpload(id: string): Promise<BlobStat | null> {
-    const direct = this.files.backend.direct!;
-    const staged = await direct.stat(id);
-    if (!staged) return null;
-    await direct.promote(id, staged.contentType);
-    const copied = await this.files.backend.stat(id);
-    // The size is the copy's; the type is the one the copy was written with (the store may add a
-    // charset to what it reports, and downloads are served with the recorded type anyway).
-    return copied && { size: copied.size, contentType: staged.contentType };
-  }
-
-  /** Deletes an unconfirmed upload's bytes, wherever they are. */
-  private async removeUpload(id: string) {
-    await Promise.all([this.files.backend.direct?.remove(id), this.files.backend.remove(id)]);
-  }
-
-  /**
    * ctx.storage.confirmUpload(): turns a reservation into a file once its bytes check out. A file
    * already confirmed is returned if it meets these limits too, so calling it again is safe. `stat`
-   * is passed in when it was looked up before the transaction (actions): for a staged direct
-   * upload, what promoteUpload() found.
+   * is passed in when it was looked up before the transaction (actions, with files on disk).
    */
   private async confirmUpload(state: TxState, id: unknown, opts: unknown, stat?: BlobStat | null): Promise<FileMetadata> {
     if (typeof id !== "string" || !/^[0-9a-z]+$/.test(id)) throw new OnebaseError(`confirmUpload(): expected a storage id, got ${describeValue(id)}.`);
@@ -1949,14 +1932,12 @@ export class Runtime {
     if (r.size === -1) throw new OnebaseError(`confirmUpload(): upload "${id}" is still in progress.`);
     if (r.expires + RESERVATION_GRACE_MS < Date.now()) {
       await this.files.dropReservation(state.tx, id);
-      await this.removeUpload(id).catch(() => {});
+      await this.copies.remove(id).catch(() => {});
       throw new OnebaseError(`confirmUpload(): upload "${id}" expired. Get a new URL from generateUploadUrl({ direct: true }).`);
     }
     const direct = this.files.backend.direct;
     const found = direct
-      ? stat !== undefined
-        ? stat
-        : await this.promoteUpload(id)
+      ? await (state.confirming ? state.confirming.copied(id) : this.copies.now(id))
       : stat !== undefined && r.size === null
         ? stat
         : await this.uploadedStat(id, r);
@@ -1966,7 +1947,7 @@ export class Runtime {
     const why = problem(found);
     if (why) {
       await this.files.dropReservation(state.tx, id);
-      await this.removeUpload(id).catch(() => {});
+      await this.copies.remove(id).catch(() => {});
       throw new OnebaseError(`confirmUpload(): ${why} The upload was deleted.`);
     }
     const meta: FileMetadata = { _id: id, _creationTime: this.nextCreationTime(), sha256: r.sha256, size: found.size, contentType: found.contentType };
@@ -1998,7 +1979,7 @@ export class Runtime {
         try {
           // A confirmed file stays; only what was PUT to its staging object since goes.
           if (confirmed) await this.files.backend.direct?.remove(id);
-          else await this.removeUpload(id);
+          else await this.copies.remove(id);
           gone.push(id);
         } catch (err) {
           this.log.warn(`Uploads: couldn't delete unconfirmed upload ${id}: ${err instanceof Error ? err.message : String(err)}`);
@@ -2042,11 +2023,12 @@ export class Runtime {
       getUrl: async (id: string) => ((await read((tx) => this.files.metadata(tx, id))) ? this.fileUrl(id) : null),
       getMetadata: (id: string) => read((tx) => this.files.metadata(tx, id)),
       generateUploadUrl: (opts?: unknown) => this.withWriter((tx) => this.uploadUrl(tx, opts)),
-      /** Asks the bucket before taking the write lock, so the lock isn't held over a network call. */
       confirmUpload: async (id: unknown, opts?: unknown) => {
+        // S3 is asked without the write lock: see upload-copies.ts.
+        if (this.files.backend.direct) return this.copies.run(undefined, (confirming) => this.transact((state) => this.confirmUpload(state, id, opts), { confirming }));
         const pending = typeof id === "string" && /^[0-9a-z]+$/.test(id) ? await read((tx) => this.files.reservation(tx, id)) : null;
         const waiting = pending && pending.size === null;
-        const stat = waiting ? await (this.files.backend.direct ? this.promoteUpload(id as string) : this.files.backend.stat(id as string)) : undefined;
+        const stat = waiting ? await this.files.backend.stat(id as string) : undefined;
         return this.transact((state) => this.confirmUpload(state, id, opts, stat));
       },
       delete: (id: string) => this.transact((state) => this.removeFile(state, id)),
@@ -2484,9 +2466,10 @@ export class Runtime {
     const generation = this.codeGeneration;
     const called = this.resolve(ref, "mutation", opts.allowInternal ?? false, this.callerOf(opts));
     const { name } = called;
-    return this.calls.track(name, "mutation", opts.source ?? "function", () =>
+    const once = (confirming?: Confirming) =>
       this.transact(
         async (state) => {
+          if (confirming) callLines()?.splice(0); // a second run's lines replace the first's
           // A deploy went first while this was queued: the new code runs on the new tables.
           const { fn, mount } = generation === this.codeGeneration ? called : this.resolveAgain(ref, name, opts);
           const value = await this.invoke(name, fn, this.mutationCtx(state, state.turns, opts.identity ?? null, mount), args);
@@ -2494,10 +2477,11 @@ export class Runtime {
           await opts.inTransaction?.(state.tx);
           return value;
         },
-        { beforeCommit: opts.beforeCommit, limit: name, settle: opts.settle === "none" ? undefined : (opts.settle ?? "all") },
-      ),
-      called.fn.expectedMs,
-    );
+        { beforeCommit: opts.beforeCommit, limit: name, settle: opts.settle === "none" ? undefined : (opts.settle ?? "all"), confirming },
+      );
+    // With S3, one that confirms uploads runs again once they're copied: see upload-copies.ts.
+    const run = this.files.backend.direct ? () => this.copies.run(typeof opts.settle === "object" ? opts.settle : undefined, once) : () => once();
+    return this.calls.track(name, "mutation", opts.source ?? "function", run, called.fn.expectedMs);
   }
 
   /** The mutation resolve() found before the code was replaced, in the code running now. */
@@ -2519,26 +2503,31 @@ export class Runtime {
       /** The function this runs, under the mutation time limit; none for the system's own writes. */
       limit?: string;
       settle?: Settle;
+      confirming?: Confirming;
     } = {},
   ): Promise<T> {
-    const { beforeCommit, scope = TableScope.app, limit } = opts;
+    const { beforeCommit, scope = TableScope.app, limit, confirming } = opts;
     // The driver may run this more than once if another instance conflicts; each attempt starts fresh.
     const attempt = async (tx: Exec) => {
-      const state: TxState = { tx, db: undefined as any, turns: new Turns(), writes: [], scheduled: false, afterCommit: [], revoked: [], hookCursors: new Map() };
+      const state: TxState = { tx, db: undefined as any, turns: new Turns(), writes: [], scheduled: false, confirming, afterCommit: [], revoked: [], hookCursors: new Map() };
       // The system's own writes (dashboard, auth) have no budget; a function's count from scratch on each attempt.
       const budget = limit ? new CallBudget(limit, "mutation", this.callLimits) : undefined;
       state.db = this.newDb(tx, { writes: state.writes, budget, revokeSessions: (ids) => void state.revoked.push(...ids) }, scope);
       let value: T;
       try {
+        confirming?.begin();
         value = await body(state);
         // Nothing commits before every table hook has seen every write.
         await this.flushHooks(state, state.turns);
       } catch (err) {
+        // It may confirm several uploads together: the others say what they lack too, so that they're copied at the same time.
+        if (confirming?.early) await state.turns.close();
         state.turns.abort();
         throw state.lost ? state.lost.error : err;
       }
       if (state.lost) throw state.lost.error;
       budget?.check(); // a limit error the function caught still rolls the mutation back
+      confirming?.check(); // likewise when an upload has to be copied first
       // Before the commit, in the writer: a deploy's transaction, queued behind this one, sees every id.
       const precheck = this.precheck;
       if (precheck && state.writes.length) {

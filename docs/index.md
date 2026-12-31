@@ -56,6 +56,7 @@ onebase follows [Convex](https://convex.dev)'s programming model and API, and ma
 | [Databases](./databases.md) | SQLite, Postgres, MySQL or Turso, including multiple instances |
 | [Backups](./backups.md) | SQLite snapshots to S3, with restore |
 | [Dashboard](./dashboard.md) | Browse and edit data, run functions, and watch logs, jobs and files at `/_admin` |
+| [The next server](./blood.md) | A preview of onebase's server rewritten in Blood: what changed, how fast it is, what's missing |
 
 ## When to use something else
 

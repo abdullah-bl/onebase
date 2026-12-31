@@ -282,6 +282,8 @@ Queries run in engines of their own (`reader.blood`), one for each core, but two
 
 A query goes to the engine that has the fewest. If an engine hasn't looked for messages for 20 ms, because a function computes, others get what it hadn't begun. Next to an endless query, 500 other reads took 23 ms at most, also on one core. With an endless one in every engine, other queries have to wait for the first to be stopped, 5 seconds at most; writes go on.
 
+On December 31, 2026, next to onebase 0.4.2, which saves many Postgres writes together since 0.4.0: reading one document is 1.4 times as fast as in onebase on two cores and reading ten by an index 2.4 times, inserting is level, and **changing one field is about six times slower** (1,599 a second, onebase 9,440). The older numbers in this part are from before that.
+
 Reads per second, 40 clients that each read another channel's last 50 messages, with Postgres on the same machine:
 
 | | onebase | Blood, all in the first engine | **Blood** |

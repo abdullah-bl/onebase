@@ -296,6 +296,18 @@ export class SubscriptionManager {
   private personal = new Set<string>();
   private subscribed = 0;
   private texts = new SharedText();
+  /**
+   * Entries waiting for their first run: thousands of clients come back at once after a restart.
+   * And the same ones by who asked for them.
+   */
+  private arrivals = new Set<Entry>();
+  private inLine = new Map<object, Set<Entry>>();
+  /** Whether those are being served. */
+  welcoming = false;
+  /** The turn of the event loop that began with a first run: when, and null once it's over. */
+  private turn: { started: number } | null = null;
+  /** The turn in which each owner first asked for a query that had to run. */
+  private readonly cameIn = new WeakMap<object, { started: number }>();
   /** Entries waiting for a background re-run. */
   private backlog = new Set<Entry>();
   private pumping = false;
@@ -337,16 +349,67 @@ export class SubscriptionManager {
     return `${name}|${stableStringify(args ?? {})}|${this.anonymous.has(name) ? "*" : stableStringify(identity)}`;
   }
 
-  private create(key: string, name: string, args: unknown, identity: UserIdentity | null, source: CallSource) {
+  /** `owner`: the subscriber it's for, who may have to wait in line. */
+  private create(key: string, name: string, args: unknown, identity: UserIdentity | null, source: CallSource, owner?: object) {
     const entry: Entry = {
       cached: false, older: null, newer: null,
       key, name, args, identity, shared: this.anonymous.has(name), source, listeners: new Map(), owners: new Map(), stale: false, ranAt: 0,
       readSet: null, lastJson: null, result: null, ok: false, running: null, dirty: false, urgent: false, execution: null, pending: [], keys: [], bytes: 0,
     };
     this.entries.set(key, entry);
+    if (owner && this.mustWait(owner)) {
+      this.arrivals.add(entry);
+      if (!this.welcoming) void this.welcome();
+      return entry; // no commit concerns it: it's in the index once it has run
+    }
     this.index.add(entry);
     void this.refresh(entry);
     return entry;
+  }
+
+  /**
+   * Whether a live query's first run waits in line: when this turn of the event loop has gone to first
+   * runs for long enough, or others wait already. Only what someone asks for as they come: another page
+   * that they open after that, even while the first one waits, is run at once.
+   * On a shared database a run mostly waits for the database, and lets others go on meanwhile.
+   */
+  private mustWait(owner: object): boolean {
+    if (this.runtime.driver.shared) return false;
+    const now = performance.now();
+    if (!this.turn) {
+      this.turn = { started: now };
+      setImmediate(() => (this.turn = null));
+    }
+    if (!this.cameIn.has(owner)) this.cameIn.set(owner, this.turn);
+    return this.cameIn.get(owner) === this.turn && (this.arrivals.size > 0 || now - this.turn.started >= BACKGROUND_SLICE_MS);
+  }
+
+  /** Makes the first runs that wait, in the order they were asked for, giving way to other work every few milliseconds. */
+  private async welcome() {
+    this.welcoming = true;
+    try {
+      await new Promise((resolve) => setImmediate(resolve));
+      let since = performance.now();
+      // One pass gets to entries added meanwhile. Starting over for each would get past all those deleted before.
+      for (const waiting of this.arrivals) {
+        // It may have turned out to be the same for everyone, and then most likely has a result.
+        const entry = !waiting.shared && this.anonymous.has(waiting.name) ? this.rehome(waiting)! : waiting;
+        const run = this.arrivals.has(entry) ? this.refresh(entry) : entry.running;
+        if (run && !this.runtime.isSlow(entry.name)) await run; // one on a query worker holds nobody up
+        if (performance.now() - since < BACKGROUND_SLICE_MS) continue;
+        await new Promise((resolve) => setImmediate(resolve));
+        since = performance.now();
+      }
+    } finally {
+      this.welcoming = false;
+      if (this.arrivals.size) void this.welcome();
+    }
+  }
+
+  /** An entry no longer waits for its first run, or not for this owner. */
+  private leaveLine(entry: Entry, owner: object) {
+    const theirs = this.inLine.get(owner);
+    if (theirs?.delete(entry) && !theirs.size) this.inLine.delete(owner);
   }
 
   /** `owner` groups a caller's subscriptions (a connection, say), so its mutations can wait for just those. */
@@ -366,7 +429,7 @@ export class SubscriptionManager {
     const key = this.key(name, args, sub.identity);
     let entry = this.entries.get(key);
     if (!entry) {
-      entry = this.create(key, name, args, sub.identity, "subscription");
+      entry = this.create(key, name, args, sub.identity, "subscription", sub.owner);
     } else {
       this.uncache(entry);
       entry.source = "subscription";
@@ -377,13 +440,18 @@ export class SubscriptionManager {
         if (!entry.running) void this.refresh(entry);
       } else if (entry.stale) {
         this.later(entry); // someone new doesn't wait out the second (see soon)
+      } else if (this.arrivals.has(entry) && !(sub.owner && this.mustWait(sub.owner))) {
+        void this.refresh(entry); // whoever asked first waits in line, but this one needn't
       }
       const json = entry.lastJson;
       if (json !== null) entry.ok ? listener(jsonUpdate(json), (entry.result ??= new LiveResult(json))) : listener(JSON.parse(json));
     }
     if (entry.listeners.size === 0) this.subscribed++;
     entry.listeners.set(listener, sub);
-    if (sub.owner) entry.owners.set(sub.owner, (entry.owners.get(sub.owner) ?? 0) + 1);
+    if (sub.owner) {
+      entry.owners.set(sub.owner, (entry.owners.get(sub.owner) ?? 0) + 1);
+      if (this.arrivals.has(entry)) (this.inLine.get(sub.owner) ?? this.inLine.set(sub.owner, new Set()).get(sub.owner)!).add(entry);
+    }
     sub.entry = entry;
     return entry;
   }
@@ -393,8 +461,10 @@ export class SubscriptionManager {
     if (!e.listeners.delete(listener)) return false;
     if (sub.owner) {
       const n = (e.owners.get(sub.owner) ?? 1) - 1;
-      if (n <= 0) e.owners.delete(sub.owner);
-      else e.owners.set(sub.owner, n);
+      if (n <= 0) {
+        e.owners.delete(sub.owner);
+        this.leaveLine(e, sub.owner);
+      } else e.owners.set(sub.owner, n);
     }
     if (e.listeners.size === 0) this.subscribed--;
     return true;
@@ -468,6 +538,7 @@ export class SubscriptionManager {
     this.uncache(entry);
     if (this.entries.get(entry.key) === entry) this.entries.delete(entry.key);
     this.index.remove(entry);
+    this.arrivals.delete(entry);
     this.keep(entry, null);
     this.upToDate(entry);
   }
@@ -487,6 +558,7 @@ export class SubscriptionManager {
 
   /** `background`: nobody waits for this run, so it may go to a query worker. */
   private refresh(entry: Entry, background = false): Promise<void> {
+    if (this.arrivals.delete(entry)) for (const owner of entry.owners.keys()) this.leaveLine(entry, owner);
     if (!background) entry.urgent = true;
     if (entry.running) {
       entry.dirty = true;
@@ -665,6 +737,9 @@ export class SubscriptionManager {
     }
     // What the old code read doesn't tell what the new code reads: a caller waits for all of its
     // queries that haven't run on the new code yet, whatever it wrote.
+    // The same goes for its queries that wait for their first run.
+    const first = settle === "all" ? this.arrivals : settle && this.inLine.get(settle);
+    if (first) for (const e of [...first]) waiting.push(this.refresh(e));
     if (settle) for (const e of this.outdated) if (settle === "all" || e.owners.has(settle)) waiting.push(e.running ?? this.refresh(e));
     await Promise.all(waiting);
   }
@@ -694,6 +769,7 @@ export class SubscriptionManager {
 
   /** Marks an entry out of date and queues its re-run. */
   private later(entry: Entry) {
+    if (this.arrivals.has(entry)) return; // its first run is still to come
     if (entry.running) return void this.refresh(entry, true); // re-runs as soon as the run in progress ends
     entry.stale = true;
     this.backlog.add(entry);

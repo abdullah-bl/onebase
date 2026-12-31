@@ -544,6 +544,20 @@ export function serve(opts: ServeOptions): Server<SocketData> {
   };
 
   /**
+   * Clients whose results wait for the end of this turn of the event loop, while thousands get their
+   * first ones: sending a client's together takes a fraction of the time of one by one.
+   */
+  const joined = new Set<ServerWebSocket<SocketData>>();
+  const sendJoined = () => {
+    const now = [...joined];
+    joined.clear();
+    for (const ws of now) {
+      behind.add(ws); // stays so if it can't take them yet
+      ws.cork(() => caughtUp(ws));
+    }
+  };
+
+  /**
    * Query updates wait while one of this client's mutations is between commit and reply. The
    * client then gets the updates and the result in one message and can drop the mutation's
    * optimistic update at exactly the moment the real data arrives.
@@ -553,8 +567,11 @@ export function serve(opts: ServeOptions): Server<SocketData> {
    */
   const pushUpdate = (ws: ServerWebSocket<SocketData>, update: QueryUpdate) => {
     if (ws.data.committed.size) return void ws.data.held.updates.push(update);
-    if (!behind.has(ws) && !mustRead(ws)) return sendNow(ws, updateText(update));
-    behind.add(ws);
+    if (behind.has(ws) || mustRead(ws)) behind.add(ws);
+    else if (subscriptions.welcoming || joined.has(ws)) {
+      if (!joined.size) setImmediate(sendJoined);
+      joined.add(ws);
+    } else return sendNow(ws, updateText(update));
     let waiting = newest.get(ws);
     if (!waiting) newest.set(ws, (waiting = new Map()));
     waiting.delete(update.id); // so that it goes to the end
@@ -946,6 +963,7 @@ export function serve(opts: ServeOptions): Server<SocketData> {
         reading.delete(ws);
         sockets.delete(ws);
         behind.delete(ws);
+        joined.delete(ws);
         newest.delete(ws);
         runtime.stats.connections--;
         for (const sub of ws.data.subs.values()) sub.unsubscribe();

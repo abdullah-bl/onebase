@@ -47,7 +47,7 @@ import { CallBudget, DEFAULT_CALL_LIMITS, TimeLimitError, type CallLimits } from
 import { MAX_READ_GROUP, ReadGroups } from "./read-groups";
 import { UploadCopies, type Confirming } from "./upload-copies";
 import { currentFunction, installGuards } from "./guard";
-import { AuthError, AuthService, SESSION_PREFIX } from "./auth";
+import { AuthError, AuthService, expired, SESSION_PREFIX } from "./auth";
 import { DeviceService } from "./device";
 import { checkStorage } from "./storage";
 import { compareVersions, compatibleVersions, VERSION } from "../version";
@@ -2824,6 +2824,11 @@ export class Runtime {
   /** Re-arms the scheduler's timer: call it after a job was added or made due. */
   pokeScheduler() {
     this.scheduler.poke();
+  }
+
+  /** Deletes what sign-in no longer needs (see `expired`), in the background: nobody waits for it, not even whoever asks. */
+  forgetExpired() {
+    void this.scheduler.forget("expired sessions and codes", [expired()]);
   }
 
   /** Puts jobs a stopped server left running back in the queue (see Scheduler.recoverInterrupted). */

@@ -8,7 +8,8 @@ import { join } from "node:path";
 import { createDriver, SqliteDriver, type Driver, type Exec } from "../src/engine/driver";
 import type { Runtime } from "../src/engine/runtime";
 import { password } from "../src/auth";
-import { authTables, defineSchema, defineTable, mutation, query } from "../src/server";
+import { Scheduler } from "../src/engine/scheduler";
+import { authTables, defineSchema, defineTable, internalMutation, mutation, query } from "../src/server";
 import { v } from "../src/values";
 import { openRuntime } from "./helpers";
 
@@ -196,6 +197,22 @@ const modules = {
       },
     }),
   },
+  jobs: {
+    plan: mutation({
+      args: { fn: v.string(), from: v.number(), count: v.number(), ids: v.optional(v.array(v.id("notes"))), at: v.optional(v.number()) },
+      handler: async (ctx, { fn, from, count, ids, at }) => {
+        for (let n = 0; n < count; n++) await ctx.scheduler.runAt(at ?? 0, fn as any, ids ? { n: from + n, id: ids[n % ids.length] } : { n: from + n });
+      },
+    }),
+    add: internalMutation({ args: { n: v.number() }, handler: async (ctx, { n }) => void (await ctx.db.insert("notes", { text: "job", n })) }),
+    bump: internalMutation({
+      args: { n: v.number(), id: v.id("notes") },
+      handler: async (ctx, { n, id }) => {
+        await ctx.db.patch(id, { n: (await ctx.db.get(id))!.n + 1 });
+        await ctx.db.insert("notes", { text: "job", n });
+      },
+    }),
+  },
   made: { up: mutation({ args: { steps: v.array(step) }, handler: (ctx, { steps }) => perform(ctx, steps as Step[], []) }) },
 };
 
@@ -221,7 +238,7 @@ function counter(kinds: string) {
  */
 async function between(url: string) {
   const target = new URL(url);
-  const state = { trips: 0, cutAt: null as string | null, cuts: 0, /** Cut before that gets to the database, not after. */ early: false };
+  const state = { trips: 0, cutAt: null as string | null, cuts: 0, /** Cut before that gets to the database, not after. */ early: false, /** Nothing the database answers from then on arrives. */ mute: false };
   const open = new Set<() => void>();
   const server = net.createServer((client) => {
     const db = net.connect({ host: target.hostname, port: Number(target.port || 5432) });
@@ -245,9 +262,13 @@ async function between(url: string) {
       }
       db.write(bytes);
       // Prepared statements go by a name later on, so this looks for what is written with it.
-      if (state.cutAt && bytes.includes(state.cutAt)) cut = true;
+      if (state.cutAt && bytes.includes(state.cutAt)) {
+        cut = true;
+        if (state.mute) setTimeout(() => (state.cutAt = null, state.cuts++, end()), 100);
+      }
     });
     db.on("data", (bytes: Buffer) => {
+      if (cut && state.mute) return;
       // Saved, says the database.
       if (cut && bytes.includes("COMMIT\0")) {
         state.cutAt = null;
@@ -616,6 +637,120 @@ describe.skipIf(!URL_)("postgres: writes share transactions", () => {
     expect(value).toBeGreaterThanOrEqual(counted);
     expect(value).toBeLessThanOrEqual(counted + unsure);
   }, 30_000);
+
+  const states = async (runtime: Runtime) =>
+    Object.fromEntries((await runtime.withReader((tx) => tx.all("SELECT state, COUNT(*) AS n FROM _scheduled GROUP BY state"))).map((r) => [r.state, Number(r.n)]));
+  const settled = async (runtime: Runtime, end = Date.now() + 20_000) => {
+    for (;;) {
+      const now = await states(runtime);
+      if (!now.pending && !now.running) return now;
+      if (Date.now() > end) throw new Error(`Still waiting for jobs: ${JSON.stringify(now)}`);
+      await Bun.sleep(10);
+    }
+  };
+
+  /** The jobs that wait, as if this server had claimed them. */
+  const claimed = (runtime: Runtime) =>
+    runtime.withWriter(async (tx) => {
+      const jobs = await tx.all("SELECT id, fn, args FROM _scheduled WHERE state = 'pending'");
+      await tx.run("UPDATE _scheduled SET state = 'running' WHERE state = 'pending'");
+      return jobs;
+    });
+
+  test("jobs that run together take a few trips together", async () => {
+    const proxy = await between(URL_!);
+    cleanup.push(proxy.close);
+    process.env.ONEBASE_DB_POOL = "2";
+    const { runtime } = await start(() => createDriver(proxy.url)).finally(() => delete process.env.ONEBASE_DB_POOL);
+    const scheduler = (runtime as any).scheduler;
+    const ids: string[] = [];
+    for (let i = 0; i < 20; i++) ids.push((await runtime.runMutation("notes:add", { text: "one", n: 0 })) as string);
+    scheduler.lookForNext = () => {}; // only the jobs that are run here
+    const trips = async (fn: string, from: number, count: number) => {
+      const at = Date.now() + 1e9;
+      await runtime.runMutation("jobs:plan", { fn, from, count, at, ...(fn === "jobs:bump" ? { ids } : {}) });
+      const jobs = await claimed(runtime);
+      const before = proxy.state.trips;
+      await Promise.all(jobs.map((job) => scheduler.runJob(job)));
+      expect((await states(runtime)).running).toBeUndefined();
+      return proxy.state.trips - before;
+    };
+    for (let i = 0; i < 6; i++) for (const fn of ["jobs:add", "jobs:bump"]) await trips(fn, -1, 20);
+    // The first goes alone, then 19 of them. When each one waited to be marked, they took 25 and more.
+    expect(await trips("jobs:add", 100, 20)).toBeLessThanOrEqual(12);
+    expect(await trips("jobs:bump", 200, 20)).toBeLessThanOrEqual(14);
+    expect((await list(runtime)).filter(([text, n]) => text === "job" && n >= 100)).toHaveLength(40);
+    expect((await list(runtime)).filter(([text]) => text === "one").map(([, n]) => n)).toEqual(ids.map(() => 7));
+  });
+
+  test("a job isn't saved before the name of its transaction is known, by which to ask whether it was", async () => {
+    // Everything a job sends may go together with COMMIT. If the connection is lost then, a job would be marked failed that has run.
+    const proxy = await between(URL_!);
+    cleanup.push(proxy.close);
+    const { runtime: direct } = await start(() => createDriver(URL_!));
+    (direct as any).scheduler.drain();
+    process.env.ONEBASE_DB_POOL = "2";
+    const runtime = await another(direct, () => createDriver(proxy.url)).finally(() => delete process.env.ONEBASE_DB_POOL);
+    const scheduler = (runtime as any).scheduler;
+    scheduler.lookForNext = () => {};
+    let planned = 0;
+    const plan = async () => {
+      await direct.runMutation("jobs:plan", { fn: "jobs:add", from: planned++, count: 1, at: Date.now() + 1e9 });
+      return (await claimed(direct))[0]!;
+    };
+    for (let round = 0; round < 6; round++) {
+      // Only what a connection has prepared goes together, and each round ends with a new connection.
+      for (let i = 0; i < 12; i++) await scheduler.runJob(await plan());
+      Object.assign(proxy.state, { early: round % 2 === 0, mute: round % 2 === 1 });
+      const job = await plan();
+      proxy.state.cutAt = job.id; // it's in the statement that marks the job
+      await scheduler.runJob(job);
+      expect(proxy.state.cuts).toBe(round + 1);
+      expect(await states(direct)).toEqual({ done: planned });
+      expect((await list(direct)).map(([, n]) => n)).toEqual(Array.from({ length: planned }, (_, n) => n));
+    }
+  }, 30_000);
+
+  test("jobs that another server took meanwhile are undone, and the ones they share a transaction with aren't", async () => {
+    const { runtime } = await start(() => createDriver(URL_!));
+    const scheduler = (runtime as any).scheduler;
+    scheduler.lookForNext = () => {};
+    await runtime.runMutation("jobs:plan", { fn: "jobs:add", from: 0, count: 30, at: Date.now() + 1e9 });
+    const jobs = (await claimed(runtime)).sort((a, b) => JSON.parse(a.args).n - JSON.parse(b.args).n);
+    for (const [n, state] of [[4, "done"], [5, "pending"], [17, "canceled"], [29, "failed"]] as const) await runtime.withWriter((tx) => tx.run("UPDATE _scheduled SET state = ? WHERE id = ?", [state, jobs[n]!.id]));
+    await Promise.all([...jobs.map((job) => scheduler.runJob(job)), runtime.runMutation("notes:add", { text: "with them", n: 100 })]);
+    expect((await list(runtime)).map(([, n]) => n).sort((a, b) => a - b)).toEqual([...Array.from({ length: 30 }, (_, n) => n).filter((n) => ![4, 5, 17, 29].includes(n)), 100]);
+    expect(await states(runtime)).toEqual({ done: 27, pending: 1, canceled: 1, failed: 1 });
+  });
+
+  test("jobs of servers whose connections are lost run once, and one that's given up hasn't run", async () => {
+    const proxy = await between(URL_!);
+    cleanup.push(proxy.close);
+    const { runtime: direct } = await start(() => createDriver(URL_!));
+    (direct as any).scheduler.drain();
+    const id = (await direct.runMutation("notes:add", { text: "one", n: 0 })) as string;
+    const { heartbeatMs, jobLeaseMs } = Scheduler;
+    [Scheduler.heartbeatMs, Scheduler.jobLeaseMs] = [100, 1500];
+    cleanup.push(() => ([Scheduler.heartbeatMs, Scheduler.jobLeaseMs] = [heartbeatMs, jobLeaseMs]));
+    for (let i = 0; i < 2; i++) await (await another(direct, () => createDriver(proxy.url))).startScheduler();
+    const until = performance.now() + 3000;
+    let planned = 0;
+    while (performance.now() < until) {
+      await direct.runMutation("jobs:plan", { fn: "jobs:add", from: planned, count: 5 });
+      await direct.runMutation("jobs:plan", { fn: "jobs:bump", from: planned + 5, count: 5, ids: [id] });
+      planned += 10;
+      await Bun.sleep(Math.random() * 60);
+      proxy.cutOne();
+    }
+    await settled(direct);
+    const jobs = await direct.withReader((tx) => tx.all("SELECT fn, args, state FROM _scheduled"));
+    expect(jobs).toHaveLength(planned);
+    const notes = await list(direct);
+    const ran = notes.filter(([text]) => text === "job").map(([, n]) => n).sort((a, b) => a - b);
+    const done = jobs.filter((j) => j.state === "done");
+    expect(ran).toEqual(done.map((j) => JSON.parse(j.args).n).sort((a, b) => a - b));
+    expect(notes.find(([text]) => text === "one")![1]).toBe(done.filter((j) => j.fn === "jobs:bump").length);
+  }, 40_000);
 
   test("a quick write doesn't wait for a slow one that was asked for after it", async () => {
     const { driver } = await start(() => createDriver(URL_!));

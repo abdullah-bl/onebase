@@ -17,11 +17,15 @@ const KEEP_FINISHED_MS = 7 * 86400_000;
 /** A running job's lease, as text that sorts by time (13 digits until the year 2286). */
 export const leaseMark = (at: number) => `lease:${String(Math.floor(at)).padStart(13, "0")}`;
 
-/** Jobs older than KEEP_FINISHED_MS are deleted this many at a time. More at once isn't faster, and everything else waits longer. */
-const FORGET_JOBS = 100;
-/** One state at a time, oldest first, reads only those jobs in the (state, run_at) index. MySQL takes a LIMIT only one level further in. */
-export const FORGET_SQL =
-  "DELETE FROM _scheduled WHERE id IN (SELECT id FROM (SELECT id FROM _scheduled WHERE state = ? AND run_at < ? ORDER BY run_at LIMIT ?) AS old)";
+/** Rows nobody needs any more are deleted this many at a time. More at once isn't faster, and everything else waits longer. */
+const FORGET_ROWS = 100;
+/** The oldest first, so that an index that ends with `at` finds them without reading others. MySQL takes a LIMIT only one level further in. */
+export const forgetSql = (table: string, key: string, at: string, where = "") =>
+  `DELETE FROM ${table} WHERE ${key} IN (SELECT ${key} FROM (SELECT ${key} FROM ${table} WHERE ${where}${at} < ? ORDER BY ${at} LIMIT ?) AS old)`;
+/** One state at a time reads only those jobs in the (state, run_at) index. */
+export const FORGET_SQL = forgetSql("_scheduled", "id", "run_at", "state = ? AND ");
+/** A statement made by forgetSql(), and its parameters but the last. */
+export type Forget = { sql: string; params: unknown[] };
 
 type Job = { id: string; fn: string; args: string };
 type Kind = "mutation" | "other";
@@ -56,9 +60,13 @@ export class Scheduler {
 
   constructor(private readonly runtime: Runtime) {}
 
-  /** Jobs this instance is running right now. */
-  get running() {
-    return this.runningJobs.size;
+  /**
+   * Whether this instance is running jobs, or taking some right now. Those are marked as its own
+   * by the time it knows: if it stopped before they ran, others would leave them to it until their
+   * lease ran out.
+   */
+  get busy() {
+    return this.claiming || this.runningJobs.size > 0;
   }
 
   private kindOf(fn: string): Kind {
@@ -140,7 +148,7 @@ export class Scheduler {
     return fns.sort((a, b) => a.at - b.at);
   }
 
-  /** Before a shutdown: starts no more jobs. The ones already running finish on their own (see `running`). */
+  /** Before a shutdown: starts no more jobs. The ones already running finish on their own (see `busy`). */
   drain() {
     this.draining = true;
     if (this.timer) clearTimeout(this.timer);
@@ -152,35 +160,46 @@ export class Scheduler {
     if (this.heartbeat) clearInterval(this.heartbeat);
   }
 
-  private forgetting = false;
+  /** What is being deleted right now. */
+  private readonly forgetting = new Set<string>();
+
+  /** Deletes old jobs that finished, failed or were canceled. Resolves to how many. */
+  forgetOld(now = Date.now()): Promise<number> {
+    return this.forget("old jobs", ["done", "failed", "canceled"].map((state) => [{ sql: FORGET_SQL, params: [state, now - KEEP_FINISHED_MS] }]));
+  }
 
   /**
-   * Deletes old jobs that finished, failed or were canceled: a few at a time with pauses in between,
-   * so that nothing waits for all of them, however many there are. Resolves to how many it deleted.
-   * Instances that share a database may all do this at once: each job goes once.
+   * Deletes everything these statements find, one group of them after another: a few rows at a time
+   * with pauses in between, so that nothing waits for all of them, however many there are. Never
+   * fails; resolves to how many it deleted, or to 0 at once while it's already at `what`.
+   * Instances that share a database may all do this at once: each row goes once.
    */
-  async forgetOld(now = Date.now()): Promise<number> {
-    if (this.forgetting) return 0;
-    this.forgetting = true;
+  async forget(what: string, groups: Forget[][]): Promise<number> {
+    if (this.forgetting.has(what)) return 0;
+    this.forgetting.add(what);
     let forgotten = 0;
     try {
-      for (const state of ["done", "failed", "canceled"]) {
+      for (let left of groups) {
         while (!this.stopped && !this.draining) {
           let started = 0;
-          const { changes } = await this.runtime.withWriter((tx) => {
+          const deleted = await this.runtime.withWriter(async (tx) => {
             started = performance.now();
-            return tx.run(FORGET_SQL, [state, now - KEEP_FINISHED_MS, FORGET_JOBS]);
+            const counts: number[] = [];
+            // Not all at once: a deadlock makes MySQL undo the transaction, and those already sent would run outside of it.
+            for (const { sql, params } of left) counts.push((await tx.run(sql, [...params, FORGET_ROWS])).changes);
+            return counts;
           });
-          forgotten += changes;
-          if (changes < FORGET_JOBS) break;
+          for (const changes of deleted) forgotten += changes;
+          left = left.filter((_, i) => deleted[i]! >= FORGET_ROWS);
+          if (!left.length) break;
           await Bun.sleep(Math.max(5, performance.now() - started)); // everything else gets at least half the time
         }
       }
     } catch (err) {
       // On a shared database mostly because another instance is deleting the same ones.
-      if (!this.stopped) this.runtime.log.warn(`Scheduler: couldn't delete old jobs, will try again later: ${err instanceof Error ? err.message : String(err)}`);
+      if (!this.stopped) this.runtime.log.warn(`Couldn't delete ${what}, will try again later: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
-      this.forgetting = false;
+      this.forgetting.delete(what);
     }
     return forgotten;
   }
@@ -281,7 +300,8 @@ export class Scheduler {
         const limit = only ? room[only.kind] : Math.max(room.mutation, room.other);
         const due = await this.due(tx, limit, only);
         // More may be due than these. Mutations don't wait for the actions that are ahead of them.
-        if (!only && due.length === limit && room.mutation > 0) {
+        const mutations = due.filter((job) => this.kindOf(job.fn) === "mutation").length;
+        if (!only && due.length === limit && mutations < room.mutation) {
           const taken = new Set(due.map((job) => job.id));
           const fns = await this.pendingOf(tx, "mutation");
           for (const job of await this.due(tx, room.mutation, { kind: "mutation", fns })) if (!taken.has(job.id)) due.push(job);
@@ -341,17 +361,24 @@ export class Scheduler {
 
   private async runJob(job: Job) {
     const { runtime } = this;
+    let lost = false;
     try {
       const args = JSON.parse(job.args);
       const fn = runtime.functions.get(job.fn);
       if (fn?.type === "mutation") {
-        // Exactly once: the job is marked done in the mutation's own transaction.
-        await runtime.runMutation(job.fn, args, { allowInternal: true, source: "scheduler", settle: "none", inTransaction: (tx) => tx.run("UPDATE _scheduled SET state = 'done', error = NULL WHERE id = ?", [job.id]) });
+        // Exactly once: the job is marked done in the mutation's own transaction. If this process was paused until its lease
+        // ran out (renewLeases), another instance has the job or has run it, and nothing of this run is saved.
+        const inTransaction = async (tx: Exec) => {
+          lost = !(await tx.run("UPDATE _scheduled SET state = 'done', error = NULL WHERE id = ? AND state = 'running'", [job.id])).changes;
+          if (lost) throw new Error("Another server took this job.");
+        };
+        await runtime.runMutation(job.fn, args, { allowInternal: true, source: "scheduler", settle: "none", inTransaction });
       } else {
         await runtime.call(job.fn, args, { allowInternal: true, source: "scheduler" });
         await this.end(job.id, null);
       }
     } catch (err) {
+      if (lost) return;
       if (this.stopped) return; // cut off by the shutdown: it stays `running`, so it runs again (recoverInterrupted)
       const message = err instanceof Error ? err.message : String(err);
       runtime.logFailure(`Scheduled ${job.fn} failed`, err);

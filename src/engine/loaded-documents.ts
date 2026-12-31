@@ -11,6 +11,8 @@ import type { Row } from "./driver";
 
 /** How db.get() and the methods that change a document load it. */
 export const LOAD_DOCUMENT = "SELECT id, tbl, ct, doc FROM documents WHERE id = ?";
+/** The same, with `doc` as text, so everybody who gets it can have a copy. */
+export const LOAD_DOCUMENT_TEXT = "SELECT id, tbl, ct, doc::text AS doc FROM documents WHERE id = ?";
 /** Which parameter is the id of the document that a statement changes. */
 const CHANGES = new Map([
   ["INSERT INTO documents (id, tbl, ct, doc) VALUES (?, ?, ?, ?::text::jsonb)", 0],
@@ -18,7 +20,7 @@ const CHANGES = new Map([
   ["DELETE FROM documents WHERE id = ?", 0],
 ]);
 /** Other statements sent as writes that leave documents alone. */
-const ELSEWHERE = /^(SELECT pg_notify\(\?, \?\)$|INSERT INTO _scheduled \([\w, ]+\) VALUES \([^()]*\)$|(RELEASE )?SAVEPOINT \w+$)/;
+const ELSEWHERE = /^(SELECT pg_notify\(\?, \?\)$|INSERT INTO _scheduled \([\w, ]+\) VALUES \([^()]*\)$|UPDATE _scheduled SET state = 'done', error = NULL WHERE id = \? AND state = 'running'$|(RELEASE )?SAVEPOINT \w+$)/;
 /** What was changed since a savepoint is as it was before it. */
 const UNDO = /^ROLLBACK TO SAVEPOINT \w+$/;
 /** A document of more characters than this isn't loaded ahead: it may not be needed, and there may be many. */

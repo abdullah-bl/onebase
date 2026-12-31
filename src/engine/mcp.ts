@@ -841,7 +841,7 @@ export class McpService {
     return this.runtime.withWriter(async (tx) => {
       await tx.run("INSERT INTO _auth_codes (code_hash, kind, data, expires) VALUES (?, ?, ?, ?)", [sha256(code), kind, JSON.stringify(data), now + ttl]);
       // Built-in sign-in tidies this table too, but an app may not use it, or be quiet.
-      if (Math.random() < McpService.cleanupChance) await tx.run("DELETE FROM _auth_codes WHERE expires < ?", [now]);
+      if (Math.random() < McpService.cleanupChance) this.runtime.forgetExpired();
     });
   }
 

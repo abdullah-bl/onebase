@@ -16,12 +16,12 @@ import type { CodeSource } from "./action-wire";
 import { checkArgs, checkReturn, indexCode, lookupFunction, lookupRoute, type MountCode } from "./code";
 import { buildCatalog, covers, TableScope, tableMount, validatesTable, type Catalog } from "./catalog";
 import { CronRunner } from "./crons";
-import { ReadAhead } from "./read-ahead";
+import { QueriesAhead, ReadAhead, type EarlyReads } from "./read-ahead";
 import { Scheduler } from "./scheduler";
 import type { Watchdog } from "./watchdog";
 import { BACKFILL_BATCH, backfilled, coalesce, hookState, readProgress, writeProgress, type HookProgress, type ResolvedHook } from "./hooks";
 import { StorageFullError } from "./disk";
-import { applySchema, DatabaseImpl, newestCreationTime, OnebaseError, readerView, writerView, type ReadSet, type VectorSearchQuery, type Write } from "./database";
+import { applySchema, DatabaseImpl, newestCreationTime, OnebaseError, readerView, shortWrite, writerView, type ReadSet, type VectorSearchQuery, type Write } from "./database";
 import { besideCreation, isIdForTable, newId } from "./dialect";
 import { IndexBuilds } from "./index-build";
 import { Turns } from "./turns";
@@ -47,7 +47,7 @@ import { CallBudget, DEFAULT_CALL_LIMITS, TimeLimitError, type CallLimits } from
 import { MAX_READ_GROUP, ReadGroups } from "./read-groups";
 import { UploadCopies, type Confirming } from "./upload-copies";
 import { currentFunction, installGuards } from "./guard";
-import { AuthError, AuthService, SESSION_PREFIX } from "./auth";
+import { AuthError, AuthService, expired, SESSION_PREFIX } from "./auth";
 import { DeviceService } from "./device";
 import { checkStorage } from "./storage";
 import { compareVersions, compatibleVersions, VERSION } from "../version";
@@ -285,7 +285,7 @@ class Deadline {
 
   /** `tx`, refused once the deadline has passed. */
   exec(tx: Exec): Exec {
-    return { all: this.guard(tx.all.bind(tx)), get: this.guard(tx.get.bind(tx)), run: this.guard(tx.run.bind(tx)) };
+    return { all: this.guard(tx.all.bind(tx)), get: this.guard(tx.get.bind(tx)), run: this.guard(tx.run.bind(tx)), early: tx.early && this.guard(tx.early.bind(tx)) };
   }
 }
 
@@ -337,8 +337,8 @@ const FEW_WRITES = 500;
 /** From this many documents on (about 10 ms to scan), the dashboard's scans of a table run on a query worker. */
 const LARGE_TABLE = 20_000;
 
-/** What changed in a commit: exact writes, or (when too large to broadcast) just the tables. */
-export type CommitEvent = ({ writes: Write[]; tables?: undefined } | { tables: string[]; writes?: undefined }) & { settle?: Settle };
+/** What changed in a commit: exact writes, or (when too large to broadcast) just the tables. `missed`: not even those are known. */
+export type CommitEvent = ({ writes: Write[]; tables?: undefined } | { tables: string[]; missed?: boolean; writes?: undefined }) & { settle?: Settle };
 
 /** `idle`: whether it has nothing to do about any commit at the moment. */
 export type CommitListener = ((event: CommitEvent) => Promise<void>) & { idle?: () => boolean };
@@ -395,8 +395,11 @@ type TxState = {
   hookCursors: Map<string, number>;
 };
 
-/** Commit broadcasts above this size only list the tables (Postgres NOTIFY caps payloads at 8000 bytes). */
+/** Commit broadcasts take up to this many bytes: Postgres refuses a NOTIFY of 8000, and the write with it. A commit that needs more: see largeCommit(). */
 const MAX_BROADCAST = 7000;
+/** A commit with more writes than this, or that needs more messages, only lists its tables. */
+const MAX_TOLD = 200;
+const MAX_PARTS = 8;
 /** Ended sessions per broadcast message; more go in extra messages, so the cap above holds. */
 const REVOKED_PER_MESSAGE = 100;
 
@@ -478,6 +481,7 @@ export class Runtime {
   private readonly afterCommit = new AfterCommit();
   private readonly copies: UploadCopies;
   private readonly readAhead = new ReadAhead();
+  private readonly queriesAhead = new QueriesAhead();
   /** Calls of finish() still at it. */
   private finishing = 0;
   private sweeping = false;
@@ -616,7 +620,10 @@ export class Runtime {
     const newest = await this.driver.read((tx) => newestCreationTime(tx, this.driver.dialect));
     this.lastCreationTime = Math.max(this.lastCreationTime, newest);
     if (this.driver.shared && this.driver.subscribe) {
-      await this.driver.subscribe((message) => void this.onRemoteCommit(message));
+      await this.driver.subscribe(
+        (message) => void this.onRemoteCommit(message),
+        () => void this.afterMissed(),
+      );
       // A deploy that committed before we were listening was never announced to us.
       await this.syncDeployment();
     }
@@ -1500,7 +1507,7 @@ export class Runtime {
   }
 
   private async onRemoteCommit(message: string) {
-    let parsed: { o: string; w?: Write[]; t?: string[]; s?: boolean; r?: string[]; d?: string; e?: boolean };
+    let parsed: { o: string; w?: Write[]; c?: Write[]; t?: string[]; s?: boolean; r?: string[]; d?: string; e?: boolean };
     try {
       parsed = JSON.parse(message);
     } catch {
@@ -1508,10 +1515,23 @@ export class Runtime {
     }
     if (parsed.o === this.instanceId) return;
     if (parsed.d) return this.onRemoteDeploy(parsed.d);
-    if (parsed.e) return void this.refreshEnv().catch((err) => this.log.error(`Couldn't apply environment variables from another instance: ${err instanceof Error ? err.message : String(err)}`));
+    if (parsed.e) return void this.refreshOthersEnv();
     if (parsed.s) this.pokeScheduler();
     if (parsed.r?.length) this.notifyRevoked(parsed.r);
-    if (parsed.w || parsed.t) await this.notifyCommit(parsed.w ? { writes: parsed.w } : { tables: parsed.t ?? [] });
+    const writes = parsed.w ?? parsed.c;
+    if (writes || parsed.t) await this.notifyCommit(writes ? { writes } : { tables: parsed.t ?? [] });
+  }
+
+  private refreshOthersEnv() {
+    return this.refreshEnv().catch((err) => this.log.error(`Couldn't apply environment variables from another instance: ${err instanceof Error ? err.message : String(err)}`));
+  }
+
+  /** Catches up with whatever other instances said while nobody could hear it here (sessions are checked every minute anyway). */
+  private async afterMissed() {
+    this.pokeScheduler();
+    void this.refreshOthersEnv();
+    void this.syncDeployment();
+    await this.notifyCommit({ tables: Object.keys(this.catalog?.tables ?? {}), missed: true });
   }
 
   /** Calls `listener` with the ids of auth sessions that end (sign-out here or on another instance). */
@@ -2398,31 +2418,48 @@ export class Runtime {
   // ---- Entry points ----
 
   /** Runs a query against a committed snapshot and reports what it read. */
-  async runQuery(ref: FunctionLike, args: unknown, opts: CallOptions & { /** Filled in as the query runs, so it's known even if the query throws. */ readSet?: ReadSet } = {}): Promise<{ value: unknown; readSet: ReadSet }> {
+  async runQuery(
+    ref: FunctionLike,
+    args: unknown,
+    opts: CallOptions & { /** Filled in as the query runs, so it's known even if the query throws. */ readSet?: ReadSet; /** What the same query read the last time. */ before?: ReadSet | null } = {},
+  ): Promise<{ value: unknown; readSet: ReadSet }> {
     const { name, fn, mount } = this.resolve(ref, "query", opts.allowInternal ?? false, this.callerOf(opts));
     return this.calls.track(name, "query", opts.source ?? "function", () => this.queryHere(name, fn, mount, args, opts), fn.expectedMs);
   }
 
   /** runQuery() without the call record, on this thread's reader connection. */
-  private queryHere(name: string, fn: RegisteredFunction, mount: MountRuntime | null, args: unknown, opts: CallOptions & { readSet?: ReadSet }) {
+  private queryHere(name: string, fn: RegisteredFunction, mount: MountRuntime | null, args: unknown, opts: CallOptions & { readSet?: ReadSet; before?: ReadSet | null }) {
     const lines = callLines();
     const before = lines?.length;
+    let early: EarlyReads | null = null;
     // The limit starts once the query has a snapshot: time spent waiting for one isn't its fault.
-    return this.withSharedReader(name, (tx) =>
+    const run = (tx: Exec, ahead: boolean) =>
       this.withinLimit("query", name, async (deadline) => {
         if (lines) lines.length = before!; // a second run's lines replace the first's
         const started = performance.now();
         try {
           const readSet: ReadSet = opts.readSet ?? { ids: new Set(), ranges: [] };
           const budget = new CallBudget(name, "query", this.callLimits);
-          const db = this.newDb(deadline.exec(tx), { readSet, budget });
+          const own = deadline.exec(tx);
+          early = ahead ? this.queriesAhead.start(own, name, args, opts.identity?.subject, opts.before?.ids) : null;
+          const db = this.newDb(early?.exec ?? own, { readSet, budget });
           const value = await this.invoke(name, fn, this.queryCtx(db, opts.identity ?? null, mount), args, readSet);
           budget.check(); // a limit error the function caught still fails the query
           return { value, readSet };
         } finally {
+          early?.done();
           this.queryPool?.took(name, performance.now() - started);
         }
-      }),
+      });
+    if (!this.driver.readsAhead || !this.queriesAhead.worth(name)) return this.withSharedReader(name, (tx) => run(tx, false));
+    // What was asked early must never be why a query fails. Should it be, it runs again without.
+    const alone = () => this.driver.read((tx) => run(tx, false));
+    return this.withSharedReader(name, (tx) => run(tx, true)).then(
+      (result) => (early?.failed ? alone() : result),
+      (err) => {
+        if (early?.failed || (early?.unasked.size && err instanceof TimeLimitError)) return alone();
+        throw err;
+      },
     );
   }
 
@@ -2675,9 +2712,35 @@ export class Runtime {
     for (let i = 0; i < state.revoked.length; i += REVOKED_PER_MESSAGE) revoked.push(state.revoked.slice(i, i + REVOKED_PER_MESSAGE));
     const extra = { s: state.scheduled || undefined, r: revoked[0] };
     const full = JSON.stringify({ o: this.instanceId, w: state.writes, ...extra });
-    const first = full.length <= MAX_BROADCAST ? full : JSON.stringify({ o: this.instanceId, t: [...new Set(state.writes.map((w) => w.table))], ...extra });
+    const commit = Buffer.byteLength(full) <= MAX_BROADCAST ? [full] : this.largeCommit(state.writes, extra);
     // Signing out a user with many sessions ends them all; the rest of the ids follow on their own.
-    return [first, ...revoked.slice(1).map((r) => JSON.stringify({ o: this.instanceId, r }))];
+    return [...commit, ...revoked.slice(1).map((r) => JSON.stringify({ o: this.instanceId, r }))];
+  }
+
+  /**
+   * The messages for a commit that doesn't fit in one as it is. The first lists its tables (`t`): that's
+   * all an older version reads, and it re-runs every query on them. On Postgres they also have the
+   * writes (`c`), without their long fields. Each write is whole in one message, so a message means
+   * the same whatever comes before or after it, or doesn't come. Older versions ignore the further ones.
+   */
+  private largeCommit(writes: Write[], extra: object): string[] {
+    const tables = JSON.stringify({ o: this.instanceId, t: [...new Set(writes.map((w) => w.table))], ...extra });
+    if (this.driver.kind !== "postgres" || writes.length > MAX_TOLD) return [tables];
+    const parts: string[] = [];
+    let part = `${tables.slice(0, -1)},"c":[`;
+    let empty = true;
+    for (const w of writes) {
+      const text = JSON.stringify(shortWrite(w));
+      if (!empty && Buffer.byteLength(part) + Buffer.byteLength(text) + 3 > MAX_BROADCAST) {
+        parts.push(`${part}]}`);
+        part = `{"o":${JSON.stringify(this.instanceId)},"c":[`;
+        empty = true;
+      }
+      part += empty ? text : `,${text}`;
+      empty = false;
+      if (Buffer.byteLength(part) + 2 > MAX_BROADCAST || parts.length === MAX_PARTS) return [tables];
+    }
+    return [...parts, `${part}]}`];
   }
 
   async runAction(ref: FunctionLike, args: unknown, opts: CallOptions = {}): Promise<unknown> {
@@ -2811,7 +2874,7 @@ export class Runtime {
     this.cronRunner?.stop();
     this.scheduler.drain();
     const from = Date.now();
-    while (this.calls.active > 0 || this.scheduler.running > 0) {
+    while (this.calls.active > 0 || this.scheduler.busy) {
       if (Date.now() - from >= (this.calls.mutating > 0 ? ms : othersMs)) return false;
       await new Promise((r) => setTimeout(r, 20));
     }
@@ -2824,6 +2887,11 @@ export class Runtime {
   /** Re-arms the scheduler's timer: call it after a job was added or made due. */
   pokeScheduler() {
     this.scheduler.poke();
+  }
+
+  /** Deletes what sign-in no longer needs (see `expired`), in the background: nobody waits for it, not even whoever asks. */
+  forgetExpired() {
+    void this.scheduler.forget("expired sessions and codes", [expired()]);
   }
 
   /** Puts jobs a stopped server left running back in the queue (see Scheduler.recoverInterrupted). */

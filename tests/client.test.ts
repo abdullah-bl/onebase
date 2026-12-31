@@ -300,7 +300,7 @@ describe("a connection that dropped comes back", () => {
         timer!.fn();
       }
       await until(() => timers.waiting().length === 1);
-      expect(timers.waiting()[0]!.delay).toBe(10_000);
+      expect(timers.waiting()[0]!.delay).toBeGreaterThan(2000);
       dispatchEvent(new Event("online"));
       await until(() => timers.waiting()[0]?.delay === 1000);
 
@@ -311,11 +311,57 @@ describe("a connection that dropped comes back", () => {
         timer!.fn();
         if (i === 3) dispatchEvent(new Event("online"));
         await until(() => timers.waiting().length === 1);
-        expect(timers.waiting()[0]!.delay).toBe([2000, 4000, 8000, 1000][i]!);
+        const longest = [2000, 2400, 2880, 1000][i]!;
+        expect(timers.waiting()[0]!.delay).toBeLessThanOrEqual(longest);
+        expect(timers.waiting()[0]!.delay).toBeGreaterThanOrEqual(i === 3 ? 1000 : longest / 2);
       }
     } finally {
       timers.restore();
       client.close();
+    }
+  });
+
+  test("after an outage clients come back soon, and not all at the same moment", () => {
+    const { setTimeout: realSet, clearTimeout: realClear } = globalThis;
+    const realRandom = Math.random;
+    let seed = 1;
+    Math.random = () => (seed = (seed * 48271) % 2147483647) / 2147483647;
+    let next: { fn: () => void; delay: number } | null = null;
+    Object.assign(globalThis, { setTimeout: (fn: () => void, delay: number) => (next = { fn, delay }), clearTimeout: () => {} });
+    try {
+      /** When a client whose connection dropped at 0 tries again, for ten minutes, with a server that never answers. */
+      const attempts = () => {
+        let socket!: { onclose: () => void };
+        const WS = class { constructor() { socket = this as any; } close() {} } as any;
+        const client = new OnebaseClient("http://onebase.test", { webSocketConstructor: WS, authStorage: null });
+        const at: number[] = [];
+        for (let now = 0; now < 600_000; ) {
+          next = null;
+          socket.onclose();
+          now += next!.delay;
+          at.push(now);
+          next!.fn();
+        }
+        client.close();
+        return at;
+      };
+      const clients = Array.from({ length: 500 }, attempts);
+      // A plain restart takes less than that: nobody waits longer than they have to.
+      for (const at of clients) expect(at.slice(0, 4)).toEqual([100, 300, 700, 1500]);
+      // Doubling up to 10 seconds, the next attempt came this long after the server was back.
+      for (const [down, doubling] of [[2000, 1100], [4000, 2300], [7000, 5700], [13_000, 9700]] as const) {
+        const waits = clients.map((at) => at.find((t) => t >= down)! - down).sort((a, b) => a - b);
+        expect(waits.at(-1)!).toBeLessThan(doubling + 10);
+        expect(waits[250]!).toBeLessThan(doubling * 0.8);
+        const together = new Map<number, number>();
+        for (const w of waits) together.set(Math.floor(w / 100), (together.get(Math.floor(w / 100)) ?? 0) + 1);
+        expect(Math.max(...together.values())).toBeLessThan(500 / 4);
+      }
+      // And a server that stays away isn't asked much more often than every 10 seconds.
+      for (const at of clients) expect(at.filter((t) => t > 60_000).length).toBeLessThan(540 / 6);
+    } finally {
+      Object.assign(globalThis, { setTimeout: realSet, clearTimeout: realClear });
+      Math.random = realRandom;
     }
   });
 

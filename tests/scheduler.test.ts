@@ -210,6 +210,60 @@ for (const D of DRIVERS) {
       expect([await count("running"), await count("pending")]).toEqual([5 + others, 225 - others]);
     });
 
+    test("a claim takes what's due first, and looks a second time only when there may be more", async () => {
+      const scheduler = (runtime as any).scheduler;
+      let started: string[] = [];
+      scheduler.runJob = async (job: Row) => (started.push(job.id), new Promise(() => {}));
+      const pendingOf = scheduler.pendingOf.bind(scheduler);
+      let looks = 0;
+      scheduler.pendingOf = (...args: unknown[]) => (looks++, pendingOf(...args));
+      const claim = async (all: Row[], busy: { mutation: number; other: number }) => {
+        await runtime.withWriter(async (tx) => {
+          await tx.run("DELETE FROM _scheduled");
+          await insertJobs(tx, all);
+        });
+        scheduler.runningJobs.clear();
+        for (const kind of ["mutation", "other"] as const) for (let i = 0; i < busy[kind]; i++) scheduler.runningJobs.set(`${kind}${i}`, kind);
+        [started, looks] = [[], 0];
+        await scheduler.runDue();
+      };
+      scheduler.lookForNext = () => {}; // only what's claimed here
+      for (let round = 0; round < 25; round++) {
+        const times = Array.from({ length: Math.floor(Math.random() * 90) }, (_, i) => i).sort(() => Math.random() - 0.5);
+        const share = Math.random();
+        const all = times.map((at) => ({ id: `r${round}-${at}`, fn: Math.random() < share ? "jobs:note" : "jobs:look", run_at: at }));
+        const busy = { mutation: Math.floor(Math.random() * (MUTATIONS + 1)), other: Math.floor(Math.random() * ACTIONS) };
+        await claim(all, busy);
+        const [mutations, others] = [MUTATIONS - busy.mutation, ACTIONS - busy.other];
+        const byTime = [...all].sort((a, b) => a.run_at - b.run_at);
+        const want = [
+          ...byTime.filter((j) => j.fn === "jobs:note").slice(0, mutations),
+          ...byTime.slice(0, Math.max(mutations, others)).filter((j) => j.fn === "jobs:look").slice(0, others),
+        ];
+        expect([...started].sort()).toEqual(want.map((j) => j.id).sort());
+        const order = (fn: string) => started.filter((id) => all.find((j) => j.id === id)!.fn === fn);
+        for (const fn of ["jobs:note", "jobs:look"]) expect(order(fn)).toEqual(want.filter((j) => j.fn === fn).map((j) => j.id));
+      }
+      await claim(jobs("jobs:note", 100, (i) => i), { mutation: 0, other: 0 });
+      expect([started.length, looks]).toEqual([MUTATIONS, 0]);
+      await claim([...jobs("jobs:look", 50, (i) => i), ...jobs("jobs:note", 100, (i) => 100 + i)], { mutation: 0, other: 0 });
+      expect([started.length, looks]).toEqual([MUTATIONS + ACTIONS, 1]);
+      scheduler.runningJobs.clear();
+    }, 60_000);
+
+    test("a mutation whose job another server took meanwhile saves nothing, and leaves the job as it is", async () => {
+      const scheduler = (runtime as any).scheduler;
+      scheduler.lookForNext = () => {};
+      const all = jobs("jobs:note", 4, (i) => i);
+      await runtime.withWriter((tx) => insertJobs(tx, all));
+      const states = ["running", "pending", "done", "failed"];
+      for (const [i, state] of states.entries()) await runtime.withWriter((tx) => tx.run("UPDATE _scheduled SET state = ? WHERE id = ?", [state, all[i]!.id]));
+      for (const job of all) await scheduler.runJob({ ...job, args: JSON.stringify({ text: job.id }) });
+      expect(await notes()).toEqual(["note0"]);
+      const rows = await runtime.withReader((tx) => tx.all("SELECT state FROM _scheduled ORDER BY id"));
+      expect(rows.map((r) => r.state)).toEqual(["done", ...states.slice(1)]);
+    });
+
     test("a mix of jobs all run, each once", async () => {
       const mix = [...jobs("jobs:note", 60, (i) => i * 3), ...jobs("jobs:another", 60, (i) => 180 - i), ...jobs("jobs:quick", 60, (i) => i * 2), ...jobs("jobs:look", 60, (i) => 90 + i), ...jobs("jobs:gone", 3, (i) => i)];
       await runtime.withWriter((tx) => insertJobs(tx, mix));
@@ -325,7 +379,7 @@ for (const D of DRIVERS) {
         scheduler.runningJobs.clear();
         await scheduler.runDue();
         scheduler.drain();
-        await until(() => scheduler.running === 0, "the claimed jobs");
+        await until(() => !scheduler.busy, "the claimed jobs");
         expect(await done()).toBe(2 * ACTIONS + 2); // and the two mutations, though 3,000 jobs were due before them
         driver.write = write;
         expect(updates.map(([sql]) => /SET (.*?) WHERE/.exec(sql)![1]).slice(0, 3)).toEqual(["error = ?", "state = ?, error = ?", "state = 'running', run_at = ?, error = ?"]);

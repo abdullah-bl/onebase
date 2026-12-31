@@ -7,6 +7,7 @@ import type { IndexBuild } from "./index-build";
 import { indexIdent, TableScope, tableMount, validatesTable, type Catalog } from "./catalog";
 import { unguardedNow } from "./guard";
 import type { CallBudget } from "./limits";
+import { searchFiltered, vectorFilterIndexes } from "./postgres-vectors";
 import { changesCovered, type Cover, type ItemChange } from "./totals";
 
 export type Doc = Record<string, unknown> & { _id: string; _creationTime: number };
@@ -1526,6 +1527,19 @@ export class DatabaseImpl {
       const scanned = await d.scanVectors(this.tx, { name: vectorIndexName(t, index.name), vector: vector as number[], limit: limit as number, filter });
       if (scanned) return scanned;
     }
+    if (match && d.name === "postgres") {
+      const any = (f: VectorFilter): { field: string; value: unknown }[] => (f.op === "eq" ? [f] : f.args.flatMap(any));
+      const rows = await searchFiltered(this.tx, {
+        name: t,
+        table: this.tableDef(t),
+        index,
+        vector: vector as number[],
+        limit: limit as number,
+        any: any(match),
+        filter: { sql: conds.at(-1)!, params: params.slice(1) },
+      });
+      return { results: Promise.resolve(rows.map((row) => ({ _id: row.id, _score: 1 - Number(row.distance) }))) };
+    }
     params.push(params[0]); // the distance again, for ORDER BY
     await d.vectorSetup?.(this.tx, limit as number);
     const rows = await this.tx.all(
@@ -1890,6 +1904,9 @@ export function wantedIndexes(dialect: Dialect, schema: SchemaDefinition<any> | 
     for (const index of ((def as any).vectorIndexes ?? []) as VectorIndexDef[]) {
       const name = vectorIndexName(table, index.name);
       wanted.set(name, dialect.vectorIndex(name, table, index));
+      for (const filter of dialect.name === "postgres" ? vectorFilterIndexes(table, def as any, index) : []) {
+        wanted.set(filter.name, { def: filter.sql, create: [filter.sql] });
+      }
     }
   }
   return wanted;

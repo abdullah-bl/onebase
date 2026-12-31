@@ -382,7 +382,7 @@ const pgSearchVector = (field: string) =>
   `to_tsvector('simple'::regconfig, coalesce(doc #>> '{${checkPath(field).split(".").join(",")}}', ''))`;
 
 /** pgvector's HNSW index takes vectors of up to 2000 dimensions; larger ones are searched without an index. */
-const PG_HNSW_MAX_DIMENSIONS = 2000;
+export const PG_HNSW_MAX_DIMENSIONS = 2000;
 
 /**
  * The document's vector as a pgvector value, or NULL when the field isn't an array of the right

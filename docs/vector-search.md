@@ -57,10 +57,19 @@ export const similarFoods = action({
 |---|---|---|
 | **SQLite** | A side table of float32 vectors per index, with a copy in memory that worker threads compare with WebAssembly SIMD. Every matching vector is compared, so results are exact, up to float32 rounding when scores nearly tie. | Linear: about 2 ms of work per search over 10k vectors of 1536 dimensions, and searches run side by side. See [Memory and threads](#memory-and-threads-on-sqlite). |
 | **Turso / libSQL** | The same side table, compared with libSQL's built-in `vector_distance_cos`. Exact, and the comparison runs in the database. | Linear, like SQLite. |
-| **Postgres** | An HNSW index from [pgvector](https://github.com/pgvector/pgvector) on the documents table, so writes need no extra work. onebase runs `CREATE EXTENSION IF NOT EXISTS vector`; the database user needs the right to do that, or create the extension yourself. With pgvector 0.8+, filtered searches keep scanning until the limit is filled. | Large tables. HNSW is approximate: results are very close but not guaranteed to be the exact nearest. Indexes over 2000 dimensions are searched without an index. |
+| **Postgres** | An HNSW index from [pgvector](https://github.com/pgvector/pgvector) on the documents table, so writes need no extra work. onebase runs `CREATE EXTENSION IF NOT EXISTS vector`; the database user needs the right to do that, or create the extension yourself. With a `filter`, see [Filters on Postgres](#filters-on-postgres). | Large tables. HNSW is approximate: results are very close but not guaranteed to be the exact nearest. Indexes over 2000 dimensions are searched without an index. |
 | **MySQL** | MySQL Community has no vector distance function, so onebase reads the matching documents' vectors and ranks them in the server. Exact. | Small tables only: every search reads every matching vector. |
 
 The SQLite side tables are stored in the same file as the documents, so [backups](./backups.md) include them, and vectors are stored the way libSQL stores `F32_BLOB` values.
+
+## Filters on Postgres
+
+A search with a `filter` returns as many documents as match, up to `limit`. How it finds them depends on how many match:
+
+- **Few:** it compares them one by one, so the results are exact. That's up to 1,000 documents, or 650 with vectors of 1536 dimensions, and up to 5,000 where that's less work than using the vector index.
+- **Many:** it uses the vector index, which is approximate, like a search without a filter. On our test data, 25,000 made-up vectors of 1536 dimensions around 200 topics, it found 96 to 100% of the exact nearest. With vectors of random numbers, which have no such groups, it found about 80%. If the index finds fewer than `limit`, the documents are compared one by one after all, which takes about 0.1 ms each.
+
+For this, each field in `filterFields` gets a small index, unless one of the table's own indexes starts with that field. onebase makes and removes them with the schema, and builds them the first time a version that has them starts: about 3 seconds for 100,000 documents, while other servers go on reading and writing.
 
 ## Memory and threads on SQLite
 

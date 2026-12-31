@@ -66,6 +66,7 @@ const modules = {
     reserve: mutation({ args: { expiresIn: v.optional(v.number()) }, handler: (ctx, a) => ctx.storage.generateUploadUrl({ direct: true, ...a }) }),
     confirm: mutation({ args: { id: v.string(), ...limits }, handler: (ctx, { id, ...opts }) => (runs++, ctx.storage.confirmUpload(id, opts)) }),
     confirmInAction: action({ args: { id: v.string(), ...limits }, handler: (ctx, { id, ...opts }) => ctx.storage.confirmUpload(id, opts) }),
+    pair: mutation({ args: { id: v.string(), ...limits }, handler: (ctx, { id, ...opts }) => Promise.all([ctx.storage.confirmUpload(id, opts), ctx.storage.confirmUpload("nosuchupload", opts)]) }),
     /** Writes, schedules and logs before and after it confirms. */
     post: mutation({
       args: { ids: v.array(v.string()), text: v.string(), together: v.optional(v.boolean()), fail: v.optional(v.boolean()) },
@@ -263,6 +264,28 @@ for (const D of DRIVERS) describe(D.name, () => {
     expect(store.files.has(id)).toBe(true);
   });
 
+  test("a refused upload whose deletion is still under way when the call is over: a file confirmed later keeps its bytes", async () => {
+    // Either S3 fails to delete the staged object, or another confirmUpload() of the same mutation fails first.
+    for (const how of ["confirm", "pair"]) {
+      const id = await upload(500);
+      const go = Promise.withResolvers<void>();
+      store.on = (request) => (request === "remove" ? go.promise : request === "remove staged" ? Promise.reject(new Error("S3 is busy")) : undefined);
+      await expect(run(how, { id, maxBytes: 100 })).rejects.toThrow(how === "pair" ? "no upload" : "more than the 100 allowed");
+      await until(() => store.requests.at(-1) === "remove");
+      store.on = (request) => (request === "remove" ? go.promise : undefined);
+      put(id, 50);
+      store.requests = [];
+      await expect(run("confirm", { id, maxBytes: 100 })).rejects.toThrow("nothing was uploaded");
+      expect(store.requests).not.toContain("copy");
+      go.resolve();
+      await Bun.sleep(10);
+      expect(await run("confirm", { id, maxBytes: 100 })).toMatchObject({ size: 50 });
+      await Bun.sleep(10);
+      expect(store.files.get(id)).toMatchObject({ size: 50 });
+      expect((runtime as any).copies.copies.size).toBe(0);
+    }
+  });
+
   test("a mutation that catches errors gets the same ones as ever, and never the one that makes it run again", async () => {
     const { storageId: empty } = (await run("reserve")) as DirectUploadUrl;
     expect(await run("attempt", { id: empty })).toContain("nothing was uploaded");
@@ -446,4 +469,21 @@ test("few copies at once, and fewer of large files", async () => {
     await Promise.all(ids.map((id) => copies.now(id)));
     expect(max).toBe(most);
   }
+});
+
+test("deleted twice at once, and S3 answers one of them late: nobody copies the upload before both are over", async () => {
+  const store = new Store();
+  const copies = new UploadCopies(store);
+  const late = Promise.withResolvers<void>();
+  store.on = (request) => (request === "remove" ? late.promise : undefined);
+  const first = copies.remove("a");
+  store.on = () => {};
+  await copies.remove("a");
+  store.staged.set("a", { size: 1, contentType: null });
+  expect(await copies.now("a")).toBeNull();
+  late.resolve();
+  await first;
+  await Bun.sleep(1);
+  expect(await copies.now("a")).toMatchObject({ size: 1 });
+  expect(store.files.has("a")).toBe(true);
 });

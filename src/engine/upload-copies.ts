@@ -112,10 +112,13 @@ export class UploadCopies {
 
   /** Deletes an upload that was refused, wherever its bytes are. Nobody may confirm it with the copy made before. */
   async remove(id: string) {
-    const copy = this.copies.get(id);
-    if (copy) copy.outcome = { stat: null };
-    await Promise.all([this.backend.direct?.remove(id), this.backend.remove(id)]);
-    if (copy && this.copies.get(id) === copy) this.copies.delete(id);
+    const copy = this.use(id);
+    copy.outcome = { stat: null };
+    const removing = [this.backend.direct?.remove(id), this.backend.remove(id)];
+    // The call may be over before S3 has answered both. Until then nobody may copy the upload again: the new copy would be
+    // deleted. If S3 never answers, that's until the URL expires, since the request may still arrive.
+    void Promise.allSettled(removing).then(() => this.drop(id, copy));
+    await Promise.all(removing);
   }
 
   /**

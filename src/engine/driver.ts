@@ -1719,6 +1719,11 @@ const MYSQL_DEADLOCK = 1213;
 const MYSQL_DUPLICATE_INDEX = 1061;
 const MYSQL_NO_PRIVILEGE = 1142;
 
+/** Statements that change nothing, so it does no harm if one runs outside of the transaction it was meant for. */
+const MYSQL_READS = /^\s*(SELECT|WITH)\b/i;
+/** A transaction's own state: the deadlock that undid it, the statements that aren't answered yet, and the last write. */
+type MysqlOwn = { lost?: unknown; asked: Set<Promise<void>>; write: Promise<void> | null };
+
 /** Deadlocks and lock wait timeouts: MySQL rolled the transaction back (or can be retried). */
 function mysqlRetryable(err: any): boolean {
   return err?.errno === MYSQL_DEADLOCK || err?.errno === 1205;
@@ -1750,19 +1755,33 @@ export class MysqlDriver implements Driver {
   }
 
   /**
-   * `own`: one transaction's own state. A deadlock makes MySQL undo the whole transaction, and a
-   * handler that caught it would go on writing outside of any. So from then on everything it tries
-   * fails with that same error.
+   * `own`: one transaction's own state. A deadlock makes MySQL undo the whole transaction, and
+   * whatever it's sent after that is saved outside of any. So from then on everything the handler
+   * tries fails with that same error, and a write isn't sent before all that came before it is
+   * answered: with Promise.all, those already on their way would be saved, and the handler run again.
    */
-  private exec(conn: any, own: { lost?: unknown } = {}): Exec {
-    const run = async (sql: string, params: unknown[] = []) => {
-      if (own.lost) throw own.lost;
+  private exec(conn: any, own?: MysqlOwn): Exec {
+    const send = async (sql: string, params: unknown[]) => {
+      if (own?.lost) throw own.lost;
       try {
         return await conn.unsafe(onDuplicateKey(sql), params);
       } catch (err) {
-        if ((err as any)?.errno === MYSQL_DEADLOCK) own.lost = err;
+        if (own && (err as any)?.errno === MYSQL_DEADLOCK) own.lost = err;
         throw err;
       }
+    };
+    const run = (sql: string, params: unknown[] = []): Promise<any> => {
+      if (!own) return send(sql, params);
+      const reads = MYSQL_READS.test(sql);
+      const before = reads ? own.write : own.asked.size ? Promise.allSettled(own.asked) : null;
+      const answer = before ? before.then(() => send(sql, params)) : send(sql, params);
+      const over = answer.then(
+        () => void own.asked.delete(over),
+        () => void own.asked.delete(over),
+      );
+      own.asked.add(over);
+      if (!reads) own.write = over;
+      return answer;
     };
     return {
       all: async (sql, params) => [...(await run(sql, params))],
@@ -1776,13 +1795,15 @@ export class MysqlDriver implements Driver {
     try {
       await conn.unsafe(`SET SESSION sql_mode = '${MYSQL_MODE}', SESSION time_zone = '+00:00', SESSION transaction_isolation = '${isolation}'`);
       await conn.unsafe(start);
+      const own: MysqlOwn = { asked: new Set(), write: null };
       try {
-        const own: { lost?: unknown } = {};
         const result = await whileOpen(this.exec(conn, own), fn);
+        while (own.asked.size) await Promise.all(own.asked); // what the handler didn't wait for is part of it too
         if (own.lost) throw own.lost;
         await conn.unsafe("COMMIT");
         return result;
       } catch (err) {
+        own.lost ??= err; // for writes that still wait to be sent
         await conn.unsafe("ROLLBACK").catch(() => {});
         throw err;
       }

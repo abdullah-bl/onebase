@@ -337,8 +337,8 @@ const FEW_WRITES = 500;
 /** From this many documents on (about 10 ms to scan), the dashboard's scans of a table run on a query worker. */
 const LARGE_TABLE = 20_000;
 
-/** What changed in a commit: exact writes, or (when too large to broadcast) just the tables. */
-export type CommitEvent = ({ writes: Write[]; tables?: undefined } | { tables: string[]; writes?: undefined }) & { settle?: Settle };
+/** What changed in a commit: exact writes, or (when too large to broadcast) just the tables. `missed`: not even those are known. */
+export type CommitEvent = ({ writes: Write[]; tables?: undefined } | { tables: string[]; missed?: boolean; writes?: undefined }) & { settle?: Settle };
 
 /** `idle`: whether it has nothing to do about any commit at the moment. */
 export type CommitListener = ((event: CommitEvent) => Promise<void>) & { idle?: () => boolean };
@@ -399,7 +399,7 @@ type TxState = {
   hookCursors: Map<string, number>;
 };
 
-/** Commit broadcasts above this size only list the tables (Postgres NOTIFY caps payloads at 8000 bytes). */
+/** Commit broadcasts of more bytes than this only list the tables: Postgres refuses a NOTIFY of 8000, and the write with it. */
 const MAX_BROADCAST = 7000;
 /** Ended sessions per broadcast message; more go in extra messages, so the cap above holds. */
 const REVOKED_PER_MESSAGE = 100;
@@ -620,7 +620,10 @@ export class Runtime {
     const newest = await this.driver.read((tx) => newestCreationTime(tx, this.driver.dialect));
     this.lastCreationTime = Math.max(this.lastCreationTime, newest);
     if (this.driver.shared && this.driver.subscribe) {
-      await this.driver.subscribe((message) => void this.onRemoteCommit(message));
+      await this.driver.subscribe(
+        (message) => void this.onRemoteCommit(message),
+        () => void this.afterMissed(),
+      );
       // A deploy that committed before we were listening was never announced to us.
       await this.syncDeployment();
     }
@@ -1512,13 +1515,27 @@ export class Runtime {
     }
     if (parsed.o === this.instanceId) return;
     if (parsed.d) return this.onRemoteDeploy(parsed.d);
-    if (parsed.e) return void this.refreshEnv().catch((err) => this.log.error(`Couldn't apply environment variables from another instance: ${err instanceof Error ? err.message : String(err)}`));
-    if (parsed.s) {
-      this.scheduler.unclear(); // so that what's scheduled here next doesn't overtake it
-      this.pokeScheduler();
-    }
+    if (parsed.e) return void this.refreshOthersEnv();
+    if (parsed.s) this.othersScheduled();
     if (parsed.r?.length) this.notifyRevoked(parsed.r);
     if (parsed.w || parsed.t) await this.notifyCommit(parsed.w ? { writes: parsed.w } : { tables: parsed.t ?? [] });
+  }
+
+  private refreshOthersEnv() {
+    return this.refreshEnv().catch((err) => this.log.error(`Couldn't apply environment variables from another instance: ${err instanceof Error ? err.message : String(err)}`));
+  }
+
+  private othersScheduled() {
+    this.scheduler.unclear(); // so that what's scheduled here next doesn't overtake it
+    this.pokeScheduler();
+  }
+
+  /** Catches up with whatever other instances said while nobody could hear it here (sessions are checked every minute anyway). */
+  private async afterMissed() {
+    this.othersScheduled();
+    void this.refreshOthersEnv();
+    void this.syncDeployment();
+    await this.notifyCommit({ tables: Object.keys(this.catalog?.tables ?? {}), missed: true });
   }
 
   /** Calls `listener` with the ids of auth sessions that end (sign-out here or on another instance). */
@@ -2697,7 +2714,7 @@ export class Runtime {
     for (let i = 0; i < state.revoked.length; i += REVOKED_PER_MESSAGE) revoked.push(state.revoked.slice(i, i + REVOKED_PER_MESSAGE));
     const extra = { s: state.scheduled || state.direct.length > 0 || undefined, r: revoked[0] };
     const full = JSON.stringify({ o: this.instanceId, w: state.writes, ...extra });
-    const first = full.length <= MAX_BROADCAST ? full : JSON.stringify({ o: this.instanceId, t: [...new Set(state.writes.map((w) => w.table))], ...extra });
+    const first = Buffer.byteLength(full) <= MAX_BROADCAST ? full : JSON.stringify({ o: this.instanceId, t: [...new Set(state.writes.map((w) => w.table))], ...extra });
     // Signing out a user with many sessions ends them all; the rest of the ids follow on their own.
     return [first, ...revoked.slice(1).map((r) => JSON.stringify({ o: this.instanceId, r }))];
   }
@@ -2833,7 +2850,7 @@ export class Runtime {
     this.cronRunner?.stop();
     this.scheduler.drain();
     const from = Date.now();
-    while (this.calls.active > 0 || this.scheduler.running > 0) {
+    while (this.calls.active > 0 || this.scheduler.busy) {
       if (Date.now() - from >= (this.calls.mutating > 0 ? ms : othersMs)) return false;
       await new Promise((r) => setTimeout(r, 20));
     }

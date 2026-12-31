@@ -379,7 +379,7 @@ for (const D of DRIVERS) {
         scheduler.runningJobs.clear();
         await scheduler.runDue();
         scheduler.drain();
-        await until(() => scheduler.running === 0, "the claimed jobs");
+        await until(() => !scheduler.busy, "the claimed jobs");
         expect(await done()).toBe(2 * ACTIONS + 2); // and the two mutations, though 3,000 jobs were due before them
         driver.write = write;
         expect(updates.map(([sql]) => /SET (.*?) WHERE/.exec(sql)![1]).slice(0, 3)).toEqual(["error = ?", "state = ?, error = ?", "state = 'running', run_at = ?, error = ?"]);

@@ -119,7 +119,7 @@ describe.skipIf(!URL_)("postgres: due jobs run without being claimed", () => {
 
   const scheduler = (r = runtime) => (r as any).scheduler;
   /** Until this server knows that nothing waits in the queue. */
-  const clear = (r = runtime) => until(() => scheduler(r).running === 0 && scheduler(r).clearUntil > Date.now() + 100, "an empty queue");
+  const clear = (r = runtime) => until(() => scheduler(r).runningJobs.size === 0 && scheduler(r).clearUntil > Date.now() + 100, "an empty queue");
   const another = async () => {
     const driver = createDriver(URL_!);
     const other = new Runtime({ driver, schema, modules, log: quiet, actionWorkers: 0, queryWorkers: 0 });
@@ -197,7 +197,7 @@ describe.skipIf(!URL_)("postgres: due jobs run without being claimed", () => {
     };
     await schedule({ text: "late" });
     await ended(1);
-    await until(() => scheduler().running === 0, "this server's run");
+    await until(() => scheduler().runningJobs.size === 0, "this server's run");
     expect(ran.length).toBeGreaterThanOrEqual(2);
     expect(await notes()).toEqual(["late"]);
     // It was slow, so next time it's claimed.
@@ -221,7 +221,7 @@ describe.skipIf(!URL_)("postgres: due jobs run without being claimed", () => {
     scheduler().poke(); // as after anything else that's scheduled or ends
     await ended(1);
     await direct;
-    await until(() => scheduler().running === 0, "both runs");
+    await until(() => scheduler().runningJobs.size === 0, "both runs");
     expect(slots).toEqual([id!]); // the direct run is over, and this one still renews its lease
     expect(await notes()).toEqual(["late"]);
     expect((await rows())[0]!.state).toBe("done");
@@ -253,9 +253,9 @@ describe.skipIf(!URL_)("postgres: due jobs run without being claimed", () => {
   test("it doesn't overtake those that wait, and no more run at once than there are slots", async () => {
     const direct = spy();
     let peak = 0;
-    during = () => void (peak = Math.max(peak, scheduler().running));
+    during = () => void (peak = Math.max(peak, scheduler().runningJobs.size));
     const runDirect = scheduler().runDirect.bind(scheduler());
-    scheduler().runDirect = (jobs: any) => (runDirect(jobs), (peak = Math.max(peak, scheduler().running)));
+    scheduler().runDirect = (jobs: any) => (runDirect(jobs), (peak = Math.max(peak, scheduler().runningJobs.size)));
     await Promise.all(Array.from({ length: 200 }, (_, i) => schedule({ text: `${i}` })));
     await ended(200);
     expect(peak).toBeLessThanOrEqual(SLOTS);
@@ -294,7 +294,12 @@ describe.skipIf(!URL_)("postgres: due jobs run without being claimed", () => {
     await ended(1);
     await clear();
     await schedule({ text: "alone" });
-    await ended(2);
+    expect(direct).toEqual(["alone"]);
+    // Nor when it may have missed what others said.
+    await clear();
+    void (runtime as any).afterMissed();
+    await schedule({ text: "after a gap" });
+    await ended(3);
     expect(direct).toEqual(["alone"]);
   });
 
@@ -303,7 +308,7 @@ describe.skipIf(!URL_)("postgres: due jobs run without being claimed", () => {
       await clear();
       await expect(runtime.runMutation("jobs:careless", {})).rejects.toThrow("too early");
     }
-    await until(() => scheduler().running === 0, "the slots");
+    await until(() => scheduler().runningJobs.size === 0, "the slots");
     const direct = spy();
     await clear();
     await schedule({ text: "after" });
@@ -313,13 +318,13 @@ describe.skipIf(!URL_)("postgres: due jobs run without being claimed", () => {
 
   test("a slot is free again when the mutation that took it is undone", async () => {
     for (let i = 0; i < SLOTS + 5; i++) await expect(runtime.runMutation("jobs:schedule", { jobs: [{ fn: "jobs:note", text: "never" }], fail: true })).rejects.toThrow("undone");
-    expect(scheduler().running).toBe(0);
+    expect(scheduler().runningJobs.size).toBe(0);
     await clear();
     const direct = spy();
     await runtime.runMutation("jobs:nested", {});
     await ended(1);
     expect([await notes(), direct]).toEqual([["kept"], ["kept"]]);
-    await until(() => scheduler().running === 0, "its slot");
+    await until(() => scheduler().runningJobs.size === 0, "its slot");
   });
 
   test("one that had its slot before a shutdown began still runs", async () => {
@@ -328,6 +333,28 @@ describe.skipIf(!URL_)("postgres: due jobs run without being claimed", () => {
     await schedule({ text: "last" });
     await runtime.drain(2000);
     expect(await notes()).toEqual(["last"]);
+  });
+
+  test("a server that is stopped just when one is saved runs it first", async () => {
+    // Saved, but the server doesn't know yet (see stop-while-claiming.test.ts for one from the queue).
+    const write = driver.write.bind(driver);
+    let held = false;
+    driver.write = (async (...a: Parameters<typeof write>) => {
+      const result = await write(...a);
+      if (!held) {
+        held = true;
+        await Bun.sleep(150);
+      }
+      return result;
+    }) as typeof driver.write;
+    during = () => Bun.sleep(100); // longer than drain() takes to look again
+    const direct = spy();
+    const scheduled = schedule({ text: "last" });
+    await until(() => held, "the commit");
+    expect((await rows()).map((r) => r.state)).toEqual(["pending"]);
+    expect(await runtime.drain(5000)).toBe(true);
+    expect([direct, await notes(), (await rows()).map((r) => r.state)]).toEqual([["last"], ["last"], ["done"]]);
+    await scheduled;
   });
 
   test("one that throws has failed, and nobody runs it again", async () => {
@@ -354,7 +381,7 @@ describe.skipIf(!URL_)("postgres: due jobs run without being claimed", () => {
     scheduler().runDirect = (jobs: any[]) => ((id = jobs[0]?.id ?? id), runDirect(jobs));
     await schedule({ text: "canceled" });
     await ended(1);
-    await until(() => scheduler().running === 0, "its end");
+    await until(() => scheduler().runningJobs.size === 0, "its end");
     expect(await notes()).toEqual([]);
     expect((await rows())[0]!.state).toBe("canceled");
     await clear();

@@ -71,8 +71,8 @@ export interface Driver {
   readonly readsAhead?: boolean;
   /** Sends a message to other instances once the transaction commits. */
   publish?(tx: Exec, message: string): Promise<void>;
-  /** Receives messages published by any instance (including this one). */
-  subscribe?(onMessage: (message: string) => void): Promise<void>;
+  /** Receives messages published by any instance (including this one). `onMissed`: some may have been lost. */
+  subscribe?(onMessage: (message: string) => void, onMissed?: () => void): Promise<void>;
   /** Query plan lines, used for missing-index warnings (SQLite only). */
   explain?(tx: Exec, sql: string, params: unknown[]): Promise<string[]>;
   /** Refreshes the planner's statistics (SQLite only); called after indexes are created. */
@@ -430,6 +430,8 @@ export class SqliteDriver implements Driver {
     };
     if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
     this.writer = new Database(path, { create: true, strict: true });
+    // First: the statements below fail at once if another process holds the database, as a server that is just stopping does.
+    this.writer.run("PRAGMA busy_timeout = 5000");
     // What a killed server left in the log can be a lot: not for the first commit below to move.
     this.writer.run("PRAGMA wal_autocheckpoint = 0");
     // Only takes effect before the first table exists; `onebase vacuum` turns it on for older files.
@@ -442,7 +444,6 @@ export class SqliteDriver implements Driver {
       ? process.env.ONEBASE_SYNCHRONOUS!
       : "NORMAL";
     this.writer.run(`PRAGMA synchronous = ${this.synchronous}`);
-    this.writer.run("PRAGMA busy_timeout = 5000");
     if (path !== ":memory:") useMmap(this.writer);
     addVectorFunctions(this.writer);
     for (const sql of this.dialect.ddl) this.writer.run(sql);
@@ -1563,11 +1564,17 @@ export class PostgresDriver implements Driver {
     await tx.run("SELECT pg_notify(?, ?)", [CHANNEL, this.sharing ? message + PG_TAKES_TURNS : message]);
   }
 
-  async subscribe(onMessage: (message: string) => void) {
-    await this.sql.listen(CHANNEL, (message: string) => {
+  async subscribe(onMessage: (message: string) => void, onMissed?: () => void) {
+    const heard = (message: string) => {
       if (message.endsWith(PG_TAKES_TURNS)) return onMessage(message.slice(0, -1));
       this.rest.older = performance.now() + PG_OLDER_MS;
       onMessage(message);
+    };
+    let before = false;
+    // Bun connects again by itself when the connection is lost, but nobody keeps what was said meanwhile.
+    await this.sql.listen(CHANNEL, heard, () => {
+      if (before) onMissed?.();
+      before = true;
     });
   }
 
@@ -1736,6 +1743,11 @@ const MYSQL_DEADLOCK = 1213;
 const MYSQL_DUPLICATE_INDEX = 1061;
 const MYSQL_NO_PRIVILEGE = 1142;
 
+/** Statements that change nothing, so it does no harm if one runs outside of the transaction it was meant for. */
+const MYSQL_READS = /^\s*(SELECT|WITH)\b/i;
+/** A transaction's own state: the deadlock that undid it, the statements that aren't answered yet, and the last write. */
+type MysqlOwn = { lost?: unknown; asked: Set<Promise<void>>; write: Promise<void> | null };
+
 /** Deadlocks and lock wait timeouts: MySQL rolled the transaction back (or can be retried). */
 function mysqlRetryable(err: any): boolean {
   return err?.errno === MYSQL_DEADLOCK || err?.errno === 1205;
@@ -1767,19 +1779,33 @@ export class MysqlDriver implements Driver {
   }
 
   /**
-   * `own`: one transaction's own state. A deadlock makes MySQL undo the whole transaction, and a
-   * handler that caught it would go on writing outside of any. So from then on everything it tries
-   * fails with that same error.
+   * `own`: one transaction's own state. A deadlock makes MySQL undo the whole transaction, and
+   * whatever it's sent after that is saved outside of any. So from then on everything the handler
+   * tries fails with that same error, and a write isn't sent before all that came before it is
+   * answered: with Promise.all, those already on their way would be saved, and the handler run again.
    */
-  private exec(conn: any, own: { lost?: unknown } = {}): Exec {
-    const run = async (sql: string, params: unknown[] = []) => {
-      if (own.lost) throw own.lost;
+  private exec(conn: any, own?: MysqlOwn): Exec {
+    const send = async (sql: string, params: unknown[]) => {
+      if (own?.lost) throw own.lost;
       try {
         return await conn.unsafe(onDuplicateKey(sql), params);
       } catch (err) {
-        if ((err as any)?.errno === MYSQL_DEADLOCK) own.lost = err;
+        if (own && (err as any)?.errno === MYSQL_DEADLOCK) own.lost = err;
         throw err;
       }
+    };
+    const run = (sql: string, params: unknown[] = []): Promise<any> => {
+      if (!own) return send(sql, params);
+      const reads = MYSQL_READS.test(sql);
+      const before = reads ? own.write : own.asked.size ? Promise.allSettled(own.asked) : null;
+      const answer = before ? before.then(() => send(sql, params)) : send(sql, params);
+      const over = answer.then(
+        () => void own.asked.delete(over),
+        () => void own.asked.delete(over),
+      );
+      own.asked.add(over);
+      if (!reads) own.write = over;
+      return answer;
     };
     return {
       all: async (sql, params) => [...(await run(sql, params))],
@@ -1793,13 +1819,15 @@ export class MysqlDriver implements Driver {
     try {
       await conn.unsafe(`SET SESSION sql_mode = '${MYSQL_MODE}', SESSION time_zone = '+00:00', SESSION transaction_isolation = '${isolation}'`);
       await conn.unsafe(start);
+      const own: MysqlOwn = { asked: new Set(), write: null };
       try {
-        const own: { lost?: unknown } = {};
         const result = await whileOpen(this.exec(conn, own), fn);
+        while (own.asked.size) await Promise.all(own.asked); // what the handler didn't wait for is part of it too
         if (own.lost) throw own.lost;
         await conn.unsafe("COMMIT");
         return result;
       } catch (err) {
+        own.lost ??= err; // for writes that still wait to be sent
         await conn.unsafe("ROLLBACK").catch(() => {});
         throw err;
       }

@@ -65,13 +65,32 @@ function pemToDer(pem: string): ArrayBuffer {
   return bytes.buffer;
 }
 
+/** A token refused sooner than this wasn't refused for its age, and the next one would be refused too. */
+const MIN_TOKEN_AGE_MS = 60_000;
+
 export function createApnsClient(config: ApnsConfig, options: { fetchImpl?: typeof fetch } = {}) {
   const fetchImpl = options.fetchImpl ?? (hasHttp2() ? (http2Fetch as typeof fetch) : fetch);
   let cached: { token: string; issuedAt: number } | null = null;
+  let signing: Promise<string> | null = null;
 
-  /** Apple rejects provider tokens older than 60 minutes, and ones refreshed more than every 20. */
+  /**
+   * Apple rejects provider tokens older than 60 minutes, and ones refreshed more than every 20.
+   * Sends that need a new one at the same time share it.
+   */
   async function providerToken(now = Date.now()): Promise<string> {
     if (cached && now - cached.issuedAt < 40 * 60 * 1000) return cached.token;
+    return (signing ??= sign(now).finally(() => (signing = null)));
+  }
+
+  /** Drops a provider token Apple called expired (the clock was set); false when a new one wouldn't help. */
+  function dropToken(token: string): boolean {
+    if (cached?.token !== token) return true; // Replaced already, by another send.
+    if (Math.abs(Date.now() - cached.issuedAt) < MIN_TOKEN_AGE_MS) return false;
+    cached = null;
+    return true;
+  }
+
+  async function sign(now: number): Promise<string> {
     const issuedAt = Math.floor(now / 1000);
     const header = base64url(JSON.stringify({ alg: "ES256", kid: config.keyId }));
     const claims = base64url(JSON.stringify({ iss: config.teamId, iat: issuedAt }));
@@ -86,11 +105,13 @@ export function createApnsClient(config: ApnsConfig, options: { fetchImpl?: type
   /** Sends one push. `dead` on a failed result means the token should be forgotten. */
   async function send(deviceToken: string, environment: ApnsEnvironment, payload: object, sendOpts: ApnsSendOptions = {}): Promise<ApnsResult> {
     let response: Response;
+    let token = "";
     try {
+      token = await providerToken();
       response = await fetchImpl(`${HOSTS[environment]}/3/device/${deviceToken}`, {
         method: "POST",
         headers: {
-          authorization: `bearer ${await providerToken()}`,
+          authorization: `bearer ${token}`,
           "apns-topic": config.topic,
           "apns-push-type": sendOpts.pushType ?? "alert",
           "apns-priority": String(sendOpts.priority ?? 10),
@@ -107,6 +128,8 @@ export function createApnsClient(config: ApnsConfig, options: { fetchImpl?: type
     if (response.ok) return { ok: true };
     const body = (await response.json().catch(() => null)) as { reason?: string } | null;
     const reason = body?.reason ?? "Unknown";
+    // Once more with a new token; that one is too young to be dropped, so there is no third time.
+    if (reason === "ExpiredProviderToken" && dropToken(token)) return send(deviceToken, environment, payload, sendOpts);
     // 410 = token no longer active. BadDeviceToken / DeviceTokenNotForTopic = wrong environment or app.
     const dead = response.status === 410 || response.status === 404 || reason === "BadDeviceToken" || reason === "DeviceTokenNotForTopic";
     return { ok: false, status: response.status, reason, dead };

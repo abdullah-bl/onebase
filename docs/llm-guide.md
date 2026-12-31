@@ -63,7 +63,7 @@ export const byAuthor = query({
 ```
 
 - `ctx.db.get(id)` returns the document or `null`.
-- `ctx.db.query(table)`, then optionally `.withIndex(name, q => q.eq(...).gt(...))`, `.order("asc" | "desc")`, `.filter(...)`. End with `.collect()`, `.take(n)`, `.first()`, `.unique()` or `.paginate(opts)`.
+- `ctx.db.query(table)`, then optionally `.withIndex(name, q => q.eq(...).gt(...))`, `.order("asc" | "desc")`, `.filter(...)`. End with `.collect()`, `.take(n)`, `.first()`, `.unique()`, `.count()` or `.paginate(opts)`.
 - `.filter` takes `q => q.eq(q.field("published"), true)` **or** the shorthand `{ published: true }`. It does **not** take a document callback. For arbitrary JS logic, use `(await query.collect()).filter(doc => ...)`.
 - You don't have to use `withIndex`: if an index exists for the fields you filter on, it is used automatically. In dev mode a warning tells you when a filter scans the whole table, and which index to add.
 - In `withIndex`, call `.eq()` on index fields in order, then at most one lower bound (`gt`/`gte`) and one upper bound (`lt`/`lte`) on the next field.
@@ -268,7 +268,7 @@ await ctx.components.limiter.limit({ name: "send", key: userId, throws: true });
 - Counters written by many requests at once: `shardedCounter()` from `onebase/components/sharded-counter`, then `ctx.components.counter.inc({ name })` and `.count({ name })`.
 - Components get `ctx.auth` only when mounted with `auth: true`.
 - Optional packages, each installed on its own, live in [`packages/`](https://github.com/abdullah-bl/onebase/tree/main/packages): `@onebase/teams`, `@onebase/app-store`, `@onebase/streampay`, `@onebase/entitlements`, `@onebase/push`, `@onebase/email`, `@onebase/email-tracking`, `@onebase/notifications` and `@onebase/static-hosting`. Mount them like the built-in ones.
-- Counts, sums and ranks over a table: mount `aggregate({ table: "scores", sortKey: (d: Doc<"scores">) => d.points })` from `onebase/components/aggregate` (it follows the table by itself), then `ctx.components.leaderboard.count()`, `.sum()`, `.indexOf({ key, order: "desc" })`, `.at({ index })`. Don't count with `.collect().length` on large tables.
+- Counts, sums and ranks over a table: mount `aggregate({ table: "scores", sortKey: (d: Doc<"scores">) => d.points })` from `onebase/components/aggregate` (it follows the table by itself), then `ctx.components.leaderboard.count()`, `.sum()`, `.indexOf({ key, order: "desc" })`, `.at({ index })`. For a small count use `await query.count()`, never `.collect().length`; each document counted is a read towards the limit of 256,000.
 
 ## Differences from Convex
 

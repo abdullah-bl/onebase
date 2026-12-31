@@ -54,6 +54,10 @@ async function run(s: Server): Promise<Step[]> {
   await read("tasks", ["withSearchIndex", "search_title", [["search", "title", "plan"]]], ["collect"]);
   await read("tasks", ["withSearchIndex", "search_title", [["search", "title", "resume bul"], ["eq", "project", "c"]]], ["take", 3]);
   await read("tasks", ["withSearchIndex", "search_title", [["search", "title", "résu"]]], ["collect"]);
+  await read("tasks", ["count"]);
+  await read("tasks", ["withIndex", "by_project", [["eq", "project", "a"], ["eq", "status", "open"], ["gt", "priority", 1]]], ["count"]);
+  await read("tasks", ["filter", ["eq", ["field", "status"], "open"]], ["count"]);
+  await read("tasks", ["withSearchIndex", "search_title", [["search", "title", "plan"]]], ["count"]);
   await call("tasks:iterate");
   await call("tasks:get", { id: ids[0] });
   await call("tasks:get", { id: "00000000000000000000" });

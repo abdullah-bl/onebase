@@ -11,7 +11,7 @@ import { OneBaseError, describeValue, isPlainObject, validate, type AnyValidator
 import { ActionPool, defaultActionWorkers, defaultWorkerEntry } from "./action-pool";
 import { AfterCommit } from "./after-commit";
 import { documentsPage, readsWholeTable, type DocumentsArgs } from "./admin-documents";
-import { defaultQueryWorkers, QUERY_WORKERS_AFTER_MS, QueryPool, type QueryOutcome } from "./query-pool";
+import { defaultQueryWorkers, QUERY_WORKERS_AFTER_MS, QueryPool, SLOW_QUERY_MS, type QueryOutcome } from "./query-pool";
 import type { CodeSource } from "./action-wire";
 import { checkArgs, checkReturn, indexCode, lookupFunction, lookupRoute, type MountCode } from "./code";
 import { buildCatalog, covers, TableScope, tableMount, validatesTable, type Catalog } from "./catalog";
@@ -44,6 +44,7 @@ import { DEFAULT_MAX_BODY_BYTES } from "./http";
 import { addLine, CallLog, callLines, type CallSource } from "./calllog";
 import { CallBudget, DEFAULT_CALL_LIMITS, TimeLimitError, type CallLimits } from "./limits";
 import { MAX_READ_GROUP, ReadGroups } from "./read-groups";
+import { UploadCopies, type Confirming } from "./upload-copies";
 import { currentFunction, installGuards } from "./guard";
 import { AuthError, AuthService, SESSION_PREFIX } from "./auth";
 import { DeviceService } from "./device";
@@ -172,8 +173,8 @@ export type RuntimeOptions = {
   /** The workers' program (default: onebase's own; a binary from `onebase build` has its own). */
   actionWorkerEntry?: string | URL;
   /**
-   * Worker threads that re-run live queries in the background, each with its own read-only
-   * connection (default: $ONEBASE_QUERY_WORKERS, else up to 2, by the machine's cores). 0 keeps
+   * Worker threads that run slow queries and re-run live ones in the background, each with its own
+   * read-only connection (default: $ONEBASE_QUERY_WORKERS, else up to 2, by the machine's cores). 0 keeps
    * every query on the main thread. Only for SQLite on a file, outside dev mode, and code with a
    * `source`. See query-pool.ts.
    */
@@ -184,6 +185,11 @@ export type RuntimeOptions = {
    * worker, even while the first one is still loading the code.
    */
   queryWorkersAfterMs?: number;
+  /**
+   * A query whose runs take this many ms runs on a query worker from then on (default:
+   * $ONEBASE_SLOW_QUERY_MS, else SLOW_QUERY_MS). 0: only background re-runs do.
+   */
+  slowQueryMs?: number;
   /** How much one query or mutation may read and write (default: DEFAULT_CALL_LIMITS). */
   callLimits?: Partial<CallLimits>;
   /** Applies stored environment variables to process.env (default: the process's one). */
@@ -378,6 +384,8 @@ type TxState = {
   lost?: { error: unknown };
   writes: Write[];
   scheduled: boolean;
+  /** What confirmUpload() asks for the copies of direct uploads, made before the transaction. */
+  confirming?: Confirming;
   /** The bytes to delete after the commit, in the background: see finish(). */
   afterCommit: Leftover[];
   /** Auth sessions ended in this transaction; connections using them are signed out after commit. */
@@ -444,12 +452,13 @@ export class Runtime {
   actionPool: ActionPool | null = null;
   private readonly actionWorkers: number;
   private readonly actionWorkerEntry: string | URL;
-  /** Re-runs the current code's live queries on worker threads; null: on the main thread. */
+  /** Runs the current code's slow queries, and re-runs its live ones, on worker threads; null: on the main thread. */
   queryPool: QueryPool | null = null;
   private readonly queryWorkers: number;
   /** See RuntimeOptions.queryWorkersAfterMs. */
   readonly queryWorkersAfterMs: number;
-  /** Live-query re-runs answered by a query worker, for /api/metrics. */
+  private readonly slowQueryMs: number;
+  /** Queries answered by a query worker, for /api/metrics. */
   queryWorkerRuns = 0;
   /**
    * Goes up each time the code is replaced (deploy, rollback, environment variables). A query
@@ -466,6 +475,7 @@ export class Runtime {
   private readonly scheduler = new Scheduler(this);
   private uploadSweeper: ReturnType<typeof setInterval> | null = null;
   private readonly afterCommit = new AfterCommit();
+  private readonly copies: UploadCopies;
   /** Calls of finish() still at it. */
   private finishing = 0;
   private sweeping = false;
@@ -527,6 +537,7 @@ export class Runtime {
     this.actionWorkerEntry = opts.actionWorkerEntry ?? defaultWorkerEntry();
     this.queryWorkers = Math.floor(opts.queryWorkers ?? envNumber("ONEBASE_QUERY_WORKERS") ?? defaultQueryWorkers());
     this.queryWorkersAfterMs = opts.queryWorkersAfterMs ?? QUERY_WORKERS_AFTER_MS;
+    this.slowQueryMs = opts.slowQueryMs ?? envNumber("ONEBASE_SLOW_QUERY_MS") ?? SLOW_QUERY_MS;
     this.timeLimits = { ...DEFAULT_TIME_LIMITS };
     for (const [key, ms] of Object.entries(opts.timeLimits ?? {}) as [keyof TimeLimits, number | undefined][]) {
       if (ms === undefined) continue; // unset: keep the default
@@ -540,6 +551,7 @@ export class Runtime {
       this.callLimits[key] = n;
     }
     this.files = new FileStore(opts.blobs ?? new LocalBlobs(mkdtempSync(join(tmpdir(), "onebase-files-"))), () => this.nextCreationTime());
+    this.copies = new UploadCopies(this.files.backend);
     this.siteUrl = (opts.siteUrl ?? "http://localhost:8090").replace(/\/$/, "");
     this.maxUploadBytes = opts.maxUploadBytes ?? DEFAULT_MAX_BODY_BYTES;
     const code = {
@@ -1079,10 +1091,12 @@ export class Runtime {
             path: driver.path,
             siteUrl: () => this.siteUrl,
             callLimits: this.callLimits,
+            slowMs: this.slowQueryMs,
             log: this.log,
             functions: () => prepared.functions.keys(),
           })
         : null;
+    if (driver instanceof SqliteDriver) driver.onStatistics = () => this.queryPool?.reopen();
   }
 
   /** Swaps in new code, restarts crons, and lets the HTTP layer re-run live queries. */
@@ -1530,7 +1544,7 @@ export class Runtime {
    */
   private readonly authCtx: AuthenticateCtx = (() => {
     const read = <T>(fn: (db: ReturnType<typeof readerView>) => Promise<T>) => this.withReader((tx) => fn(readerView(this.newDb(tx, {}))));
-    const terminal = new Set(["collect", "take", "first", "unique", "paginate"]);
+    const terminal = new Set(["collect", "count", "take", "first", "unique", "paginate"]);
     const query = (table: string) => {
       const steps: [string, unknown[]][] = [];
       const replay = (db: any) => steps.reduce((q, [method, args]) => q[method](...args), db.query(table));
@@ -1894,31 +1908,9 @@ export class Runtime {
   }
 
   /**
-   * Copies a direct upload's staged bytes to the file's own key and returns what is there now (null:
-   * nothing was staged). The copy is what gets checked, not the staged object: the client can PUT
-   * to that again at any time, but only the server writes the file's key.
-   */
-  private async promoteUpload(id: string): Promise<BlobStat | null> {
-    const direct = this.files.backend.direct!;
-    const staged = await direct.stat(id);
-    if (!staged) return null;
-    await direct.promote(id, staged.contentType);
-    const copied = await this.files.backend.stat(id);
-    // The size is the copy's; the type is the one the copy was written with (the store may add a
-    // charset to what it reports, and downloads are served with the recorded type anyway).
-    return copied && { size: copied.size, contentType: staged.contentType };
-  }
-
-  /** Deletes an unconfirmed upload's bytes, wherever they are. */
-  private async removeUpload(id: string) {
-    await Promise.all([this.files.backend.direct?.remove(id), this.files.backend.remove(id)]);
-  }
-
-  /**
    * ctx.storage.confirmUpload(): turns a reservation into a file once its bytes check out. A file
    * already confirmed is returned if it meets these limits too, so calling it again is safe. `stat`
-   * is passed in when it was looked up before the transaction (actions): for a staged direct
-   * upload, what promoteUpload() found.
+   * is passed in when it was looked up before the transaction (actions, with files on disk).
    */
   private async confirmUpload(state: TxState, id: unknown, opts: unknown, stat?: BlobStat | null): Promise<FileMetadata> {
     if (typeof id !== "string" || !/^[0-9a-z]+$/.test(id)) throw new OnebaseError(`confirmUpload(): expected a storage id, got ${describeValue(id)}.`);
@@ -1949,14 +1941,12 @@ export class Runtime {
     if (r.size === -1) throw new OnebaseError(`confirmUpload(): upload "${id}" is still in progress.`);
     if (r.expires + RESERVATION_GRACE_MS < Date.now()) {
       await this.files.dropReservation(state.tx, id);
-      await this.removeUpload(id).catch(() => {});
+      await this.copies.remove(id).catch(() => {});
       throw new OnebaseError(`confirmUpload(): upload "${id}" expired. Get a new URL from generateUploadUrl({ direct: true }).`);
     }
     const direct = this.files.backend.direct;
     const found = direct
-      ? stat !== undefined
-        ? stat
-        : await this.promoteUpload(id)
+      ? await (state.confirming ? state.confirming.copied(id) : this.copies.now(id))
       : stat !== undefined && r.size === null
         ? stat
         : await this.uploadedStat(id, r);
@@ -1966,7 +1956,7 @@ export class Runtime {
     const why = problem(found);
     if (why) {
       await this.files.dropReservation(state.tx, id);
-      await this.removeUpload(id).catch(() => {});
+      await this.copies.remove(id).catch(() => {});
       throw new OnebaseError(`confirmUpload(): ${why} The upload was deleted.`);
     }
     const meta: FileMetadata = { _id: id, _creationTime: this.nextCreationTime(), sha256: r.sha256, size: found.size, contentType: found.contentType };
@@ -1998,7 +1988,7 @@ export class Runtime {
         try {
           // A confirmed file stays; only what was PUT to its staging object since goes.
           if (confirmed) await this.files.backend.direct?.remove(id);
-          else await this.removeUpload(id);
+          else await this.copies.remove(id);
           gone.push(id);
         } catch (err) {
           this.log.warn(`Uploads: couldn't delete unconfirmed upload ${id}: ${err instanceof Error ? err.message : String(err)}`);
@@ -2042,11 +2032,12 @@ export class Runtime {
       getUrl: async (id: string) => ((await read((tx) => this.files.metadata(tx, id))) ? this.fileUrl(id) : null),
       getMetadata: (id: string) => read((tx) => this.files.metadata(tx, id)),
       generateUploadUrl: (opts?: unknown) => this.withWriter((tx) => this.uploadUrl(tx, opts)),
-      /** Asks the bucket before taking the write lock, so the lock isn't held over a network call. */
       confirmUpload: async (id: unknown, opts?: unknown) => {
+        // S3 is asked without the write lock: see upload-copies.ts.
+        if (this.files.backend.direct) return this.copies.run(undefined, (confirming) => this.transact((state) => this.confirmUpload(state, id, opts), { confirming }));
         const pending = typeof id === "string" && /^[0-9a-z]+$/.test(id) ? await read((tx) => this.files.reservation(tx, id)) : null;
         const waiting = pending && pending.size === null;
-        const stat = waiting ? await (this.files.backend.direct ? this.promoteUpload(id as string) : this.files.backend.stat(id as string)) : undefined;
+        const stat = waiting ? await this.files.backend.stat(id as string) : undefined;
         return this.transact((state) => this.confirmUpload(state, id, opts, stat));
       },
       delete: (id: string) => this.transact((state) => this.removeFile(state, id)),
@@ -2076,7 +2067,9 @@ export class Runtime {
       throw new OnebaseError("Upload URL is invalid or expired. Get a fresh one from ctx.storage.generateUploadUrl() (each works once, for 1 hour).");
     }
     if (!request.body) throw new OnebaseError("Upload body is empty. POST the file as the request body.");
-    const meta = await this.files.write(request.body, request.headers.get("Content-Type"));
+    // Set by the client or by nobody: without it the body comes in chunks. The server takes no more bytes than it says.
+    const length = Number(request.headers.get("Content-Length")) || undefined;
+    const meta = await this.files.write(request.body, request.headers.get("Content-Type"), undefined, length);
     await this.withWriter((tx) => this.files.insert(tx, meta));
     return meta._id;
   }
@@ -2087,7 +2080,7 @@ export class Runtime {
     const meta = await this.withReader((tx) => this.files.metadata(tx, id));
     if (!meta) return null;
     if (meta.sha256 && request.headers.get("If-None-Match") === `"${meta.sha256}"`) return new Response(null, { status: 304 });
-    return this.files.backend.serve(id, meta);
+    return this.files.backend.serve(id, meta, request);
   }
 
   /** A component sees the caller's identity only when mounted with `auth: true`. */
@@ -2416,22 +2409,44 @@ export class Runtime {
     return this.withSharedReader(name, (tx) =>
       this.withinLimit("query", name, async (deadline) => {
         if (lines) lines.length = before!; // a second run's lines replace the first's
-        const readSet: ReadSet = opts.readSet ?? { ids: new Set(), ranges: [] };
-        const budget = new CallBudget(name, "query", this.callLimits);
-        const db = this.newDb(deadline.exec(tx), { readSet, budget });
-        const value = await this.invoke(name, fn, this.queryCtx(db, opts.identity ?? null, mount), args, readSet);
-        budget.check(); // a limit error the function caught still fails the query
-        return { value, readSet };
+        const started = performance.now();
+        try {
+          const readSet: ReadSet = opts.readSet ?? { ids: new Set(), ranges: [] };
+          const budget = new CallBudget(name, "query", this.callLimits);
+          const db = this.newDb(deadline.exec(tx), { readSet, budget });
+          const value = await this.invoke(name, fn, this.queryCtx(db, opts.identity ?? null, mount), args, readSet);
+          budget.check(); // a limit error the function caught still fails the query
+          return { value, readSet };
+        } finally {
+          this.queryPool?.took(name, performance.now() - started);
+        }
       }),
     );
   }
 
+  /** Whether this query has proved slow, so that its next run goes to a query worker. */
+  isSlow(path: string): boolean {
+    return !!this.queryPool?.size && this.queryPool.isSlow(getFunctionName(path));
+  }
+
   /**
-   * Runs a live query's background re-run on a query worker (see query-pool.ts), answering with its
-   * value as JSON. Null when it runs on the main thread instead: there are no query workers, or this
-   * query was seen needing the main thread. `opts.readSet` is filled in as by runQuery().
+   * Runs a query that has proved slow on a query worker, so that it doesn't hold up everything else
+   * on the main thread. Null for any other: it runs on the main thread. As runQueryOnWorker().
    */
-  runQueryOnWorker(name: string, args: unknown, opts: CallOptions & { readSet: ReadSet }): Promise<{ json: string; readSet: ReadSet }> | null {
+  runSlowQuery(name: string, args: unknown, opts: CallOptions & { readSet?: ReadSet }) {
+    if (this.draining) return null; // clients that keep asking would keep a stopping server waiting
+    const patience = this.queryPool?.patience(name) ?? null;
+    return patience === null ? null : this.runQueryOnWorker(name, args, { ...opts, readSet: opts.readSet ?? { ids: new Set(), ranges: [] } }, patience);
+  }
+
+  /**
+   * Runs a query on a query worker (see query-pool.ts): a live query's background re-run, or a slow
+   * one (`patience`: see QueryPool.run). Answers with its value as JSON, or with null if the code was
+   * replaced while it ran. Null right away when it runs on the main thread instead: there are no
+   * query workers, or this query was seen needing the main thread. `opts.readSet` is filled in as by
+   * runQuery().
+   */
+  runQueryOnWorker(name: string, args: unknown, opts: CallOptions & { readSet: ReadSet }, patience: number | null = null): Promise<{ json: string; readSet: ReadSet } | null> | null {
     const pool = this.queryPool;
     if (!pool || !pool.accepts(name)) return null;
     // Loading the code takes a worker tens of milliseconds. Unless told to always use workers,
@@ -2443,11 +2458,11 @@ export class Runtime {
     const generation = this.codeGeneration;
     const { fn, mount } = this.resolve(name, "query", opts.allowInternal ?? false, this.callerOf(opts));
     return this.calls.track(name, "query", opts.source ?? "function", async () => {
-      const outcome = await pool.run({ name, args, identity: opts.identity ?? null }, this.timeLimits.queryMs);
+      const outcome = await pool.run({ name, args, identity: opts.identity ?? null }, this.timeLimits.queryMs, patience);
       const lines = callLines();
       if (lines) for (const line of outcome.lines) addLine(lines, line.level, line.text);
       if ("mainThread" in outcome) {
-        if (generation !== this.codeGeneration) throw new OnebaseError(`${name} was stopped: the code was replaced while it ran.`);
+        if (generation !== this.codeGeneration) return null;
         const { value, readSet } = await this.queryHere(name, fn, mount, args, opts);
         return { json: JSON.stringify(value) ?? "null", readSet };
       }
@@ -2484,9 +2499,10 @@ export class Runtime {
     const generation = this.codeGeneration;
     const called = this.resolve(ref, "mutation", opts.allowInternal ?? false, this.callerOf(opts));
     const { name } = called;
-    return this.calls.track(name, "mutation", opts.source ?? "function", () =>
+    const once = (confirming?: Confirming) =>
       this.transact(
         async (state) => {
+          if (confirming) callLines()?.splice(0); // a second run's lines replace the first's
           // A deploy went first while this was queued: the new code runs on the new tables.
           const { fn, mount } = generation === this.codeGeneration ? called : this.resolveAgain(ref, name, opts);
           const value = await this.invoke(name, fn, this.mutationCtx(state, state.turns, opts.identity ?? null, mount), args);
@@ -2494,10 +2510,11 @@ export class Runtime {
           await opts.inTransaction?.(state.tx);
           return value;
         },
-        { beforeCommit: opts.beforeCommit, limit: name, settle: opts.settle === "none" ? undefined : (opts.settle ?? "all") },
-      ),
-      called.fn.expectedMs,
-    );
+        { beforeCommit: opts.beforeCommit, limit: name, settle: opts.settle === "none" ? undefined : (opts.settle ?? "all"), confirming },
+      );
+    // With S3, one that confirms uploads runs again once they're copied: see upload-copies.ts.
+    const run = this.files.backend.direct ? () => this.copies.run(typeof opts.settle === "object" ? opts.settle : undefined, once) : () => once();
+    return this.calls.track(name, "mutation", opts.source ?? "function", run, called.fn.expectedMs);
   }
 
   /** The mutation resolve() found before the code was replaced, in the code running now. */
@@ -2519,26 +2536,31 @@ export class Runtime {
       /** The function this runs, under the mutation time limit; none for the system's own writes. */
       limit?: string;
       settle?: Settle;
+      confirming?: Confirming;
     } = {},
   ): Promise<T> {
-    const { beforeCommit, scope = TableScope.app, limit } = opts;
+    const { beforeCommit, scope = TableScope.app, limit, confirming } = opts;
     // The driver may run this more than once if another instance conflicts; each attempt starts fresh.
     const attempt = async (tx: Exec) => {
-      const state: TxState = { tx, db: undefined as any, turns: new Turns(), writes: [], scheduled: false, afterCommit: [], revoked: [], hookCursors: new Map() };
+      const state: TxState = { tx, db: undefined as any, turns: new Turns(), writes: [], scheduled: false, confirming, afterCommit: [], revoked: [], hookCursors: new Map() };
       // The system's own writes (dashboard, auth) have no budget; a function's count from scratch on each attempt.
       const budget = limit ? new CallBudget(limit, "mutation", this.callLimits) : undefined;
       state.db = this.newDb(tx, { writes: state.writes, budget, revokeSessions: (ids) => void state.revoked.push(...ids) }, scope);
       let value: T;
       try {
+        confirming?.begin();
         value = await body(state);
         // Nothing commits before every table hook has seen every write.
         await this.flushHooks(state, state.turns);
       } catch (err) {
+        // It may confirm several uploads together: the others say what they lack too, so that they're copied at the same time.
+        if (confirming?.early) await state.turns.close();
         state.turns.abort();
         throw state.lost ? state.lost.error : err;
       }
       if (state.lost) throw state.lost.error;
       budget?.check(); // a limit error the function caught still rolls the mutation back
+      confirming?.check(); // likewise when an upload has to be copied first
       // Before the commit, in the writer: a deploy's transaction, queued behind this one, sees every id.
       const precheck = this.precheck;
       if (precheck && state.writes.length) {

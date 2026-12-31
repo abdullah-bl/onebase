@@ -197,6 +197,7 @@ export async function serveQueries(init: Init, load: (source: Init["source"]) =>
   };
 
   const execute = async (job: Job) => {
+    const started = performance.now();
     const run: Run = { tx: reader, readSet: { ids: new Set(), ranges: [] }, mainThread: null };
     const output: LogLine[] = [];
     sqlite.run("BEGIN");
@@ -204,7 +205,7 @@ export async function serveQueries(init: Init, load: (source: Init["source"]) =>
       if (job.documents) {
         const db = new DatabaseImpl({ tx: reader, dialect: sqliteDialect, catalog: code.catalog, scope: TableScope.admin, nextCreationTime: noWrites });
         const json = valueJson(await documentsPage(db, job.args as DocumentsArgs));
-        return post({ t: "done", job: job.job, ok: true, json, readSet: run.readSet, lines: output });
+        return post({ t: "done", job: job.job, ms: performance.now() - started, ok: true, json, readSet: run.readSet, lines: output });
       }
       const fn = code.functions.get(job.name);
       if (!fn || fn.type !== "query") throw new OnebaseError(`"${job.name}" isn't a query in this worker's copy of the code.`);
@@ -224,10 +225,10 @@ export async function serveQueries(init: Init, load: (source: Init["source"]) =>
       });
       budget.check(); // a limit error the function caught still fails the query
       if (run.mainThread) throw new MainThreadOnly(run.mainThread);
-      post({ t: "done", job: job.job, ok: true, json: valueJson(value), readSet: run.readSet, lines: output });
+      post({ t: "done", job: job.job, ms: performance.now() - started, ok: true, json: valueJson(value), readSet: run.readSet, lines: output });
     } catch (err) {
-      if (run.mainThread) post({ t: "done", job: job.job, ok: false, mainThread: run.mainThread, lines: output });
-      else post({ t: "done", job: job.job, ok: false, error: toWire(err), readSet: run.readSet, lines: output });
+      if (run.mainThread) post({ t: "done", job: job.job, ms: performance.now() - started, ok: false, mainThread: run.mainThread, lines: output });
+      else post({ t: "done", job: job.job, ms: performance.now() - started, ok: false, error: toWire(err), readSet: run.readSet, lines: output });
     } finally {
       sqlite.run("COMMIT");
     }
@@ -238,6 +239,13 @@ export async function serveQueries(init: Init, load: (source: Init["source"]) =>
   self.onmessage = (event: MessageEvent<ToQueryThread>) => {
     const m = event.data;
     if (m.t === "query") queue = queue.then(() => execute(m));
+    if (m.t === "reopen") {
+      queue = queue.then(() => {
+        const old = sqlite;
+        sqlite = openSqliteReader(init.path);
+        old.close();
+      });
+    }
   };
   post({ t: "ready", functions: [...code.functions.keys()] });
 }

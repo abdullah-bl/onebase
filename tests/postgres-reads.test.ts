@@ -62,9 +62,21 @@ describe.skipIf(!URL_)("postgres: reads", () => {
     const proxy = await between(URL_!);
     cleanup.push(proxy.close);
     const driver = connect(proxy.url);
+    /** Two reads that wait for each other, so each has a connection of its own. One after another, they'd all take the first while the second is still being opened. */
+    const onBoth = async (fn: (tx: Exec) => Promise<unknown>) => {
+      let ready = 0;
+      let go = () => {};
+      const both = new Promise<void>((resolve) => (go = resolve));
+      const read = async (tx: Exec) => {
+        await fn(tx);
+        if (++ready === 2) go();
+        await both;
+      };
+      await Promise.all([driver.read(read), driver.read(read)]);
+    };
     /** Trips until the read is answered, with every statement prepared and nothing under way. */
     const trips = async (fn: (tx: Exec) => Promise<unknown>) => {
-      for (let i = 0; i < 8; i++) await driver.read(fn);
+      for (let i = 0; i < 4; i++) await onBoth(fn);
       await Bun.sleep(50);
       const before = proxy.state.trips;
       await driver.read(fn);

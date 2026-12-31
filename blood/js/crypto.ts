@@ -20,9 +20,11 @@ export class CryptoHasher {
   private readonly state: Uint8Array | null;
   private parts: Uint8Array[] = [];
   private readonly name: string;
-  constructor(name: string) {
+  /** With a key, an HMAC: of SHA-256 only. */
+  constructor(name: string, private readonly key?: Data) {
     this.name = digestName(name);
-    this.state = this.name === "SHA256" ? native.sha256() : null;
+    if (key !== undefined && this.name !== "SHA256") throw new Error(`Hashes: "${name}" with a key isn't supported.`);
+    this.state = this.name === "SHA256" && key === undefined ? native.sha256() : null;
   }
   update(data: Data) {
     if (this.state) native.sha256(this.state, bytesOf(data));
@@ -32,7 +34,8 @@ export class CryptoHasher {
   digest(): Buffer;
   digest(encoding: "hex" | "base64" | "base64url"): string;
   digest(encoding?: "hex" | "base64" | "base64url") {
-    const out = Buffer.from(this.state ? native.sha256(this.state, null) : native.digest(this.name, joined([new Uint8Array(0), ...this.parts])));
+    const all = () => joined([new Uint8Array(0), ...this.parts]);
+    const out = Buffer.from(this.state ? native.sha256(this.state, null) : this.key === undefined ? native.digest(this.name, all()) : native.hmac(bytesOf(this.key), all()));
     return encoding ? out.toString(encoding) : out;
   }
 }

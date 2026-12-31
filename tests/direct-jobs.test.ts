@@ -130,6 +130,11 @@ describe.skipIf(!URL_)("postgres: due jobs run without being claimed", () => {
   };
   const schedule = async (...jobs: { fn?: string; text: string; delay?: number }[]) =>
     (await runtime.runMutation("jobs:schedule", { jobs: jobs.map((j) => ({ fn: "jobs:note", ...j })) })) as string[];
+  /** Alone in its millisecond: jobs that are due in the same one have no order, claimed or not. */
+  const scheduleNext = async (...jobs: Parameters<typeof schedule>) => {
+    for (const now = Date.now(); Date.now() === now; ) await Bun.sleep(0);
+    await schedule(...jobs);
+  };
   const notes = async () => (await runtime.runQuery("jobs:notes", {})).value as string[];
   const rows = () => runtime.withReader((tx) => tx.all("SELECT id, fn, state, error, run_at FROM _scheduled ORDER BY run_at"));
   const ended = async (n: number) => until(async () => (await rows()).filter((r) => !["pending", "running"].includes(r.state)).length === n, `${n} jobs`);
@@ -263,7 +268,7 @@ describe.skipIf(!URL_)("postgres: due jobs run without being claimed", () => {
     for (let i = 0; i < SLOTS - 1; i++) scheduler().runningJobs.set(`x${i}`, "mutation");
     ran = [];
     await schedule(...Array.from({ length: 30 }, (_, i) => ({ text: `old ${i}` })));
-    for (let i = 0; i < 20; i++) await schedule({ text: `new ${i}` });
+    for (let i = 0; i < 20; i++) await scheduleNext({ text: `new ${i}` });
     await ended(250);
     scheduler().runningJobs.clear();
     expect(ran.slice(0, 30).sort()).toEqual(Array.from({ length: 30 }, (_, i) => `old ${i}`).sort());
@@ -271,10 +276,27 @@ describe.skipIf(!URL_)("postgres: due jobs run without being claimed", () => {
   }, 30_000);
 
   test("one after the other, they run in that order", async () => {
-    for (let i = 0; i < 120; i++) await schedule(...(i % 7 === 3 ? [{ text: `${i}` }, { text: `${i}b` }] : [{ text: `${i}` }]));
+    for (let i = 0; i < 120; i++) await scheduleNext(...(i % 7 === 3 ? [{ text: `${i}` }, { text: `${i}b` }] : [{ text: `${i}` }]));
     await ended(120 + 17);
     expect(ran.filter((t) => !t.endsWith("b"))).toEqual(Array.from({ length: 120 }, (_, i) => `${i}`));
   }, 30_000);
+
+  test("one scheduled after another server's doesn't overtake it", async () => {
+    const direct = spy();
+    const look = Promise.withResolvers<void>();
+    const withReader = runtime.withReader.bind(runtime);
+    (runtime as any).withReader = async (fn: any) => (await look.promise, withReader(fn));
+    // What another server says once it has saved a job. Until this one has looked, it can't know which one that is.
+    await (runtime as any).onRemoteCommit(JSON.stringify({ o: "another", s: true }));
+    await schedule({ text: "queued" });
+    expect(direct).toEqual([]);
+    look.resolve();
+    await ended(1);
+    await clear();
+    await schedule({ text: "alone" });
+    await ended(2);
+    expect(direct).toEqual(["alone"]);
+  });
 
   test("a slot is free again when the mutation that took it fails while the job is being added", async () => {
     for (let i = 0; i < SLOTS + 5; i++) {

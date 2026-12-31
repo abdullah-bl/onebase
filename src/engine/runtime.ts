@@ -1513,7 +1513,10 @@ export class Runtime {
     if (parsed.o === this.instanceId) return;
     if (parsed.d) return this.onRemoteDeploy(parsed.d);
     if (parsed.e) return void this.refreshEnv().catch((err) => this.log.error(`Couldn't apply environment variables from another instance: ${err instanceof Error ? err.message : String(err)}`));
-    if (parsed.s) this.pokeScheduler();
+    if (parsed.s) {
+      this.scheduler.unclear(); // so that what's scheduled here next doesn't overtake it
+      this.pokeScheduler();
+    }
     if (parsed.r?.length) this.notifyRevoked(parsed.r);
     if (parsed.w || parsed.t) await this.notifyCommit(parsed.w ? { writes: parsed.w } : { tables: parsed.t ?? [] });
   }

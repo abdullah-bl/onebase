@@ -8,7 +8,9 @@ import { dirname, join } from "node:path";
 import { defineComponents } from "onebase/components";
 import { defineSchema } from "onebase/server";
 import { cacheControlFor, etagMatches, isHashedAsset, normalizeSitePath, requestSitePath, staticHosting, CHUNK_BYTES } from "../src/index";
+import { acceptsGzip, COMPRESSIBLE, compressedKept, serveSite as serveWith } from "../src/http";
 import { deploySite, rollbackSite, siteStatus } from "../src/deploy";
+import { acceptsGzip as enginesAcceptsGzip } from "../../../src/engine/static";
 import { openRuntime, type TestApp } from "../../../tests/components-harness";
 
 const TOKEN = "test-token-0123456789abcdef";
@@ -212,6 +214,119 @@ describe("static hosting", () => {
     expect((await begin([{ path: "/../etc/passwd", hash: h, size: 1 }])).body.error).toContain("Invalid file path");
     expect((await begin([{ path: "/a", hash: h, size: 1 }, { path: "/a", hash: h, size: 1 }])).body.error).toContain("Duplicate");
     expect((await begin([{ path: "/a", hash: "nothex", size: 1 }])).body.error).toContain("SHA-256");
+  });
+});
+
+describe("compression", () => {
+  const JS = "/site/assets/index-B71cUw87.js";
+  const script = (word: string) => Array.from({ length: 2000 }, (_, i) => `const ${word}${i} = ${i};`).join("\n");
+  const GZIP = { "Accept-Encoding": "gzip, deflate, br" };
+  const unzip = async (res: Response) => new TextDecoder().decode(Bun.gunzipSync(new Uint8Array(await res.arrayBuffer())));
+
+  test("text goes out gzipped to those who take it, with one tag for both forms", async () => {
+    const app = await open();
+    const text = script("a");
+    await deploy(app, site({ "index.html": "<h1>home</h1>", "assets/index-B71cUw87.js": text }));
+
+    const packed = await get(app, JS, GZIP);
+    const bytes = Number(packed.headers.get("Content-Length"));
+    expect(bytes).toBeLessThan(text.length / 3);
+    expect(Object.fromEntries(packed.headers)).toMatchObject({
+      "content-encoding": "gzip",
+      "content-type": "text/javascript; charset=utf-8",
+      "cache-control": "public, max-age=31536000, immutable",
+      vary: "Accept-Encoding",
+    });
+    const body = await packed.arrayBuffer();
+    expect(body.byteLength).toBe(bytes);
+    expect(new TextDecoder().decode(Bun.gunzipSync(new Uint8Array(body)))).toBe(text);
+
+    for (const headers of [{}, { "Accept-Encoding": "br" }, { "Accept-Encoding": "gzip;q=0, *" }, { ...GZIP, Range: "bytes=0-9" }] as Record<string, string>[]) {
+      const plain = await get(app, JS, headers);
+      expect(plain.status).toBe(200);
+      expect(plain.headers.get("Content-Encoding")).toBeNull();
+      expect(plain.headers.get("Vary")).toBe("Accept-Encoding");
+      expect(plain.headers.get("Content-Length")).toBe(String(text.length));
+      expect(plain.headers.get("ETag")).toBe(packed.headers.get("ETag"));
+      expect(await plain.text()).toBe(text);
+    }
+
+    // A tag from either form, or from before files were compressed (not weak then), still counts.
+    const etag = packed.headers.get("ETag")!;
+    expect(etag).toStartWith('W/"');
+    for (const tag of [etag, etag.slice(2)]) {
+      const again = await get(app, JS, { ...GZIP, "If-None-Match": tag });
+      expect(again.status).toBe(304);
+      expect(again.headers.get("Vary")).toBe("Accept-Encoding");
+      expect(again.headers.get("Content-Encoding")).toBeNull();
+    }
+  });
+
+  test("small files, pictures and large files go out as they are", async () => {
+    const app = await open();
+    const picture = new Uint8Array(5000).fill(7);
+    const large = "x".repeat(CHUNK_BYTES + 10);
+    await deploy(app, site({ "index.html": "<h1>home</h1>", "a.png": picture, "font.woff2": picture, "bundle.js.gz": picture, "large.txt": large }));
+    for (const [path, size] of [["/site/", 13], ["/site/a.png", 5000], ["/site/font.woff2", 5000], ["/site/bundle.js.gz", 5000], ["/site/large.txt", large.length]] as const) {
+      const res = await get(app, path, GZIP);
+      expect([path, res.headers.get("Content-Encoding"), res.headers.get("Vary"), (await res.arrayBuffer()).byteLength]).toEqual([path, null, null, size]);
+      expect(res.headers.get("ETag")).toStartWith('"');
+    }
+  });
+
+  test("a deploy that changes a file changes what's sent, and so does a rollback", async () => {
+    const app = await open();
+    const files = (word: string) => site({ "index.html": "<h1>home</h1>", "app.js": script(word), "404.html": `<p>${script(word)}</p>` });
+    await deploy(app, files("first"));
+    const old = await get(app, "/site/app.js", GZIP);
+    expect(await unzip(old)).toBe(script("first"));
+    await deploy(app, files("second"));
+    const changed = await get(app, "/site/app.js", { ...GZIP, "If-None-Match": old.headers.get("ETag")! });
+    expect(changed.status).toBe(200);
+    expect(await unzip(changed)).toBe(script("second"));
+    const missing = await get(app, "/site/gone.js", GZIP);
+    expect(missing.status).toBe(404);
+    expect(await unzip(missing)).toBe(`<p>${script("second")}</p>`);
+    await rollbackSite({ url: BASE, token: TOKEN, fetch: fetchVia(app) as any });
+    expect(await unzip(await get(app, "/site/app.js", GZIP))).toBe(script("first"));
+  });
+
+  test("a file is compressed once, and what's kept has a limit", async () => {
+    let state = 1;
+    const noise = (n: number) => Uint8Array.from({ length: n }, () => (state = (state * 48271) % 2147483647) & 63); // 6 bits a byte: gzip saves about a quarter
+    const served = (name: string, bytes: Uint8Array) => {
+      const file = { kind: "file" as const, status: 200 as const, path: `/${name}.txt`, hash: `${name}-`.padEnd(64, "0"), contentType: "text/plain", size: bytes.length, chunkCount: 1, data: Buffer.from(bytes).toString("base64") };
+      return () => serveWith({ resolve: async () => file, chunk: async () => null }, new Request(`http://site.test/${name}.txt`, { headers: GZIP }), { basePath: "" });
+    };
+    const before = compressedKept().files;
+    const one = served("one", noise(100_000));
+    const answers = await Promise.all(Array.from({ length: 20 }, one));
+    expect(new Set(answers.map((r) => r.headers.get("Content-Length"))).size).toBe(1);
+    await one();
+    expect(compressedKept().files).toBe(before + 1);
+
+    // Bytes that gzip can't make smaller are sent as they are, and that's remembered too.
+    const random = served("random", crypto.getRandomValues(new Uint8Array(50_000)));
+    expect((await random()).headers.get("Content-Encoding")).toBeNull();
+    expect(compressedKept().files).toBe(before + 2);
+
+    for (let i = 0; i < 12; i++) {
+      const bytes = noise(2 * 2 ** 20);
+      const res = await served(`many${i}`, bytes)();
+      expect(Buffer.compare(Bun.gunzipSync(new Uint8Array(await res.arrayBuffer())), bytes)).toBe(0);
+      await one(); // used all the time, so it stays
+      expect(compressedKept().bytes).toBeLessThanOrEqual(16 * 2 ** 20);
+    }
+    const { files } = compressedKept();
+    expect(files).toBeLessThan(before + 14);
+    await one();
+    expect(compressedKept().files).toBe(files);
+  });
+
+  test("the rules are the ones public/ has", async () => {
+    const headers = [null, "", "gzip", "br, GZIP", "gzip;q=0", "gzip; q=0.000", "gzip;q=0.5", "*", "*;q=0", "gzip;q=0, *", "x-gzip", "identity", "gzipped", "br;q=1.0, *;q=0.1"];
+    for (const header of headers) expect([header, acceptsGzip(header)]).toEqual([header, enginesAcceptsGzip(header)]);
+    expect(await Bun.file(join(import.meta.dir, "../../../src/engine/static.ts")).text()).toContain(`const COMPRESSIBLE = ${COMPRESSIBLE};`);
   });
 });
 

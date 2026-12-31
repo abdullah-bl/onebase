@@ -1355,21 +1355,6 @@ export class PostgresDriver implements Driver {
     });
   }
 
-  /** Called after a deploy made indexes: Postgres knows nothing about those until ANALYZE runs, and by itself it does that only once enough changes. */
-  async optimize(): Promise<void> {
-    const { indexStats } = this.dialect;
-    if (!indexStats) return;
-    try {
-      await this.sql.begin(async (tx: any) => {
-        await tx.unsafe("SELECT set_config('lock_timeout', '1s', true), set_config('statement_timeout', '10s', true)");
-        await tx.unsafe("ANALYZE documents");
-      });
-    } catch {
-      // Another ANALYZE or an index build is at it, or it takes long. Until autovacuum gets to it, Postgres decides alone.
-    }
-    await indexStats.load();
-  }
-
   /** For what can't run in a transaction, or may take minutes: it isn't one of the pool's. */
   readonly connect?: () => Promise<Connection> = async () => {
     const sql = new Bun.SQL(this.url, { max: 1 });

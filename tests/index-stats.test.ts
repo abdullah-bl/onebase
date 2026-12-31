@@ -71,6 +71,59 @@ describe("the numbers", () => {
   });
 });
 
+describe("conditions that were counted", () => {
+  const start = async () => {
+    let n = 1;
+    const stats = new IndexStats((fn) => fn({ all: async () => [{ name: "i", field: "(doc -> 'x'::text)", rows: 10_000, nulls: 0, n, vals: null, freqs: null, bounds: null }] } as unknown as Exec));
+    await stats.load();
+    const counts: number[] = [];
+    const eq = (value: unknown) => [{ op: "eq", value } as const];
+    const check = async (conds: any[], most: number, found: number | Error) => {
+      stats.check("i", conds, most, async () => {
+        counts.push(most);
+        if (found instanceof Error) throw found;
+        return Math.min(found, most + 1);
+      });
+      await Bun.sleep(1);
+    };
+    return { stats, counts, eq, check, analyzed: () => (n++, stats.load()) };
+  };
+
+  test("many are remembered until the numbers change, few only for a while", async () => {
+    const { stats, counts, eq, check, analyzed } = await start();
+    await check(eq("a"), 100, 5000);
+    await check(eq("b"), 100, 20);
+    expect([stats.wrong("i", eq("a"), 100), stats.wrong("i", eq("b"), 100), stats.wrong("i", eq("c"), 100)]).toEqual([true, false, false]);
+    await check(eq("a"), 100, 5000);
+    await check(eq("b"), 100, 5000);
+    expect(counts).toHaveLength(2);
+    await stats.load();
+    await check(eq("b"), 100, 5000);
+    expect([stats.wrong("i", eq("a"), 100), stats.wrong("i", eq("b"), 100)]).toEqual([true, true]);
+    await analyzed();
+    expect([stats.wrong("i", eq("a"), 100), stats.wrong("i", eq("b"), 100)]).toEqual([false, false]);
+  });
+
+  test("what's many depends on the other index: they're counted again when more would be fine", async () => {
+    const { stats, counts, eq, check } = await start();
+    await check(eq("a"), 100, 300);
+    expect([stats.wrong("i", eq("a"), 100), stats.wrong("i", eq("a"), 1000)]).toEqual([true, false]);
+    await check(eq("a"), 1000, 300);
+    expect(counts).toEqual([100, 1000]);
+    expect([stats.wrong("i", eq("a"), 100), stats.wrong("i", eq("a"), 1000)]).toEqual([true, false]);
+  });
+
+  test("one at a time, and a failure changes nothing", async () => {
+    const { stats, counts, eq, check } = await start();
+    await Promise.all([check(eq("a"), 10, 50), check(eq("b"), 10, 50), check(eq("c"), 10, 50)]);
+    expect(counts).toHaveLength(1);
+    await check(eq("d"), 10, new Error("connection lost"));
+    expect(stats.wrong("i", eq("d"), 10)).toBe(false);
+    await check(eq("d"), 10, 50);
+    expect(stats.wrong("i", eq("d"), 10)).toBe(true);
+  });
+});
+
 describe.skipIf(!process.env.TEST_POSTGRES_URL)("postgres: a filter on a field with an index of its own", () => {
   const url = process.env.TEST_POSTGRES_URL!;
   const DOCS = 40_000;
@@ -86,11 +139,20 @@ describe.skipIf(!process.env.TEST_POSTGRES_URL)("postgres: a filter on a field w
   type Server = { driver: PostgresDriver; runtime: Runtime; sent: [string, unknown[]][] };
   let on: Server;
   let off: Server;
+  /** Makes each query take this much longer. */
+  let slower = 0;
 
   const watch = (driver: PostgresDriver, runtime: Runtime): Server => {
     const sent: Server["sent"] = [];
     const read = driver.read.bind(driver);
-    driver.read = ((fn: any) => read((tx) => fn({ ...tx, all: (sql: string, params: unknown[]) => (/ FROM documents /.test(sql) && sent.push([sql, params]), tx.all(sql, params)) }))) as typeof driver.read;
+    const all = async (tx: Exec, sql: string, params: unknown[]) => {
+      if (/^SELECT id, ct, doc, /.test(sql)) {
+        sent.push([sql, params]);
+        await Bun.sleep(slower);
+      }
+      return tx.all(sql, params);
+    };
+    driver.read = ((fn: any) => read((tx) => fn({ ...tx, all: (sql: string, params: unknown[]) => all(tx, sql, params) }))) as typeof driver.read;
     return { driver, runtime, sent };
   };
   const second = async () => {
@@ -145,6 +207,10 @@ describe.skipIf(!process.env.TEST_POSTGRES_URL)("postgres: a filter on a field w
     }
   });
 
+  const analyze = async () => {
+    await on.driver.write((tx) => tx.run("ANALYZE documents"));
+    await on.driver.dialect.indexStats!.load();
+  };
   const same = async (q: typeof build) => {
     const [a, b] = [await run(on, q), await run(off, q)];
     expect(a).toEqual(b);
@@ -158,7 +224,7 @@ describe.skipIf(!process.env.TEST_POSTGRES_URL)("postgres: a filter on a field w
   });
 
   test("the index asked for is read when it finds few documents and the filter's has many", async () => {
-    await on.driver.optimize();
+    await analyze();
     for (const q of [
       (db: any) => owned(db).filter({ status: "done" }).collect(),
       (db: any) => owned(db).filter({ status: "done" }).order("desc").take(5),
@@ -199,6 +265,34 @@ describe.skipIf(!process.env.TEST_POSTGRES_URL)("postgres: a filter on a field w
     expect(on.sent[0]![0]).not.toContain("DESC LIMIT 1)");
   });
 
+  test("when a value turns out to have many documents, Postgres decides until ANALYZE has run again", async () => {
+    const { indexStats } = on.driver.dialect;
+    const odd = (owner: string) => (db: any) => owned(db, "tasks", owner).filter({ status: "odd" }).collect();
+    const ranged = (from: number) => (db: any) => db.query("tasks").withIndex("by_score", (q: any) => q.gt("score", from)).filter({ status: "odd" }).collect();
+    expect(await same(odd("u8"))).toBe(false);
+    // A tenth of the documents, which Postgres doesn't run ANALYZE for.
+    const moved = "id IN (SELECT 'tasks' || i FROM generate_series(1, 4000) i)";
+    await on.driver.write((tx) => tx.run(`UPDATE documents SET doc = doc || '{"owner": "u8", "score": 50000}' WHERE ${moved}`));
+    /** Whether the SQL is as it was once a slow query had its documents counted. */
+    const asked = async (q: typeof build) => {
+      slower = 10;
+      await run(on, q);
+      slower = 0;
+      for (let i = 0; i < 100 && !(await same(q)); i++) await Bun.sleep(10);
+      return same(q);
+    };
+    expect(await asked(odd("u10"))).toBe(false); // slow, but not because of many
+    expect(await asked(odd("u8"))).toBe(true);
+    expect(await same(odd("u9"))).toBe(false); // only that value
+    expect(await asked(ranged(45_000))).toBe(true);
+    expect(await same(ranged(45_001))).toBe(true); // any start of the range
+    await indexStats!.load(); // the same numbers
+    expect(await same(odd("u8"))).toBe(true);
+    await analyze();
+    expect(await same(odd("u8"))).toBe(true); // now they say so
+    expect(await same(odd("u9"))).toBe(false);
+  }, 30_000);
+
   test("numbers from before many changes don't count", async () => {
     const q = (db: any) => owned(db).filter({ status: "done" }).collect();
     expect(await same(q)).toBe(false);
@@ -212,7 +306,7 @@ describe.skipIf(!process.env.TEST_POSTGRES_URL)("postgres: a filter on a field w
     } finally {
       await db.close();
     }
-    await on.driver.optimize();
+    await analyze();
     expect(await same(q)).toBe(false);
   }, 30_000);
 });

@@ -3,7 +3,8 @@
 // of the documents for any `=` and a third for any `>`. So with conditions on two indexes it can't tell which leaves few
 // documents, and may go through hundreds of thousands. This reads the numbers, for QueryImpl to do that where they're clear.
 //
-// They may be old, or wrong about a value, so they only ever decide how a query is written, never what it finds.
+// They may be old, or wrong about a value, so they only ever decide how a query is written, never what it finds. And when a
+// query that was to find few documents takes long, those are counted, and the numbers no longer believed if there are many.
 
 import type { Exec } from "./driver";
 import { unguardedNow } from "./guard";
@@ -17,6 +18,7 @@ const EVERY_MS = 60_000;
 const MIN_ROWS = 1000;
 /** Autovacuum runs ANALYZE after changes to a tenth of the documents. With this many, it doesn't, and nothing is certain. */
 const MAX_CHANGED = 0.3;
+const MAX_COUNTED = 1000;
 
 const COLUMNS =
   "SELECT c.relname AS name, pg_get_indexdef(c.oid, a.attnum::int, true) AS field, c.reltuples::float8 AS rows, s.null_frac::float8 AS nulls, " +
@@ -26,11 +28,16 @@ const COLUMNS =
   "JOIN pg_namespace ns ON ns.oid = c.relnamespace JOIN pg_attribute a ON a.attrelid = c.oid " +
   "JOIN pg_stats s ON s.schemaname = ns.nspname AND s.tablename = c.relname AND s.attname = a.attname " +
   `WHERE t.oid = 'documents'::regclass AND c.relname LIKE 'cl\\_%' AND c.reltuples >= ${MIN_ROWS} ` +
-  `AND pg_stat_get_mod_since_analyze(t.oid) <= t.reltuples * ${MAX_CHANGED}`;
+  `AND pg_stat_get_mod_since_analyze(t.oid) <= t.reltuples * ${MAX_CHANGED} ORDER BY c.relname, a.attnum`;
 
 export class IndexStats {
   private columns = new Map<string, Column>();
   private next = 0;
+  /** A hash of what the columns were made from: the same until ANALYZE runs again. */
+  private from = "";
+  /** For conditions that check() counted for: how many documents they found, up to one more than `most`. */
+  private counted = new Map<string, { found: number; most: number }>();
+  private counting = false;
 
   constructor(private readonly read: (fn: (tx: Exec) => Promise<void>) => Promise<void>) {}
 
@@ -64,13 +71,45 @@ export class IndexStats {
     return Math.max(sum, 1 / rows);
   }
 
+  /** How many documents an index has that part() knows this field of. */
+  rows(index: string, field: string): number {
+    return this.columns.get(`${index} ${field}`)?.rows ?? 0;
+  }
+
+  /** Whether these conditions were found to meet more than `most` documents, although the numbers say they don't. */
+  wrong(index: string, conds: Condition[], most: number): boolean {
+    return (this.counted.get(countedAs(index, conds))?.found ?? 0) > most;
+  }
+
+  /**
+   * Has `count` find that out, in the background and one at a time. If it's so, that holds until ANALYZE has run again.
+   * If not, it can change with every write, and is asked again after a while.
+   */
+  check(index: string, conds: Condition[], most: number, count: (tx: Exec) => Promise<number>) {
+    const key = countedAs(index, conds);
+    const before = this.counted.get(key);
+    if (this.counting || (before && before.most >= most)) return;
+    this.counting = true;
+    const from = this.from;
+    void this.read(async (tx) => {
+      const found = await count(tx);
+      if (this.counted.size >= MAX_COUNTED) this.counted.clear();
+      if (from === this.from) this.counted.set(key, { found, most });
+    })
+      .catch(() => {})
+      .finally(() => (this.counting = false));
+  }
+
   /** Never throws. Without numbers, Postgres decides alone. */
   async load(): Promise<void> {
     this.next = unguardedNow() + EVERY_MS;
     const columns = new Map<string, Column>();
+    let from = "";
     try {
       await this.read(async (tx) => {
-        for (const row of await tx.all(COLUMNS)) {
+        const rows = await tx.all(COLUMNS);
+        from = String(Bun.hash(JSON.stringify(rows)));
+        for (const row of rows) {
           // (doc -> 'address'::text) -> 'city'::text
           const field = [...(row.field as string).matchAll(/'([^']*)'::text/g)].map((m) => m[1]).join(".");
           if (field) columns.set(`${row.name} ${field}`, toColumn(row));
@@ -80,8 +119,14 @@ export class IndexStats {
       columns.clear();
     }
     this.columns = columns;
+    if (from !== this.from) this.counted.clear();
+    else for (const [key, { found, most }] of this.counted) if (found <= most) this.counted.delete(key);
+    this.from = from;
   }
 }
+
+/** Ranges of an index count as one: what they start from is often the time, and never the same. */
+const countedAs = (index: string, conds: Condition[]) => JSON.stringify([index, ...conds.map(({ op, value }) => (op === "eq" ? value : op))]);
 
 /** The part of the values below `x`, as if those between two bounds were spread evenly. */
 function below(bounds: number[], x: number): number {

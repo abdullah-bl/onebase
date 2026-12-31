@@ -247,6 +247,7 @@ for (const D of DRIVERS) describe(`${D.name}: presence`, () => {
       await runtime.adminWrite(async (db) => db.delete((await db.query("here.presence").withIndex("by_session", (q: any) => q.eq("sessionId", sessionId)).unique())!._id));
       await change("beats", sessionId, { checkDue: Date.now() - 1 });
     }
+    await Bun.sleep(2); // beats are told apart by the millisecond they were made in
     await runtime.runMutation("admin:heartbeat", { room: "lobby", user: "back", sessionId: "back" });
     await own("refresh");
     expect((await list("lobby")).map((e) => e.user)).toEqual(["back"]);

@@ -150,7 +150,7 @@ const REPEATED: Record<string, Record<string, string>> = {
     track: "6b72ffe4", "CallLog.add": "dc6585f4", "CallLog.measure": "7b559ef6", "TimeRing.add": "d7c24531", SLOW_MS: "4d759c4d",
   },
   "engine/catalog.ts": {
-    tableMount: "3b176c04", validatesTable: "3bcf870d", "TableScope.table": "ef89e4fb", "TableScope.owns": "cc13be7", indexIdent: "81b09f49",
+    tableMount: "3b176c04", validatesTable: "3bcf870d", "TableScope.table": "ef89e4fb", "TableScope.owns": "cc13be7", indexIdent: "af8e2852",
   },
   "engine/code.ts": {
     lookupFunction: "610e71d5", lookupRoute: "6de688a1",

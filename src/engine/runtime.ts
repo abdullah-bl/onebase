@@ -395,7 +395,7 @@ type TxState = {
   hookCursors: Map<string, number>;
 };
 
-/** Commit broadcasts take up to this many bytes on Postgres (NOTIFY caps payloads at 8000), and characters elsewhere. A commit that needs more: see largeCommit(). */
+/** Commit broadcasts take up to this many bytes: Postgres refuses a NOTIFY of 8000, and the write with it. A commit that needs more: see largeCommit(). */
 const MAX_BROADCAST = 7000;
 /** A commit with more writes than this, or that needs more messages, only lists its tables. */
 const MAX_TOLD = 200;
@@ -621,7 +621,7 @@ export class Runtime {
     if (this.driver.shared && this.driver.subscribe) {
       await this.driver.subscribe(
         (message) => void this.onRemoteCommit(message),
-        () => void this.notifyCommit({ tables: Object.keys(this.catalog?.tables ?? {}), missed: true }),
+        () => void this.afterMissed(),
       );
       // A deploy that committed before we were listening was never announced to us.
       await this.syncDeployment();
@@ -1514,11 +1514,23 @@ export class Runtime {
     }
     if (parsed.o === this.instanceId) return;
     if (parsed.d) return this.onRemoteDeploy(parsed.d);
-    if (parsed.e) return void this.refreshEnv().catch((err) => this.log.error(`Couldn't apply environment variables from another instance: ${err instanceof Error ? err.message : String(err)}`));
+    if (parsed.e) return void this.refreshOthersEnv();
     if (parsed.s) this.pokeScheduler();
     if (parsed.r?.length) this.notifyRevoked(parsed.r);
     const writes = parsed.w ?? parsed.c;
     if (writes || parsed.t) await this.notifyCommit(writes ? { writes } : { tables: parsed.t ?? [] });
+  }
+
+  private refreshOthersEnv() {
+    return this.refreshEnv().catch((err) => this.log.error(`Couldn't apply environment variables from another instance: ${err instanceof Error ? err.message : String(err)}`));
+  }
+
+  /** Catches up with whatever other instances said while nobody could hear it here (sessions are checked every minute anyway). */
+  private async afterMissed() {
+    this.pokeScheduler();
+    void this.refreshOthersEnv();
+    void this.syncDeployment();
+    await this.notifyCommit({ tables: Object.keys(this.catalog?.tables ?? {}), missed: true });
   }
 
   /** Calls `listener` with the ids of auth sessions that end (sign-out here or on another instance). */
@@ -2682,8 +2694,7 @@ export class Runtime {
     for (let i = 0; i < state.revoked.length; i += REVOKED_PER_MESSAGE) revoked.push(state.revoked.slice(i, i + REVOKED_PER_MESSAGE));
     const extra = { s: state.scheduled || undefined, r: revoked[0] };
     const full = JSON.stringify({ o: this.instanceId, w: state.writes, ...extra });
-    const size = this.driver.kind === "postgres" ? Buffer.byteLength(full) : full.length;
-    const commit = size <= MAX_BROADCAST ? [full] : this.largeCommit(state.writes, extra);
+    const commit = Buffer.byteLength(full) <= MAX_BROADCAST ? [full] : this.largeCommit(state.writes, extra);
     // Signing out a user with many sessions ends them all; the rest of the ids follow on their own.
     return [...commit, ...revoked.slice(1).map((r) => JSON.stringify({ o: this.instanceId, r }))];
   }
@@ -2845,7 +2856,7 @@ export class Runtime {
     this.cronRunner?.stop();
     this.scheduler.drain();
     const from = Date.now();
-    while (this.calls.active > 0 || this.scheduler.running > 0) {
+    while (this.calls.active > 0 || this.scheduler.busy) {
       if (Date.now() - from >= (this.calls.mutating > 0 ? ms : othersMs)) return false;
       await new Promise((r) => setTimeout(r, 20));
     }

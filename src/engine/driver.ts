@@ -10,6 +10,7 @@ import { CheckpointThread } from "./checkpoint";
 import { describeFullDisk, diskRoom, StorageFullError } from "./disk";
 import { MYSQL_ADDED_INDEXES, mysqlDialect, newId, postgresDialect, sqliteDialect, vector32, vectorDistanceCos, type Dialect } from "./dialect";
 import { alreadyFinished, unguardedFetch, unguardedNow } from "./guard";
+import { IndexStats } from "./index-stats";
 import { memoryGauge } from "./memory";
 import type { Logger } from "./runtime";
 import { copyDatabase, findDamage, LogBudget, snapshotOnThread } from "./snapshot";
@@ -1310,7 +1311,10 @@ class PgWrites {
 }
 
 export class PostgresDriver implements Driver {
-  readonly dialect = postgresDialect;
+  /** $ONEBASE_INDEX_STATS=off: Postgres alone decides which index a query reads. */
+  readonly dialect: Dialect = ["0", "false", "no", "off"].includes(process.env.ONEBASE_INDEX_STATS?.toLowerCase() ?? "")
+    ? postgresDialect
+    : { ...postgresDialect, indexStats: new IndexStats((fn) => this.read(fn)) };
   readonly kind = "postgres";
   readonly shared = true;
   /** $ONEBASE_SHARED_WRITES=off: one transaction per write, as before there were shared ones. */

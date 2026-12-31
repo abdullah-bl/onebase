@@ -457,6 +457,13 @@ const allOf = (...parts: Part[]): Part => ({
   params: parts.flatMap((p) => p.params),
 });
 
+/** Up to this part of a table is few documents: an index that finds more isn't sure to be the best way. */
+const FEW = 0.05;
+/** How many times more documents another index has to have for Postgres not to be offered it. */
+const MANY_TIMES = 4;
+/** A query that was to find few documents and took longer than this may have found many. */
+const SLOW_MS = 5;
+
 /** Postgres reads at most this many stretches of an index apart: each may read a whole page, and takes time to plan. */
 const MAX_APART = 16;
 
@@ -793,9 +800,68 @@ class QueryImpl {
     const { dialect: d } = this.db;
     const [cond, ...more] = this.rangeConds;
     if (d.name !== "postgres" || !cond || more.length || cond.op === "eq" || systemKind(cond.field)) return [];
+    // For this much, reading the table is as good or better.
+    if ((d.indexStats?.part(indexIdent("cl", this.table, this.indexName!), cond.field, [cond]) ?? 0) > 0.07) return [];
     const col = d.field(cond.field);
     const [op, dir] = cond.op.startsWith("g") ? ["<=", "DESC"] : [">=", "ASC"];
     return [`${col} ${op} (SELECT ${col} FROM documents WHERE tbl = ${tableLiteral(this.table)} AND ${col} IS NOT NULL ORDER BY ${col} ${dir} LIMIT 1)`];
+  }
+
+  /**
+   * For Postgres, which can't tell what a condition leaves (see index-stats.ts): the fields whose .filter() it shouldn't look
+   * up in an index of theirs. That's when .withIndex() finds few documents, and those indexes have many times more to go
+   * through. Null when that isn't certain for every index it could take: then it decides alone. `most`: with more documents
+   * than that, it wouldn't have been so.
+   */
+  private filtersAside(): { fields: Set<string>; index: string; most: number } | null {
+    const { indexStats: stats } = this.db.dialect;
+    if (!stats || !this.indexName || !this.rangeConds.length || !this.filters.length || this.sortField) return null;
+    const conditions = this.filters.flatMap(conditionsIn);
+    const conds = [...this.rangeConds, ...conditions.flatMap(asCond)];
+    const others = this.db.indexesOf(this.table).filter((i) => i.name !== this.indexName && !this.rangeConds.some((c) => c.field === i.fields[0]));
+    const leads = (f: string) => systemKind(f) !== null || others.some((i) => i.fields[0] === f);
+    if (!conditions.flatMap(comparedFields).some(leads)) return null;
+    if (conds.some((c) => systemKind(c.field)) || conditions.some((e) => !asCond(e).length && comparedFields(e).some(leads))) return null;
+    /** The part of an index that these conditions, on its first fields, leave to go through. */
+    const part = (name: string, fields: string[], conds: Cond[]) => {
+      let left = 1;
+      for (const field of fields) {
+        const on = conds.filter((c) => c.field === field);
+        if (!on.length) break;
+        const met = stats.part(indexIdent("cl", this.table, name), field, on);
+        if (met === null) return null;
+        left *= met;
+        if (!on.some((c) => c.op === "eq")) break;
+      }
+      return left;
+    };
+    const own = part(this.indexName, this.indexFields, this.rangeConds);
+    if (own === null || own > FEW) return null;
+    const aside = new Set<string>();
+    const keep = new Set<string>();
+    let most = FEW;
+    for (const { name, fields } of others) {
+      if (!conds.some((c) => c.field === fields[0])) continue;
+      const left = part(name, fields, conds);
+      if (left === null) return null;
+      if (left < own * MANY_TIMES) keep.add(fields[0]!);
+      else {
+        aside.add(fields[0]!);
+        most = Math.min(most, left / MANY_TIMES);
+      }
+    }
+    for (const field of keep) aside.delete(field);
+    const index = indexIdent("cl", this.table, this.indexName);
+    most = Math.ceil(most * stats.rows(index, this.indexFields[0]!));
+    return aside.size && !stats.wrong(index, this.rangeConds, most) ? { fields: aside, index, most } : null;
+  }
+
+  /** After a query that took long: has Postgres count, in the background, whether .withIndex() finds as few documents as it should. */
+  private checkFound({ index, most }: { index: string; most: number }) {
+    const params: unknown[] = [];
+    const conds = [`tbl = ${tableLiteral(this.table)}`, ...this.rangeConds.map((c) => this.condSql(c, params)), ...this.otherEnd()];
+    const sql = `SELECT COUNT(*) AS n FROM (SELECT 1 FROM documents WHERE ${conds.join(" AND ")} LIMIT ${most + 1}) AS found`;
+    this.db.dialect.indexStats!.check(index, this.rangeConds, most, async (tx) => Number((await tx.all(sql, params))[0]!.n));
   }
 
   /** `skip`: leaves out as many documents from the start, instead of those up to a cursor. `later`: more of a query that ran already. */
@@ -812,7 +878,12 @@ class QueryImpl {
     }
     if (opts.limit === undefined) where.push(...this.otherEnd());
     const compiler = new ExprCompiler(d, params);
-    for (const f of this.filters) where.push(compiler.bool(f));
+    const aside = this.filtersAside();
+    for (const f of this.filters) {
+      if (!aside) where.push(compiler.bool(f));
+      // Written like this, Postgres can't look it up in an index.
+      else for (const e of conditionsIn(f)) where.push(aside.fields.has(asCond(e)[0]?.field ?? "") ? `COALESCE(${compiler.bool(e)}, FALSE)` : compiler.bool(e));
+    }
 
     const keys = this.keys().map((k, i) => ({ ...k, alias: `k${i}` }));
     const select = keys.map((k) => `${k.sql} AS ${k.alias}`).join(", ");
@@ -898,7 +969,9 @@ class QueryImpl {
     // Looked up by a field, the index leaves few documents for the filter: nothing to warn about. Awaited all the same, so
     // that every read takes as many turns: reads side by side end in the order they began.
     await this.db.checkPlan(sql, params, this.table, opts.later || index?.fields.length ? [] : this.filters);
+    const began = aside ? unguardedNow() : 0;
     const raw = await this.rows(sql, params, index?.name, choose);
+    if (aside && unguardedNow() - began > SLOW_MS) this.checkFound(aside);
     const docs = raw.map((row) => ({ _id: row.id, _creationTime: Number(row.ct), ...d.parseDoc(row.doc) }) as Doc);
     // Only the last row's key is ever needed (for a cursor or the read window), so keys are decoded
     // on demand rather than for every row: a full scan would otherwise build one array per document.

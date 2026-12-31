@@ -87,6 +87,16 @@ export function getPath(doc: Record<string, unknown>, path: string): unknown {
   return cur;
 }
 
+/** What Postgres finds at a path, undefined if nothing: unlike getPath(), no `length` of an array and no `constructor`. */
+function storedAt(doc: Record<string, unknown>, path: string): unknown {
+  let cur: any = doc;
+  for (const part of path.split(".")) {
+    if (cur === null || typeof cur !== "object" || Array.isArray(cur) || !Object.hasOwn(cur, part)) return undefined;
+    cur = cur[part];
+  }
+  return cur;
+}
+
 function sameValue(a: unknown, b: unknown): boolean {
   if (a === b) return true;
   if ((a === undefined || a === null) && (b === undefined || b === null)) return true;
@@ -886,7 +896,11 @@ class QueryImpl {
     }
 
     const keys = this.keys().map((k, i) => ({ ...k, alias: `k${i}` }));
-    const select = keys.map((k) => `${k.sql} AS ${k.alias}`).join(", ");
+    // On Postgres, keyAt() finds these in the document. As columns, it would unpack every large document that matches for them
+    // before it sorts, also those past the LIMIT. Only where the parts of a UNION ALL are sorted by them they have to be columns.
+    const inDoc = (k: Key) => d.name === "postgres" && k.kind === "json";
+    const columns = (of: typeof keys) => of.map((k) => `${k.sql} AS ${k.alias}`).join(", ");
+    const select = columns(keys.filter((k) => !inDoc(k)));
     // A field pinned by q.eq() is the same in every row, so it can't change the order; leaving it
     // out lets the planner read the index in order (with it SQLite sorts the rows instead).
     const pinned = new Set(this.rangeConds.filter((c) => c.op === "eq").map((c) => c.field));
@@ -923,15 +937,15 @@ class QueryImpl {
     const inOrder = (by: "sql" | "alias", fixed = 0) => ` ORDER BY ${ordering.slice(fixed).map((k) => `${k[by]} ${dir}`).join(", ")}`;
     const sorted = (by: "sql" | "alias", fixed = 0) =>
       `${inOrder(by, fixed)}${limit === undefined ? "" : ` LIMIT ${Math.floor(limit)}${skip ? ` OFFSET ${skip}` : ""}`}`;
-    const rows = (range?: Part) =>
-      `SELECT id, ct, doc, ${select} FROM documents WHERE ${[...where, ...(range ? [range.sql] : [])].join(" AND ")}${sorted("sql", range?.fixed)}`;
+    const rows = (range?: Part, selected = select) =>
+      `SELECT id, ct, doc, ${selected} FROM documents WHERE ${[...where, ...(range ? [range.sql] : [])].join(" AND ")}${sorted("sql", range?.fixed)}`;
     let sql: string;
     if (ranges.length > 1 && d.name !== "mysql") {
       const each = [...params];
       params.splice(0, params.length, ...ranges.flatMap((r) => [...each, ...r.params]));
       if (d.name === "postgres") {
         // Given an OR, Postgres reads the index from its start on every page. Read apart, each range starts at its key.
-        sql = `SELECT * FROM (${ranges.map((r) => `(${rows(r)})`).join(" UNION ALL ")}) AS ranges${sorted("alias")}`;
+        sql = `SELECT * FROM (${ranges.map((r) => `(${rows(r, columns(keys))})`).join(" UNION ALL ")}) AS ranges${sorted("alias")}`;
       } else {
         // SQLite answers a UNION ALL one part after the other and stops at the LIMIT, so stretches past the end of the
         // page aren't read. The LIMIT in each part keeps its ORDER BY, which SQLite may drop from a subquery without one.
@@ -950,7 +964,7 @@ class QueryImpl {
       // Sorted by every key: Postgres knows that = leaves a field one value, but not that IS NULL does.
       const inOrder = `ORDER BY ${keys.map((k) => `${k.sql} ${dir}`).join(", ")} LIMIT ${Math.floor(limit!)}`;
       const apart = picks.flatMap((pick) =>
-        stretches.map((r) => `(SELECT id, ct, doc, ${select} FROM documents WHERE ${[...where.map((w) => pick.get(w) ?? w), r.sql].filter(Boolean).join(" AND ")} ${inOrder})`),
+        stretches.map((r) => `(SELECT id, ct, doc, ${columns(keys)} FROM documents WHERE ${[...where.map((w) => pick.get(w) ?? w), r.sql].filter(Boolean).join(" AND ")} ${inOrder})`),
       );
       sql = `SELECT * FROM (${apart.join(" UNION ALL ")}) AS ranges${sorted("alias")}`;
       params.splice(0, params.length, ...picks.flatMap(() => stretches.flatMap((r) => [...shared, ...r.params])));
@@ -978,6 +992,7 @@ class QueryImpl {
     const keyAt = (i: number): unknown[] => {
       if (this.sortField) return ["search", skip + i + 1];
       return keys.map((k) => {
+        if (inDoc(k)) return storedAt(docs[i]!, k.field!);
         const value = raw[i]![k.alias];
         if (k.kind === "ct") return Number(value);
         // Databases sort a missing field apart from a JSON null, but drivers return null for both.

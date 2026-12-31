@@ -173,36 +173,8 @@ server sends whole results to every client.
 | `POST /api/auth/signin`, `/api/auth/signout` | built-in auth: see [Auth](./auth.md#http-api) |
 | `GET /api/storage/<id>` | file downloads |
 
-`Authorization: Bearer <token>` authenticates any request except `POST /api/first`. `429` responses carry a
+`Authorization: Bearer <token>` authenticates any request. `429` responses carry a
 `Retry-After` header — the server's `--rate-limit`.
-
-### First results while connecting (optional)
-
-A page has an HTTP connection to the server before its WebSocket is open, so its first results can
-come over that one, a round trip or two earlier:
-
-```
-POST /api/first
-{ "token": "ob_s_..." | null, "subs": [{ "id": 1, "path": "messages:list", "args": {} }] }
-```
-
-The answer is `application/x-ndjson`: the messages the WebSocket would send, one per line, each as
-soon as it's ready. First `auth`, then an `update` per query. A token that isn't accepted gets
-`{ "type": "auth", "ok": false }` and nothing else. A query that fails has no line.
-
-- At most 100 queries and 64 KB, with a `Content-Length`. The token is in the body and any
-  `Content-Type` will do, so browsers send no preflight request.
-- Subscribe on the WebSocket as always. To never replace a result by an older one, subscribe to a
-  query only after its line has arrived, or ignore the line. A result with a `tag` can be named in
-  `have`.
-- What the WebSocket says about the token and about errors decides.
-- Ask only a server that has said it answers: its `auth` message on the WebSocket has `"first": true`.
-  Remember that for the next page. To learn it while signed out, send `auth` with a `null` token.
-- With `--rate-limit`, a query counts once, here and on the WebSocket together, if the same address
-  subscribes to it as the same user within 15 seconds. Queries whose results can't be reused
-  (they read the clock, or the database is Postgres) have no line then, so that they don't run twice.
-- The server may refuse at any time, with `429` over the limit and `503` when it's busy: at most 20
-  of these at once for one address, 200 in all, and 10 seconds for each. Go on with the WebSocket.
 
 ## Offline support (a client convention, not a protocol feature)
 

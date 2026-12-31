@@ -711,7 +711,6 @@ async function boot(deployment: string | null, pushed?: Uint8Array) {
     runtime,
     maxBodyBytes: maxBody,
     memoryUse: null, // the Blood half looks after that
-    firstMs: 0, // no /api/first: the limit on calls is in the Blood half, and wouldn't count its queries
     clientBundle: clientBundle(),
     assets: (path) => (runtime.deployment?.assets ? deployments.serveAsset(runtime.deployment.assets, path) : (folder?.(path) ?? null)),
     trustProxy: options.hops,

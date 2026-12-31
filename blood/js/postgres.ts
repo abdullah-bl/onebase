@@ -99,8 +99,9 @@ function parameter(value: unknown): string | null {
   return typeof value === "object" ? JSON.stringify(value) : String(value);
 }
 
-/** Another server touched the same rows: the transaction has to be done again. */
-export const isConflict = (err: unknown) => (err as PostgresError)?.errno === "40001" || (err as PostgresError)?.errno === "40P01";
+/** Another server touched the same rows, or didn't let this one have its turn: the transaction has to be done again. */
+const CONFLICTS = ["40001", "40P01", "55P03"];
+export const isConflict = (err: unknown) => CONFLICTS.includes((err as PostgresError)?.errno as string);
 
 export class Connection {
   number = 0;

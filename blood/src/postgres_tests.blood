@@ -84,8 +84,41 @@ test "after a failure with nothing behind it, the server is told to go on" {
         // A ROLLBACK that comes before anybody knows of the failure must be heard as well.
         let d = fresh(1, .Open)
         ask(mut d, 0, "INSERT 1", 1)?
+        ask(mut d, 0, "ROLLBACK", 2)?
+        assert syncs(d) == 2 && d.asked[0].synced && d.asked[1].synced
+    }
+}
+
+test "ROLLBACK TO doesn't bring back a transaction in which something failed that nobody waited for" {
+    provide { onebase.engine.Js } {
+        // Nobody knows of it yet: the server skips it, and COMMIT too.
+        let c = fresh(1, .Open)
+        ask(mut c, 0, "UPDATE", 1)?
+        ask(mut c, 0, "ROLLBACK TO one", 2)?
+        ask(mut c, -7, "COMMIT", 3)?
+        assert syncs(c) == 1 && c.asked[2].synced
+        assert hear(mut c, 'E', WRONG, 0) is .None
+        assert c.first == 2 && !c.spoiled.is_empty()
+        // It has been heard of: right after the failure, and once the server goes on.
+        let d = fresh(1, .Open)
+        ask(mut d, 0, "UPDATE", 1)?
+        assert hear(mut d, 'E', WRONG, 0) is .None
+        let sent = d.tx.len()
         ask(mut d, 0, "ROLLBACK TO one", 2)?
-        assert syncs(d) == 1 && d.asked[0].synced && !d.asked[1].synced
+        assert d.tx.len() == sent && d.asked.len() == 1
+        assert hear(mut d, 'Z', b"E", 0) is .None
+        ask(mut d, 0, "ROLLBACK TO one", 2)?
+        assert d.tx.len() == sent
+        ask(mut d, 0, "ROLLBACK", 3)?
+        assert d.tx.len() > sent
+        // After one that somebody waited for it's what they want.
+        let e = fresh(1, .Open)
+        ask(mut e, -7, "SELECT", 1)?
+        assert hear(mut e, 'E', WRONG, 0) is .None
+        assert hear(mut e, 'Z', b"E", 0) is .None
+        let before = e.tx.len()
+        ask(mut e, 0, "ROLLBACK TO one", 2)?
+        assert e.tx.len() > before
     }
 }
 

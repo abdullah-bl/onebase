@@ -36,8 +36,15 @@ const GROUP_MS = 50;
 const POINTS = 64;
 /** What a job for later is in took(). */
 const JOB = 11;
-/** As often as onebase tries again when another server touched the same rows. */
-const ATTEMPTS = 8;
+/** As often as onebase tries when another server touches the same rows. */
+const ATTEMPTS = 20;
+/**
+ * After so many, a transaction asks for its turn: each holds a lock on this table that others can share, and now it wants that alone.
+ * As in driver.ts, so servers of both kinds wait for each other. Not every time: somebody may hold it for longer than this waits.
+ */
+const LOSES = 3;
+const TURN = ["SET LOCAL lock_timeout = '250ms'", "LOCK TABLE _meta IN EXCLUSIVE MODE", "SET LOCAL lock_timeout TO DEFAULT"];
+const NO_TURN = ["LOCK TABLE _meta IN ROW SHARE MODE"];
 
 /** A client's mutation that the engine tries: see attempt() in call.c. */
 export type Try = {
@@ -166,6 +173,10 @@ export class Writes {
     this.held = null;
   }
 
+  private get inTurn() {
+    return this.attempts >= LOSES && this.attempts % 2 === LOSES % 2;
+  }
+
   private async group() {
     try {
       this.on = await this.pool.take();
@@ -222,7 +233,7 @@ export class Writes {
       for (const w of waiting) w.careful = true; // to find out which of them it was, and for the app to see where it failed
     }
     this.queue.unshift(...waiting);
-    if (this.attempts) await new Promise((resolve) => setTimeout(resolve, Math.random() * 10 * 2 ** (this.attempts - 1)));
+    if (this.attempts && !this.inTurn) await new Promise((resolve) => setTimeout(resolve, Math.random() * 10 * 2 ** Math.min(6, this.attempts - 1)));
   }
 
   /** Runs writes in a transaction and saves it. If that didn't work, `on.broken` says why, and `done` has all that were in it. */
@@ -240,7 +251,8 @@ export class Writes {
       if (!alone && (this.queue[0]!.careful || this.done[0]!.careful)) break;
       let w = this.queue.shift()!;
       if (!open) {
-        on.tell("BEGIN ISOLATION LEVEL SERIALIZABLE", [], w.seconds);
+        // The lock comes before the first query, which is what decides how recent the data is that it sees.
+        for (const sql of ["BEGIN ISOLATION LEVEL SERIALIZABLE", ...(this.inTurn ? TURN : NO_TURN)]) on.tell(sql, [], w.seconds);
         last = this.added;
         open = true;
         held = null;
@@ -293,9 +305,13 @@ export class Writes {
       if (hooks.isDeploy(w.context)) break; // those after it would write without knowing the new indexes
     }
     if (!open || on.broken) return;
-    this.saving = true;
     const limits = this.done.map((w) => w.seconds);
     const seconds = limits.includes(0) ? 0 : Math.max(...limits);
+    // One that was stopped may have left questions. Their answers can say that something before them failed, which going back to its
+    // savepoint has hidden from COMMIT.
+    if (on.asked) await on.query("SELECT 1", [], seconds).catch(() => {});
+    if (on.broken) return;
+    this.saving = true;
     try {
       held?.last(seconds);
       await on.query("COMMIT", [], seconds);

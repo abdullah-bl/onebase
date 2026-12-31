@@ -8,7 +8,7 @@ import { createAdmin, loadAdminKey, type DashboardAssets } from "../../src/engin
 import { AuthError, identityFor, sha256 } from "../../src/engine/auth";
 import { reasonOf } from "../../src/engine/calllog";
 import { indexIdent } from "../../src/engine/catalog";
-import { getPath, OnebaseError, type ReadRange, type ReadSet, type Write } from "../../src/engine/database";
+import { isCut, getPath, OnebaseError, type ReadRange, type ReadSet, type Write } from "../../src/engine/database";
 import * as deployments from "../../src/engine/deployments";
 import { EnvVars } from "../../src/engine/env-vars";
 import { LocalBlobs, parseS3Url, S3Blobs, type BlobBackend } from "../../src/engine/files";
@@ -581,6 +581,9 @@ function readKeys(reads: ReadSet): string[] {
   return [...keys];
 }
 
+/** Whether another server has left out what's in an index, for being too long: see shortWrite() in database.ts. Then nobody can say what read it. */
+const hides = (write: Write) => !!write.cut && indexesOf(write.table).some(({ fields }) => fields.some((f) => isCut(write, f)));
+
 let written: Write[] = [];
 /** Without the gaps that onebase leaves in the list when nested mutations side by side fail in the order they began. */
 function wrote(writes: Write[]) {
@@ -760,7 +763,7 @@ async function boot(deployment: string | null, pushed?: Uint8Array) {
   rehearseInside();
   await runtime.init();
   // Another server may say only which tables it wrote to.
-  runtime.onCommit(Object.assign(async ({ writes }: { writes?: Write[] }) => (writes ? wrote(writes) : changedAnywhere()), { idle: () => true }));
+  runtime.onCommit(Object.assign(async ({ writes }: { writes?: Write[] }) => (writes && !writes.some(hides) ? wrote(writes) : changedAnywhere()), { idle: () => true }));
   runtime.onSessionsRevoked((ids) => emit({ revoked: ids }));
   // So that a job stopped by a limit is known by itself, and not taken for others.
   const scheduler = (runtime as any).scheduler;

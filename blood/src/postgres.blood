@@ -295,6 +295,11 @@ priv fn Asked.text(mut a: Asked) -> (u64, u64) {
 }
 priv fn signed(n: u32) -> i32 { if n < 0x8000_0000 { n.to_i32() } else { (n.to_i64() - 0x1_0000_0000).to_i32() } }
 
+/// Whether something that nobody waited for has failed in the open transaction.
+priv fn unheard(c: Conn) -> bool {
+    !c.spoiled.is_empty() || (c.first < c.asked.len() && c.done && !c.fine && c.asked[c.first].id == 0)
+}
+
 /// Sends a query, without waiting for those before it. What nobody waits for isn't followed by a sync: after a failure, what
 /// comes next would fail anyway, and Postgres answers it all at once.
 priv fn send(mut c: Conn, id: i64, mut a: Asked, now: u64) fails { pg.Error, std.Malformed } {
@@ -307,8 +312,10 @@ priv fn send(mut c: Conn, id: i64, mut a: Asked, now: u64) fails { pg.Error, std
     let sql = a.bytes.view_range(from, to)
     let undo = std.bytes.starts_with(sql, b"ROLLBACK")
     let kind: Kind = if std.bytes.eq(sql, b"COMMIT") { .Commit } else if undo && sql.len() == 8 { .Rollback } else { .Other }
-    // It has to be heard, also if something before it failed.
-    if undo { sync(mut c) }
+    // It has to be heard, also if something before it failed. A ROLLBACK TO mustn't be then: it would bring the transaction back to
+    // life, and what comes next would be saved, although whoever asks for that hears that it failed, and does it all again.
+    if kind == .Rollback { sync(mut c) }
+    if undo && kind == .Other && id == 0 && unheard(c) { return }
 
     let called = if name >= 0 { "s$name" } else { "" }
     if name < 0 || new { pg.encode_parse(called, std.bytes.to_str(sql)?, [], mut c.tx)? }

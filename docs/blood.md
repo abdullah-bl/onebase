@@ -105,7 +105,7 @@ Your functions run in an engine **without a compiler**.
 - **A single client writing to Postgres** waits a little longer than with today's server: about 2.2 ms instead of 1.9 for an insert.
 - **MySQL, libSQL and Turso** stay with today's server.
 - **`Temporal`** is missing.
-- **On Postgres, a live query can show an old result** now and then: once in 140 runs of our hardest test. We don't know the cause yet.
+- **Up to onebase 0.4.2, don't run it beside another server on one Postgres database.** When both change the same document, a mutation that catches an error of another one can be saved twice, and live queries can show an old result. That's fixed from the next release on.
 - **It only runs on Linux,** with glibc 2.34 or newer (Debian 12, Ubuntu 22.04 or later). Alpine won't do.
 - **Cryptography in Blood is unaudited.** So passwords, signatures and encryption are left to libraries people trust, and HTTPS to a proxy in front.
 
@@ -141,9 +141,6 @@ Something behaves differently from today's server? That's a bug we want to know 
 
 ## What's left
 
-No date yet. Before it can take over:
-
-- The cause of old results in live queries on Postgres has to be found.
-- Blood itself has to settle down. It still changes from version to version.
+No date yet. Before it can take over, Blood itself has to settle down. It still changes from version to version.
 
 The details are in the repository: [how it's built, and every measurement](https://github.com/abdullah-bl/onebase/blob/main/blood/README.md), and [the migration list](https://github.com/abdullah-bl/onebase/blob/main/blood/MIGRATION.md).

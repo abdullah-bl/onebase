@@ -10,6 +10,7 @@ import { CheckpointThread } from "./checkpoint";
 import { describeFullDisk, diskRoom, StorageFullError } from "./disk";
 import { MYSQL_ADDED_INDEXES, mysqlDialect, newId, postgresDialect, sqliteDialect, vector32, vectorDistanceCos, type Dialect } from "./dialect";
 import { alreadyFinished, unguardedFetch, unguardedNow } from "./guard";
+import { IndexStats } from "./index-stats";
 import { memoryGauge } from "./memory";
 import type { Logger } from "./runtime";
 import { copyDatabase, findDamage, LogBudget, snapshotOnThread } from "./snapshot";
@@ -1307,7 +1308,10 @@ class PgWrites {
 }
 
 export class PostgresDriver implements Driver {
-  readonly dialect = postgresDialect;
+  /** $ONEBASE_INDEX_STATS=off: Postgres alone decides which index a query reads. */
+  readonly dialect: Dialect = ["0", "false", "no", "off"].includes(process.env.ONEBASE_INDEX_STATS?.toLowerCase() ?? "")
+    ? postgresDialect
+    : { ...postgresDialect, indexStats: new IndexStats((fn) => this.read(fn)) };
   readonly kind = "postgres";
   readonly shared = true;
   /** $ONEBASE_SHARED_WRITES=off: one transaction per write, as before there were shared ones. */
@@ -1349,6 +1353,21 @@ export class PostgresDriver implements Driver {
         await tx.unsafe(ddl);
       }
     });
+  }
+
+  /** Called after a deploy made indexes: Postgres knows nothing about those until ANALYZE runs, and by itself it does that only once enough changes. */
+  async optimize(): Promise<void> {
+    const { indexStats } = this.dialect;
+    if (!indexStats) return;
+    try {
+      await this.sql.begin(async (tx: any) => {
+        await tx.unsafe("SELECT set_config('lock_timeout', '1s', true), set_config('statement_timeout', '10s', true)");
+        await tx.unsafe("ANALYZE documents");
+      });
+    } catch {
+      // Another ANALYZE or an index build is at it, or it takes long. Until autovacuum gets to it, Postgres decides alone.
+    }
+    await indexStats.load();
   }
 
   /** For what can't run in a transaction, or may take minutes: it isn't one of the pool's. */

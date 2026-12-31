@@ -1,0 +1,97 @@
+/* The page about the Blood server (docs/blood.md). Black, one red and a typewriter's letters, after blood-lang.org.
+   Only this page: everything else keeps style.css as it is. The page is always dark, so it has no theme switch. */
+
+:root[data-theme="dark"] {
+  --bg: #0a0a0a; --surface: #141312; --surface-2: #1d1b1a; --ink: #f2f0ee; --muted: #9a9592; --line: #262322;
+  --accent: #ff5d62; --accent-hover: #ff8084; --accent-ink: #0a0a0a; --accent-soft: transparent; --code-bg: #141312;
+  --red: #d8434a;
+  --font: var(--mono);
+  --radius: 0px;
+}
+.blood { font-size: 15px; }
+.blood [data-theme-toggle] { display: none; }
+.blood ::selection { background: var(--red); color: var(--bg); }
+.blood .brand { color: var(--ink); }
+.blood .brand .logo-mark { color: var(--accent); }
+.blood :is(.chip, .search-btn, .icon-btn, .code pre, .copy, .table-wrap, .sidebar li a, .toc-mobile, .prose :not(pre) > code) { border-radius: 0; }
+
+/* Navigation: the current page is underlined as if by hand */
+.blood .nav-title { font-size: 12px; letter-spacing: 0.06em; text-transform: uppercase; font-weight: 500; }
+.blood .sidebar li a { font-size: 13px; }
+.blood .sidebar li a[aria-current="page"] { font-weight: 500; }
+.blood .sidebar li a[aria-current="page"]::after { content: ""; display: block; height: 3px; margin-top: 3px; background: var(--red); clip-path: polygon(0 20%, 32% 0, 58% 35%, 61% 0, 100% 15%, 99% 100%, 47% 78%, 44% 100%, 1% 85%); }
+
+/* No table of contents: the labels on the left do that */
+.blood .docs-layout { grid-template-columns: 248px minmax(0, 1fr); }
+.blood .docs-layout > .toc { display: none; }
+.blood .doc { padding-top: 56px; max-width: 1040px; }
+.blood .prose { max-width: none; margin-top: 40px; font-size: 15px; line-height: 1.75; }
+
+.blood .doc-head h1 { font-size: clamp(34px, 4.4vw, 60px); line-height: 1; font-weight: 700; letter-spacing: -0.055em; text-transform: uppercase; color: var(--red); }
+.blood .doc-lead { font-size: 15px; line-height: 1.75; color: var(--muted); margin-top: 20px; }
+
+/* The words that matter most, in the first lines: cut out of red paper */
+.blood .opening { max-width: 70ch; }
+.blood .opening > * + * { margin-top: 1.2em; }
+.blood .opening > p:first-child { font-size: 17px; line-height: 1.9; }
+.blood .opening > p:first-child strong { display: inline-block; line-height: 1.35; padding: 0 0.4em; background: var(--red); color: var(--bg); font-weight: 500; font-size: 0.92em; letter-spacing: 0.02em; text-transform: uppercase; clip-path: polygon(0 6%, 38% 0, 41% 7%, 100% 2%, 99.4% 55%, 100% 96%, 63% 100%, 60% 93%, 0.6% 100%); }
+.blood .opening blockquote { padding: 0; border: 0; background: none; color: var(--muted); }
+.blood .opening blockquote strong { color: var(--accent); font-weight: 500; }
+
+/* A section: its name and a line about it on the left, the rest beside it */
+.blood .labelled { display: grid; grid-template-columns: 220px minmax(0, 1fr); gap: 20px 48px; margin-top: 96px; }
+.blood .label { position: sticky; top: calc(var(--bar) + 28px); align-self: start; }
+.blood .label h2 { margin: 0; padding: 0; font-size: 17px; line-height: 1.35; font-weight: 500; letter-spacing: 0.05em; text-transform: uppercase; }
+.blood .label p { margin-top: 12px; color: var(--muted); font-size: 14px; line-height: 1.7; }
+.blood .label strong { color: var(--ink); font-weight: 500; }
+.blood .body { min-width: 0; }
+.blood .body > :first-child { margin-top: 0; }
+.blood .body > * + * { margin-top: 1.1em; }
+.blood .prose .body h3 { margin-top: 2.6em; font-size: 15px; letter-spacing: 0; font-weight: 500; color: var(--accent); }
+.blood .prose .body h3:first-child { margin-top: 0; }
+.blood .prose strong { font-weight: 500; color: var(--ink); }
+.blood .prose .body p, .blood .prose .body li { color: #c9c4c0; }
+.blood .prose ul { list-style: none; padding-left: 1.6em; }
+.blood .prose ul > li { position: relative; }
+.blood .prose ul > li::before { content: ""; position: absolute; left: -1.35em; top: 0.62em; border: 4px solid transparent; border-left: 6px solid var(--red); }
+.blood .prose a { font-weight: 400; }
+.blood .prose :not(pre) > code { background: var(--surface); border-color: var(--line); color: var(--ink); }
+
+/* Tables: no box, thin rules, numbers in columns */
+.blood .table-wrap { border: 0; margin-block: 1.6em; }
+.blood .prose table { font-size: 14px; font-variant-numeric: tabular-nums; }
+.blood .prose thead th { background: none; font-weight: 400; font-size: 13px; color: var(--muted); }
+.blood .prose th, .blood .prose td { padding: 10px 20px 10px 0; border-bottom-color: var(--line); }
+.blood .prose th:last-child, .blood .prose td:last-child { padding-right: 0; }
+.blood .prose tbody td:first-child { color: var(--ink); }
+
+/* The red part is the time Blood takes, the whole length onebase's */
+.blood .speed { display: grid; grid-template-columns: minmax(96px, 1fr) 5ch; align-items: center; gap: 16px; }
+.blood .speed strong { color: var(--accent); text-align: right; }
+.blood .speed-bar { height: 13px; background:
+  radial-gradient(circle at 1px 1px, rgb(10 10 10 / 0.55) 0.8px, transparent 1px) 0 0 / 4px 4px,
+  linear-gradient(var(--red) 0 0) 0 0 / var(--part) 100% no-repeat,
+  repeating-linear-gradient(-45deg, #4a4543 0 1px, transparent 1px 5px); }
+
+/* Code in the page's own colours */
+.blood .shiki { color: var(--ink); }
+.blood .code[data-lang]::before { display: none; }
+
+.blood .next-band .wrap { grid-template-columns: 248px minmax(0, 1fr); }
+.blood .footer { font-size: 13px; }
+
+@media (max-width: 1100px) {
+  .blood .labelled { grid-template-columns: minmax(0, 1fr); margin-top: 72px; }
+  .blood .label { position: static; }
+  .blood .label p { max-width: 60ch; }
+}
+@media (max-width: 860px) {
+  .blood .docs-layout, .blood .next-band .wrap { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 640px) {
+  .blood .prose table { font-size: 13px; }
+  .blood .prose th, .blood .prose td { padding-right: 12px; }
+  .blood .speed { grid-template-columns: minmax(0, 1fr); gap: 6px; min-width: 44px; }
+  .blood .speed strong { order: -1; text-align: left; }
+  .blood .speed-bar { height: 8px; }
+}

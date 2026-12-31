@@ -27,9 +27,10 @@ const NAV: { title: string; pages: string[] }[] = [
   { title: "Component packages", pages: COMPONENTS.map((c) => c.slug) },
   { title: "Operations", pages: ["deployment", "dashboard", "databases", "backups", "cli"] },
   { title: "Reference", pages: ["convex", "benchmarks", "how-it-works", "llm-guide"] },
+  { title: "What's next", pages: ["blood"] },
 ];
 
-type Page = { slug: string; title: string; heading: string; description: string; markdown: string; html: string; toc: { id: string; text: string; level: number }[]; component?: ComponentDoc };
+type Page = { slug: string; title: string; heading: string; description: string; markdown: string; html: string; toc: { id: string; text: string; level: number }[]; component?: ComponentDoc; /** `theme:` in the page's frontmatter: a look of its own, in assets/<theme>.css. */ theme?: string };
 
 /** Code themes in the site's own teal: one ink, with keywords, strings, functions and comments told apart. */
 function codeTheme(name: string, type: "light" | "dark", c: Record<string, string>) {
@@ -50,10 +51,12 @@ function codeTheme(name: string, type: "light" | "dark", c: Record<string, strin
 }
 const LIGHT = codeTheme("onebase-light", "light", { bg: "#f6f7f9", fg: "#1f2328", comment: "#6e7781", keyword: "#cf222e", string: "#0a3069", constant: "#0550ae", fn: "#953800", type: "#116329", punct: "#57606a" });
 const DARK = codeTheme("onebase-dark", "dark", { bg: "#15181d", fg: "#e6edf3", comment: "#8b949e", keyword: "#ff7b72", string: "#a5d6ff", constant: "#79c0ff", fn: "#ffa657", type: "#7ee787", punct: "#c9d1d9" });
+/** For the page about the Blood server: ink, greys and its red. */
+const BLOOD = codeTheme("onebase-blood", "dark", { bg: "#141312", fg: "#f2f0ee", comment: "#9a9592", keyword: "#ff5d62", string: "#c9c4c0", constant: "#c9c4c0", fn: "#ff5d62", type: "#f2f0ee", punct: "#9a9592" });
 const THEMES = { light: "onebase-light", dark: "onebase-dark" } as const;
 
 const highlighter = await createHighlighter({
-  themes: [LIGHT as any, DARK as any],
+  themes: [LIGHT as any, DARK as any, BLOOD as any],
   langs: ["ts", "tsx", "js", "bash", "json", "html", "sql", "ini", "nginx", "dockerfile", "text"],
 });
 
@@ -110,7 +113,7 @@ function render(slug: string): Page {
     const language = lang && highlighter.getLoadedLanguages().includes(lang) ? lang : "text";
     const highlighted = highlighter.codeToHtml(unescape(code).replace(/\n$/, ""), {
       lang: language,
-      themes: THEMES,
+      themes: meta.theme === "blood" ? { light: "onebase-blood", dark: "onebase-blood" } : THEMES,
       defaultColor: false,
     });
     return `<div class="code" data-lang="${lang ?? ""}">${highlighted}<button class="copy" type="button" aria-label="Copy code">Copy</button></div>`;
@@ -128,8 +131,28 @@ function render(slug: string): Page {
     .replace(/<\/table>/g, "</table></div>");
 
   const description = meta.description || clip(firstParagraph(html));
-  return { slug, title: meta.title ?? slug, heading, description, markdown: body, html, toc, component };
+  if (meta.theme === "blood") html = labelledSections(speedBars(html));
+  return { slug, title: meta.title ?? slug, heading, description, markdown: body, html, toc, component, theme: meta.theme };
 }
+
+/**
+ * A last cell like "3.4×" gets a bar: the red part is the time the faster one takes, the whole length the other's (all red if it's slower). The table
+ * stays an ordinary one on GitHub, in the Markdown and for screen readers.
+ */
+const speedBars = (html: string) =>
+  html.replace(/<td([^>]*)>(?:<strong>)?([\d.]+)×(?:<\/strong>)?<\/td>(?=\s*<\/tr>)/g, (_m, attrs: string, times: string) =>
+    `<td${attrs}><span class="speed"><span class="speed-bar" style="--part:${Math.min(100, 100 / Number(times)).toFixed(1)}%" aria-hidden="true"></span><strong>${times}×</strong></span></td>`);
+
+/** Each h2 with its first paragraph beside what follows, instead of above it. */
+const labelledSections = (html: string) =>
+  html
+    .split(/(?=<h2 )/)
+    .map((part, i) => {
+      if (i === 0) return `<div class="opening">${part}</div>`;
+      const [, label, rest] = /^(<h2 [\s\S]*?<\/h2>\s*(?:<p>[\s\S]*?<\/p>)?)([\s\S]*)$/.exec(part)!;
+      return `<section class="labelled"><div class="label">${label}</div><div class="body">${rest}</div></section>`;
+    })
+    .join("");
 
 const LOGO = `<svg class="logo-mark" viewBox="0 0 32 32" aria-hidden="true"><circle cx="16" cy="16" r="5" fill="currentColor"/><circle cx="16" cy="16" r="10.5" fill="none" stroke="currentColor" stroke-width="2" opacity=".55"/><circle cx="16" cy="16" r="15" fill="none" stroke="currentColor" stroke-width="1.5" opacity=".22"/></svg>`;
 
@@ -144,7 +167,7 @@ const THEME_BOOT = `<script>document.documentElement.classList.add("js");try{var
 const ARROW = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12h15M13 5l7 7-7 7" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
 
 /** Every page's <head>: title, description, canonical URL, Open Graph and Twitter tags, optional JSON-LD. */
-function head(o: { title: string; description: string; prefix: string; path: string; type: "website" | "article"; jsonLd?: object[] }) {
+function head(o: { title: string; description: string; prefix: string; path: string; type: "website" | "article"; jsonLd?: object[]; theme?: string }) {
   const { title, description, prefix } = o;
   const url = SITE_URL + o.path;
   const t = escape(title), d = escape(description);
@@ -156,9 +179,9 @@ function head(o: { title: string; description: string; prefix: string; path: str
 <meta property="og:url" content="${url}"><meta property="og:title" content="${t}"><meta property="og:description" content="${d}">
 <meta name="twitter:card" content="summary"><meta name="twitter:title" content="${t}"><meta name="twitter:description" content="${d}">
 <link rel="alternate" type="text/plain" href="${prefix}llms.txt" title="llms.txt">${ld}
-<meta name="theme-color" content="#ffffff">
+<meta name="theme-color" content="${o.theme ? "#0a0a0a" : "#ffffff"}">
 <link rel="icon" href="${prefix}assets/favicon.svg" type="image/svg+xml">${FONTS}
-<link rel="stylesheet" href="${prefix}${asset("style.css")}">${THEME_BOOT}`;
+<link rel="stylesheet" href="${prefix}${asset("style.css")}">${o.theme ? `<link rel="stylesheet" href="${prefix}${asset(`${o.theme}.css`)}">` : THEME_BOOT}`;
 }
 
 function header(prefix: string, active: "home" | "docs", slug = "") {
@@ -194,7 +217,7 @@ function footer(prefix: string) {
       <div class="f-cols">
         ${col("Docs", [[`${prefix}docs/getting-started.html`, "Quick start"], [`${prefix}docs/index.html`, "Introduction"], [`${prefix}docs/convex.html`, "Coming from Convex"], [`${prefix}docs/benchmarks.html`, "Benchmarks"]])}
         ${col("For agents", [[`${prefix}docs/llm-guide.html`, "LLM guide"], [`${prefix}llms.txt`, "llms.txt"], [`${prefix}llms-full.txt`, "llms-full.txt"]])}
-        ${col("Project", [[REPO, "GitHub", true], [`${REPO}/releases`, "Releases", true], [`${REPO}/issues`, "Issues", true]])}
+        ${col("Project", [[REPO, "GitHub", true], [`${prefix}docs/blood.html`, "The next server, in Blood"], [`${REPO}/releases`, "Releases", true], [`${REPO}/issues`, "Issues", true]])}
       </div>
     </div>
     <div class="f-legal"><span>OneBase ${VERSION}</span><span>Released under the <a href="${REPO}/blob/main/LICENSE" target="_blank" rel="noopener">MIT license</a></span></div>
@@ -229,15 +252,16 @@ function docPage(page: Page, pages: Map<string, Page>) {
     ${sections.length ? `<div class="n-toc"><p>On that page</p><ul>${sections.map((t) => `<li><a href="./${target!.slug}.html#${t.id}">${escape(t.text)}</a></li>`).join("")}</ul></div>` : ""}
   </div></section>`;
   return `<!doctype html>
-<html lang="en"><head>${head({
+<html lang="en"${page.theme ? ' class="js" data-theme="dark"' : ""}><head>${head({
     title: page.component ? `${page.title}: optional component · OneBase` : `${page.title} · OneBase docs`,
     description: page.description,
     prefix: "../",
     path: `docs/${page.slug}.html`,
     type: "article",
     jsonLd: [breadcrumbs(page)],
+    theme: page.theme,
   })}</head>
-<body class="docs-body" data-root="../">
+<body class="docs-body${page.theme ? ` ${page.theme}` : ""}" data-root="../">
 ${header("../", "docs", page.slug)}
 <div class="wrap docs-layout">
   <aside class="sidebar" data-sidebar aria-label="Docs">${sidebar}

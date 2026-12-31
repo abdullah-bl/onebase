@@ -4,6 +4,7 @@ Steps 1 to 5 work: a real onebase app runs on [the new server](README.md). What 
 
 1. **Run users' TypeScript.** Done, in QuickJS. onebase's own code runs in there. [What it costs](README.md#what-running-typescript-costs): every kind of mutation is [2.1 to 3.2 times as fast](README.md#how-writes-got-faster) as in onebase on one core and 2.9 to 3.7 times on two. Reading one document is [2.1 times as fast](README.md#how-reads-got-faster) on one core and on two, and finding ten by an index 3.4 and 4 times.
    - Calls that use accounts, the scheduler, files' URLs, the clock or other functions are [2.0 to 4.5 times as fast](README.md#how-the-rest-of-ctx-got-faster) on one core and 2.1 to 5.5 times on two, with SQLite.
+   - *Open:* [writes on Postgres](README.md#postgres) are no longer ahead. onebase 0.4.0 learned to save many together, and changing one field is now about six times slower here. The numbers for Postgres below are from before that.
    - On Postgres, small reads and signed-in calls are [2.3 to 8.5 times as fast](README.md#small-reads) on one core and 3.1 to 9.8 times on two.
    - On Postgres, every query ends after 10 seconds and says why, as in onebase. Before, some that asked the database without end were never stopped: two next to each other, signed-in ones that took onebase's own way, and those of actions.
    - What an ordinary call needs is [written twice](README.md#whats-written-twice), in onebase and in the engine, and no longer a third time in `js/fast.ts`. The build stops if one of the 116 repeated functions and constants changes.

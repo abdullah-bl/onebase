@@ -19,13 +19,15 @@ export type ToQueryThread =
       callLimits: CallLimits;
     }
   /** Runs one query in a snapshot of its own. `name` was already resolved and checked on the main thread. */
-  | { t: "query"; job: number; name: string; args: unknown; identity: UserIdentity | null; documents?: true };
+  | { t: "query"; job: number; name: string; args: unknown; identity: UserIdentity | null; documents?: true }
+  /** The planner's statistics changed: open the database again, to plan with the new ones. */
+  | { t: "reopen" };
 
-/** Query worker → main thread. */
+/** Query worker → main thread. `ms`: how long the query ran. */
 export type FromQueryThread =
   | { t: "ready"; functions: string[] }
   | { t: "failed"; error: string }
-  | { t: "done"; job: number; ok: true; json: string; readSet: ReadSet; lines: LogLine[] }
-  | { t: "done"; job: number; ok: false; error: WireError; readSet: ReadSet; lines: LogLine[] }
+  | { t: "done"; job: number; ms: number; ok: true; json: string; readSet: ReadSet; lines: LogLine[] }
+  | { t: "done"; job: number; ms: number; ok: false; error: WireError; readSet: ReadSet; lines: LogLine[] }
   /** The query used something only the main thread has (a function handle): run it there instead. */
-  | { t: "done"; job: number; ok: false; mainThread: string; lines: LogLine[] };
+  | { t: "done"; job: number; ms: number; ok: false; mainThread: string; lines: LogLine[] };

@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
+import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startApp } from "../src/app";
@@ -252,6 +253,28 @@ describe("dashboard admin API", () => {
     expect(text).toContain("event: stats");
     expect(text).toContain("event: call");
     expect(text).toContain('event: commit\ndata: {"tables":["notes"]}');
+  });
+
+  test("a slow reader of the event stream misses calls, not which tables changed", async () => {
+    const socket = net.connect(Number(new URL(base).port), "127.0.0.1");
+    let text = "";
+    socket.on("data", (d) => (text += d.toString()));
+    socket.write(`GET /_admin/api/events HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer ${KEY}\r\n\r\n`);
+    while (!text.includes("event: stats")) await Bun.sleep(10);
+    socket.pause();
+    // 40 MB of calls: more than the system's buffers take, and than what may wait.
+    const name = `many:${"x".repeat(100_000)}`;
+    for (let i = 0; i < 400; i++) {
+      app.runtime.calls.record(name, "query", "client");
+      if (i % 20 === 0) await Bun.sleep(1);
+    }
+    await app.runtime.runMutation("notes:add", { text: "while it was away" });
+    socket.resume();
+    const commit = 'event: commit\ndata: {"tables":["notes"]}';
+    for (let i = 0; i < 300 && !text.includes(commit); i++) await Bun.sleep(10);
+    expect(text).toContain(commit);
+    expect(text.length).toBeLessThan(20_000_000);
+    socket.destroy();
   });
 
   test("scheduler jobs and crons", async () => {

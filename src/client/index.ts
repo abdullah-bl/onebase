@@ -144,6 +144,9 @@ export type OfflineOptions = {
 };
 
 export type AuthStorage = { getItem(key: string): string | null; setItem(key: string, value: string): void; removeItem(key: string): void };
+/** Storage that can list its keys, as localStorage can: cached results then have a key each, so only those that changed are written. */
+type KeyedStorage = AuthStorage & { readonly length: number; key(index: number): string | null };
+const isKeyed = (storage: AuthStorage): storage is KeyedStorage => typeof (storage as KeyedStorage).key === "function" && typeof (storage as KeyedStorage).length === "number";
 
 export type AuthState = {
   /** True until the server has confirmed (or rejected) the current token. */
@@ -454,6 +457,13 @@ export class OnebaseClient {
   private readonly cacheKey: string;
   private readonly outboxKey: string;
   private cache = new Map<string, { value: unknown; at: number }>();
+  /** Queries whose newest result isn't in storage yet. */
+  private cacheChanged = new Set<string>();
+  /**
+   * The server has said whose results it sends. False from a new token until the answer to the last
+   * one, and after a refused one: what comes meanwhile may be anyone's, and is sent again afterwards.
+   */
+  private ownerKnown = false;
   private cacheSubject: string | null | undefined = undefined;
   private authSubject: string | null | undefined = undefined;
   /** The server has answered the current connection's auth message: queued mutations may be sent. */
@@ -618,6 +628,7 @@ export class OnebaseClient {
     this.endKept();
     this.ready = false;
     this.authConfirmed = false;
+    this.ownerKnown = false;
     let token: string | null = null;
     if (this.fetchToken) {
       try {
@@ -797,6 +808,7 @@ export class OnebaseClient {
       this.releaseOutbox(subject);
       return this.updateAuth({ isLoading: !this.fetchToken && this.exchanging, isAuthenticated: Boolean(msg.identity), error: null });
     }
+    this.ownerKnown = false;
     this.dropHydrations();
     if (this.fetchToken === this.sessionFetcher && !msg.ended) {
       // The server couldn't check the session (say, its database was busy): keep it and try again.
@@ -1019,8 +1031,23 @@ export class OnebaseClient {
 
   private writeStorage(key: string, value: string) {
     try {
-      this.storage?.setItem(key, value);
+      if (this.storage) this.writeAhead(this.storage, key, value);
     } catch {}
+  }
+
+  /** Writes what can't be fetched again (the session, queued mutations): in full storage, the oldest cached results make room. */
+  private writeAhead(storage: AuthStorage, key: string, value: string) {
+    let oldest: string[] | undefined;
+    for (;;) {
+      try {
+        return storage.setItem(key, value);
+      } catch (err) {
+        const at = (k: string) => this.cache.get(k.slice(this.cacheKey.length + 1))?.at ?? 0;
+        oldest ??= this.cachedKeys().sort((a, b) => at(a) - at(b));
+        if (!oldest.length) throw err;
+        this.offline!.storage.removeItem(oldest.shift()!);
+      }
+    }
   }
 
   private removeStorage(key: string) {
@@ -1041,6 +1068,7 @@ export class OnebaseClient {
       };
       this.cacheSubject = saved.subject ?? null;
       this.cache = new Map(Object.entries(saved.entries ?? {}));
+      this.loadCached(saved.subject);
     } catch {}
     try {
       const queued = JSON.parse(this.offline.storage.getItem(this.outboxKey) ?? "[]") as OutboxEntry[];
@@ -1061,10 +1089,48 @@ export class OnebaseClient {
     } catch {}
   }
 
+  /**
+   * The keys of the cached results, in storage that can list them. Each holds one query's result and
+   * whose it is, so it's right on its own, whenever the page closes and whatever other tabs write.
+   * `cacheKey` itself then only says whose cache it is, the way versions with everything in that one
+   * key read it. No URL has a space in it, so none of these is another server's.
+   */
+  private cachedKeys(): string[] {
+    const storage = this.offline?.storage;
+    const keys: string[] = [];
+    if (!storage || !isKeyed(storage)) return keys;
+    for (let i = 0; i < storage.length; i++) {
+      const key = storage.key(i);
+      if (key?.startsWith(`${this.cacheKey} `)) keys.push(key);
+    }
+    return keys;
+  }
+
+  /** Reads the results with a key of their own, and removes those of another user or over the limit. */
+  private loadCached(owner: string | null | undefined) {
+    const { storage, maxCached } = this.offline!;
+    const keys = this.cachedKeys();
+    for (const key of keys) {
+      try {
+        const { subject, at, value } = JSON.parse(storage.getItem(key)!) as { subject: string | null; at: number; value: unknown };
+        const query = key.slice(this.cacheKey.length + 1);
+        // One that's there already is newer: an older version ran after this was written.
+        if (subject === owner && !this.cache.has(query)) this.cache.set(query, { value, at });
+      } catch {}
+    }
+    this.keepNewest(maxCached);
+    for (const key of keys) if (!this.cache.has(key.slice(this.cacheKey.length + 1))) storage.removeItem(key);
+  }
+
+  private keepNewest(count: number) {
+    this.cache = new Map([...this.cache.entries()].sort((a, b) => b[1].at - a[1].at).slice(0, count));
+  }
+
   /** The newest results are cached (debounced) so a later session can show them while offline. */
   private cacheResult(key: string, value: unknown) {
-    if (!this.offline) return;
+    if (!this.offline || !this.ownerKnown) return;
     this.cache.set(key, { value, at: Date.now() });
+    this.cacheChanged.add(key);
     if (this.cacheTimer) return;
     this.cacheTimer = setTimeout(() => {
       this.cacheTimer = null;
@@ -1075,24 +1141,56 @@ export class OnebaseClient {
   /** Writes the cache to storage, keeping only the newest results. */
   private flushCache() {
     if (!this.offline) return;
-    const newest = [...this.cache.entries()].sort((a, b) => b[1].at - a[1].at).slice(0, this.offline.maxCached);
-    this.cache = new Map(newest);
-    this.writeOfflineStorage(this.cacheKey, {
-      subject: this.authSubject ?? this.cacheSubject ?? null,
-      entries: Object.fromEntries(newest.map(([k, v]) => [k, v])),
-    });
+    const { storage, maxCached } = this.offline;
+    const before = this.cache;
+    this.keepNewest(maxCached);
+    const subject = this.authSubject ?? this.cacheSubject ?? null;
+    if (!isKeyed(storage)) return this.writeOfflineStorage(this.cacheKey, { subject, entries: Object.fromEntries(this.cache) });
+    try {
+      // Not what this client left there: an older version's cache, or another tab's user. This one replaces it.
+      if (storage.getItem(this.cacheKey) !== JSON.stringify({ subject, entries: {} })) {
+        this.clearCached(subject);
+        for (const key of this.cache.keys()) this.cacheChanged.add(key);
+      }
+      for (const key of before.keys()) if (!this.cache.has(key)) storage.removeItem(`${this.cacheKey} ${key}`);
+    } catch (err) {
+      return console.warn("onebase: writing offline state failed; continuing without it.", err);
+    }
+    let failed: unknown;
+    for (const key of this.cacheChanged) {
+      const result = this.cache.get(key);
+      try {
+        if (result) storage.setItem(`${this.cacheKey} ${key}`, JSON.stringify({ subject, ...result }));
+        this.cacheChanged.delete(key);
+      } catch (err) {
+        failed = err; // full, say: the result written before stays, and this one is tried again with the next
+      }
+    }
+    if (failed) console.warn("onebase: writing offline state failed; continuing without it.", failed);
+  }
+
+  /** Empties the stored cache, for `subject` from here on. */
+  private clearCached(subject: string | null) {
+    for (const key of this.cachedKeys()) this.offline!.storage.removeItem(key);
+    this.offline!.storage.setItem(this.cacheKey, JSON.stringify({ subject, entries: {} }));
   }
 
   /** The cache belongs to whoever is signed in; a different user starts empty. */
   private authAnswered(subject: string | null) {
     this.authSubject = subject;
     this.authConfirmed = true;
+    this.ownerKnown = true;
     if (!this.offline) return;
     if (this.cacheSubject === undefined) this.cacheSubject = subject;
     else if (this.cacheSubject !== subject) {
       this.cache.clear();
+      this.cacheChanged.clear();
       this.cacheSubject = subject;
-      this.writeOfflineStorage(this.cacheKey, { subject, entries: {} });
+      try {
+        this.clearCached(subject);
+      } catch (err) {
+        console.warn("onebase: writing offline state failed; continuing without it.", err);
+      }
     }
   }
 
@@ -1173,7 +1271,7 @@ export class OnebaseClient {
   private writeOfflineStorage(key: string, value: unknown) {
     if (!this.offline) return;
     try {
-      this.offline.storage.setItem(key, JSON.stringify(value));
+      this.writeAhead(this.offline.storage, key, JSON.stringify(value));
     } catch (err) {
       console.warn("onebase: writing offline state failed; continuing without it.", err);
     }

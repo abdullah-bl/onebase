@@ -90,6 +90,8 @@ export interface OrderedQuery<Doc> extends AsyncIterable<Doc> {
   /** Convex style: `.filter(q => q.eq(q.field("done"), false))`, or shorthand `.filter({ done: false })`. */
   filter(predicate: ((q: FilterBuilder<Doc>) => Expression<boolean>) | Partial<Doc>): this;
   collect(): Promise<Doc[]>;
+  /** How many documents `.collect()` would return, without loading them. They count towards the read limit all the same. */
+  count(): Promise<number>;
   take(n: number): Promise<Doc[]>;
   first(): Promise<Doc | null>;
   /** Returns the only match, null if none, and throws if there is more than one. */

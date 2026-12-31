@@ -43,6 +43,11 @@ to be sent, the client is silent for 120 seconds, or the server is
 The session token (or any token your `auth.config.ts` accepts), or `null` to be anonymous. Send
 once per connection, before subscriptions and calls.
 
+To replace a token that is about to run out, send the new one with `"renew": true`. If it says the
+same about the user, their subscriptions go on without being run or sent again. If the server can't
+check it just then, the answer is `{ "ok": false, "ended": false, "kept": true }` and the last token
+still counts: try again later. Older servers ignore `renew`, and run every subscription again.
+
 ```json
 { "type": "sub", "id": 1, "path": "notes:list", "args": {} }
 ```
@@ -73,6 +78,10 @@ answer carries it back.
 with `ended: true` when the token is gone for good (signed out, expired, deleted) — forget it
 and show signed-out state. Any other failure may be transient: keep the token and retry on the
 next reconnect.
+
+The server also checks the token of an open connection about once a minute. When it has run out, the
+same message with `ended: true` comes on its own (`"unasked": true` tells it from an answer), and the
+subscriptions run again signed out. A client that can get a new token does so before showing that.
 
 ```json
 { "type": "update", "id": 1, "ok": true, "value": [ … ] }

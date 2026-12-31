@@ -498,6 +498,8 @@ client.setAuth(async () => await clerk.session?.getToken({ template: "onebase" }
 
 Queries, mutations and subscriptions started while the token is being fetched wait for it, so they never run as a signed-out user by accident.
 
+The function is called again on every reconnect, and when the token's `exp` comes, so short-lived tokens are fine: return the provider's current one each time. The user stays signed in meanwhile, also if the token ran out while the device slept. They're signed out when the function returns `null`, throws or gives the token that ran out (after an error or the same token it's asked again, less and less often), or when the server refuses the new one too.
+
 Over HTTP, send `Authorization: Bearer <token>`.
 
 ### Use the identity

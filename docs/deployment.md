@@ -147,6 +147,7 @@ Every flag also has an environment variable, and environment variables can come 
 | | `ONEBASE_DB_POOL` | `10`; Postgres connections each instance may hold |
 | | `ONEBASE_READ_GROUP` | `32`; Postgres only: how many queries that wait for a connection may share one read-only transaction (`1`: none) |
 | | `ONEBASE_WRITE_CONCURRENCY` | `1`; Postgres only: mutations one instance runs side by side, which then no longer share transactions (see [Databases](./databases.md#several-instances)) |
+| | `ONEBASE_READ_AHEAD=off` | on; Postgres only: `off` loads a mutation's documents when it asks for them, and no sooner (see [Databases](./databases.md#several-instances)) |
 | | `ONEBASE_SHARED_WRITES=off` | on; Postgres only: `off` saves every mutation in a transaction of its own (see [Databases](./databases.md#several-instances)) |
 | | `ONEBASE_INDEX_STATS=off` | on; Postgres only: `off` leaves it to Postgres alone which index a query reads. onebase otherwise looks at what `ANALYZE` found out about your indexes, once a minute at most, and rules out those that would be slow. A new index on a large table that rarely changes gets there sooner if you run `ANALYZE documents` once |
 | | `ONEBASE_LOG_FORMAT=json` | coloured text; `json` writes one JSON object per line (`time`, `level`, `msg`) |

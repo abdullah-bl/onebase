@@ -55,6 +55,8 @@ export class HostPostgres extends PostgresDriver {
   override readonly pipelined = true;
   /** But not as in driver.ts: it takes no turns. */
   protected override readonly sharing = false;
+  /** And it loads no documents ahead. */
+  override readonly readsAhead = false;
 
   /** Its connections are the server's. So a deploy creates indexes in its transaction, while other writes wait. */
   override readonly connect = undefined;

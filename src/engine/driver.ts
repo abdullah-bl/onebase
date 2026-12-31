@@ -12,7 +12,7 @@ import { MYSQL_ADDED_INDEXES, mysqlDialect, newId, postgresDialect, sqliteDialec
 import { alreadyFinished, unguardedFetch, unguardedNow } from "./guard";
 import { IndexStats } from "./index-stats";
 import { memoryGauge } from "./memory";
-import { LOAD_DOCUMENT, LoadedDocuments } from "./loaded-documents";
+import { comesEarly, LOAD_DOCUMENT, LOAD_SMALL_DOCUMENT, LoadedDocuments } from "./loaded-documents";
 import type { Logger } from "./runtime";
 import { copyDatabase, findDamage, LogBudget, snapshotOnThread } from "./snapshot";
 import { VectorScanner, type VectorScan } from "./vector-scan";
@@ -40,6 +40,9 @@ export interface Exec {
 /** A connection of its own, outside any transaction (PostgresDriver.connect). */
 export type Connection = Exec & { close(): Promise<void> };
 
+/** The documents a write will probably load. It's told which ones it did (`loaded`), unless they're too large for that, and after each time it ran. */
+export type Ahead = { ids: string[]; loaded(id: string): void; done(): void };
+
 export interface Driver {
   readonly dialect: Dialect;
   readonly kind: "sqlite" | "postgres" | "mysql" | "libsql";
@@ -60,7 +63,9 @@ export interface Driver {
    * `committed` (pipelined drivers only) is called once it has committed, before the next write
    * starts; if it throws, so does the write, which stays committed.
    */
-  write<T>(fn: (tx: Exec) => Promise<T>, committed?: (result: T) => void): Promise<T>;
+  write<T>(fn: (tx: Exec) => Promise<T>, committed?: (result: T) => void, ahead?: Ahead): Promise<T>;
+  /** It makes use of `ahead`. */
+  readonly readsAhead?: boolean;
   /** Sends a message to other instances once the transaction commits. */
   publish?(tx: Exec, message: string): Promise<void>;
   /** Receives messages published by any instance (including this one). */
@@ -1015,6 +1020,7 @@ type PgOutcome = { value: unknown } | { err: unknown };
 type PgWrite = {
   fn: (tx: Exec) => Promise<unknown>;
   committed?: (result: any) => void;
+  ahead?: Ahead;
   answer: (outcome: PgOutcome) => void;
   /** Conflicts it had in a transaction of its own. */
   conflicts: number;
@@ -1061,13 +1067,14 @@ class PgWrites {
     private readonly sql: any,
     private readonly rest: { until: number; older: number },
     private readonly apart: PostgresDriver["apart"],
+    private readonly readsAhead: boolean,
   ) {}
 
-  add<T>(fn: (tx: Exec) => Promise<T>, committed?: (result: T) => void): Promise<T> {
+  add<T>(fn: (tx: Exec) => Promise<T>, committed?: (result: T) => void, ahead?: Ahead): Promise<T> {
     return new Promise<T>((resolve, reject) => {
       const answer = (o: PgOutcome) => ("err" in o ? reject(o.err) : resolve(o.value as T));
       // Whoever's write starts the queue, each runs as the call it belongs to (its log lines, say).
-      this.queue.push({ fn: AsyncResource.bind(fn), committed, answer, conflicts: 0, careful: false, slow: false });
+      this.queue.push({ fn: AsyncResource.bind(fn), committed, ahead, answer, conflicts: 0, careful: false, slow: false });
       if (!this.busy) void this.run();
     });
   }
@@ -1189,7 +1196,7 @@ class PgWrites {
       if (hurried) tell(conn`SET LOCAL lock_timeout = '50ms'`);
       let running = group[0]!;
       let began = 0;
-      const exec = this.exec(conn, running.careful, failed, () => {
+      const exec = this.exec(conn, running.careful, failed, (id) => running.ahead?.loaded(id), () => {
         const took = performance.now() - began;
         if (inTurn && !outcomes.length && took > PG_TURN_MS && running.conflicts < PG_ATTEMPTS / 2) {
           // The others have waited enough. It goes on next to them, until it has lost too often.
@@ -1200,6 +1207,7 @@ class PgWrites {
         running.slow = true;
         throw new Error("This write runs again, in a transaction of its own.");
       });
+      exec.loadEarly(group.flatMap((w) => w.ahead?.ids ?? []));
       const started = performance.now();
       let until = Infinity;
       for (const w of group) {
@@ -1213,6 +1221,7 @@ class PgWrites {
         } catch (err) {
           outcome = { err };
         }
+        w.ahead?.done();
         check();
         if ("err" in outcome || (w.slow && outcomes.length)) {
           if (!shared) {
@@ -1276,8 +1285,11 @@ class PgWrites {
     }
   }
 
-  /** `next` is called before every statement, and may throw; `begin` has to be, before each write. */
-  private exec(conn: any, careful: boolean, failed: (err: unknown) => void, next: () => void): Exec & { begin(): void } {
+  /**
+   * `next` is called before every statement, and may throw. `useful` is told which documents were loaded by id, and are small enough to load ahead.
+   * `begin` has to be called before each write, and `loadEarly` may be, before the first.
+   */
+  private exec(conn: any, careful: boolean, failed: (err: unknown) => void, useful: (id: string) => void, next: () => void): Exec & { begin(): void; loadEarly(ids: string[]): void } {
     /** Reads that aren't answered yet. */
     let asking = 0;
     const ask = async (sql: string, params: unknown[] = [], write = false) => {
@@ -1294,10 +1306,22 @@ class PgWrites {
         asking--;
       }
     };
-    const loaded = new LoadedDocuments(async (id) => {
-      const [row] = await ask("SELECT id, tbl, ct, doc::text AS doc FROM documents WHERE id = ?", [id]);
-      return row ?? null;
-    });
+    const loaded = new LoadedDocuments(
+      async (id) => {
+        const [row] = await ask("SELECT id, tbl, ct, doc::text AS doc FROM documents WHERE id = ?", [id]);
+        return row ?? null;
+      },
+      this.readsAhead && !careful
+        ? async (id) => {
+            try {
+              return (await conn.unsafe(numbered(LOAD_SMALL_DOCUMENT), [id]))[0] ?? null;
+            } catch (err) {
+              failed(err); // whether anybody loads it or not: nothing works in this transaction any more
+              throw err;
+            }
+          }
+        : undefined,
+    );
     /**
      * The savepoints that are open, by name. In the database they're numbered: Bun overlaps a statement
      * without parameters with others only if it's prepared, and a name of its own each time would be
@@ -1331,14 +1355,21 @@ class PgWrites {
     };
     return {
       begin: () => {
-        loaded.forget();
+        loaded.begin();
         open = [];
       },
-      all: async (sql, params) => [...(await ask(sql, params))],
+      loadEarly: (ids) => loaded.loadEarly(ids),
+      all: async (sql, params) => {
+        const rows = [...(await ask(sql, params))];
+        loaded.listed(rows);
+        return rows;
+      },
       get: async (sql, params) => {
         if (careful || sql !== LOAD_DOCUMENT || typeof params?.[0] !== "string") return (await ask(sql, params))[0] ?? null;
         next();
-        return loaded.load(params[0]);
+        const row = await loaded.load(params[0]);
+        if (comesEarly(row)) useful(params[0]);
+        return row;
       },
       run: async (sql, params = []) => {
         const [, verb, name] = PG_SAVEPOINT.exec(sql) ?? [];
@@ -1363,6 +1394,8 @@ export class PostgresDriver implements Driver {
   readonly shared = true;
   /** $ONEBASE_SHARED_WRITES=off: one transaction per write, as before there were shared ones. */
   protected readonly sharing: boolean = !["0", "false", "no", "off"].includes(process.env.ONEBASE_SHARED_WRITES?.toLowerCase() ?? "");
+  /** $ONEBASE_READ_AHEAD=off: a mutation's documents are loaded when it asks for them, and no sooner. */
+  readonly readsAhead: boolean = this.sharing && !["0", "false", "no", "off"].includes(process.env.ONEBASE_READ_AHEAD?.toLowerCase() ?? "");
   readonly pipelined: boolean = this.sharing && !((envNumber("ONEBASE_WRITE_CONCURRENCY") ?? 1) >= 2);
   private readonly sql: InstanceType<typeof Bun.SQL>;
   /** Shared by all writes, also those that run side by side. */
@@ -1372,7 +1405,7 @@ export class PostgresDriver implements Driver {
   constructor(private readonly url: string) {
     // $ONEBASE_DB_POOL: connections this instance may hold. Reads, writes and live-query re-runs share them.
     this.sql = new Bun.SQL(url, { max: Math.max(2, envNumber("ONEBASE_DB_POOL") ?? 10) });
-    this.writes = new PgWrites(this.sql, this.rest, this.apart);
+    this.writes = new PgWrites(this.sql, this.rest, this.apart, this.readsAhead);
   }
 
   get description() {
@@ -1460,9 +1493,9 @@ export class PostgresDriver implements Driver {
   }
 
   /** With $ONEBASE_WRITE_CONCURRENCY the caller decides how many run side by side, each in a transaction of its own. */
-  write<T>(fn: (tx: Exec) => Promise<T>, committed?: (result: T) => void): Promise<T> {
+  write<T>(fn: (tx: Exec) => Promise<T>, committed?: (result: T) => void, ahead?: Ahead): Promise<T> {
     if (!this.sharing) return this.apart(fn);
-    return (this.pipelined ? this.writes : new PgWrites(this.sql, this.rest, this.apart)).add(fn, committed);
+    return (this.pipelined ? this.writes : new PgWrites(this.sql, this.rest, this.apart, this.readsAhead)).add(fn, committed, ahead);
   }
 
   /** One write in a transaction of its own that waits for every answer. */

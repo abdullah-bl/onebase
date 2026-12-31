@@ -29,12 +29,15 @@ const CHECKS: Check[] = [
   { name: "streams", app: "cache", alone: true },
   { name: "cache", app: "cache", alone: true },
   { name: "undo", app: "kinds", alone: true, env: { CALLS: "8000", DEPLOYS: "1" } },
+  { name: "ranges", app: "ranges", alone: true },
+  { name: "ranges", app: "ranges", args: ["deploys"], alone: true, env: { SEED: "2", WRITES: "80", DEPLOYS: "1" } },
   { name: "deploy", app: "deploy/one", args: ["editing"] },
   { name: "deploy", app: "deploy/one", args: ["answers"] },
   { name: "features", app: "features", db: "each" },
   { name: "platform", app: "platform", db: "each" },
   { name: "writes", app: "writes", db: "each", env: { SHORT: "1" } },
   { name: "undo", app: "kinds", db: "each", alone: true, env: { CALLS: "4000", DEPLOYS: "1" } },
+  { name: "ranges", app: "ranges", db: "each", alone: true, env: { SEED: "3", WRITES: "60" } },
   { name: "deploy", app: "deploy/one", db: "shared", args: ["shared"] },
 ];
 const chosen = CHECKS.map((c, i) => ({ ...c, port: 21_000 + i * 50, title: [c.name, ...(c.args ?? []), ...(c.db && c.name !== "postgres" ? ["postgres"] : [])].join("-") }))

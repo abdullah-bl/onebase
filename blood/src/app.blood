@@ -9,6 +9,7 @@ pub enum Kind { Query, Mutation, Action }
 pub struct Plan {
     pub script: str
     pub limits: onebase.engine.Limits
+    pub times: onebase.times.Times
     /// The memory of an engine on the event loop.
     pub quick: u64
     /// The `boot` message for the first engine, and for the others: see runtime.ts.

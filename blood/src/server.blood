@@ -112,6 +112,8 @@ const SETTLE_NS: u64 = 2_000_000_000
 const MANY_WRITTEN: u64 = 4096
 /// When the server stops, running calls and jobs may go on for so long, and then the last answers have so long to get to their clients.
 const GRACE_NS: u64 = 10_000_000_000
+/// Under `onebase dev` somebody has just saved a file, and wants to see it run.
+const DEV_GRACE_NS: u64 = 1_000_000_000
 const FINISH_NS: u64 = 2_000_000_000
 /// How often it's looked at meanwhile, and how long the threads may take to end after that, in ms.
 const LOOK_NS: u64 = 20_000_000
@@ -223,6 +225,8 @@ priv struct Conn {
     /// Its address, and for a socket what its calls count for.
     ip: std.sys.Ipv6Addr = std.sys.Ipv6Addr.UNSPECIFIED
     client: str = ""
+    /// The header lines that say which web pages may read the answer to this request.
+    allow: str = onebase.origin.ANY
     /// The request that's arriving has been counted.
     counted: bool = false
     /// With Postgres: its query and the session's token went to an engine together. If that doesn't work out, the request comes again,
@@ -322,6 +326,8 @@ priv struct Held {
 /// A subscription to a live query that's running again: it gets the new result.
 priv struct Joining { slot: u64, id: str, query: u64, from_ns: u64 }
 
+const NOT_ALLOWED: str = "Origin not allowed"
+
 /// Who is let in, and how often.
 pub struct Doors {
     /// How often one client may call functions.
@@ -330,6 +336,10 @@ pub struct Doors {
     pub hops: u64
     /// On Fly, its own header says that.
     pub fly: bool
+    /// The web pages that may read answers and open sockets; None for all.
+    pub origins: Option<Vec<str>>
+    /// Under `onebase dev`.
+    pub dev: bool
 }
 
 priv struct Server {
@@ -584,7 +594,7 @@ pub fn serve(address: std.sys.SocketAddr, move app: onebase.app.App, ready: str,
             accept(mut s, mut fds, mut poller, listener, now)
             let _ = try std.sys.Poll.deregister_fd(mut poller, listener.borrow())
             onebase.engine.Js.deafen(listener.borrow().raw_fd())
-            s.notes.push("{\"drain\":${GRACE_NS / 1_000_000}}")
+            s.notes.push("{\"drain\":${grace(s) / 1_000_000}}")
         }
         if now - gauged > GAUGE_NS {
             gauged = now
@@ -667,13 +677,15 @@ pub fn serve(address: std.sys.SocketAddr, move app: onebase.app.App, ready: str,
     }
 }
 
+priv fn grace(s: Server) -> u64 { if s.doors.dev { DEV_GRACE_NS } else { GRACE_NS } }
+
 /// Whether the server may stop now: nothing runs any more and everybody has their answer, or they've had their time.
 priv fn is_over(mut s: Server) -> bool needs { std.sys.Stdio, onebase.engine.Js } {
     let left = calls_left(s)
     if left > 0 || !s.drained {
         s.finished_ns = 0
-        if s.now - s.stopping_ns < GRACE_NS { return false }
-        std.sys.Stdio.eprintln("warn Shutting down with ${if left > 0 { "$left call(s)" } else { "scheduled jobs" }} still running after ${GRACE_NS / 1_000_000_000}s.")
+        if s.now - s.stopping_ns < grace(s) { return false }
+        std.sys.Stdio.eprintln("warn Shutting down with ${if left > 0 { "$left call(s)" } else { "scheduled jobs" }} still running after ${grace(s) / 1_000_000_000}s.")
         onebase.engine.Js.end_within(0)
     }
     if s.finished_ns == 0 { s.finished_ns = s.now }
@@ -716,7 +728,7 @@ priv fn accept(mut s: Server, mut fds: Vec<Option<std.os.Fd>>, mut poller: std.s
             s.buffer.clear()
             let _ = try std.sys.Net.recv_upto(fd, mut s.buffer, READ)
             s.buffer.clear()
-            s.buffer.push_str("HTTP/1.1 503 Service Unavailable\r\nRetry-After: 2\r\nConnection: close\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: ${NO_PLACE.len() + 36}\r\n\r\n{\"status\":\"error\",\"errorMessage\":\"$NO_PLACE\"}")
+            s.buffer.push_str("HTTP/1.1 503 Service Unavailable\r\nRetry-After: 2\r\nConnection: close\r\nContent-Type: application/json\r\n${onebase.origin.lines(s.doors.origins, .None)}Content-Length: ${NO_PLACE.len() + 36}\r\n\r\n{\"status\":\"error\",\"errorMessage\":\"$NO_PLACE\"}")
             let _ = try std.sys.Net.send_from(fd, s.buffer, 0)
             s.buffer.clear()
             std.sys.Net.close_quiet(move fd)
@@ -956,7 +968,9 @@ priv fn respond(mut c: Conn, status: str, start: str, rest: str) {
     c.tx.reserve(start.len() + rest.len() + 128)
     c.tx.push_str("HTTP/1.1 ")
     c.tx.push_str(status)
-    c.tx.push_str("\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: ")
+    c.tx.push_str("\r\nContent-Type: application/json\r\n")
+    c.tx.push_str(c.allow)
+    c.tx.push_str("Content-Length: ")
     c.tx.push_u64(start.len() + rest.len())
     c.tx.push_str("\r\n\r\n")
     c.tx.push_str(start)
@@ -966,7 +980,9 @@ priv fn respond(mut c: Conn, status: str, start: str, rest: str) {
 /// As `respond`, when the rest is a text of its own from `from` on, which it takes over.
 priv fn respond_large(mut c: Conn, texts: onebase.texts.Texts, at: u64, from: u64, now: u64) {
     let start = "{\"status\":\"success\",\"value\":"
-    c.tx.push_str("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: ")
+    c.tx.push_str("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n")
+    c.tx.push_str(c.allow)
+    c.tx.push_str("Content-Length: ")
     c.tx.push_u64(start.len() + texts.len(at) - from)
     c.tx.push_str("\r\n\r\n")
     c.tx.push_str(start)
@@ -1122,6 +1138,7 @@ priv fn next_request(mut s: Server, slot: u64) -> bool needs { onebase.engine.Js
     let target = parts[1].clone()
     let head = s.conns[slot].rx.view_of()[line_end + 2..end]
     if header(head, "connection") is .Some(how) { s.conns[slot].last = how.lower() == "close" }
+    if s.doors.origins is .Some(_) { s.conns[slot].allow = onebase.origin.lines(s.doors.origins, header(head, "origin")) }
 
     if s.conns[slot].extra {
         if !crowded(s) {
@@ -1137,6 +1154,12 @@ priv fn next_request(mut s: Server, slot: u64) -> bool needs { onebase.engine.Js
         }
     }
     if get && target == "/api/sync" {
+        if !onebase.origin.allowed(s.doors.origins, header(head, "origin")) {
+            s.conns[slot].rx.consume(end)
+            s.conns[slot].tx.push_str("HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain;charset=utf-8\r\nContent-Length: ${NOT_ALLOWED.len()}\r\n\r\n$NOT_ALLOWED")
+            s.active.push(slot)
+            return true
+        }
         if s.memory >= s.refuse_above - SOCKETS_BELOW {
             no_room(mut s, slot, end, NO_PLACE)
             return true

@@ -57,6 +57,8 @@ export type Host = {
   isHere(fn: object, scope: Scope): boolean;
   /** The engine has run what it tried, or couldn't. */
   tried(done: boolean): void;
+  /** The rest of this turn may take as long as such a call. Returns how long it had left, or null if there's no limit of one's own. */
+  beginLimit(kind: "query" | "mutation"): number | null;
   /** Whether the query that runs now won't run again if it takes too long. */
   last(is: boolean): void;
   /** With Postgres: a client begins to wait for a query, or no longer does. It isn't left to wait for long. */
@@ -991,10 +993,16 @@ export function noticesOf(wrote: string, scheduled: boolean): string[] {
 type Next = { known: Known; scope: Scope; who: Identity; args: unknown; asked: Asked };
 /** Mutations that actions called while the engine was running something. They begin in the order in which they were called. */
 const waiting: Next[] = [];
+function beginOne(next: Next): number {
+  const left = host.beginLimit("mutation");
+  const began = native.begin(next);
+  if (left !== null) native.patience(left);
+  return began;
+}
 /** The engine was free: begins with the next one. */
 function proceed() {
   while (waiting.length) {
-    const began = native.begin(waiting[0]!);
+    const began = beginOne(waiting[0]!);
     if (began === 2) return;
     if (!began) return earlier();
     waiting.shift();
@@ -1017,11 +1025,14 @@ export function queryInside(name: string, args: unknown, scope: Scope, who: Iden
   const k = host.short ? find(name, "query", true) : null;
   if (!k) return null;
   const asked = new Asked();
-  if (native.begin({ id: 0, query: name, as: "query", args, who, from: "function", asked, scope })) return asked.promise;
-  const q = new Query(k, scope, who, "function", [], asked);
-  enter(scope, q.lines, { ...k.frame, reads: q.reads });
-  q.run(args ?? {});
-  native.context(asked.context);
+  const left = host.beginLimit("query");
+  if (!native.begin({ id: 0, query: name, as: "query", args, who, from: "function", asked, scope })) {
+    const q = new Query(k, scope, who, "function", [], asked);
+    enter(scope, q.lines, { ...k.frame, reads: q.reads });
+    q.run(args ?? {});
+    native.context(asked.context);
+  }
+  if (left !== null) native.patience(left);
   return asked.promise;
 }
 export function mutateInside(name: string, args: unknown, scope: Scope, who: Identity): Promise<unknown> | null {
@@ -1031,7 +1042,7 @@ export function mutateInside(name: string, args: unknown, scope: Scope, who: Ide
   const next = { id: 0, call: name, kind: "mutation", args, who, from: "function", asked, scope, known: k } as const;
   if (waiting.length) waiting.push(next);
   else {
-    const began = native.begin(next);
+    const began = beginOne(next);
     if (began === 2) waiting.push(next);
     else if (!began) byScript(next);
   }

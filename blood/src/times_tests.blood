@@ -1,0 +1,13 @@
+namespace onebase.times
+
+test "time limits are read as in onebase" {
+    assert parse("10s") == .Some(10_000) && parse(" 1.5m ") == .Some(90_000) && parse("2h") == .Some(7_200_000) && parse("0.25s") == .Some(250)
+    assert parse("off") == .Some(0) && parse("OFF") == .Some(0) && parse("none") == .Some(0) && parse("0") == .Some(0)
+    for wrong in ["", "10", "s", "10 s", "-1s", ".5s", "5.s", "1.2.3s", "10ms", "ten s"] { assert parse(wrong) is .None }
+}
+
+test "a limit goes for computing too, and none is none" {
+    assert computes(.None, 5000) == 5000 && computes(.Some(1000), 5000) == 1000 && computes(.Some(0), 5000) == 0
+    assert at_least(.None, 5000) == 5000 && at_least(.Some(1000), 5000) == 5000 && at_least(.Some(9000), 5000) == 9000 && at_least(.Some(0), 5000) == 0
+    assert Times { query: .Some(1), action: .Some(0) }.json() == "{\"query\":1,\"mutation\":null,\"action\":0}"
+}

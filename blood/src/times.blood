@@ -1,0 +1,46 @@
+/// How long a call may take: ONEBASE_QUERY_TIMEOUT and the other two, read as in src/cli.ts. The script stops one that waits, and the
+/// engine one that computes, which has less time than onebase's default unless a limit is set.
+namespace onebase.times
+
+/// In ms, 0 for no limit. None: not set.
+@derive(Copy)
+pub struct Times { pub query: Option<u64> = .None, pub mutation: Option<u64> = .None, pub action: Option<u64> = .None }
+
+/// The longest one, a thousand days, is as good as none.
+const MOST_MS: f64 = 86_400_000_000.0
+
+/// Reads "10s", "1.5m" or "off". None: that's none of them.
+pub fn parse(text: str) -> Option<u64> {
+    let all = text.trim()
+    let low = all.lower()
+    if low == "0" || low == "off" || low == "none" { return .Some(0) }
+    if all.len() < 2 { return .None }
+    let ms: f64 = match all[all.len() - 1..] {
+        "s" => 1000.0
+        "m" => 60_000.0
+        "h" => 3_600_000.0
+        "d" => 86_400_000.0
+        _ => return .None
+    }
+    let dots: u64 = 0
+    let end = all.len() - 1
+    for i in 0..end {
+        if all.byte(i) == '.' && i > 0 && i + 1 < end { dots += 1 } else if all.byte(i) < '0' || all.byte(i) > '9' { return .None }
+    }
+    if dots > 1 { return .None }
+    let .Ok(n) = try std.num.parse_f64(all[0..end]) else { return .None }
+    .Some(std.num.min(n * ms, MOST_MS).to_u64())
+}
+
+/// How long an engine computes at most without a pause, in ms: `usual` if there's no limit of one's own.
+pub fn computes(limit: Option<u64>, usual: u64) -> u64 { limit ?? usual }
+
+/// The same where actions run too, so it isn't less than usual.
+pub fn at_least(limit: Option<u64>, usual: u64) -> u64 {
+    let ms = limit ?? usual
+    if ms == 0 { 0 } else { std.num.max(ms, usual) }
+}
+
+/// As JSON, for the script.
+pub fn Times.json(t: Times) -> str { "{\"query\":${one(t.query)},\"mutation\":${one(t.mutation)},\"action\":${one(t.action)}}" }
+priv fn one(ms: Option<u64>) -> str { if ms is .Some(n) { "$n" } else { "null" } }

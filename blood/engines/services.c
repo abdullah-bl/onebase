@@ -26,10 +26,14 @@
 #include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <sys/uio.h>
+#include <sys/prctl.h>
 #include <sys/random.h>
+#include <sys/resource.h>
 #include <sys/sendfile.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/time.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -545,12 +549,44 @@ void ob_wal_end(void) {
     sqlite3_wal_checkpoint_v2(writer_db, NULL, SQLITE_CHECKPOINT_TRUNCATE, NULL, NULL);
 }
 
+/* While a backup copies the database, the WAL can't start over. So that writes going flat out don't fill the disk
+   meanwhile, it may grow by LOG_FREE at any speed and by LOG_PER_MS from then on, as in onebase (LogBudget in snapshot.ts).
+   Only what makes the WAL larger than it was counts, so once the copy is there, writes are no longer held back. */
+#define LOG_PAGE 4120 /* a page in the WAL, and what's before it */
+#define LOG_FREE (256 << 20)
+#define LOG_PER_MS 16000
+#define LOG_WAIT_MS 250 /* at a time */
+static atomic_int backing;
+
+static void hold_writes(int pages) {
+    static int counting, most;
+    static int64_t room, owed;
+    static struct timespec before;
+    struct timespec now;
+    if (!atomic_load(&backing)) { counting = 0; return; }
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    if (!counting) {
+        counting = 1, most = pages, room = LOG_FREE, owed = 0, before = now;
+        return;
+    }
+    int64_t grown = pages > most ? (int64_t)(pages - most) * LOG_PAGE : 0, passed = (now.tv_sec - before.tv_sec) * 1000000 + (now.tv_nsec - before.tv_nsec) / 1000;
+    int64_t over = grown > room ? grown - room : 0;
+    if (pages > most) most = pages;
+    room -= grown - over;
+    owed += over * 1000 / LOG_PER_MS - passed; /* µs */
+    if (owed < 0) owed = 0;
+    before = now;
+    int64_t wait = owed < LOG_WAIT_MS * 1000 ? owed : LOG_WAIT_MS * 1000;
+    if (wait >= 1000) nanosleep(&(struct timespec){.tv_sec = wait / 1000000, .tv_nsec = wait % 1000000 * 1000}, NULL);
+}
+
 /* For the writer's thread, between transactions. */
 void ob_wal_tend(void) {
     static int seen, again; /* it has started from the front again */
     if (wal_pages == seen || !sqlite3_get_autocommit(writer_db)) return;
     if (wal_pages < seen) again = 1, wal_full = WAL_FULL;
     seen = wal_pages;
+    hold_writes(seen);
     int full = seen >= wal_full;
     if (full) pthread_mutex_lock(&copying);
     /* If the other thread is at work, the next commit will do. */
@@ -1251,4 +1287,109 @@ int64_t ob_file_send(int to, int fd, int64_t at, uint64_t most) {
     while (n < 0 && errno == EINTR);
     if (n < 0) return errno == EAGAIN ? 0 : -1;
     return n ? n : -1;
+}
+
+/* ---------- Backups ----------
+
+   onebase takes them, as for its own server: "onebase backup" makes a copy of the database, checks it and sends it away. It's
+   started every so often, as a program of its own that gives way to this one. SQLite's locks are between programs, so
+   neither has to know of the other. */
+
+#define FIRST_BACKUP_MS 5000 /* as in backup.ts */
+#define BACKUP_ENDS_MS 1500
+
+static pthread_mutex_t backing_up = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t backup_over = PTHREAD_COND_INITIALIZER;
+/* The program that takes one now, or 0. Whether there won't be any more. */
+static pid_t backup_runs;
+static int no_backups;
+static char *backup_command[8];
+static int64_t backup_every;
+
+static void after(struct timespec *t, int64_t ms) {
+    clock_gettime(CLOCK_REALTIME, t);
+    int64_t ns = t->tv_nsec + ms % 1000 * 1000000;
+    t->tv_sec += ms / 1000 + ns / 1000000000;
+    t->tv_nsec = ns % 1000000000;
+}
+
+/* Between fork() and exec() only what a signal handler may do. */
+static pid_t start_backup(void) {
+    pid_t parent = getpid(), child = fork();
+    if (child) return child;
+    sigset_t none;
+    sigemptyset(&none);
+    signal(SIGPIPE, SIG_DFL);
+    signal(SIGTERM, SIG_DFL);
+    signal(SIGINT, SIG_IGN); /* from a terminal it goes to both, and this one is told by the other */
+    sigprocmask(SIG_SETMASK, &none, NULL);
+    /* If the server is killed, nobody else would end it. */
+    prctl(PR_SET_PDEATHSIG, SIGTERM);
+    if (getppid() != parent) _exit(1);
+    setpriority(PRIO_PROCESS, 0, 10);
+#ifdef SYS_close_range
+    syscall(SYS_close_range, 3, ~0u, 0);
+#endif
+    execv(backup_command[0], backup_command);
+    static const char why[] = "error backup failed: onebase, which takes it, isn't where it was.\n";
+    (void)!write(2, why, sizeof why - 1);
+    _exit(127);
+}
+
+static void *backups(void *with) {
+    int64_t wait = FIRST_BACKUP_MS;
+    pthread_mutex_lock(&backing_up);
+    for (;;) {
+        struct timespec next;
+        after(&next, wait);
+        while (!no_backups && pthread_cond_timedwait(&backup_over, &backing_up, &next) != ETIMEDOUT);
+        if (no_backups) break;
+        struct timespec from, to;
+        clock_gettime(CLOCK_MONOTONIC, &from);
+        atomic_store(&backing, 1);
+        pid_t child = backup_runs = start_backup();
+        pthread_mutex_unlock(&backing_up);
+        int how = 0;
+        if (child < 0) fprintf(stderr, "error backup failed: %s\n", strerror(errno));
+        else while (waitpid(child, &how, 0) < 0 && errno == EINTR);
+        pthread_mutex_lock(&backing_up);
+        backup_runs = 0;
+        atomic_store(&backing, 0);
+        pthread_cond_broadcast(&backup_over);
+        /* Otherwise it has said itself what went wrong. */
+        if (WIFSIGNALED(how) && !no_backups) fprintf(stderr, "error backup failed: it was ended by signal %d%s.\n", WTERMSIG(how), WTERMSIG(how) == SIGKILL ? ", which may be for lack of memory" : "");
+        clock_gettime(CLOCK_MONOTONIC, &to);
+        int64_t took = (to.tv_sec - from.tv_sec) * 1000 + (to.tv_nsec - from.tv_nsec) / 1000000;
+        /* Those that would have begun meanwhile are left out. */
+        wait = (wait == FIRST_BACKUP_MS && backup_every > FIRST_BACKUP_MS ? backup_every - FIRST_BACKUP_MS : backup_every) - took;
+        while (wait <= 0) wait += backup_every;
+    }
+    pthread_mutex_unlock(&backing_up);
+    return NULL;
+}
+
+/* `command`: the program and its arguments, a line each. */
+void ob_backups(const char *command, int64_t every_ms) {
+    int n = 0;
+    char *rest = strdup(command), *one;
+    while (rest && n < 6 && (one = strsep(&rest, "\n"))) if (*one) backup_command[n++] = one;
+    if (!n) return;
+    backup_command[n] = "backup";
+    backup_every = every_ms < 1000 ? 1000 : every_ms;
+    spawn(backups, NULL);
+}
+
+/* The server stops. A backup that's under way is given up, and has a moment to delete its copy. */
+void ob_backups_end(void) {
+    struct timespec until;
+    after(&until, BACKUP_ENDS_MS);
+    pthread_mutex_lock(&backing_up);
+    no_backups = 1;
+    pthread_cond_broadcast(&backup_over);
+    if (backup_runs > 0) {
+        fputs("warn The server stopped in the middle of a backup. The next one starts a few seconds after it does.\n", stderr);
+        kill(backup_runs, SIGTERM);
+    }
+    while (backup_runs > 0 && pthread_cond_timedwait(&backup_over, &backing_up, &until) != ETIMEDOUT);
+    pthread_mutex_unlock(&backing_up);
 }

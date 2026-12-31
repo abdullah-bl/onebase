@@ -41,6 +41,8 @@ const CHECKS: Check[] = [
   { name: "deploy", app: "deploy/one", db: "shared", args: ["shared"] },
   { name: "stopping", app: "stopping" },
   { name: "stopping", app: "stopping", db: "each" },
+  { name: "options", app: "options" },
+  { name: "options", app: "options", db: "each" },
   { name: "serve" },
   { name: "serve", db: "shared" },
   { name: "groups", app: "groups" },

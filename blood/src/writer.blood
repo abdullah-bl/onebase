@@ -38,6 +38,8 @@ pub struct News {
 pub struct Writer {
     priv js: onebase.engine.Engine
     priv limits: onebase.engine.Limits
+    /// How long a client's mutation may compute, if that isn't `limits.ms`.
+    pub mutation_ms: Option<u64> = .None
     /// The open transaction has something to save.
     priv opened: bool
     priv news: News
@@ -66,10 +68,11 @@ pub fn nothing() -> News { News { done: [], wrote: [], revoked: [], functions: .
 priv fn is_empty(n: News) -> bool { n.done.is_empty() && n.wrote.is_empty() && n.revoked.is_empty() && n.functions is .None && n.unused.is_empty() && n.broken is .None && n.reader is .None && !n.drained }
 
 /// Follows messages until it's told to stop. The event loop is woken for its news.
-pub fn work(js: onebase.engine.Engine, limits: onebase.engine.Limits, lines: onebase.app.Lines)
+pub fn work(js: onebase.engine.Engine, limits: onebase.engine.Limits, times: onebase.times.Times, lines: onebase.app.Lines)
     needs { onebase.engine.Js, std.sys.Clock, std.sys.Stdio }
 {
-    let w = Writer.new(js, limits)
+    let w = Writer.new(js, onebase.engine.Limits { ms: onebase.times.at_least(times.mutation, limits.ms), memory: limits.memory })
+    w.mutation_ms = times.mutation
     let bell = onebase.engine.Js.first_bell()
     let running = true
     // Actions that nobody has started yet.
@@ -137,9 +140,11 @@ pub fn Writer.tell(mut w: Writer, out: std.sync.Channel<News>) needs { onebase.e
 
 /// Has the engine take a message, and notes what comes of it.
 pub fn Writer.step(mut w: Writer, message: str, body: [u8], lines: onebase.app.Lines) -> onebase.engine.Ended needs { onebase.engine.Js, std.sys.Clock, std.sys.Stdio } {
-    let said = w.js.step(message, body, w.limits.ms)
-    if said.ended is .Threw || said.ended is .Lost { std.sys.Stdio.eprintln("The engine failed: ${w.js.thrown()}") }
     let calls = message.starts_with("{\"id\":")
+    let ms = w.limits.ms
+    if calls && w.mutation_ms is .Some(own) && onebase.app.raw_of(message, "kind") == "\"mutation\"" { ms = own }
+    let said = w.js.step(message, body, ms)
+    if said.ended is .Threw || said.ended is .Lost { std.sys.Stdio.eprintln("The engine failed: ${w.js.thrown()}") }
     let id = if calls { number_of(message, "id") } else { 0 }
     let answered = false
     while said.next() is .Some(event) {
@@ -186,7 +191,7 @@ pub fn Writer.step(mut w: Writer, message: str, body: [u8], lines: onebase.app.L
     // Over a limit in its first turn, a call is over. The script can't always say so: it may not have got as far as to
     // know of the call, if what was sent with it is too large. Another answer after this one is ignored.
     if calls && !answered && !(said.ended is .Well || said.ended is .Threw || said.ended is .PutOff) {
-        let why = if said.ended is .Late { "ran for more than ${w.limits.ms / 1000}s" } else { "needed more than ${w.limits.memory >> 20} MB of memory" }
+        let why = if said.ended is .Late { "ran for more than ${ms.to_f64() / 1000.0}s" } else { "needed more than ${w.limits.memory >> 20} MB of memory" }
         std.sys.Stdio.eprintln("error: A call $why, the limit for one call.")
         w.news.done.push(Done { id, about: "{\"id\":$id,\"failed\":\"This $why, the limit for one call.\"}", value: std.bytes.Bytes.new() })
     }

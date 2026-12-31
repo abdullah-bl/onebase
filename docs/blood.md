@@ -105,7 +105,6 @@ Your functions run in an engine **without a compiler**.
 - **A single client writing to Postgres** waits a little longer than with today's server: about 2.2 ms instead of 1.9 for an insert.
 - **MySQL, libSQL and Turso** stay with today's server.
 - **`Temporal`** is missing.
-- **Some options are missing:** backups to S3 (`--backup`), a list of allowed origins (`--cors`) and time limits of your own.
 - **On Postgres, a live query can show an old result** now and then: once in 140 runs of our hardest test. We don't know the cause yet.
 - **It only runs on Linux,** with glibc 2.34 or newer (Debian 12, Ubuntu 22.04 or later). Alpine won't do.
 - **Cryptography in Blood is unaudited.** So passwords, signatures and encryption are left to libraries people trust, and HTTPS to a proxy in front.
@@ -134,6 +133,8 @@ From the release after 0.4.2 on, you can also run your functions folder with one
 onebase serve --blood
 ```
 
+`onebase dev --blood` works the same way while you develop. All options of `serve` work with it, also [backups](./backups.md), `--cors` and [time limits](./functions.md#time-limits).
+
 It uses the same data, so you can **switch back** by leaving the flag out.
 
 Something behaves differently from today's server? That's a bug we want to know about: [open an issue](https://github.com/abdullah-bl/onebase/issues).
@@ -142,7 +143,6 @@ Something behaves differently from today's server? That's a bug we want to know 
 
 No date yet. Before it can take over:
 
-- The options that are missing have to be there.
 - The cause of old results in live queries on Postgres has to be found.
 - Blood itself has to settle down. It still changes from version to version.
 

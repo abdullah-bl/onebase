@@ -34,8 +34,8 @@ Steps 1 to 5 work: a real onebase app runs on [the new server](README.md). What 
 6. **Move over.** SQLite files already work in both directions, so an app can switch, and switch back.
    - [CI](../.github/workflows/blood.yml) builds the server from source on Intel and on ARM and [compares it with onebase](README.md#run-it), on SQLite and on Postgres.
    - [Programs to download](README.md#download-it), for Intel and ARM, come with onebase's releases from the next one on. They start empty and take an app from `onebase deploy`.
-   - [`onebase serve --blood`](README.md#with-onebase-serve) starts this server in place of onebase's own, with the same options, functions folder and data. It refuses what isn't here yet.
+   - [`onebase serve --blood`](README.md#with-onebase-serve) starts this server in place of onebase's own, with the same options, functions folder and data, and `onebase dev --blood` does while you develop.
    - [Stopping it](README.md#stopping-it) lets running calls and jobs end first, for up to ten seconds, as onebase does.
-   - *Open:* backups to S3 (`--backup`), a list of allowed origins (`--cors`) and time limits of one's own (`ONEBASE_QUERY_TIMEOUT` and the other two), and `onebase dev` with this server.
+   - [Allowed origins, time limits of one's own](README.md#options) and [backups to S3](README.md#backups) are here too.
 
 Pin Blood to one version and upgrade on purpose: it calls itself early pre-alpha and changes without staying compatible. Its cryptography is unaudited, so HTTPS is left to a proxy in front, and passwords and signatures to libraries people trust.

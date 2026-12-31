@@ -19,7 +19,8 @@ type Statement = { sql: string; params: unknown[]; ok(rows: Rows): void; bad(err
 
 const BEGIN = "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY";
 /** How long a statement may take, in seconds, as for every call a client waits for: see runtime.ts. */
-const STATEMENT_S = 10;
+let statementS = 10;
+export const statementsTake = (seconds: number) => void (statementS = seconds);
 
 /** A transaction that only reads. It takes a connection when the first statement comes: see Transaction and Pool.begin() in postgres.ts. */
 export class Reading implements Exec {
@@ -71,12 +72,12 @@ export class Reading implements Exec {
   }
   private begin(c: Connection, s: Statement) {
     this.on = c;
-    c.tell(BEGIN, [], STATEMENT_S);
+    c.tell(BEGIN, [], statementS);
     this.send(s, true);
   }
   private send(s: Statement, first: boolean) {
     const c = this.on!;
-    c.ask(s.sql, s.params, STATEMENT_S, (rows) => {
+    c.ask(s.sql, s.params, statementS, (rows) => {
       this.wrong = null;
       this.asked--;
       this.heard = native.now();
@@ -119,7 +120,7 @@ export class Reading implements Exec {
     const c = this.on;
     if (!c) return;
     if (well) {
-      c.tell("COMMIT", [], STATEMENT_S);
+      c.tell("COMMIT", [], statementS);
       c.proven();
     } else if (this.asked) c.close(); // that ends what is still running there
     else c.undo();

@@ -8,7 +8,9 @@ Database: a SQLite file, or a postgres:// URL. Without one, or with \"\", ONEBAS
 Address: 127.0.0.1 (the default), 0.0.0.0 for every one of this machine, or :: for every one with IPv6 too. The app sees this program's environment variables;
 ONEBASE_SITE_URL is where people reach it, and ONEBASE_ADMIN_KEY the key for the dashboard at /_admin.
 ONEBASE_RATE_LIMIT, like 100/10s or 600/m, is how often one client may call functions. Behind a proxy that sets
-X-Forwarded-For, ONEBASE_TRUST_PROXY=1 says so (or how many proxies there are)."
+X-Forwarded-For, ONEBASE_TRUST_PROXY=1 says so (or how many proxies there are). ONEBASE_CORS lists the web pages that may call it.
+ONEBASE_QUERY_TIMEOUT, ONEBASE_MUTATION_TIMEOUT and ONEBASE_ACTION_TIMEOUT, like 10s, 2m or off, are how long a call may take.
+`onebase serve --blood` and `onebase dev --blood` set all of these, and with ONEBASE_BACKUP it has onebase back up the database."
 
 /// What one call may take.
 const MS: u64 = 5000
@@ -75,7 +77,36 @@ pub fn main() -> u8 {
             std.sys.Stdio.eprintln("ONEBASE_TRUST_PROXY=$trust isn't understood: use on, off or the number of proxies, from 1 to 16.")
             return 2
         }
-        let doors = onebase.server.Doors { rate, hops, fly: !env("FLY_APP_NAME").is_empty() }
+        let times = onebase.times.Times {}
+        for name in ["QUERY", "MUTATION", "ACTION"] {
+            let value = env("ONEBASE_${name}_TIMEOUT")
+            if value.is_empty() { continue }
+            let limit = onebase.times.parse(value)
+            if limit is .None {
+                std.sys.Stdio.eprintln("ONEBASE_${name}_TIMEOUT=$value isn't understood: use e.g. 10s, 2m or off.")
+                return 2
+            }
+            match name {
+                "QUERY" => times.query = limit
+                "MUTATION" => times.mutation = limit
+                _ => times.action = limit
+            }
+        }
+        let backup_every: Option<u64> = .None
+        if !env("ONEBASE_BACKUP").is_empty() {
+            // Onebase takes them, and knows where it is itself.
+            if env("ONEBASE_BACKUP_COMMAND").is_empty() || onebase.store.is_postgres(path) {
+                std.sys.Stdio.eprintln("ONEBASE_BACKUP needs a SQLite database and onebase serve --blood, since onebase takes the backups.")
+                return 2
+            }
+            let every = env("ONEBASE_BACKUP_EVERY")
+            backup_every = onebase.times.parse(if every.is_empty() { "1h" } else { every })
+            if (backup_every ?? 0) == 0 {
+                std.sys.Stdio.eprintln("Invalid duration \"$every\": use e.g. 30m, 1h or 1d.")
+                return 2
+            }
+        }
+        let doors = onebase.server.Doors { rate, hops, fly: !env("FLY_APP_NAME").is_empty(), origins: onebase.origin.parse(env("ONEBASE_CORS")), dev: env("ONEBASE_DEV") == "1" }
         let host = args.get(2) ?? "127.0.0.1"
         let address = match (try std.sys.SocketAddr.parse_ip(if host == "localhost" { "127.0.0.1" } else { host }, port.to_u16())) {
             .Ok(a) => a
@@ -111,13 +142,15 @@ pub fn main() -> u8 {
                 let limits = limits(cores(), readers)
                 let script = with_app(move if own is .Some(text) { text } else { std.sys.Fs.read_text(bundle ?? "")? }, env("ONEBASE_APP"))?
                 let plan = onebase.app.Plan {
-                    script, limits, quick: std.num.min(QUICK_MEMORY, limits.memory),
-                    boot: boot_message(path, site, args.get(3) ?? "", hops, false, limits), boot_reader: boot_message(path, site, "", hops, true, limits),
+                    script, limits, times, quick: std.num.min(QUICK_MEMORY, limits.memory),
+                    boot: boot_message(path, site, args.get(3) ?? "", hops, false, limits, times), boot_reader: boot_message(path, site, "", hops, true, limits, times),
                 }
                 let megabytes = std.num.parse_u64((try std.os.env("ONEBASE_QUERY_CACHE_MB")).ok() ?? "") ?? CACHE_MB
                 let cache = std.num.min(megabytes << 20, onebase.engine.Js.memory_limit() / CACHE_SHARE)
+                if backup_every is .Some(ms) { onebase.engine.Js.backups(std.bytes.of_str("${env("ONEBASE_BACKUP_COMMAND")}\0").view_of(), ms.to_i64()) }
                 run(address, path, database, plan, cache, move doors, if remote { .Some(std.num.max(2, pool)) } else { .None }, readers, "Listening on port $port")?
                 if onebase.engine.Js.stopping() == 1 {
+                    onebase.engine.Js.backups_end()
                     onebase.engine.Js.end_wal()
                     return 0
                 }
@@ -175,7 +208,8 @@ priv fn run(address: std.sys.SocketAddr, path: str, target: Option<onebase.targe
         }
         let (app, js) = onebase.app.load(path, plan, cores(), remote, lines)?
         let limits = plan.limits
-        let writing = fork { onebase.writer.work(js, limits, lines) }
+        let times = plan.times
+        let writing = fork { onebase.writer.work(js, limits, times, lines) }
         let bells: Vec<i32> = []
         for _ in 0..readers { bells.push(onebase.engine.Js.bell()) }
         let reading = fork { if readers > 0 { let _ = std.tasks.run_workers(readers, { at => onebase.reader.work(at, bells[at], path, plan, lines) }) } }
@@ -208,7 +242,7 @@ priv fn run(address: std.sys.SocketAddr, path: str, target: Option<onebase.targe
     }
 }
 
-priv fn boot_message(path: str, site: str, folder: str, hops: u64, reader: bool, limits: onebase.engine.Limits) -> str needs { std.sys.Fs, onebase.engine.Js } {
+priv fn boot_message(path: str, site: str, folder: str, hops: u64, reader: bool, limits: onebase.engine.Limits, times: onebase.times.Times) -> str needs { std.sys.Fs, onebase.engine.Js } {
     let out = std.bytes.Bytes.new()
     out.push_str("{\"boot\":{\"path\":")
     std.json.push_str(mut out, path)
@@ -216,7 +250,7 @@ priv fn boot_message(path: str, site: str, folder: str, hops: u64, reader: bool,
     std.json.push_str(mut out, site)
     out.push_str(",\"public\":")
     std.json.push_str(mut out, folder)
-    out.push_str(",\"hops\":$hops,\"cores\":${cores()},\"reader\":$reader,\"ms\":${limits.ms},\"mb\":${limits.memory / 1_048_576}}}")
+    out.push_str(",\"hops\":$hops,\"cores\":${cores()},\"reader\":$reader,\"ms\":${limits.ms},\"mb\":${limits.memory / 1_048_576},\"limits\":${times.json()}}}")
     std.bytes.Bytes.into_str_lossy(move out)
 }
 

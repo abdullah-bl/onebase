@@ -1,8 +1,11 @@
-// `onebase serve --blood`: runs the app on the Blood server in blood/ (a preview), instead of on this one.
+// `onebase serve --blood` and `onebase dev --blood`: runs the app on the Blood server in blood/ (a preview), instead of on this one.
 
 import { accessSync, constants, existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { bundleProject } from "./deploy";
+import { loadAdminKey } from "./engine/admin";
+import { parseS3Url } from "./engine/files";
+import { VERSION } from "./version";
 
 export type BloodOptions = {
   /** The functions folder, or null to run only what `onebase deploy` pushes. */
@@ -22,8 +25,11 @@ export type BloodOptions = {
   adminHost?: string;
   dashboard: boolean;
   deploys: boolean;
-  /** Set, but not known to that server, by the names people know them by. */
-  unknown: string[];
+  /** The browser origins that may call it, as --cors has them. */
+  cors?: string;
+  /** Backups of the SQLite database. This program takes them, each in a process of its own: `command` starts it. */
+  backup?: { url: string; every: string; keep: number; keepDaily: number; command: string[] };
+  dev: boolean;
 };
 
 const NAME = "onebase_blood";
@@ -48,8 +54,11 @@ export function bloodProgram(env = process.env, beside = dirname(process.execPat
 
 /** The program's arguments and environment for these options. `app`: the file with the bundled functions. */
 export function bloodCommand(opts: BloodOptions, app: string | null, env: Record<string, string | undefined> = process.env): { args: string[]; env: Record<string, string> } {
-  if (opts.unknown.length) throw new Error(`The Blood server doesn't have ${opts.unknown.join(", ")} yet. Leave ${opts.unknown.length > 1 ? "them" : "it"} out, or run without --blood.`);
   if (/^[a-z]+:\/\//.test(opts.db) && !/^postgres(ql)?:\/\//.test(opts.db)) throw new Error("The Blood server works with SQLite and Postgres only.");
+  if (opts.backup) {
+    if (/^postgres/.test(opts.db)) throw new Error("--backup works with the SQLite driver. For Postgres, use your provider's backups.");
+    parseS3Url(opts.backup.url); // now, and not when the first one fails
+  }
   if (!opts.port) throw new Error("With --blood, --port must be a number above 0.");
   const all: Record<string, string | undefined> = {
     ...env,
@@ -65,6 +74,13 @@ export function bloodCommand(opts: BloodOptions, app: string | null, env: Record
     ONEBASE_ADMIN_HOST: opts.adminHost,
     ONEBASE_DASHBOARD: opts.dashboard ? undefined : "off",
     ONEBASE_DEPLOY: opts.deploys ? undefined : "off",
+    ONEBASE_CORS: opts.cors,
+    ONEBASE_DEV: opts.dev ? "1" : undefined,
+    ONEBASE_BACKUP: opts.backup?.url,
+    ONEBASE_BACKUP_EVERY: opts.backup?.every,
+    ONEBASE_BACKUP_KEEP: opts.backup && String(opts.backup.keep),
+    ONEBASE_BACKUP_KEEP_DAILY: opts.backup && String(opts.backup.keepDaily),
+    ONEBASE_BACKUP_COMMAND: opts.backup?.command.join("\n"),
   };
   return {
     args: [String(opts.port), "", opts.host, ...(opts.public ? [resolve(opts.public)] : [])],
@@ -77,7 +93,7 @@ export async function serveBlood(opts: BloodOptions): Promise<never> {
   const program = bloodProgram();
   bloodCommand(opts, null); // says what's wrong before anything is written
   // One from before this flag would start without the app, on another database.
-  if (!Bun.spawnSync([program, "--help"]).stderr.toString().includes("ONEBASE_APP")) {
+  if (!Bun.spawnSync([program, "--help"]).stderr.toString().includes("ONEBASE_BACKUP")) {
     throw new Error(`${program} can't be used with --blood: it's from an older release, or doesn't run on this system. Take the one from the same release as this onebase.`);
   }
   let app: string | null = null;
@@ -89,5 +105,12 @@ export async function serveBlood(opts: BloodOptions): Promise<never> {
   }
   const { args, env } = bloodCommand(opts, app);
   if (!process.execve) throw new Error("--blood works on Linux only.");
+  if (opts.dev) {
+    // The program doesn't show the key, and only says that it listens.
+    const url = `http://${opts.host === "0.0.0.0" ? "localhost" : opts.host}:${opts.port}`;
+    console.log(`\x1b[1monebase\x1b[0m v${VERSION} (dev, on the Blood server)\n  http       ${url}`);
+    const admin = opts.dashboard ? opts.adminHost?.replace(/^(?!https?:)/, "https://") ?? url : null;
+    if (admin) console.log(`  dashboard  ${admin}/_admin#key=${loadAdminKey(opts.data, { dev: true }).key}`);
+  }
   return process.execve(program, [program, ...args], env);
 }

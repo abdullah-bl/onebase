@@ -1,0 +1,17 @@
+namespace onebase.origin
+
+test "a list of origins is read as in onebase" {
+    assert parse("") is .None && parse(" , ") is .None && parse("https://a.example, *") is .None
+    let all = parse(" https://a.example/ ,http://b.example:3000") ?? []
+    assert all.len() == 2 && all[0] == "https://a.example" && all[1] == "http://b.example:3000"
+}
+
+test "only pages on the list are allowed, and what isn't a page" {
+    let any = parse("")
+    assert allowed(any, .Some("https://x.example")) && lines(any, .Some("https://x.example")) == ANY
+    let list = parse("https://a.example")
+    assert allowed(list, .Some("https://a.example")) && allowed(list, .None)
+    assert !allowed(list, .Some("https://a.example.evil")) && !allowed(list, .Some("http://a.example")) && !allowed(list, .Some("null"))
+    assert lines(list, .Some("https://a.example")).starts_with("Access-Control-Allow-Origin: https://a.example\r\nVary: Origin\r\n")
+    assert lines(list, .Some("https://b.example")) == NOBODY && lines(list, .None) == NOBODY
+}

@@ -34,7 +34,7 @@ Given a `postgres://` URL instead of a file, it keeps the data [in Postgres](#po
 - **Actions and HTTP routes** (`acting.blood`, `js/workers.ts`) run in engines of their own, unless they're always quick: see [Actions that take long](#actions-that-take-long).
 - **Slow mutations** (`rehearsal.blood`) are tried in one of two more engines: see [Mutations that take long](#mutations-that-take-long).
 
-A call may run for 5 seconds without a pause and use 256 MB, less on a small server. After that it gets an error that names the function, and nothing it wrote is saved.
+A call may run for 5 seconds without a pause and use 256 MB, less on a small server. After that it gets an error that names the function, and nothing it wrote is saved. [Other times](#options) can be set.
 
 ### Mutations that take long
 
@@ -512,9 +512,26 @@ These still differ from onebase:
 
 A second signal ends it at once. If nothing runs, it takes about 20 ms, whoever is connected. [`compare/stopping.ts`](compare/stopping.ts) compares all of this with onebase.
 
+## Options
+
+`onebase serve --blood` sets them as for onebase's own server. This program reads them from variables.
+
+- **Allowed origins** (`origin.blood`), `ONEBASE_CORS`: a page from elsewhere gets answers without the headers that let it read them, and no socket. Without a list any page may call functions, but the answer to a sign-in goes to your own site and `localhost` only.
+- **Time limits** (`times.blood`), `ONEBASE_QUERY_TIMEOUT`, `ONEBASE_MUTATION_TIMEOUT` and `ONEBASE_ACTION_TIMEOUT`: `30s`, `2m`, or `off`. They're for all of a call, waiting included, and the errors are onebase's. One that's set also replaces the 5 seconds that a function may compute without a pause. Without one, those stay.
+
+[`compare/options.ts`](compare/options.ts) compares both with onebase.
+
+### Backups
+
+With `--backup`, onebase takes them, not this program: it's started for each one as `onebase backup`, a process of its own that lets this one go first, and does what it does for its own server. So a backup is the same whichever server runs, and `onebase restore` doesn't care.
+
+- **When:** 5 seconds after the start, then every `--backup-every`, never two at once.
+- **Meanwhile** writes go on. SQLite's log can't start over while the database is copied, so it may grow by 256 MB freely and by 16 MB a second after that, as in onebase. Writes that go faster have to wait.
+- **When the server stops,** a backup under way is given up, and its copy of the database deleted.
+- **Only with `--blood`,** since this program doesn't know where onebase is. It refuses `ONEBASE_BACKUP` without it.
+
 ## What's missing
 
-- **Options of `onebase serve`:** `--backup`, `--cors`, and `ONEBASE_QUERY_TIMEOUT`, `ONEBASE_MUTATION_TIMEOUT` and `ONEBASE_ACTION_TIMEOUT`. `--blood` refuses them.
 - **`Temporal`,** which Bun has. For languages and regions [little is missing](#languages-and-regions).
 - **The dashboard** doesn't say when a newer onebase is out. Queries appear in its logs up to a quarter of a second late, and when there are very many, only the first 250 of each quarter of a second from each engine. The counts have them all.
 - **Live queries** run again in a few cases where onebase knows better: for a document created in the same moment as the last one of a page, and for one that reads more than 200 parts of indexes. Clients don't notice: an answer that didn't change isn't sent.
@@ -537,7 +554,8 @@ Each of these makes the same calls to onebase and to this server and compares ev
 - [`compare/calls.ts`](compare/calls.ts), 19 answers: queries in the dashboard's logs and counts, over HTTP and sockets, live, from the cache, and failing in every way.
 - [`compare/endless.ts`](compare/endless.ts): endless mutations next to other writes, called by clients, actions, jobs and other mutations. No confirmed write was lost, and nothing of a mutation that was only tried was saved.
 - [`compare/stopping.ts`](compare/stopping.ts): stopping while nothing runs, during calls and jobs of every kind, while 20 clients go on writing, with an endless action and job, and with two signals. Every answer that was under way arrives, no confirmed write is lost, and no job is lost or done twice. On SQLite and Postgres.
-- [`compare/serve.ts`](compare/serve.ts): one app and one data folder, served by `onebase serve` and `onebase serve --blood` in turn. Documents, files, variables and deploys stay. On SQLite and Postgres.
+- [`compare/serve.ts`](compare/serve.ts): one app and one data folder, served by `onebase serve` and `onebase serve --blood` in turn. Documents, files, variables and deploys stay. On SQLite and Postgres. Then backups under writes, one of them restored and one cut off, and `onebase dev --blood`.
+- [`compare/options.ts`](compare/options.ts), 404 checks on SQLite and 155 on Postgres: allowed origins and time limits.
 - [`compare/actions.ts`](compare/actions.ts), 159 answers: actions and HTTP routes, every kind of value they can get and give, URLs and headers, what they call, their errors and what they log. Once on threads of their own and once in the first engine, and on SQLite and Postgres. In the first engine a function, a symbol or an object of the app's own class may pass between functions, which threads refuse: those nine cases are left out there. Then endless and greedy ones next to other calls, also one that used to be quick and one that calls something endless. After 60,000 short ones memory is where it was. On SQLite also mutations side by side, one of which goes over a limit, and `kill -9` in the middle of many.
 - [`compare/bodies.ts`](compare/bodies.ts), 81 answers: large bodies for an app's own routes, with and without a length, read whole, bit by bit, halfway or not at all, sent back while they arrive, and clients that leave. Then memory, and how long others wait.
 - [`compare/platform.ts`](compare/platform.ts), 91 answers: scheduler, crons, HTTP routes, variables, `fetch`, timers, components, accounts over HTTP and sockets, files, `kill -9`, and a new schema.
@@ -629,7 +647,7 @@ onebase serve --blood --port 8090
 
 All other options mean the same, also those from `.env` files, and it uses the same data folder: leave `--blood` out, and onebase goes on with that data. `onebase` bundles the functions as for a deploy, writes them to `blood/app.js` in the data folder, and then becomes this program: there is one process, with one number, and signals go straight to it. The program reads that file through `ONEBASE_APP`. As with onebase, code pushed by `onebase deploy` comes before the folder, unless there's `--no-deploy`.
 
-What this server doesn't have is refused, not ignored: see [what's missing](#whats-missing).
+`onebase dev --blood` restarts it when a file changes, as `onebase dev` does with its own. Clients then see errors as they are, code that was pushed doesn't count, and running calls have one second to end.
 
 ### Checksums
 

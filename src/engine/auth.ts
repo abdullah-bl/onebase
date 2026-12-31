@@ -211,7 +211,7 @@ export class AuthService {
   async identifySession(token: string): Promise<UserIdentity> {
     // After a restart thousands of clients come back at once, each with its session.
     const found = await this.runtime.adminReadShared("auth sessions", (db) =>
-      db.rowAndUser("_auth_sessions", ["id", "user_id", "expires", "last_used"], "token_hash = ?", [sha256(token)]),
+      db.rowAndUser("_auth_sessions", ["id AS session", "user_id", "expires", "last_used"], "token_hash = ?", [sha256(token)]),
     );
     const now = Date.now();
     if (!found || Number(found.row.expires) < now) throw new AuthError("Your session has expired or you were signed out. Sign in again.", 401);
@@ -223,10 +223,10 @@ export class AuthService {
     // Sessions last `sessionDays` from their last use; extending once a day keeps writes rare.
     if (now - Number(row.last_used) > DAY) {
       void this.runtime
-        .withWriter((tx) => tx.run("UPDATE _auth_sessions SET last_used = ?, expires = ? WHERE id = ?", [now, now + this.sessionMs, row.id]))
+        .withWriter((tx) => tx.run("UPDATE _auth_sessions SET last_used = ?, expires = ? WHERE id = ?", [now, now + this.sessionMs, row.session]))
         .catch(() => {});
     }
-    return identityFor(user, row.id);
+    return identityFor(user, row.session);
   }
 
   /** A new session for a user, e.g. a device that was just approved. */

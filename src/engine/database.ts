@@ -1609,7 +1609,8 @@ export class DatabaseImpl {
 
   /**
    * For built-in auth: a row of `table`, and the user it belongs to as get() gives it, or null.
-   * On Postgres that's one trip to the database instead of two.
+   * On Postgres that's one trip to the database instead of two. The document's columns keep their names
+   * there, so none of `columns` may be called one of those.
    */
   async rowAndUser(table: "_auth_sessions" | "_auth_accounts", columns: string[], where: string, params: unknown[]): Promise<{ row: Row; user: Doc | null } | null> {
     if (this.dialect.name !== "postgres") {
@@ -1617,10 +1618,10 @@ export class DatabaseImpl {
       return row && { row, user: await this.get(row.user_id) };
     }
     const row = await this.tx.get(
-      `SELECT a.*, d.id AS doc_id, d.tbl, d.ct, d.doc FROM (SELECT ${columns.join(", ")} FROM ${table} WHERE ${where}) a LEFT JOIN documents d ON d.id = a.user_id`,
+      `SELECT d.id, d.tbl, d.ct, d.doc, a.* FROM (SELECT ${columns.join(", ")} FROM ${table} WHERE ${where}) a LEFT JOIN documents d ON d.id = a.user_id`,
       params,
     );
-    return row && { row, user: this.owned(row.doc_id === null ? null : this.rawOf({ ...row, id: row.doc_id })) };
+    return row && { row, user: this.owned(row.id === null ? null : this.rawOf(row)) };
   }
 
   query(table: unknown) {

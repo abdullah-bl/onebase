@@ -140,6 +140,8 @@ async function people(s: Server, steps: Step[], raw: (path: string, args?: unkno
   await said("signed in again", as(last));
   await call("ways:removeMe", {}, last);
   await said("whose account is gone", as(last));
+  for (const [email, password] of [["eve@example.com", "correct horse battery"], ["eve@example.com", "wrong wrong wrong"], ["nobody@example.com", "correct horse battery"]] as const)
+    steps.push({ name: `a password of an account that's gone or never was: ${email}`, answer: normal(await auth(s, "signin", { provider: "password", params: { flow: "signIn", email, password } })) });
 }
 
 async function run(s: Server): Promise<Step[]> {

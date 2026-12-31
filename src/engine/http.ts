@@ -772,7 +772,7 @@ export function serve(opts: ServeOptions): Server<SocketData> {
         if (path.startsWith("/api/storage/") && req.method === "GET") {
           const res = await runtime.serveFile(path.slice("/api/storage/".length), req);
           if (!res) return new Response("File not found", { status: 404, headers: cors(req) });
-          for (const [k, v] of Object.entries(cors(req))) res.headers.set(k, v);
+          for (const [k, v] of Object.entries(cors(req))) k === "Vary" ? res.headers.append(k, v) : res.headers.set(k, v);
           return res;
         }
         if (path.startsWith("/api/auth/device/")) {

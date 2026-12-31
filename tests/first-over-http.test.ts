@@ -127,9 +127,9 @@ describe("POST /api/first", () => {
     const own = await start({ firstMs: 0 });
     const ws = new WebSocket(`ws://127.0.0.1:${own.server.port}/api/sync`);
     try {
-      expect((await post({ token: null, subs: [] }, {}, `http://127.0.0.1:${own.server.port}`)).res.status).toBe(404);
       const answer = new Promise((r) => (ws.onmessage = (e) => r(JSON.parse(String(e.data)))));
       ws.onopen = () => ws.send(JSON.stringify({ type: "auth", token: null }));
+      expect((await post({ token: null, subs: [] }, {}, `http://127.0.0.1:${own.server.port}`)).res.status).toBe(404);
       expect(await answer).toEqual({ type: "auth", ok: true, identity: null });
     } finally {
       ws.close();

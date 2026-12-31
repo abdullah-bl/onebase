@@ -39,6 +39,7 @@ export const typedDb = query({
       .query("messages")
       .withIndex("by_channel", (q) => q.eq("channel", args.channel))
       .collect();
+    const many: number = await ctx.db.query("messages").withIndex("by_channel", (q) => q.eq("channel", args.channel)).order("desc").count();
     // @ts-expect-error unknown table
     ctx.db.query("users");
     // @ts-expect-error unknown index
@@ -50,7 +51,7 @@ export const typedDb = query({
     // @ts-expect-error queries can't write
     ctx.db.insert("messages", {});
     const chan = await ctx.db.get(args.channel);
-    return { count: msgs.length, name: chan?.name };
+    return { count: msgs.length, many, name: chan?.name };
   },
 });
 

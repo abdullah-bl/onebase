@@ -1,11 +1,12 @@
 // Starts a server from a loaded (or embedded) project.
 
 import { statSync } from "node:fs";
+import { totalmem } from "node:os";
 import { extname, join, resolve, sep } from "node:path";
 import { RateLimiter, serve, type AssetResolver, type RateLimit } from "./engine/http";
 import { startBackups, type BackupOptions } from "./backup";
 import { createDriver } from "./engine/driver";
-import type { MemoryUse } from "./engine/memory";
+import { memoryGauge, type MemoryUse } from "./engine/memory";
 import { startWatchdog } from "./engine/watchdog";
 import { surviveStrayErrors } from "./engine/guard";
 import { LocalBlobs, parseS3Url, S3Blobs } from "./engine/files";
@@ -91,7 +92,7 @@ export type AppOptions = {
   actionWorkers?: number;
   /** The action workers' program, for a binary from `onebase build`. */
   actionWorkerEntry?: string | URL;
-  /** Worker threads that re-run live queries on SQLite (default: $ONEBASE_QUERY_WORKERS, else up to 2; 0: the main thread). */
+  /** Worker threads for slow queries and re-runs of live ones on SQLite (default: $ONEBASE_QUERY_WORKERS, else up to 2; 0: the main thread). */
   queryWorkers?: number;
   /** How much one query or mutation may read and write (default: DEFAULT_CALL_LIMITS). */
   callLimits?: Partial<CallLimits>;
@@ -170,7 +171,9 @@ async function start(opts: AppOptions, log: Logger, closed: () => void) {
   // First: a refused key should stop the server before it has opened the database.
   const adminKey = opts.dashboard === false ? null : loadAdminKey(opts.dataDir, { dev: opts.dev });
   const driver = createDriver(opts.db ?? join(opts.dataDir, "db.sqlite"));
-  const blobs = opts.files ? new S3Blobs(parseS3Url(opts.files)) : new LocalBlobs(join(opts.dataDir, "files"));
+  // Uploads on their way to S3 may take a quarter of the memory there is. The rest of a small server's is soon needed.
+  const memory = Math.min(memoryGauge()?.()?.limit ?? Infinity, totalmem());
+  const blobs = opts.files ? new S3Blobs(parseS3Url(opts.files), undefined, memory / 4) : new LocalBlobs(join(opts.dataDir, "files"));
   let code: AppCode = opts;
   if (opts.load) {
     await driver.init();

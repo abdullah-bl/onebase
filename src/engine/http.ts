@@ -236,8 +236,20 @@ type SocketData = {
   subs: Map<number, { path: string; args: unknown; unsubscribe: () => void; failed?: boolean; sent: Sent | null }>;
   /** This client's mutations that have committed but haven't been answered yet. */
   committed: Set<number>;
+  /** Its slow query on a query worker. What it calls next waits for that, so that answers keep the order of the calls. */
+  slow: Promise<void> | null;
   /** Query updates and results held back meanwhile, then sent together as one transition. */
   held: { updates: QueryUpdate[]; results: Map<number, unknown> };
+};
+
+/** What a connection was sent and what it's known to have read, in bytes since it opened. Counted only under a memory limit. */
+type Unread = {
+  sent: number;
+  read: number;
+  /** `sent` at the last ping, which asks how far it has read; 0 before the first. */
+  asked: number;
+  /** Whether it ever answered one. Nothing is held back from a client that doesn't. */
+  answers: boolean;
 };
 
 /**
@@ -253,6 +265,21 @@ const MAX_SUBS_PER_SOCKET = 1000;
  * after that can't be queued, so the connection is closed.
  */
 const MAX_UNREAD_BYTES = 16 * 2 ** 20;
+/**
+ * Before any of that counts, the system itself takes up to 4 MB per connection, and doesn't give
+ * them back at once when the connection is closed: a few hundred phones with a dark screen can fill
+ * a small server. Once sockets hold this share of the memory limit, a client gets a new result of a
+ * live query only after it has read the last ones.
+ */
+const SOCKETS_SHARE = 0.25;
+/** That share is looked at each time this much of the limit was sent, besides the regular checks. */
+const LOOK_AFTER_SHARE = 1 / 16;
+/**
+ * A client says how far it has read by answering a ping: browsers and WebSocket libraries do that
+ * by themselves, in order with the messages. It's asked once after this many bytes, to see whether
+ * it answers at all, and then only while sockets hold too much, after each time this many.
+ */
+const ASK_EVERY = 64 * 2 ** 10;
 /** How often memory is looked at while clients are connected. */
 const MEMORY_CHECK_MS = 100;
 /**
@@ -422,29 +449,58 @@ export function serve(opts: ServeOptions): Server<SocketData> {
 
   // ---- Clients that can't keep up, and running short of memory ----
 
-  /** Connections with messages still waiting to be sent, the one behind the longest first. */
+  /** Connections with messages still waiting to be sent (or read, when sockets hold too much), the one behind the longest first. */
   const behind = new Set<ServerWebSocket<SocketData>>();
   /** For those, the newest result of each query that changed since, sent once they've caught up. */
   const newest = new Map<ServerWebSocket<SocketData>, Map<number, QueryUpdate>>();
+  /** How far each connection has read. Empty without a memory limit. */
+  const reading = new Map<ServerWebSocket<SocketData>, Unread>();
 
   const memoryUse = opts.memoryUse === undefined ? (/^(0|off|false|no)$/i.test(process.env.ONEBASE_MEMORY_GUARD ?? "") ? null : memoryGauge()) : opts.memoryUse;
   let memoryTimer: ReturnType<typeof setInterval> | null = null;
   let refusing = false;
+  /** Whether sockets hold so much memory that results wait for clients to read. */
+  let socketsFull = false;
+  /** Bytes sent since that was last looked at, and how many may be before it's looked at again. */
+  let sentSince = 0;
+  let lookAfter = 0;
   let memoryLogged = -Infinity;
   const warnMemory = ({ used, limit }: MemoryUse, doing: string) => {
     if (performance.now() - memoryLogged < 60_000) return;
     memoryLogged = performance.now();
     runtime.log.warn(`Memory is running out (${Math.round(used / 2 ** 20)} of ${Math.round(limit / 2 ** 20)} MB used, ${sockets.size} connections): ${doing}. Give the server more memory, or set ONEBASE_MEMORY_GUARD=off to turn this off.`);
   };
-  const checkMemory = () => {
+  /** Whether the client has yet to answer the last ping it got while sockets hold too much. */
+  const mustRead = (ws: ServerWebSocket<SocketData>) => {
+    if (!socketsFull) return false;
+    const u = reading.get(ws);
+    return u !== undefined && u.answers && u.sent - u.read >= ASK_EVERY;
+  };
+  const ask = (ws: ServerWebSocket<SocketData>, u: Unread) => {
+    u.asked = u.sent;
+    ws.ping(String(u.sent));
+  };
+  const look = () => {
     const use = memoryUse?.();
+    sentSince = 0;
+    lookAfter = use ? use.limit * LOOK_AFTER_SHARE : Infinity;
+    const full = Boolean(use && (use.sockets ?? 0) > use.limit * SOCKETS_SHARE);
+    if (full && !socketsFull) for (const [ws, u] of reading) if (u.sent - u.asked >= ASK_EVERY) ask(ws, u);
+    return { use, full };
+  };
+  const checkMemory = () => {
+    const { use, full } = look();
+    const eased = socketsFull && !full;
+    socketsFull = full;
+    if (eased) for (const ws of [...behind]) caughtUp(ws); // whether they have read the last ones or not
     refusing = Boolean(use && use.used + sockets.size * CLOSING_BYTES > use.limit * REFUSE_ABOVE);
     if (!use || !behind.size || use.used <= use.limit * DROP_SLOW_ABOVE) return;
+    // Closing frees only what the server itself holds for them, not what the system does.
+    const stuck = [...behind].filter((ws) => ws.getBufferedAmount() > 0);
+    if (!stuck.length) return;
     warnMemory(use, "disconnecting clients that aren't reading what they're sent");
     // A few at a time, in case that is enough. They reconnect and get current results.
-    let drop = Math.ceil(behind.size / 4);
-    for (const ws of behind) {
-      if (drop-- === 0) break;
+    for (const ws of stuck.slice(0, Math.ceil(stuck.length / 4))) {
       behind.delete(ws);
       runtime.stats.droppedSlow++;
       ws.terminate(); // not close(): that waits for the client to read everything first
@@ -457,6 +513,7 @@ export function serve(opts: ServeOptions): Server<SocketData> {
     clearInterval(memoryTimer);
     memoryTimer = null;
     refusing = false;
+    socketsFull = false;
   };
 
   /**
@@ -466,7 +523,26 @@ export function serve(opts: ServeOptions): Server<SocketData> {
    * reconnects and gets current results.
    */
   const sendNow = (ws: ServerWebSocket<SocketData>, text: string) => {
-    if (ws.readyState === 1 && ws.send(text) === -1) behind.add(ws); // -1: queued, not sent yet
+    if (ws.readyState !== 1) return;
+    const bytes = ws.send(text);
+    if (bytes === -1) behind.add(ws); // queued, not sent yet
+    if (memoryUse && bytes !== 0) countSent(ws, bytes === -1 ? text.length : bytes); // 0: too much was queued, so it's closed
+  };
+  const countSent = (ws: ServerWebSocket<SocketData>, bytes: number) => {
+    let u = reading.get(ws);
+    if (!u) reading.set(ws, (u = { sent: 0, read: 0, asked: 0, answers: false }));
+    u.sent += bytes;
+    if (u.sent - u.asked >= ASK_EVERY && (socketsFull || u.asked === 0)) ask(ws, u);
+    if ((sentSince += bytes) >= lookAfter) socketsFull = look().full || socketsFull; // only checkMemory ends it
+  };
+  /** The answer to a ping: the client has read everything sent before it. */
+  const answered = (ws: ServerWebSocket<SocketData>, payload: string) => {
+    const u = reading.get(ws);
+    if (!u) return;
+    u.answers = true;
+    // Bun's own pings are empty. They go out when nothing was sent for a while, so after everything.
+    u.read = Math.max(u.read, Math.min(u.sent, Number(payload) || u.sent));
+    if (behind.has(ws) && !mustRead(ws)) caughtUp(ws);
   };
   /** Anything but a query update. Results that were waiting go first, so the client sees things in order. */
   const sendText = (ws: ServerWebSocket<SocketData>, text: string) => {
@@ -507,7 +583,7 @@ export function serve(opts: ServeOptions): Server<SocketData> {
     const waiting = newest.get(ws);
     if (!waiting) return;
     for (const [id, update] of waiting) {
-      if (behind.has(ws)) return;
+      if (behind.has(ws) || mustRead(ws)) return void behind.add(ws);
       waiting.delete(id);
       sendNow(ws, updateText(update));
     }
@@ -524,7 +600,8 @@ export function serve(opts: ServeOptions): Server<SocketData> {
    */
   const pushUpdate = (ws: ServerWebSocket<SocketData>, update: QueryUpdate) => {
     if (ws.data.committed.size) return void ws.data.held.updates.push(update);
-    if (!behind.has(ws)) return sendNow(ws, updateText(update));
+    if (!behind.has(ws) && !mustRead(ws)) return sendNow(ws, updateText(update));
+    behind.add(ws);
     let waiting = newest.get(ws);
     if (!waiting) newest.set(ws, (waiting = new Map()));
     waiting.delete(update.id); // so that it goes to the end
@@ -692,23 +769,36 @@ export function serve(opts: ServeOptions): Server<SocketData> {
     if (msg.type === "call") {
       const limit = limited(ws.data.ip);
       if (limit) return send(ws, { type: "result", requestId: msg.requestId, ok: false, error: limit.message });
-      try {
-        const opts = { identity: ws.data.identity, source: "client" as const };
-        if (msg.kind === "query") {
-          const value = await subscriptions.query(msg.path, msg.args, opts.identity, opts.source);
-          sendText(ws, `{"type":"result","requestId":${JSON.stringify(msg.requestId)},"ok":true,"value":${value}}`);
-          return;
-        }
-        const value =
-          msg.kind === "mutation"
-            ? await runtime.runMutation(msg.path, msg.args, { ...opts, settle: ws, beforeCommit: () => ws.data.committed.add(msg.requestId) })
-            : await runtime.runAction(msg.path, msg.args, opts);
-        reply(ws, { type: "result", requestId: msg.requestId, ok: true, value } as any);
-      } catch (err) {
-        runtime.logFailure(msg.path, err);
-        const e = runtime.toClientError(err, msg.path);
-        reply(ws, { type: "result", requestId: msg.requestId, ok: false, error: e.message, data: e.data } as any);
+      const opts = { identity: ws.data.identity, source: "client" as const };
+      // On the main thread, queries and their answers come in the order they were asked for. A client may
+      // count on that: of two answers to a search, say, it shows the last. Other connections don't wait.
+      while (ws.data.slow) await ws.data.slow;
+      if (msg.kind !== "query" || !runtime.isSlow(msg.path)) return answer(ws, msg, opts);
+      const slow = answer(ws, msg, opts).finally(() => {
+        if (ws.data.slow === slow) ws.data.slow = null;
+      });
+      ws.data.slow = slow;
+      return slow;
+    }
+  };
+
+  /** Runs a call and sends its result, also when that is an error. */
+  const answer = async (ws: ServerWebSocket<SocketData>, msg: Extract<ClientMessage, { type: "call" }>, opts: { identity: UserIdentity | null; source: "client" }) => {
+    try {
+      if (msg.kind === "query") {
+        const value = await subscriptions.query(msg.path, msg.args, opts.identity, opts.source);
+        sendText(ws, `{"type":"result","requestId":${JSON.stringify(msg.requestId)},"ok":true,"value":${value}}`);
+        return;
       }
+      const value =
+        msg.kind === "mutation"
+          ? await runtime.runMutation(msg.path, msg.args, { ...opts, settle: ws, beforeCommit: () => ws.data.committed.add(msg.requestId) })
+          : await runtime.runAction(msg.path, msg.args, opts);
+      reply(ws, { type: "result", requestId: msg.requestId, ok: true, value } as any);
+    } catch (err) {
+      runtime.logFailure(msg.path, err);
+      const e = runtime.toClientError(err, msg.path);
+      reply(ws, { type: "result", requestId: msg.requestId, ok: false, error: e.message, data: e.data } as any);
     }
   };
 
@@ -884,6 +974,7 @@ export function serve(opts: ServeOptions): Server<SocketData> {
           ready: Promise.resolve(),
           subs: new Map(),
           committed: new Set(),
+          slow: null,
           held: { updates: [], results: new Map() },
         };
         if (server.upgrade(req, { data })) return undefined;
@@ -925,7 +1016,7 @@ export function serve(opts: ServeOptions): Server<SocketData> {
         if (path.startsWith("/api/storage/") && req.method === "GET") {
           const res = await runtime.serveFile(path.slice("/api/storage/".length), req);
           if (!res) return new Response("File not found", { status: 404, headers: cors(req) });
-          for (const [k, v] of Object.entries(cors(req))) res.headers.set(k, v);
+          for (const [k, v] of Object.entries(cors(req))) k === "Vary" ? res.headers.append(k, v) : res.headers.set(k, v);
           return res;
         }
         if (path.startsWith("/api/auth/device/")) {
@@ -1004,7 +1095,9 @@ export function serve(opts: ServeOptions): Server<SocketData> {
         handleMessage(ws, msg).catch((err) => runtime.log.error(`sync: ${err instanceof Error ? err.message : String(err)}`));
       },
       drain: caughtUp,
+      pong: (ws, payload) => answered(ws, payload.toString()),
       close(ws) {
+        reading.delete(ws);
         sockets.delete(ws);
         behind.delete(ws);
         newest.delete(ws);

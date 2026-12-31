@@ -68,6 +68,7 @@ Each flag can also be set with an environment variable, which can come from a [.
 | | |
 |---|---|
 | `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `S3_ENDPOINT`, `S3_REGION` | S3 credentials for `--files` and `--backup` (`AWS_*` equivalents also work) |
+| `ONEBASE_FILE_LINK_HOURS` | With files in S3, for how many hours everyone gets the same link to a file, so that browsers find it in their cache (default `12`, at most `167`; `0` for a new link each time). A link works for up to an hour longer than that. See [Links to the bucket](./file-storage.md#links-to-the-bucket). |
 | `TURSO_AUTH_TOKEN` / `LIBSQL_AUTH_TOKEN` | Token for `--db libsql://…` |
 | `ONEBASE_ADMIN_KEY` | Dashboard and deploy key (default: generated into `<data>/admin.key`) |
 | `ONEBASE_DEPLOY_URL`, `ONEBASE_DEPLOY_KEY` | `deploy` and `env`: the server, and its admin key. Keep them in `.env.local`. |
@@ -78,10 +79,11 @@ Each flag can also be set with an environment variable, which can come from a [.
 | `ONEBASE_LIVE_DELTAS` | `off` to always send a live query's whole result after a change or a reconnect, never just what is different in a large one (default: on). See [Deltas](./client-protocol.md#deltas-optional). |
 | `ONEBASE_SQLITE_MMAP_MB` | How much of the SQLite file each connection reads through memory-mapping (default `256`; `0` to turn it off). Mapped pages live in the OS file cache, so they survive commits that empty SQLite's own small page cache. A disk I/O error under a mapping stops the process instead of failing one call: set `0` for a database on a network filesystem. |
 | `ONEBASE_DISK_RESERVE_MB` | On SQLite and local file storage, how much of the disk is kept free (default: `64`, or a tenth of a disk smaller than 640 MB; `0` to use all of it). See [Small servers](./deployment.md#small-servers). |
-| `ONEBASE_MEMORY_GUARD` | `off` to accept connections and keep slow clients however little memory is left (default: on wherever a container or service has a memory limit). See [Small servers](./deployment.md#small-servers). |
+| `ONEBASE_MEMORY_GUARD` | `off` to accept connections, keep slow clients and send them every result however little memory is left (default: on wherever a container or service has a memory limit). See [Small servers](./deployment.md#small-servers). |
 | `ONEBASE_VECTOR_MEMORY_MB` | Memory for SQLite's vector indexes (default `2048`, less on a server with under about 2 GB; `0` to search them in the file). See [Vector search](./vector-search.md#memory-and-threads-on-sqlite). |
 | `ONEBASE_ACTION_WORKERS` | Worker threads for actions (default: one per CPU core, up to 8; `0` runs actions on the main thread). See [Worker threads](./functions.md#worker-threads). |
-| `ONEBASE_QUERY_WORKERS` | Worker threads that re-run live queries after a write, on SQLite, once a write affects enough of them to keep the main thread busy (default: up to `2`, by the machine's cores; `0` keeps every query on the main thread). See [Live queries on worker threads](./functions.md#live-queries-on-worker-threads). |
+| `ONEBASE_QUERY_WORKERS` | Worker threads for queries, on SQLite: they run [slow queries](./functions.md#slow-queries-on-worker-threads), and re-run live ones once a write affects enough of them to keep the main thread busy (default: up to `2`, by the machine's cores; `0` keeps every query on the main thread). See [Live queries on worker threads](./functions.md#live-queries-on-worker-threads). |
+| `ONEBASE_SLOW_QUERY_MS` | A query whose runs take this many milliseconds runs on a query worker from then on (default `2`; `0` for never). See [Slow queries on worker threads](./functions.md#slow-queries-on-worker-threads). |
 | `ONEBASE_INDEX_CHOICE_MS` | On SQLite, how many milliseconds a query with several indexes to choose from may take before onebase looks for a shorter way than the one SQLite's planner took (default `1`; `off` never looks). See [How it works](./how-it-works.md#storage). |
 | `ONEBASE_VECTOR_WORKERS` | Threads for searching SQLite's vector indexes (default: up to 8, one less than the CPU cores; `0` for the main thread only) |
 

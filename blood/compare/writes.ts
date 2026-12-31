@@ -269,7 +269,7 @@ async function run(s: Server): Promise<Step[]> {
     const field = fields[roll(12) ? Math.min(eq, fields.length - 1) : 0]!;
     if (!roll(3)) range.push([["gt", "gte"][roll(2)]!, field, roll(23)]);
     if (!roll(3)) range.push([["lt", "lte"][roll(2)]!, field, roll(23)]);
-    return { index, ...(roll(6) && { range }), ...(roll(2) && { order: ["asc", "desc"][roll(2)] }), end: ["collect", "take", "first", "unique"][roll(4)]!, n: roll(12), ...(!roll(5) && { filter: roll(3) }) };
+    return { index, ...(roll(6) && { range }), ...(roll(2) && { order: ["asc", "desc"][roll(2)] }), end: ["collect", "take", "first", "unique", "count"][roll(5)]!, n: roll(12), ...(!roll(5) && { filter: roll(3) }) };
   };
   for (let i = 0; i < MANY * 2; i++) await call(`queries:${["ask", "askThere", "askNested", "askInside", "askInsideThere"][i % 5]}`, { q: made() });
   // Whatever changes, who follows a query hears of it.

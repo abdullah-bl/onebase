@@ -7,7 +7,8 @@ import type { FunctionType } from "../../src/api";
 import { createAdmin, loadAdminKey, type DashboardAssets } from "../../src/engine/admin";
 import { AuthError, identityFor, sha256 } from "../../src/engine/auth";
 import { reasonOf } from "../../src/engine/calllog";
-import { getPath, OnebaseError, type ReadSet, type Write } from "../../src/engine/database";
+import { indexIdent } from "../../src/engine/catalog";
+import { getPath, OnebaseError, type ReadRange, type ReadSet, type Write } from "../../src/engine/database";
 import * as deployments from "../../src/engine/deployments";
 import { EnvVars } from "../../src/engine/env-vars";
 import { LocalBlobs, parseS3Url, S3Blobs, type BlobBackend } from "../../src/engine/files";
@@ -454,17 +455,77 @@ function tryOut({ rehearse: name, args, who, inside }: Rehearsal) {
 
 // ---------- What was read and written, as keys the Blood half can match ----------
 
-const indexesOf = (table: string) => ((runtime.catalog?.tables[table] as any)?.indexes ?? []) as { name: string; fields: string[] }[];
+type Index = { name: string; fields: string[] };
+const indexesOf = (table: string) => ((runtime.catalog?.tables[table] as any)?.indexes ?? []) as Index[];
+
+/** Those of a table whose order is known here: by their fields and then the creation time. The first is the one that every table has. */
+type Ordered = { token: string; fields: string[] };
+const ordered = new Map<string, { indexes: Index[]; all: Ordered[] }>();
+function orderedOf(table: string): Ordered[] {
+  const indexes = indexesOf(table), known = ordered.get(table);
+  if (known?.indexes === indexes) return known.all;
+  const all: Ordered[] = [{ token: native.token(`@${table}`), fields: [] }];
+  for (const { name, fields } of indexes) {
+    const own = fields.at(-1) === "_creationTime" ? fields.slice(0, -1) : fields;
+    if (!own.some((f) => f.startsWith("_"))) all.push({ token: native.token([indexIdent("cl", table, name), ...own].join()), fields: own });
+  }
+  ordered.set(table, { indexes, all });
+  return all;
+}
 
 /**
- * A read is one document, everything with some values in the first fields of an index, or a whole table.
- * That's coarser than onebase's own check (a range, or where a page ends, doesn't count), so a live
- * query may re-run for nothing, but never misses a change.
+ * Which part of an index was read, to go before the read's key: `w|`, the index's token, `|`, where it begins and `!|`, where it ends and `!|`.
+ * "": all that has that key. The engine does the same for the queries it takes: see read_part() in hot.blood, and hot.c for how places are
+ * told. Wherever one can't be, the part is larger: it decides no more than inRange() in database.ts.
+ */
+function partRead({ table, bounds, window: w }: ReadRange, values: Map<string, unknown>): string {
+  if (!w) return "";
+  const postgres = driver instanceof HostPostgres;
+  // What it's in order of: fields, the creation time and the id. Those with q.eq() are left out, and come first in the index.
+  const own = w.keys.slice(0, -2);
+  let index: Ordered | undefined;
+  for (const i of orderedOf(table)) {
+    const first = i.fields.length - own.length;
+    if (first >= 0 && (!index || i.fields.length > index.fields.length) && i.fields.every((f, at) => (at < first ? values.has(f) : f === own[at - first]))) index = i;
+  }
+  if (!index) return "";
+  const all = native.order(index.fields.slice(0, index.fields.length - own.length).map((f) => values.get(f)), false, postgres);
+  if (all === undefined) return "";
+  let from = all, to = `${all}~`;
+  const begin = (place: string) => void (from = place > from ? place : from);
+  const end = (place: string) => void (to = place < to ? place : to);
+  for (const { field, op, value } of bounds ?? []) {
+    // In a column of its own SQLite takes a text for the number it looks like.
+    if (field !== w.keys[0] || (field === "_creationTime" && typeof value !== "number")) continue;
+    const place = native.order([value], true, postgres);
+    if (!place) continue;
+    if (op === "gt") begin(`${all}${place}~`);
+    else if (op === "gte") begin(all + place);
+    else if (op === "lt") end(all + place);
+    else end(`${all}${place}~`);
+  }
+  // Without the id: whatever was created at the same moment counts too.
+  const edge = (key: unknown[]) => all + native.order(key.slice(0, typeof key[own.length] === "number" ? -1 : -2), true, postgres);
+  const [low, high] = w.order === "asc" ? [w.after, w.until] : [w.until, w.after];
+  if (low) begin(edge(low));
+  if (high) end(`${edge(high)}~`);
+  return from === all && to === `${all}~` ? "" : `w|${index.token}|${from}!|${to}!|`;
+}
+
+/** After as many reads, a call only tells their keys, so what's kept of it stays small. As in engines/call.c. */
+const MOST_PARTS = 200;
+
+/**
+ * A read is one document, everything with some values in the first fields of an index, a part of that, or a whole table.
+ * That may be coarser than onebase's own check, so a live query may re-run for nothing, but never misses a change.
  */
 function readKeys(reads: ReadSet): string[] {
-  const keys = new Set<string>((reads as { keys?: string[] }).keys); // those of queries that the engine took
+  const keys = new Set<string>();
+  // Those of queries that the engine took.
+  for (const key of (reads as { keys?: string[] }).keys ?? []) keys.add(keys.size < MOST_PARTS || !key.startsWith("w|") ? key : key.slice(key.indexOf("!|", key.indexOf("!|") + 2) + 2));
   for (const id of reads.ids) keys.add(`i|${id}`);
-  for (const { table, eq } of reads.ranges) {
+  for (const range of reads.ranges) {
+    const { table, eq } = range;
     const values = new Map(eq);
     let best: string[] = [];
     for (const { fields } of indexesOf(table)) {
@@ -472,7 +533,7 @@ function readKeys(reads: ReadSet): string[] {
       while (n < fields.length && values.has(fields[n]!)) n++;
       if (n > best.length) best = fields.slice(0, n);
     }
-    keys.add(best.length ? `k|${table}|${best.map((f) => `${f}=${keyValue(values.get(f))}`).join("|")}` : `t|${table}`);
+    keys.add((keys.size < MOST_PARTS ? partRead(range, values) : "") + (best.length ? `k|${table}|${best.map((f) => `${f}=${keyValue(values.get(f))}`).join("|")}` : `t|${table}`));
   }
   // Read the clock or a random number: the result can't be used again.
   if (reads.impure) keys.add("!");
@@ -490,6 +551,30 @@ let ready = false;
 /** Any result may be another now: every live query runs again. */
 const changedAnywhere = () => void (ready && ++version && emit({ functions: functionTypes(), deployment: runtime.deployment?.id ?? null, same: true }));
 
+/** As the database sees it: a field of a list is none. */
+function storedAt(doc: Record<string, unknown>, path: string): unknown {
+  let value: any = doc;
+  for (const part of path.split(".")) {
+    if (value === null || typeof value !== "object" || Array.isArray(value)) return undefined;
+    value = value[part];
+  }
+  return value;
+}
+
+/** Where a written document stood and stands in the indexes of which a live query has read a part: see places() in hot.blood. Returns whether there are any. */
+function addPlaces(keys: Set<string>, { table, before, after }: Write): boolean {
+  if (!native.asks()) return false;
+  const indexes = orderedOf(table);
+  if (!indexes.some(({ token }) => native.asks(token))) return false;
+  for (const { token, fields } of indexes) {
+    const asked = native.asks(token);
+    for (const doc of [before, after]) {
+      if (doc) keys.add(`p|${token}|${(asked && native.order([...fields.map((f) => storedAt(doc, f)), doc._creationTime], false, driver instanceof HostPostgres)) || "*"}`);
+    }
+  }
+  return true;
+}
+
 /** Each on a line. */
 function writeKeys(writes: Write[]): string {
   const keys = new Set<string>();
@@ -500,7 +585,7 @@ function writeKeys(writes: Write[]): string {
     }
     const { table, id, before, after } = write;
     keys.add(`i|${id}`);
-    keys.add(`t|${table}`);
+    keys.add(`${addPlaces(keys, write) ? "T" : "t"}|${table}`);
     for (const doc of [before, after]) {
       if (!doc) continue;
       for (const { fields } of indexesOf(table)) {

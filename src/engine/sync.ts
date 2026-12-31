@@ -109,7 +109,7 @@ type Entry = {
   ok: boolean;
   running: Promise<void> | null;
   dirty: boolean;
-  /** Someone waits for the run in progress (or the next): it runs on the main thread, not behind a query worker's queue. */
+  /** Someone waits for the run in progress (or the next): it isn't queued behind re-runs on a query worker. */
   urgent: boolean;
   /** The execution in progress, and the commits made since it started. */
   execution: Promise<Run> | null;
@@ -425,7 +425,11 @@ export class SubscriptionManager {
    */
   async query(ref: FunctionLike, args: unknown, identity: UserIdentity | null, source: CallSource): Promise<string> {
     const { name } = this.runtime.resolve(ref, "query", false);
-    const run = async () => valueJson((await this.runtime.runQuery(name, args, { identity, source })).value);
+    const run = async (): Promise<string> => {
+      const slow = this.runtime.runSlowQuery(name, args, { identity, source });
+      if (!slow) return valueJson((await this.runtime.runQuery(name, args, { identity, source })).value);
+      return (await slow)?.json ?? run(); // the code was replaced while it ran
+    };
     if (!this.cacheBytes || this.impure.has(name)) return run();
     const key = this.key(name, args, identity);
     const entry = this.entries.get(key);
@@ -512,15 +516,15 @@ export class SubscriptionManager {
 
   /**
    * `reads` is filled in as the query runs, so what it read is known even when it throws. A
-   * background run goes to a query worker when there is one.
+   * background run goes to a query worker when there is one, and so does any run of a slow query.
    */
   private async run(entry: Entry, reads: ReadSet, background: boolean): Promise<Run> {
     const generation = this.runtime.codeGeneration;
     const opts = { identity: entry.identity, source: entry.source, readSet: reads };
-    const onWorker = background && this.offloading ? this.runtime.runQueryOnWorker(entry.name, entry.args, opts) : null;
+    const onWorker = background && this.offloading ? this.runtime.runQueryOnWorker(entry.name, entry.args, opts) : this.runtime.runSlowQuery(entry.name, entry.args, opts);
     if (onWorker) {
-      const { json, readSet } = await onWorker;
-      return { update: jsonUpdate(json), readSet, json, generation };
+      const json = (await onWorker)?.json ?? "null"; // stopped by a deploy: nobody gets a run of the old generation
+      return { update: jsonUpdate(json), readSet: reads, json, generation };
     }
     const { value, readSet } = await this.runtime.runQuery(entry.name, entry.args, opts);
     return { update: { ok: true, value }, readSet, json: valueJson(value), generation };

@@ -1,0 +1,100 @@
+namespace onebase.live
+
+// Two indexes. Their first letters say which bits ask for them.
+const A: str = "1aaaaaaaaaa"
+const B: str = "2bbbbbbbbbb"
+
+priv fn part(token: str, from: str, to: str, key: str) -> str { "w|$token|$from!|$to!|$key" }
+
+priv fn answer(move reads: Vec<str>) -> onebase.app.Answer { onebase.app.Answer { tail: "\"ok\":true,\"value\":1}", reads } }
+
+/// The lines for a write to a document that is there in A, and stays.
+priv fn written(place: str) -> Vec<str> { ["i|x", "T|t", "k|t|a=1", "p|$A|$place", "p|$B|3"] }
+
+/// Follows a query that has read this, and returns its place.
+priv fn follow(mut h: Hub, name: str, reads: Vec<str>) -> u64 {
+    let q = h.learn(ask(name, "{}", "null"), answer(reads.clone()))
+    h.watch(q, 0, name, "null")
+    q
+}
+
+/// Which run again for these lines. They read the same again.
+priv fn stale(mut h: Hub, lines: Vec<str>) -> Vec<u64> {
+    let marked = h.stale(Written.of(lines.clone()))
+    marked.sort_unstable()
+    for q in marked { h.queries[q].dirty = false }
+    marked
+}
+
+test "a live query runs again if something is written in the part of an index that it read" {
+    provide { std.sys.Host } {
+        let h = Hub.new(1_000_000)?
+        let low = follow(mut h, "low", [part(A, "2b", "2d", "k|t|a=1")])
+        let high = follow(mut h, "high", [part(A, "2d", "2~", "k|t|a=1")])
+        let all = follow(mut h, "all", ["k|t|a=1"])
+        let other = follow(mut h, "other", [part(B, "", "2", "t|t")])
+        let _ = follow(mut h, "another table", ["t|u"])
+        assert stale(mut h, written("2b")) == [low, all]
+        assert stale(mut h, written("2c")) == [low, all]
+        // Where a part ends isn't in it.
+        assert stale(mut h, written("2d")) == [high, all]
+        assert stale(mut h, written("2a")) == [all]
+        assert stale(mut h, written("2")) == [all]
+        // It may be anywhere.
+        assert stale(mut h, written("*")) == [low, high, all]
+        // One document moves, another is somewhere else.
+        assert stale(mut h, ["i|x", "T|t", "k|t|a=1", "p|$A|2a", "p|$A|2e", "p|$B|3"]) == [high, all]
+        assert stale(mut h, ["i|x", "T|t", "k|t|a=1", "p|$A|2e", "p|$A|2a", "p|$A|2c", "p|$B|1"]) == [low, high, all, other]
+        // Under another key nothing was read, wherever it is.
+        assert stale(mut h, ["i|x", "T|t", "k|t|a=2", "p|$A|2c", "p|$B|3"]) == []
+    }
+}
+
+test "without a word on where something was written, it counts as everywhere" {
+    provide { std.sys.Host } {
+        let h = Hub.new(1_000_000)?
+        let low = follow(mut h, "low", [part(A, "2b", "2d", "k|t|a=1")])
+        let far = follow(mut h, "far", [part(B, "8", "9", "k|u|a=1")])
+        assert stale(mut h, ["i|x", "t|t", "k|t|a=1"]) == [low]
+        // One write says it, another to the same table doesn't.
+        assert stale(mut h, ["i|x", "T|t", "k|t|a=1", "p|$A|3", "i|y", "t|t", "k|t|a=1"]) == [low]
+        assert stale(mut h, ["i|y", "t|t", "k|t|a=1", "i|x", "T|t", "k|t|a=1", "p|$A|3"]) == [low]
+        // ...but that's another table.
+        assert stale(mut h, ["i|x", "T|t", "k|t|a=1", "p|$A|3", "i|y", "t|u", "k|u|a=1"]) == [far]
+        // Code that doesn't know the index, or knows it with other fields.
+        assert stale(mut h, ["i|x", "T|t", "k|t|a=1", "p|3cccccccccc|3"]) == [low]
+    }
+}
+
+test "only indexes of which somebody has read a part are asked for" {
+    provide { std.sys.Host } {
+        let h = Hub.new(1_000_000)?
+        assert h.asks == 0
+        let q = follow(mut h, "q", ["k|t|a=1", "i|x"])
+        assert h.asks == 0
+        let _ = h.learn(ask("q", "{}", "null"), answer([part(A, "2b", "2d", "k|t|a=1"), "i|x"]))
+        assert h.asks == 1 << 1
+        // Another part under the same key, and then one of another index.
+        let _ = h.learn(ask("q", "{}", "null"), answer([part(A, "2f", "2g", "k|t|a=1"), "i|x"]))
+        assert h.asks == 1 << 1
+        assert stale(mut h, ["i|y", "T|t", "k|t|a=1", "p|$A|2c", "p|$B|*"]) == []
+        assert stale(mut h, ["i|y", "T|t", "k|t|a=1", "p|$A|2f", "p|$B|*"]) == [q]
+        let two = follow(mut h, "two", [part(B, "", "2", "t|t"), part(B, "4", "5", "t|t")])
+        assert h.asks == 1 << 1 | 1 << 2
+        assert stale(mut h, ["i|y", "T|t", "p|$A|2f", "p|$B|4"]) == [two]
+        h.unwatch(two, 0, "two")
+        h.clear()
+        assert h.asks == 1 << 1
+        // Its result is forgotten with the write, and what it read too.
+        h.unwatch(q, 0, "q")
+        assert stale(mut h, ["i|y", "T|t", "k|t|a=1", "p|$A|2f", "p|$B|*"]) == []
+        assert h.asks == 0
+        assert h.by_read.is_empty()
+    }
+}
+
+test "the key in what was read" {
+    assert key_of("k|t|a=\"x!|y!|z\"") == "k|t|a=\"x!|y!|z\""
+    assert key_of(part(A, "3a ", "3b ", "k|t|a=\"x!|y!|z\"")) == "k|t|a=\"x!|y!|z\""
+    assert key_of(part(A, "", "~", "t|t")) == "t|t"
+}

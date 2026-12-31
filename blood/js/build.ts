@@ -172,7 +172,7 @@ const REPEATED: Record<string, Record<string, string>> = {
     surviveStrayErrors: "7f3b05ec", markImpure: "7fc89f79",
   },
   "engine/http.ts": {
-    identityFromRequest: "74259826", fetch: "43185c53",
+    identityFromRequest: "74259826", fetch: "bc65757e",
   },
   "engine/mcp.ts": {
     handle: "21ffdaf6",

@@ -566,8 +566,9 @@ export class OnebaseClient {
     if (run !== this.authRun || this.ws?.readyState !== 1) return;
     // Offline support always sends it: the answer says who is asking, which decides whose cached
     // results may be shown and whose queued mutations may be sent.
-    // So does a page that doesn't know yet whether this server answers first queries over HTTP: the answer says so.
-    if (token !== null || this.authSent || this.offline || this.firstUse?.from === null) {
+    // So does a page that doesn't know (or, after it failed, no longer) whether this server answers first queries
+    // over HTTP: the answer says so.
+    if (token !== null || this.authSent || this.offline || (this.firstUse && this.firstUse.from !== "0")) {
       this.authAcks++;
       this.raw({ type: "auth", token });
     }

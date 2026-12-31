@@ -123,6 +123,20 @@ describe("POST /api/first", () => {
     expect((await fetch(`${url}/api/first`)).status).toBe(404);
   });
 
+  test("turned off: neither there nor announced", async () => {
+    const own = await start({ firstMs: 0 });
+    const ws = new WebSocket(`ws://127.0.0.1:${own.server.port}/api/sync`);
+    try {
+      expect((await post({ token: null, subs: [] }, {}, `http://127.0.0.1:${own.server.port}`)).res.status).toBe(404);
+      const answer = new Promise((r) => (ws.onmessage = (e) => r(JSON.parse(String(e.data)))));
+      ws.onopen = () => ws.send(JSON.stringify({ type: "auth", token: null }));
+      expect(await answer).toEqual({ type: "auth", ok: true, identity: null });
+    } finally {
+      ws.close();
+      await own.close();
+    }
+  });
+
   test("--cors: other origins are refused, like on the WebSocket", async () => {
     const own = await start({ cors: ["https://ok.test"] });
     const at = `http://127.0.0.1:${own.server.port}`;
@@ -505,6 +519,14 @@ describe("the client", () => {
       expect(Object.values(kept)).toEqual(says ? ["0"] : []);
       p.client.close();
     }
+    // Paused, as after a 404: a signed-out page finds out too.
+    kept[`onebase:first:${url}`] = String(Date.now() + 1000);
+    const paused = page(null, { authStorage: storage });
+    paused.openSocket();
+    await until(() => paused.sent.length === 1);
+    expect(paused.sent).toEqual([{ type: "auth", token: null }]);
+    (paused.client as any).onAuthAnswer({ ok: true, identity: null });
+    expect(kept).toEqual({});
   });
 
   test("where it doesn't work, the pages of the next ten minutes do without", async () => {

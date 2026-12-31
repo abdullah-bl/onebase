@@ -63,7 +63,11 @@ async function ask(s: Server) {
   a.send({ type: "auth", token: "rubbish" });
   said.push(["a token over the limit", short(await a.until((m) => m.type === "auth"))]);
   a.send({ type: "auth", token: null });
-  said.push(["signing out", short(await a.until((m) => m.type === "auth"))]);
+  // Blood has no /api/first yet: a server says it has it if, and only if, it does.
+  const { first = false, ...signedOut } = (await a.until((m) => m.type === "auth")) as { first?: boolean };
+  said.push(["signing out", short(signedOut)]);
+  const asked = await fetch(`${s.url}/api/first`, { method: "POST", headers: { ...JSON_TYPE, ...from("2.2.2.3") }, body: JSON.stringify({ token: null, subs: [] }) });
+  said.push(["whether it has /api/first", first === (asked.status === 200)]);
   await Bun.sleep(100);
   a.got.length = 0;
   const since = Date.now();

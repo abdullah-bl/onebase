@@ -39,7 +39,7 @@ export type ServeOptions = {
   adminHost?: string;
   /** How often open connections re-check their auth token, in ms (default 60s; 0 disables). */
   sessionRecheckMs?: number;
-  /** The longest a request to /api/first may take (default 10,000 ms). */
+  /** The longest a request to /api/first may take (default 10,000 ms; 0: there's no /api/first). */
   firstMs?: number;
   /** Memory in use against its limit (default: the container's or service's own limit; null: don't look). */
   memoryUse?: (() => MemoryUse | null) | null;
@@ -300,6 +300,7 @@ export function serve(opts: ServeOptions): Server<SocketData> {
   const sockets = new Set<ServerWebSocket<SocketData>>();
   const origins = opts.cors?.length && !opts.cors.includes("*") ? new Set(opts.cors.map((o) => o.replace(/\/$/, ""))) : null;
   const limiter = opts.rateLimit ? new RateLimiter(opts.rateLimit) : null;
+  const firstMs = opts.firstMs ?? FIRST.ms;
   /** Requests to /api/first being answered, each by the function that ends it, and how many are from one address. */
   const firsts = { all: new Set<() => void>(), perIp: new Map<string, number>() };
   /** What /api/first has counted toward the rate limit and the page's WebSocket will ask for again: oldest first. */
@@ -660,7 +661,7 @@ export function serve(opts: ServeOptions): Server<SocketData> {
           const identity = await identifySocket(token);
           ws.data.token = token;
           ws.data.identity = identity;
-          send(ws, { type: "auth", ok: true, identity: ws.data.identity ? { subject: ws.data.identity.subject } : null, first: true });
+          send(ws, { type: "auth", ok: true, identity: ws.data.identity ? { subject: ws.data.identity.subject } : null, ...(firstMs && { first: true }) });
         } catch (err) {
           ws.data.token = null;
           ws.data.identity = null;
@@ -747,7 +748,7 @@ export function serve(opts: ServeOptions): Server<SocketData> {
       end();
       late(null);
       out?.close();
-    }, opts.firstMs ?? FIRST.ms);
+    }, firstMs);
     try {
       const body = await Promise.race([req.json().catch(() => null), tooLate]);
       if (ended) return refuse("The body took too long.", 408);
@@ -952,7 +953,7 @@ export function serve(opts: ServeOptions): Server<SocketData> {
           const warning = runtime.driver.storageFull?.() ? "The server's disk is nearly full, so nothing new can be stored." : undefined;
           return json(req, { ok: true, warning, ...info });
         }
-        if (req.method === "POST" && kind === "first") return handleFirst(req, clientIp(req, server));
+        if (firstMs && req.method === "POST" && kind === "first") return handleFirst(req, clientIp(req, server));
         if (req.method === "POST" && ["query", "mutation", "action", "run"].includes(kind)) return handleHttpApi(req, kind);
         return json(req, { status: "error", errorMessage: `Unknown endpoint ${req.method} ${path}` }, 404);
       }

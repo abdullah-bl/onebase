@@ -48,6 +48,8 @@ type Sub = {
    * callers got for it. The delta needs the text, because an app may have changed the value in place.
    */
   base?: { tag: string; text: string; result: QueryResult } | null;
+  /** The result it has came over HTTP, and the WebSocket's is still to come. */
+  overHttp?: boolean;
   /** Offline cache for this query, held until the server confirms who is asking. */
   pendingHydration?: { value: unknown; subject: string | null };
 };
@@ -120,6 +122,12 @@ export type ClientOptions = {
    * 0 ends it right away.
    */
   keepQueriesMs?: number;
+  /**
+   * In a browser, while the WebSocket is being opened, the first results are fetched over the HTTP
+   * connection the page already has, which takes fewer round trips (default true). Live updates come
+   * over the WebSocket as always. Not used with `offline`, or with a token from setAuth().
+   */
+  firstOverHttp?: boolean;
   /**
    * Offline support (default off): the newest query results are cached and served stale while
    * disconnected (and after a reload), and mutations made while disconnected are queued and sent
@@ -312,6 +320,21 @@ const KEEP = {
   changes: 2,
 };
 
+/** Fetching first results over HTTP while a page opens. */
+const FIRST = {
+  /** At most this many requests, and queries and characters in one. */
+  requests: 4,
+  queries: 100,
+  size: 60_000,
+  /** The WebSocket is open, and an answer isn't here yet: how long its queries wait before they go over the WebSocket instead. */
+  waitMs: 150,
+  /** The same once the answer has begun: what isn't in it by then is a slow query. */
+  restMs: 20,
+};
+
+/** One request for first results. */
+type FirstRequest = { begun: boolean; wait?: ReturnType<typeof setTimeout> };
+
 /** About how many bytes a result takes, counting only until it's more than `limit`. */
 function roughSize(value: unknown, limit: number): number {
   const todo = [value];
@@ -377,6 +400,8 @@ export class OnebaseClient {
   private readonly kept = new Map<string, { size: number; end: () => void }>();
   /** Results from before the server's last word on who is asking: perhaps another user's, so never kept. */
   private readonly earlier = new WeakSet<QueryResult>();
+  /** While the page's first WebSocket is being opened: what is fetched over HTTP. */
+  private first: { asked: Set<Sub>; waiting: Map<Sub, FirstRequest>; requests: FirstRequest[]; timer?: ReturnType<typeof setTimeout>; ended: AbortController } | null = null;
   private readonly url: string;
   private readonly WS: typeof WebSocket;
 
@@ -402,6 +427,11 @@ export class OnebaseClient {
       this._authState = { isLoading: true, isAuthenticated: false, error: null };
     }
     void this.completeRedirect();
+    if (opts.firstOverHttp !== false && !this.offline && browserLocation && browserEvents.document) {
+      this.first = { asked: new Set(), waiting: new Map(), requests: [], ended: new AbortController() };
+      // Many pages use no query before they know that someone is signed in.
+      if (saved) void this.fetchFirst();
+    }
     this.connect();
     browserEvents.addEventListener?.("online", this.onOnline);
     browserEvents.document?.addEventListener?.("visibilitychange", this.onVisible);
@@ -438,6 +468,7 @@ export class OnebaseClient {
       if (this.ws !== ws) return;
       this.ws = null;
       this.ready = false;
+      this.endFirst();
       this.authConfirmed = false;
       this.endKept(); // no longer live
       // A call that was sent but not answered may or may not have run; don't silently retry it.
@@ -536,7 +567,7 @@ export class OnebaseClient {
     if (token === null) this.updateAuth({ isLoading: this.exchanging, isAuthenticated: false });
     else if (!this._authState.isAuthenticated) this.updateAuth({ isLoading: true });
     for (const sub of this.subs.values()) {
-      if (!sub.sent) {
+      if (!sub.sent && !this.first?.waiting.has(sub)) {
         this.sendSub(sub);
       }
     }
@@ -547,7 +578,107 @@ export class OnebaseClient {
       }
     }
     this.ready = true;
+    this.finishFirst();
     if (this._state !== "open") this.setState("open");
+  }
+
+  // ---- First results over HTTP, while the WebSocket is being opened ----
+
+  /**
+   * Asks for the first results of the queries in use so far. They're the same messages the WebSocket
+   * would bring, for the same user. A query is subscribed to on the WebSocket only once its answer is
+   * here or given up on. So what the WebSocket brings was read later: nothing is replaced by an older result.
+   */
+  private async fetchFirst() {
+    const { first } = this;
+    if (!first) return;
+    first.timer = undefined;
+    // Another provider's token is fetched when the WebSocket is open, once.
+    if (this.exchanging || (this.fetchToken && this.fetchToken !== this.sessionFetcher)) return;
+    const subs = [...this.subs.values()].filter((sub) => !first.asked.has(sub) && !sub.server).slice(0, FIRST.queries);
+    if (first.requests.length === FIRST.requests || (!subs.length && (first.requests.length || !this.sessionToken))) return;
+    const body = JSON.stringify({ token: this.fetchToken ? this.sessionToken : null, subs: subs.map(({ id, path, args }) => ({ id, path, args })) });
+    if (body.length > FIRST.size) return;
+    const request: FirstRequest = { begun: false };
+    first.requests.push(request);
+    for (const sub of subs) {
+      first.asked.add(sub);
+      first.waiting.set(sub, request);
+    }
+    try {
+      // As text, with the token inside: a page on another origin needs no extra request to ask whether it may.
+      // With the default credentials: without, the browser would open a new connection for it.
+      const res = await fetch(`${this.httpUrl}/api/first`, { method: "POST", body, signal: first.ended.signal, cache: "no-store" });
+      // An older server, or one that has no room.
+      if (!res.ok || !res.body || !res.headers.get("Content-Type")?.startsWith("application/x-ndjson")) return this.endFirst(first);
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      for (let rest = ""; ; ) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        const lines = (rest + decoder.decode(value, { stream: true })).split("\n");
+        rest = lines.pop()!;
+        for (const line of lines) {
+          if (this.first !== first) return; // given up, or someone else is asking by now
+          const msg = JSON.parse(line);
+          if (msg.type === "auth") {
+            if (!msg.ok) return this.endFirst(first); // what the WebSocket answers decides
+            request.begun = true;
+            if (msg.identity) this.updateAuth({ isLoading: false, isAuthenticated: true, error: null });
+          } else if (msg.type === "update") {
+            const sub = this.subsById.get(msg.id);
+            if (!sub || first.waiting.get(sub) !== request) continue; // left, or gone to the WebSocket
+            first.waiting.delete(sub);
+            try {
+              this.apply([msg], [], line);
+              sub.overHttp = true;
+            } finally {
+              if (this.ready && !sub.sent && this.subs.get(sub.key) === sub) this.sendSub(sub);
+            }
+          }
+        }
+        this.finishFirst();
+      }
+      this.giveUp(request);
+    } catch {
+      this.endFirst(first);
+    }
+  }
+
+  /** The WebSocket is open: no more requests, and the queries of those that are under way wait a moment. */
+  private finishFirst() {
+    const { first } = this;
+    if (!first || !this.ready) return;
+    if (!first.waiting.size) return this.endFirst();
+    clearTimeout(first.timer);
+    for (const request of new Set(first.waiting.values())) {
+      if (request.wait && !request.begun) continue;
+      clearTimeout(request.wait);
+      request.wait = setTimeout(() => this.giveUp(request), request.begun ? FIRST.restMs : FIRST.waitMs);
+    }
+  }
+
+  /** What this request hasn't answered is up to the WebSocket. */
+  private giveUp(request: FirstRequest) {
+    const { first } = this;
+    if (!first) return;
+    for (const [sub, by] of [...first.waiting]) {
+      if (by !== request) continue;
+      first.waiting.delete(sub);
+      if (this.ready && !sub.sent && this.subs.get(sub.key) === sub) this.sendSub(sub);
+    }
+    if (this.ready && !first.waiting.size) this.endFirst();
+  }
+
+  private endFirst(first = this.first) {
+    if (!first || this.first !== first) return;
+    this.first = null;
+    clearTimeout(first.timer);
+    first.ended.abort();
+    for (const { wait } of first.requests) clearTimeout(wait);
+    for (const sub of first.waiting.keys()) {
+      if (this.ready && !sub.sent && this.subs.get(sub.key) === sub) this.sendSub(sub);
+    }
   }
 
   /**
@@ -585,6 +716,7 @@ export class OnebaseClient {
   private onAuthAnswer(msg: { ok: boolean; ended?: boolean; identity?: unknown; error?: string }) {
     if (this.authAcks > 0) this.authAcks--;
     if (this.authAcks > 0) return; // a newer token is on the way
+    if (!msg.ok) this.endFirst();
     this.endKept();
     for (const sub of this.subs.values()) if (sub.server) this.earlier.add(sub.server);
     if (msg.ok) {
@@ -1003,6 +1135,13 @@ export class OnebaseClient {
         if (result.ok) this.cacheResult(sub.key, result.value);
         this.earlier.delete(result); // the same as before, and now this user's for sure
         if (result === sub.server) continue;
+        // The WebSocket's first result, after the one over HTTP: most often the same, and shown already.
+        const again = sub.overHttp && result.ok && sub.server?.ok && sameJson(result.value, sub.server.value);
+        sub.overHttp = false;
+        if (again) {
+          this.earlier.delete(sub.server!);
+          continue;
+        }
         sub.server = result;
         changed.add(sub);
       }
@@ -1077,6 +1216,7 @@ export class OnebaseClient {
   /** Sets a token (or a function returning one) sent with every request; re-runs subscriptions as that user. */
   setAuth(token: string | TokenFetcher | null) {
     this.endKept();
+    if (token !== null || this.fetchToken) this.endFirst(); // someone else than who it's for
     this.fetchToken = token === null ? null : typeof token === "function" ? token : () => token;
     this.authSubject = undefined; // unknown until the server answers for this token
     // Not connected yet: the next connection authenticates first anyway.
@@ -1179,7 +1319,7 @@ export class OnebaseClient {
       }
       if (this.ready) {
         this.sendSub(sub);
-      }
+      } else if (this.first) this.first.timer ??= setTimeout(() => void this.fetchFirst(), 0); // with the others of this moment
     }
     sub.listeners.add(listener);
     const s = sub;
@@ -1298,6 +1438,7 @@ export class OnebaseClient {
     }
     this.flushCache();
     this.ws?.close();
+    this.endFirst();
   }
 }
 

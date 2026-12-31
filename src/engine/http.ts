@@ -3,9 +3,10 @@ import type { UserIdentity } from "../server";
 import { isPlainObject } from "../values";
 import { AuthError } from "./auth";
 import { TokenRejected } from "./jwt";
-import { type LiveResult, Sent } from "./delta";
+import { LiveResult, Sent } from "./delta";
 import type { Anonymous } from "./mcp";
 import { memoryGauge, type MemoryUse } from "./memory";
+import { formatBytes } from "./limits";
 import type { Runtime } from "./runtime";
 import { serveStatic, type StaticFile } from "./static";
 import { stableStringify, SubscriptionManager } from "./sync";
@@ -85,6 +86,9 @@ export function networkKey(address: string): string {
 
 /** The largest request body (and so upload) a server accepts unless told otherwise: 1 GB. */
 export const DEFAULT_MAX_BODY_BYTES = 2 ** 30;
+/** At most this many queries in one POST /api/first, and this many bytes. */
+const MAX_FIRST_SUBS = 100;
+const MAX_FIRST_BYTES = 64 * 1024;
 
 /**
  * How long an upload may go without a byte arriving before the server gives up on it (Bun's
@@ -280,6 +284,7 @@ export function serve(opts: ServeOptions): Server<SocketData> {
   const sockets = new Set<ServerWebSocket<SocketData>>();
   const origins = opts.cors?.length && !opts.cors.includes("*") ? new Set(opts.cors.map((o) => o.replace(/\/$/, ""))) : null;
   const limiter = opts.rateLimit ? new RateLimiter(opts.rateLimit) : null;
+  const firstLimiter = opts.rateLimit ? new RateLimiter(opts.rateLimit) : null;
   const signInLimiter = new RateLimiter(SIGN_IN_LIMIT);
   const anonymousLimiters = Object.fromEntries(
     Object.entries(ANONYMOUS_LIMITS).map(([what, { each, total }]) => [what, { each: new RateLimiter(each), total: new RateLimiter(total) }]),
@@ -665,6 +670,55 @@ export function serve(opts: ServeOptions): Server<SocketData> {
     }
   };
 
+  /**
+   * POST /api/first: the first results of a page's queries, while it is still opening its WebSocket.
+   * Body: { token, subs: [{ id, path, args }] }. Answers with the messages the WebSocket would send,
+   * one per line: who is asking, then each result as it's ready. A query that fails, or that isn't
+   * allowed, has no line: the client subscribes to all of them on its WebSocket, which says why.
+   */
+  const handleFirst = async (req: Request, ip: string) => {
+    const refuse = (error: string, status: number) => json(req, { status: "error", errorMessage: error }, status, { "Cache-Control": "no-store" });
+    if (!originAllowed(req)) return refuse("Origin not allowed", 403);
+    if (refusing) return refuse("The server has no room for more connections right now.", 503);
+    if (!(Number(req.headers.get("Content-Length") ?? NaN) <= MAX_FIRST_BYTES)) return refuse(`The body can have ${formatBytes(MAX_FIRST_BYTES)} at most, and needs a Content-Length.`, 413);
+    const body = await req.json().catch(() => null);
+    if (!isPlainObject(body) || !Array.isArray(body.subs) || body.subs.length > MAX_FIRST_SUBS) {
+      return refuse(`Body must be JSON: { "token": null, "subs": [{ "id": 1, "path": "messages:list", "args": {} }] }, with ${MAX_FIRST_SUBS} at most.`, 400);
+    }
+    // Counted apart from calls: the same queries come again on the WebSocket, and must not find the limit used up.
+    const allowed = () => !firstLimiter?.take(ip);
+    if (!allowed()) return refuse("Too many requests.", 429);
+    const line = (text: string) => new TextEncoder().encode(`${text}\n`);
+    const headers = { "Content-Type": "application/x-ndjson", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "X-Accel-Buffering": "no", ...cors(req) };
+    let identity: UserIdentity | null;
+    try {
+      identity = await identifySocket(typeof body.token === "string" ? body.token : null);
+    } catch {
+      return new Response(line(JSON.stringify({ type: "auth", ok: false })), { headers });
+    }
+    const subs = body.subs as { id?: unknown; path?: unknown; args?: unknown }[];
+    let gone = false;
+    const lines = new ReadableStream<Uint8Array>({
+      async start(to) {
+        to.enqueue(line(JSON.stringify({ type: "auth", ok: true, identity: identity ? { subject: identity.subject } : null })));
+        await Promise.all(
+          subs.map(async (sub) => {
+            if (typeof sub?.path !== "string" || typeof sub.id !== "number" || !allowed()) return;
+            try {
+              const result = new LiveResult(await subscriptions.query(sub.path, sub.args, identity, "client"));
+              if (!gone) to.enqueue(line(new Sent(null).message(sub.id, result, {})));
+            } catch {} // the WebSocket says what's wrong
+          }),
+        );
+        if (!gone) to.close();
+      },
+      cancel() {
+        gone = true;
+      },
+    });
+    return new Response(lines, { headers });
+  };
+
   const handleHttpApi = async (req: Request, kind: string) => {
     let body: any;
     try {
@@ -800,6 +854,7 @@ export function serve(opts: ServeOptions): Server<SocketData> {
           const warning = runtime.driver.storageFull?.() ? "The server's disk is nearly full, so nothing new can be stored." : undefined;
           return json(req, { ok: true, warning, ...info });
         }
+        if (req.method === "POST" && kind === "first") return handleFirst(req, clientIp(req, server));
         if (req.method === "POST" && ["query", "mutation", "action", "run"].includes(kind)) return handleHttpApi(req, kind);
         return json(req, { status: "error", errorMessage: `Unknown endpoint ${req.method} ${path}` }, 404);
       }

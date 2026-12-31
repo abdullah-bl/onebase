@@ -485,6 +485,7 @@ These still differ from onebase:
 - **`Temporal`,** which Bun has. For languages and regions [little is missing](#languages-and-regions).
 - **The dashboard** doesn't say when a newer onebase is out. Queries appear in its logs up to a quarter of a second late, and when there are very many, only the first 250 of each quarter of a second from each engine. The counts have them all.
 - **Live queries** run again a little more often than in onebase. Clients don't notice: an answer that didn't change isn't sent.
+- **First results over HTTP** (`POST /api/first`). Pages do without, over their WebSocket, and open a round trip or two later than they could.
 - MySQL and libSQL.
 
 Also, Blood calls itself early pre-alpha, changes without compatibility, and has unaudited cryptography. The C functions of SQLite and the JavaScript engine, and those in `engines/`, are outside what its compiler can check.

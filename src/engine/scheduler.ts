@@ -35,6 +35,8 @@ type Job = { id: string; fn: string; args: string };
 export type DirectJob = Job & { until: number };
 /** Its key in runningJobs. Not its id: if writes had to wait long, this instance may have claimed it as well, and that run has a slot of its own. */
 const slotOf = (id: string) => `direct ${id}`;
+/** Whether the connection to Postgres was lost, or the database closed it. */
+const cutOff = (err: any) => /^(57P|08)/.test(err?.errno) || /^ERR_POSTGRES_CONNECTION_/.test(err?.code);
 type Kind = "mutation" | "other";
 /** When the next job is due. `only`: the functions to take it from, while the other kind's slots are taken. */
 type Next = { at: number; only?: { kind: Kind; fns: { fn: string; at: number }[] } };
@@ -471,6 +473,9 @@ export class Scheduler {
       // one that's running: so its function's jobs are claimed from now on.
       const again = await runtime.withWriter((tx) => tx.run("UPDATE _scheduled SET run_at = ? WHERE id = ? AND state = 'pending'", [now, job.id])).catch(() => null);
       if (again?.changes) this.took.set(job.fn, Infinity);
+    } else if (cutOff(err)) {
+      // Not the job's fault, and nothing of it was saved if it's still there: it goes into the queue, now rather than when it's due for the others.
+      await runtime.withWriter((tx) => tx.run("UPDATE _scheduled SET run_at = ? WHERE id = ? AND state = 'pending'", [now, job.id])).catch(() => {});
     } else {
       runtime.logFailure(`Scheduled ${job.fn} failed`, err);
       await runtime.withWriter((tx) => tx.run("UPDATE _scheduled SET state = 'failed', run_at = ?, error = ? WHERE id = ? AND state = 'pending'", [now, error, job.id])).catch(() => {});

@@ -368,6 +368,22 @@ describe.skipIf(!URL_)("postgres: due jobs run without being claimed", () => {
     expect((await rows())[0]).toMatchObject({ state: "failed", error: "on purpose" });
   });
 
+  test("one whose connection is lost has not failed: it runs again, and its effects are there once", async () => {
+    const direct = spy();
+    let cuts = 0;
+    during = async () => {
+      if (cuts++ > 1) return; // the driver tries once more by itself
+      const pg = new Bun.SQL(URL_!, { max: 1 });
+      await pg`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = current_database() AND state LIKE 'idle in transaction%'`;
+      await pg.close();
+    };
+    await schedule({ text: "cut off" });
+    await until(async () => (await rows().catch(() => [])).some((r) => r.state !== "pending" && r.state !== "running"), "its end");
+    expect([direct, await notes()]).toEqual([["cut off"], ["cut off"]]);
+    expect(ran.length).toBeGreaterThan(2);
+    expect((await rows())[0]).toMatchObject({ state: "done", error: null });
+  });
+
   test("canceled while it runs, nothing of it is saved", async () => {
     const other = await another();
     await clear();

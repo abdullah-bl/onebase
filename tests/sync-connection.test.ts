@@ -8,6 +8,8 @@ import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startApp } from "../src/app";
+import { LiveResult } from "../src/engine/delta";
+import { SubscriptionManager } from "../src/engine/sync";
 import { defineSchema, defineTable, mutation, query } from "../src/server";
 import { v } from "../src/values";
 
@@ -166,6 +168,59 @@ async function rawClient() {
     },
   });
 }
+
+/** Lets a test give a connection's live query its results itself, at the exact moment it wants to. */
+async function handFed(c: { send: (m: any) => void; got: any[] }) {
+  const subscribe = SubscriptionManager.prototype.subscribe;
+  let fed: { manager: SubscriptionManager; push: (json: string) => void } | undefined;
+  SubscriptionManager.prototype.subscribe = function (_name, _args, _identity, listener) {
+    fed = { manager: this, push: (json) => listener({ ok: true, value: JSON.parse(json) }, new LiveResult(json)) };
+    return () => {};
+  };
+  try {
+    c.send({ type: "sub", id: 1, path: "t:version", args: {} });
+    await until(() => fed !== undefined);
+  } finally {
+    SubscriptionManager.prototype.subscribe = subscribe;
+  }
+  return fed!;
+}
+
+// While many new clients are served, results wait for the end of the turn of the event loop.
+describe("a result that comes while an older one waits for the end of the turn", () => {
+  test("isn't followed by the older one", async () => {
+    const c = await rawClient();
+    const { manager, push } = await handFed(c);
+    manager.welcoming = true;
+    push('"older"');
+    manager.welcoming = false; // everyone was served, in the same turn
+    push('"newer"');
+    await until(() => c.got.some((m) => m.value === "newer"));
+    await Bun.sleep(50);
+    c.socket.destroy();
+    expect(c.got.filter((m) => m.type === "update").at(-1).value).toBe("newer");
+  });
+
+  test("nor when the client had stopped reading", async () => {
+    const c = await rawClient();
+    const { manager, push } = await handFed(c);
+    c.socket.pause();
+    manager.welcoming = true;
+    // Small enough to go out together with others, and enough of them to fill what the system holds.
+    for (let i = 0; i < 2000; i++) {
+      push(JSON.stringify(`${i} ${"x".repeat(10_000)}`));
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    manager.welcoming = false;
+    push('"newest"');
+    c.socket.resume();
+    await until(() => c.got.some((m) => m.value === "newest"));
+    await Bun.sleep(100);
+    c.socket.destroy();
+    expect(c.got.at(-1).value.slice(0, 20)).toBe("newest");
+    expect(c.got.length).toBeLessThan(2000); // it did fall behind
+  });
+});
 
 const write = (version: number) => app.runtime.runMutation("t:write", { version, size: 2 * 2 ** 20 });
 

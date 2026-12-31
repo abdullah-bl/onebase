@@ -79,6 +79,14 @@ for (const D of DRIVERS) {
       const add = (topic: number, text: string) => runtime.runMutation("notes:add", { topic, text }, { identity: user(name), settle: owner });
       return { owner, watch, add };
     };
+    /** Makes `mine` so slow that a line of hundreds takes many turns, however fast the machine. */
+    const takeManyTurns = () => {
+      const runQuery = runtime.runQuery;
+      runtime.runQuery = ((...args: Parameters<typeof runQuery>) => {
+        if ((args[0] as string) === "notes:mine") Bun.sleepSync(1);
+        return runQuery(...args);
+      }) as typeof runQuery;
+    };
     /** From here to the end of this turn, whoever comes waits in line (on SQLite). */
     const busy = async () => {
       subs.subscribe("notes:long", { n: n++ }, null, () => {}, {});
@@ -91,12 +99,7 @@ for (const D of DRIVERS) {
       expect(waiting()).toBe(300);
       await settle();
       expect(waiting()).toBe(300); // not in this turn
-      // Slow enough that they take many turns.
-      const runQuery = runtime.runQuery;
-      runtime.runQuery = ((...args: Parameters<typeof runQuery>) => {
-        if ((args[0] as string) === "notes:mine") Bun.sleepSync(1);
-        return runQuery(...args);
-      }) as typeof runQuery;
+      takeManyTurns();
       await new Promise((resolve) => setTimeout(resolve, 0));
       const answers: number[] = [];
       while (waiting()) {
@@ -130,6 +133,19 @@ for (const D of DRIVERS) {
       expect([...shared]).toEqual([[]]);
       expect(all.filter((got) => got.length).length).toBe(5); // the five others who asked for that one
       await until(() => all.every((got) => got.length === 1));
+    });
+
+    test.if(D.name === "sqlite")("who opens another page while the first one waits has that at once", async () => {
+      await busy();
+      const all = Array.from({ length: 300 }, (_, i) => ({ c: connect(`u${i}`), i })).map(({ c, i }) => ({ c, got: c.watch("mine", i) }));
+      const { c, got } = all.at(-1)!;
+      takeManyTurns();
+      await new Promise((resolve) => setImmediate(resolve));
+      const next = c.watch("mine", 1000);
+      expect(waiting()).toBeGreaterThan(0);
+      await until(() => next.length === 1 && all.every((a) => a.got.length === 1));
+      expect(got.length).toBe(1);
+      expect(arrived.indexOf("u299 mine 1000")).toBeLessThan(arrived.indexOf("u299 mine 299"));
     });
 
     test("a client's own write is in what it sees when the write is answered", async () => {

@@ -18,8 +18,6 @@ type Sub = { identity: UserIdentity | null; owner: object | undefined; entry: En
  */
 const BACKGROUND_BATCH = 8;
 const BACKGROUND_SLICE_MS = 8;
-/** How long after its first query what a new connection asks for joins the line its first ones wait in: the messages of one page may take a few turns to come in. */
-const ARRIVING_MS = 250;
 /**
  * After a deploy, when every live query re-runs, on a database reached over the network: that is
  * mostly waiting, so more of them overlap (as many as the most connections a driver opens by itself).
@@ -371,14 +369,13 @@ export class SubscriptionManager {
 
   /**
    * Whether a live query's first run waits in line: when this turn of the event loop has gone to first
-   * runs for long enough, or others wait already. Only for someone who has just come. Who was here
-   * before and opens another page has it at once, and so has a query that follows from the first ones.
+   * runs for long enough, or others wait already. Only what someone asks for as they come: another page
+   * that they open after that, even while the first one waits, is run at once.
    * On a shared database a run mostly waits for the database, and lets others go on meanwhile.
    */
   private mustWait(owner: object): boolean {
     if (this.runtime.driver.shared) return false;
     const now = performance.now();
-    if (this.inLine.has(owner) && now - this.cameIn.get(owner)!.started < ARRIVING_MS) return true;
     if (!this.turn) {
       this.turn = { started: now };
       setImmediate(() => (this.turn = null));

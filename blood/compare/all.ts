@@ -39,6 +39,9 @@ const CHECKS: Check[] = [
   { name: "undo", app: "kinds", db: "each", alone: true, env: { CALLS: "4000", DEPLOYS: "1" } },
   { name: "ranges", app: "ranges", db: "each", alone: true, env: { SEED: "3", WRITES: "60" } },
   { name: "deploy", app: "deploy/one", db: "shared", args: ["shared"] },
+  { name: "groups", app: "groups" },
+  { name: "groups", app: "groups", db: "each" },
+  { name: "groups", app: "groups", db: "shared", args: ["shared"] },
 ];
 const chosen = CHECKS.map((c, i) => ({ ...c, port: 21_000 + i * 50, title: [c.name, ...(c.args ?? []), ...(c.db && c.name !== "postgres" ? ["postgres"] : [])].join("-") }))
   .filter((c) => (postgres || !c.db) && (!only.length || only.some((name) => c.title.startsWith(name))));

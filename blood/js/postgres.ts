@@ -1,9 +1,11 @@
 // Stands in for Bun.SQL, as far as onebase's PostgresDriver uses it: a pool of connections, transactions and
 // notifications, over the connections that engines/postgres.c looks after. Each answer comes in a turn of its own.
 
+import type { Ahead } from "../../src/engine/driver";
+import type { Held } from "./held";
 import { native } from "./native";
 import { enqueue, setTimeout, whenFinished } from "./tasks";
-import { Writes } from "./writes";
+import { Writes, type Try } from "./writes";
 
 const OPEN = 0;
 const QUERY = 1;
@@ -46,6 +48,14 @@ export const hooks = {
   /** Whether whoever began a write runs only onebase's code once it's answered, so it needn't get a turn of its own. */
   isPlain: (_context: unknown): boolean => false,
   isDeploy: (_context: unknown): boolean => false,
+  /** Whether that's what a call with this number has. */
+  isOf: (_context: unknown, _id: number): boolean => false,
+  /** Those of writes.ts's that the engine ran are saved. */
+  answer(_all: Try[]): void {},
+  /** Something that was asked early has failed. */
+  forget(): void {},
+  /** What to tell other servers of what a mutation wrote, as in took() of native.ts. */
+  notices: (_wrote: string, _scheduled: boolean): string[] => [],
   /** Notifications are coming in again, and some may have been missed. */
   resumed(): void {},
 };
@@ -201,6 +211,8 @@ const ENDED = "This transaction has ended.";
 
 /** What a transaction's function gets. Its queries run in the order they were asked, as in Bun, but needn't wait for each other's answers. */
 export class Transaction {
+  /** What it changes goes here first: see held.ts. */
+  held: Held | null = null;
   /** Why nothing more may be done in it. */
   dead: Error | null = null;
   /** Ends it from outside: its function may never do so. */
@@ -358,9 +370,16 @@ export class Pool {
   }
 
   /** Runs `fn` in a transaction that others may share: see writes.ts. */
-  write<T>(fn: (tx: Transaction) => Promise<T>): Promise<T> {
-    return this.closed ? Promise.reject(new Error("The database is closed.")) : this.writes.add(fn);
+  write<T>(fn: (tx: Transaction) => Promise<T>, ahead?: Ahead): Promise<T> {
+    return this.closed ? Promise.reject(new Error("The database is closed.")) : this.writes.add(fn, ahead);
   }
+
+  /** The same for a client's mutation that the engine may run. */
+  try(call: Try) {
+    this.writes.try(call);
+  }
+  /** The engine has run one, or it can't. */
+  tried = (done: boolean) => this.writes.tried(done);
 
   /** Whether a call has asked for something to be saved, and doesn't know yet if it was. */
   resume = () => this.writes.resume();

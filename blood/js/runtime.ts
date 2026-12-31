@@ -24,7 +24,7 @@ import { AsyncLocalStorage } from "./async_hooks";
 import { checkImports, load } from "./deploy";
 import { HostDriver, HURRY_MS, PUT_OFF, type Tx } from "./driver";
 import { HostPostgres, Unreachable, unreachable } from "./driver-postgres";
-import { Change, find, keyValue, setUp, type Again, type Call } from "./fast";
+import { answerTried, Change, find, forgetSearches, keyValue, mutationToTry, noticesOf, setUp, type Again, type Call } from "./fast";
 import * as notes from "./log";
 import { native } from "./native";
 import { basename, extname, join } from "./node/path";
@@ -644,6 +644,13 @@ async function boot(deployment: string | null, pushed?: Uint8Array) {
   };
   hooks.isPlain = isPlain;
   hooks.isDeploy = isDeploy;
+  hooks.isOf = (context, id) => scopes.within(context)?.id === id;
+  hooks.answer = (all) => {
+    answerTried(all);
+    for (const { message } of all) waited.mutation.delete((message as unknown as { scope: Scope }).scope);
+  };
+  hooks.notices = noticesOf;
+  hooks.forget = forgetSearches;
   const dir = postgres ? `${(env.ONEBASE_DATA || "./onebase_data").replace(/\/$/, "")}/` : options.path.replace(/[^/]*$/, "") || "./";
   if (postgres && !options.reader) native.file(dir, 2);
   if (options.reader && deployment) {
@@ -677,8 +684,12 @@ async function boot(deployment: string | null, pushed?: Uint8Array) {
   };
   const isHere = (fn: object, scope: Scope) => (isQuick(fn) ? ((scope.fn = fn), true) : !runtime.actionPool);
   short = driver instanceof HostDriver && !options.long;
-  setUp({ runtime, driver: driver as HostDriver, short, scopes, running, done, failed, wrote, readKeys, putOff, slow, isHere, last: (is) => void (final = is), patient });
+  // For Postgres, the one engine that writes tries mutations of clients.
+  const tries = driver instanceof HostPostgres && !options.long && !options.reader && !rehearses && !acts;
+  const tried = tries ? (driver as HostPostgres).pool.tried : () => {};
+  setUp({ runtime, driver: driver as HostDriver, short, tries, tried, scopes, running, done, failed, wrote, readKeys, putOff, slow, isHere, last: (is) => void (final = is), patient });
   if (postgres) identifyFaster();
+  if (postgres) (runtime as any).queriesAhead.worth = () => false; // a database for that is one trip away here: see remote.ts
   if (options.reader) {
     if (postgres && pushed) return;
     const key = await driver.read((tx) => tx.get(`SELECT value FROM _meta WHERE "key" = 'handles'`));
@@ -1027,6 +1038,21 @@ function whole(id: number, name: string, args: unknown, who: Identity, source: a
   result.then((value) => done(scope, value), (err) => failed(scope, err));
 }
 
+/** With Postgres: the same, if the engine may be able to run it: see attempt() in engines/call.c. */
+function writeThere(name: string, id: number, args: unknown, who: Identity, source: any): boolean {
+  const scope = begin(id, name, "mutation");
+  const call = mutationToTry(name, { id, args, who, from: source, scope }, () => {
+    waited.mutation.delete(scope);
+    scope.over = true;
+    whole(id, name, args, who, source);
+    return Promise.resolve();
+  });
+  if (!call) return false;
+  waited.mutation.set(scope, native.now() + PATIENCE_MS.mutation);
+  (driver as HostPostgres).try(call);
+  return true;
+}
+
 /** The query that runs now won't run again: see `last` in Message. */
 let final = false;
 
@@ -1068,6 +1094,7 @@ function step(m: Message, body?: Uint8Array<ArrayBuffer>) {
   } else if ("call" in m) {
     if (m.kind === "mutation" && slow.size && slow.has(m.call)) return runLater({ id: m.id, name: m.call, args: m.args, who: m.who, source: m.from });
     if (m.kind === "mutation" && short) find(m.call, "mutation"); // the engine takes the next one
+    if (m.kind === "mutation" && driver instanceof HostPostgres && writeThere(m.call, m.id, m.args, m.who, m.from)) return;
     if (m.kind === "mutation") return whole(m.id, m.call, m.args, m.who, m.from);
     if (!options.long && action(m.call, m, m.from)) return;
     const scope = begin(m.id, m.call, m.kind);

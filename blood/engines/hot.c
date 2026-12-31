@@ -178,8 +178,8 @@ static int order_value(ObEngine *e, Text *t, JSValueConst v, int how) {
     text_byte(t, '1');
     return 1;
 }
-int32_t ob_hot_order(ObEngine *e, JSValueConst v, int32_t how) { return order_value(e, &e->made, v, how); }
-int32_t ob_hot_order_ct(ObEngine *e, double ct) { return order_number(&e->made, ct, '2', 0); }
+int32_t ob_hot_order(ObEngine *e, JSValueConst v, int32_t how) { return order_value(e, &e->made, v, how | (e->postgres ? POSTGRES : 0)); }
+int32_t ob_hot_order_ct(ObEngine *e, double ct) { return order_number(&e->made, ct, e->postgres ? '3' : '2', 0); }
 
 /* An index's name in a key: 11 letters for its name in the database and its fields, so after a deploy that gives it other fields it's another. */
 uint64_t ob_hot_hash(const uint8_t *text, size_t n) {
@@ -735,6 +735,8 @@ static int changed(ObEngine *e, int how, int table, JSValueConst id_, JSValueCon
         if (r < 0) JS_FreeValue(ctx, JS_GetException(ctx));
         /* Half a character: see wellFormedJson() in database.ts. */
         if (r <= 0 || memmem(t.at, t.len, "\\ud", 3)) goto no;
+        /* Postgres can't have this in a text, and says so. */
+        if (e->postgres && memmem(t.at, t.len, "\\u0000", 6)) goto no;
         docs[n++] = next;
     }
     text_clear(&e->made);

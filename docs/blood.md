@@ -12,7 +12,7 @@ onebase's next server is a **native program**, written in [Blood](https://blood-
 
 ## Why rewrite it
 
-The goal: a server with one or two cores should handle at least **twice as much**. On SQLite it nearly always does, on Postgres not yet.
+The goal: a server with one or two cores should handle at least **twice as much**. On SQLite it nearly always does. On Postgres, with two cores and many clients, it handles 1.4 to 2.4 times as much.
 
 In today's server, one JavaScript thread takes the connections, does the writes and answers most queries. A second core helps it little, and much of each call is onebase's own code rather than yours. In the new one, Blood and some C do that work, on several threads. Only your functions are still JavaScript.
 
@@ -80,10 +80,12 @@ Calls a second, next to onebase 0.4.2 on the same machine. The red part of a bar
 |---|---|---|---|
 | Read one document | 53,571 | **76,654** | 1.4× |
 | Read ten by an index | 34,892 | **82,609** | 2.4× |
-| Change one field | 9,440 | **1,599** | 0.2× |
-| Insert a document | 12,362 | **12,219** | 1.0× |
+| Change one field | 8,400 | **16,366** | 1.9× |
+| Insert a document | 12,600 | **17,029** | 1.4× |
+| Find one by an index and change it | 3,500 | **6,963** | 2.0× |
+| Insert four documents | 6,447 | **9,534** | 1.5× |
 
-Reads are faster. **Writes aren't:** inserts are level, and changing one field is about six times slower than in today's server, which learned to save many Postgres writes together in 0.4.0. A bar that's all red means Blood is no faster.
+Writes that arrive together are saved together, and that takes many of them. **With up to about ten clients at once the two are level,** and one client on its own waits 0.3 to 0.6 ms longer for a write than with today's server.
 
 ### Memory and live updates
 
@@ -100,7 +102,7 @@ Measured on December 31, 2026, on an ARM machine (NVIDIA DGX Spark): 120 clients
 Your functions run in an engine **without a compiler**.
 
 - **Functions that compute** are slower: 2 to 6 times if they work with objects and text, 10 to 40 times if they only calculate. An app like that is better off with today's server.
-- **Changing documents on Postgres** is slower than in today's server: see the numbers above.
+- **A single client writing to Postgres** waits a little longer than with today's server: about 2.2 ms instead of 1.9 for an insert.
 - **MySQL, libSQL and Turso** stay with today's server.
 - **`Temporal`** is missing.
 - **Stopping the server** ends calls that still run, instead of waiting for them.
@@ -134,7 +136,6 @@ No date yet. Before it can take over:
 
 - `onebase` has to start this server itself, so that switching is one flag.
 - It has to let running calls end before it stops.
-- Writes on Postgres have to catch up with today's server.
 - The cause of old results in live queries on Postgres has to be found.
 - Blood itself has to settle down. It still changes from version to version.
 

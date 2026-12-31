@@ -79,6 +79,7 @@ typedef struct {
     Text out;         /* what the script has to say to the server */
     const char *thrown;
     int64_t deadline; /* when to stop the running function, in ns, or 0 */
+    int postgres;     /* the database is Postgres */
     int64_t hurry;    /* when to stop it if somebody else waits, or 0 */
     int others;       /* somebody does, whatever ob_calls() says */
     int own_time;     /* only the time this thread really runs counts */
@@ -1462,6 +1463,8 @@ NATIVE(context) {
     return old;
 }
 
+static int calls_left(ObEngine *e, int threw); /* in call.c */
+
 /* Runs everything that promises are waiting for. Returns whether something failed. */
 static int run_jobs(ObEngine *e) {
     JSContext *of;
@@ -1474,6 +1477,7 @@ static int run_jobs(ObEngine *e) {
         JS_FreeValue(e->ctx, old);
         r = JS_ExecutePendingJob(e->rt, &of);
         contexts_keep(e);
+        if (!e->late && !e->full && calls_left(e, r < 0)) continue;
         if (r < 0 || e->late || e->full) return 1;
     }
     return 0;
@@ -2471,7 +2475,7 @@ NATIVE(hurry) {
 /* Stops the script. No `catch` in it can prevent that. */
 static int interrupt(JSContext *ctx, void *opaque) {
     ObEngine *e = opaque;
-    return e->full || is_late(e);
+    return e->full || is_late(e) || is_try_late(e);
 }
 
 /* How much of the stack a script may use: this may be a thread with a small one. */
@@ -2528,7 +2532,7 @@ ObEngine *ob_js_new(sqlite3 *db, sqlite3 *reader, uint64_t memory) {
         {"query", native_query, 2}, {"order", native_order, 3}, {"token", native_token, 1}, {"asks", native_asks, 1}, {"tables", native_tables, 7}, {"settle", native_settle, 3},
 
         {"runs", native_runs, 1}, {"begin", native_begin, 1}, {"rests", native_rests, 0}, {"knows", native_knows, 9}, {"impure", native_impure, 0}, {"nested", native_nested, 1}, {"part", native_part, 1}, {"full", native_full, 1}, {"yields", native_yields, 0}, {"noted", native_noted, 0}, {"redo", native_redo, 2}, {"forget", native_forget, 0},
-        {"cut", native_cut, 0}, {"answer", native_answer, 0}, {"kept", native_kept, 0}, {"counts", native_counts, 1},
+        {"attempt", native_attempt, 3}, {"took", native_took, 0}, {"dropped", native_dropped, 0}, {"wrote", native_wrote, 1}, {"leave", native_leave, 0}, {"cut", native_cut, 0}, {"answer", native_answer, 0}, {"kept", native_kept, 0}, {"counts", native_counts, 1},
         {"header", native_header, 2}, {"url", native_url, 1}, {"promise", native_promise, 0}, {"fulfil", native_fulfil, 3},
     };
     static const char *const names[NAMES] = {"kind", "isOptional", "tableName", "element", "fields", "values", "members", "value"};
@@ -2653,6 +2657,10 @@ static int turn(ObEngine *e, JSValueConst function, int argc, JSValueConst *argv
         if (JS_IsException(v) || e->late || e->full || run_jobs(e)) return JS_FreeValue(e->ctx, v), 1;
         JS_FreeValue(e->ctx, v);
         int rests = call_rests(e, 0);
+        if (rests == 2) {
+            v = JS_UNDEFINED;
+            continue;
+        }
         if (rests) return rests < 0;
         own = 0;
         v = JS_Call(e->ctx, e->idle, JS_UNDEFINED, 0, NULL);

@@ -2,9 +2,10 @@
 
 import { postgresDialect, type Dialect } from "../../src/engine/dialect";
 import { OnebaseError } from "../../src/engine/database";
-import { PostgresDriver, whileOpen, type Exec, type Row } from "../../src/engine/driver";
+import { PostgresDriver, whileOpen, type Ahead, type Exec, type Row } from "../../src/engine/driver";
 import { native } from "./native";
 import { LATE, PostgresError, type Pool, type Transaction } from "./postgres";
+import type { Try } from "./writes";
 
 /** The database can't be reached, or doesn't answer. The log says why; a client is told what that means for it. */
 export class Unreachable extends OnebaseError {}
@@ -39,6 +40,7 @@ class Tx implements Exec {
 const UNSEEN = /^(INSERT INTO documents|UPDATE documents|DELETE FROM documents|INSERT INTO _scheduled|SAVEPOINT|RELEASE|ROLLBACK TO) /;
 
 const ONE = Object.assign([], { count: 1 }) as never;
+const ONE_CHANGE = { changes: 1 };
 
 /** A document has its id and creation time in it when it gets here, and is still text until somebody looks inside: as in driver.ts. */
 const documents = {
@@ -55,8 +57,8 @@ export class HostPostgres extends PostgresDriver {
   override readonly pipelined = true;
   /** But not as in driver.ts: it takes no turns. */
   protected override readonly sharing = false;
-  /** And it loads no documents ahead. */
-  override readonly readsAhead = false;
+  /** The documents of waiting mutations are loaded together: see held.ts. Queries ask nothing ahead: see runtime.ts. */
+  override readonly readsAhead = true;
   /** Every job is claimed before it runs: runtime.ts and the engine know no other way. */
   override readonly directJobs = false;
 
@@ -72,6 +74,7 @@ export class HostPostgres extends PostgresDriver {
   }
   private readonly within = <T>(fn: (tx: Exec) => Promise<T>) => (tx: Transaction) => {
     const asks = this.inner.exec(tx);
+    if (tx.held) return whileOpen(tx.held.exec(tx, asks), (exec) => fn(new Tx(exec, tx)));
     const run: Exec["run"] = (sql, params) => (UNSEEN.test(sql) ? this.tells(tx).run(sql, params) : asks.run(sql, params));
     return whileOpen(tx.careful ? asks : { ...asks, run }, (exec) => fn(new Tx(exec, tx)));
   };
@@ -92,19 +95,30 @@ export class HostPostgres extends PostgresDriver {
     });
   }
   /** `committed`: as in driver.ts. */
-  override write<T>(fn: (tx: Exec) => Promise<T>, committed?: (result: T) => void): Promise<T> {
+  override write<T>(fn: (tx: Exec) => Promise<T>, committed?: (result: T) => void, ahead?: Ahead): Promise<T> {
     if (this.rehearses) return this.inner.sql.begin(this.within(fn), "undone");
-    const saved = this.inner.sql.write(this.within(fn)).catch((err): never => {
-      if (!(err instanceof PostgresError && err.lost)) throw err;
-      if (err.unsure) this.doubt();
-      throw unreachable(err.message, err.errno === LATE, err);
+    const saved = this.inner.sql.write(this.within(fn), ahead).catch((err): never => {
+      throw this.why(err);
     });
     if (!committed) return saved;
     return saved.then((value) => (committed(value), value));
   }
+  /** Why a write failed, for whoever asked for it. */
+  private why(err: unknown) {
+    if (!(err instanceof PostgresError && err.lost)) return err;
+    if (err.unsure) this.doubt();
+    return unreachable(err.message, err.errno === LATE, err);
+  }
+  /** A client's mutation that the engine may be able to run: see writes.ts. */
+  try(call: Try) {
+    const { failed } = call;
+    call.failed = (err) => failed(this.why(err));
+    this.inner.sql.try(call);
+  }
   /** Nobody waits for the answer: if it fails, so does saving. */
   override publish(tx: Exec, message: string) {
-    return super.publish(this.tells((tx as Tx).on), message);
+    const { on } = tx as Tx;
+    return super.publish(on.held ? { ...tx, run: async (sql, params = []) => (on.held!.notify(sql, params), ONE_CHANGE) } : this.tells(on), message);
   }
 
   /** onebase knows its own commits, and ignores what the database says of them. Not of one that nobody knows has happened. */

@@ -100,9 +100,10 @@ export async function searchFiltered(tx: Exec, search: FilteredSearch): Promise<
     const passed = (limit * FOUND * Number(found!.vectors ?? 0)) / n;
     if (n > few && (n >= MAX_COUNTED || passed <= n * PASSED)) {
       const { where, distance } = postgresDialect.vectorSql(name, index) as { where: string[]; distance: string };
+      // A scan that continues finds them only roughly in order, but Postgres takes it to be sorted by distance. It isn't by `distance + 0`.
       const rows = await tx.all(
         `SELECT id, distance FROM (SELECT id, ${distance} AS distance FROM documents WHERE ${[inTable, ...where, filter.sql].join(" AND ")} ` +
-          `ORDER BY distance LIMIT ${limit * FOUND}) AS near ORDER BY distance, id LIMIT ${limit}`,
+          `ORDER BY distance LIMIT ${limit * FOUND}) AS near ORDER BY distance + 0, id LIMIT ${limit}`,
         [vector, ...filter.params],
       );
       if (rows.length === limit) return rows as { id: string; distance: number }[];

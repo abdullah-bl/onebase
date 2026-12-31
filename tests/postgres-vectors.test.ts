@@ -11,6 +11,7 @@ import { DRIVERS, openRuntime } from "./helpers";
 
 const postgres = DRIVERS.find((d) => d.name === "postgres");
 const D = 8;
+const WIDE = 64;
 
 const vectors = (dimensions = D, filterFields = ["owner", "meta.lang"]): any => ({ vectorField: "embedding", dimensions, filterFields });
 const table = () => defineTable({ owner: v.optional(v.any()), meta: v.optional(v.any()), embedding: v.optional(v.any()) });
@@ -19,6 +20,7 @@ const schema = defineSchema({
   // "owner" is found by the app's own index
   own: table().vectorIndex("near", vectors()).index("by_owner", ["owner", "meta"]),
   long: table().vectorIndex("near", vectors(2001, ["owner"])),
+  wide: table().vectorIndex("near", vectors(WIDE, ["owner"])),
   ids: table().vectorIndex("near", vectors(D, ["_id", "_creationTime", "owner"])),
 });
 
@@ -151,6 +153,55 @@ describe.skipIf(!postgres)("postgres: vector searches with a filter", () => {
     await write("UPDATE pg_class SET reltuples = ? WHERE relname = 'vx_docs__near'", [known]);
   });
 
+  describe("a scan of several rounds doesn't come in order", () => {
+    // Of the 1,000 nearest that a round finds, about 90 are of this owner, and 200 are needed.
+    // Around topics, as embeddings are: a round misses some of the nearest, and a later one finds them.
+    const topics = Array.from({ length: 100 }, () => vector(random() - 0.5, WIDE));
+    const across = () => pick(topics).map((x) => Math.round((x + (random() - 0.5) * 0.7) * 1e4) / 1e4);
+    /** What a search sent, and what it found. */
+    const searched = async (query: number[]) => {
+      let hits: { _id: string; _score: number }[] = [];
+      const list = await statements(async () => (hits = await search({ field: "owner", value: "among" }, 100, query, "wide")));
+      expect([byIndex(list), oneByOne(list)]).toEqual([true, false]);
+      const { sql, params } = list.at(-1)!;
+      /** The same again, or another statement with the same settings. */
+      const again = (change: (sql: string) => string) =>
+        driver.read(async (tx) => {
+          for (const before of list.slice(0, -1)) await tx.get(before.sql, before.params);
+          return tx.all(change(sql), params);
+        });
+      return { hits, again };
+    };
+
+    beforeAll(async () => {
+      const rows = Array.from({ length: 13_200 }, (_, i) => ({ id: `w${i}`, owner: i % 11 ? "rest" : "among", embedding: across() }));
+      const [index] = await driver.read((tx) => tx.all("SELECT def FROM _indexes WHERE name = 'vx_wide__near'"));
+      await write(`DROP INDEX "vx_wide__near"`);
+      await fill("wide", rows);
+      await alone((tx) => tx.run((index!.def as string).split(";\n")[1]!));
+    }, 60_000);
+
+    test("the results do, and they're the nearest it found", async () => {
+      let mixed = 0;
+      for (let i = 0; i < 30; i++) {
+        const { hits, again } = await searched(across());
+        const near = (await again((sql) => sql.match(/FROM \((SELECT .* LIMIT 200)\) AS near ORDER BY /)![1]!)) as { id: string; distance: number }[];
+        expect(near).toHaveLength(200);
+        mixed += near.filter((row, at) => at && near[at - 1]!.distance > row.distance).length;
+        const sorted = [...near].sort((a, b) => a.distance - b.distance || (a.id < b.id ? -1 : 1));
+        expect(hits).toEqual(sorted.slice(0, 100).map((row) => ({ _id: row.id, _score: 1 - row.distance })));
+      }
+      expect(mixed).toBeGreaterThan(0); // or this tests nothing
+    });
+
+    test("Postgres sorts them, and doesn't take the scan's word for it", async () => {
+      const { again } = await searched(across());
+      const plan = (await again((sql) => `EXPLAIN ${sql}`)).map((row) => row["QUERY PLAN"]).join("\n");
+      expect(plan).toMatch(/^ *(->  )?Sort /m);
+      expect(plan).not.toContain("Presorted Key");
+    });
+  });
+
   test("never reads the whole table, with statistics or without", async () => {
     const filters: Filter[] = [
       { field: "owner", value: "huge" },
@@ -179,6 +230,7 @@ describe.skipIf(!postgres)("postgres: vector searches with a filter", () => {
               expect(plan, why).not.toContain("Seq Scan");
               expect(plan, why).not.toContain("documents_by_creation_time");
               expect(plan, why).toMatch(sql.includes("AS near ORDER BY") ? new RegExp(`vx_${name}__near`) : name === "own" ? /cl_own__by_owner|vf_own__near/ : /vf_docs__near/);
+              expect(plan, why).not.toContain("Presorted Key"); // nothing it takes to be in order already
               // Counting reads no documents, only their index.
               if (sql.includes("count(*)")) expect(plan, why).not.toContain("Filter: ");
             }

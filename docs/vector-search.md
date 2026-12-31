@@ -67,7 +67,7 @@ The SQLite side tables are stored in the same file as the documents, so [backups
 A search with a `filter` returns as many documents as match, up to `limit`. How it finds them depends on how many match:
 
 - **Few:** it compares them one by one, so the results are exact. That's up to 1,000 documents, or 650 with vectors of 1536 dimensions, and up to 5,000 where that's less work than using the vector index.
-- **Many:** it uses the vector index, which is approximate, like a search without a filter. On our test data, 25,000 made-up vectors of 1536 dimensions around 200 topics, it found 96 to 100% of the exact nearest. With vectors of random numbers, which have no such groups, it found about 80%. If the index finds fewer than `limit`, the documents are compared one by one after all, which takes about 0.1 ms each.
+- **Many:** it uses the vector index, which is approximate, like a search without a filter. On our test data, 25,000 made-up vectors of 1536 dimensions around 200 topics, it found 96 to 100% of the exact nearest. With vectors of random numbers, which have no such groups, it found 76 to 91%. If the index finds fewer than `limit`, the documents are compared one by one after all, which takes about 0.1 ms each.
 
 For this, each field in `filterFields` gets a small index, unless one of the table's own indexes starts with that field. onebase makes and removes them with the schema, and builds them the first time a version that has them starts: about 3 seconds for 100,000 documents, while other servers go on reading and writing.
 

@@ -17,7 +17,7 @@ import { checkArgs, checkReturn, indexCode, lookupFunction, lookupRoute, type Mo
 import { buildCatalog, covers, TableScope, tableMount, validatesTable, type Catalog } from "./catalog";
 import { CronRunner } from "./crons";
 import { QueriesAhead, ReadAhead, type EarlyReads } from "./read-ahead";
-import { Scheduler } from "./scheduler";
+import { type DirectJob, Scheduler } from "./scheduler";
 import type { Watchdog } from "./watchdog";
 import { BACKFILL_BATCH, backfilled, coalesce, hookState, readProgress, writeProgress, type HookProgress, type ResolvedHook } from "./hooks";
 import { StorageFullError } from "./disk";
@@ -385,6 +385,10 @@ type TxState = {
   lost?: { error: unknown };
   writes: Write[];
   scheduled: boolean;
+  /** Of those jobs, the one that this instance runs as soon as this is saved (see Scheduler.reserve). */
+  direct: DirectJob[];
+  /** Whether a mutation that's due went into the queue. */
+  queued: boolean;
   /** What confirmUpload() asks for the copies of direct uploads, made before the transaction. */
   confirming?: Confirming;
   /** The bytes to delete after the commit, in the background: see finish(). */
@@ -1516,7 +1520,7 @@ export class Runtime {
     if (parsed.o === this.instanceId) return;
     if (parsed.d) return this.onRemoteDeploy(parsed.d);
     if (parsed.e) return void this.refreshOthersEnv();
-    if (parsed.s) this.pokeScheduler();
+    if (parsed.s) this.othersScheduled();
     if (parsed.r?.length) this.notifyRevoked(parsed.r);
     const writes = parsed.w ?? parsed.c;
     if (writes || parsed.t) await this.notifyCommit(writes ? { writes } : { tables: parsed.t ?? [] });
@@ -1526,9 +1530,14 @@ export class Runtime {
     return this.refreshEnv().catch((err) => this.log.error(`Couldn't apply environment variables from another instance: ${err instanceof Error ? err.message : String(err)}`));
   }
 
+  private othersScheduled() {
+    this.scheduler.unclear(); // so that what's scheduled here next doesn't overtake it
+    this.pokeScheduler();
+  }
+
   /** Catches up with whatever other instances said while nobody could hear it here (sessions are checked every minute anyway). */
   private async afterMissed() {
-    this.pokeScheduler();
+    this.othersScheduled();
     void this.refreshOthersEnv();
     void this.syncDeployment();
     await this.notifyCommit({ tables: Object.keys(this.catalog?.tables ?? {}), missed: true });
@@ -1760,12 +1769,18 @@ export class Runtime {
       const { name } = this.resolve(ref, null, true, caller);
       const id = newId();
       const json = JSON.stringify(args ?? {});
-      const insert = (tx: Exec) => tx.run("INSERT INTO _scheduled (id, fn, args, run_at, state) VALUES (?, ?, ?, ?, 'pending')", [id, name, json, runAt]);
+      const insert = (tx: Exec, at = runAt) => tx.run("INSERT INTO _scheduled (id, fn, args, run_at, state) VALUES (?, ?, ?, ?, 'pending')", [id, name, json, at]);
       if (within) {
         const { state, turns } = within;
         await turns.write(async () => {
-          await insert(state.tx);
-          state.scheduled = true;
+          // One at most: when there are more, instances share them.
+          const due = runAt <= Date.now();
+          const job = due && !state.direct.length ? this.scheduler.reserve(id, name, json) : null;
+          // Before the insert: should the mutation fail meanwhile, its slot is given back with the others.
+          if (job) state.direct.push(job);
+          else if (due && this.scheduler.queued(name)) state.queued = true;
+          await insert(state.tx, job?.until);
+          if (!job) state.scheduled = true;
         });
       } else {
         await this.withWriter(insert);
@@ -2190,6 +2205,7 @@ export class Runtime {
     const commitMark = state.afterCommit.length;
     const revokedMark = state.revoked.length;
     const scheduled = state.scheduled;
+    const direct = state.direct.length;
     const cursors = new Map(state.hookCursors);
     const turns = outer.begin();
     const run = async () => {
@@ -2214,6 +2230,7 @@ export class Runtime {
       state.afterCommit.length = commitMark;
       state.revoked.length = revokedMark; // those sessions are back, so nobody is signed out
       state.scheduled = scheduled;
+      this.scheduler.release(state.direct.splice(direct));
       // What table hooks wrote inside this savepoint went too, also about writes from before it: they get those again.
       state.hookCursors = cursors;
       throw err;
@@ -2581,8 +2598,10 @@ export class Runtime {
   ): Promise<T> {
     const { beforeCommit, scope = TableScope.app, limit, confirming } = opts;
     // The driver may run this more than once if another instance conflicts; each attempt starts fresh.
+    const direct: DirectJob[] = [];
     const attempt = async (tx: Exec) => {
-      const state: TxState = { tx, db: undefined as any, turns: new Turns(), writes: [], scheduled: false, confirming, afterCommit: [], revoked: [], hookCursors: new Map() };
+      this.scheduler.release(direct.splice(0));
+      const state: TxState = { tx, db: undefined as any, turns: new Turns(), writes: [], scheduled: false, direct, queued: false, confirming, afterCommit: [], revoked: [], hookCursors: new Map() };
       // The system's own writes (dashboard, auth) have no budget; a function's count from scratch on each attempt.
       const budget = limit ? new CallBudget(limit, "mutation", this.callLimits) : undefined;
       state.db = this.newDb(tx, { writes: state.writes, budget, revokeSessions: (ids) => void state.revoked.push(...ids) }, scope);
@@ -2607,17 +2626,22 @@ export class Runtime {
         if (precheck.touched.size + state.writes.length > MAX_PRECHECK_WRITES) precheck.overflowed = true;
         else for (const w of state.writes) precheck.touched.add(w.id);
       }
-      if (this.driver.shared && this.driver.publish && (state.writes.length || state.scheduled || state.revoked.length)) {
+      if (this.driver.shared && this.driver.publish && (state.writes.length || state.scheduled || direct.length || state.revoked.length)) {
         for (const message of this.broadcastMessages(state)) await this.driver.publish(tx, message);
       }
       beforeCommit?.();
-      return { value, writes: state.writes, scheduled: state.scheduled, afterCommit: state.afterCommit, revoked: state.revoked };
+      return { value, writes: state.writes, scheduled: state.scheduled, queued: state.queued, afterCommit: state.afterCommit, revoked: state.revoked };
     };
-    const { value, writes, scheduled, afterCommit, revoked } = await this.withWriter((tx) =>
+    const { value, writes, scheduled, queued, afterCommit, revoked } = await this.withWriter((tx) =>
       // Each attempt gets the whole time limit, counted from when it has the write lock.
       limit ? this.withinLimit("mutation", limit, (deadline) => attempt(deadline.exec(tx))) : attempt(tx),
       opts.ahead,
-    );
+    ).catch((err) => {
+      this.scheduler.release(direct);
+      throw err;
+    });
+    this.scheduler.runDirect(direct);
+    if (queued) this.scheduler.unclear(); // what was looked up before this was saved doesn't have it
     if (revoked.length) this.notifyRevoked(revoked);
     if (scheduled) this.pokeScheduler();
     const told = writes.length ? this.notifyCommit({ writes, settle: opts.settle }) : null;
@@ -2710,7 +2734,7 @@ export class Runtime {
   private broadcastMessages(state: TxState): string[] {
     const revoked: string[][] = [];
     for (let i = 0; i < state.revoked.length; i += REVOKED_PER_MESSAGE) revoked.push(state.revoked.slice(i, i + REVOKED_PER_MESSAGE));
-    const extra = { s: state.scheduled || undefined, r: revoked[0] };
+    const extra = { s: state.scheduled || state.direct.length > 0 || undefined, r: revoked[0] };
     const full = JSON.stringify({ o: this.instanceId, w: state.writes, ...extra });
     const commit = Buffer.byteLength(full) <= MAX_BROADCAST ? [full] : this.largeCommit(state.writes, extra);
     // Signing out a user with many sessions ends them all; the rest of the ids follow on their own.

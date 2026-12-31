@@ -57,6 +57,8 @@ export class HostPostgres extends PostgresDriver {
   protected override readonly sharing = false;
   /** And it loads no documents ahead. */
   override readonly readsAhead = false;
+  /** Every job is claimed before it runs: runtime.ts and the engine know no other way. */
+  override readonly directJobs = false;
 
   /** Its connections are the server's. So a deploy creates indexes in its transaction, while other writes wait. */
   override readonly connect = undefined;

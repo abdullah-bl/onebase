@@ -279,6 +279,64 @@ async function counts(s: Server) {
   f.close();
 }
 
+// ---------- What another server says ----------
+
+/** What another server has written is told through Postgres, and if it's too much for one message, without the long fields. Whoever reads
+ *  where such a field is or was still has to hear of it. */
+async function told(s: Server, other: Server) {
+  const f = new Followed(s), long = "x".repeat(300), much = times(60, (i) => ["insert", "searched", { a: `much ${i}`, b: 100 + i, c: "y".repeat(80) }]);
+  await f.open(1);
+  await call(s.url, "docs:write", { steps: [["insert", "searched", { a: "told", b: 1, n: { x: "told" } }]] });
+  const all: any[] = await call(s.url, "docs:read", { plan: { table: "searched", end: "collect" }, nonce: ++nonce });
+  const id = all.find((d) => d.a === "told")._id;
+  const by = (index: string, ...range: unknown[]) => f.add("docs:read", { table: "searched", order: "asc", end: "collect", index, range });
+  by("by_a", ["eq", "a", "told"]);
+  by("by_a", ["eq", "a", long]);
+  by("by_b", ["gte", "b", 1], ["lt", "b", 2]);
+  by("by_a_b", ["eq", "a", "told"], ["gt", "b", 0]);
+  by("by_x", ["eq", "n.x", "told"]);
+  await f.quiet();
+  for (const change of [{ a: long }, { a: "told" }, { b: long }, { b: 1 }, { n: { x: long } }, { n: { x: "told" } }]) {
+    await call(other.url, "docs:write", { steps: [["patch", id, change], ...much] });
+    const old = await stale(s, f, 1500);
+    say(!old.length, `${s.name}: another server wrote much, and ${text(change).replace(long, "a long text")}: ${old.length} of ${f.queries.size} live queries have an old answer`);
+  }
+  f.close();
+}
+
+/** Both servers change the same few documents all the time, so many writes lose against another and run again. */
+async function fights(s: Server, other: Server) {
+  const few = (): any => ({ ...(chance(0.95) && { a: pick(["a", "b", "c"]) }), b: pick([0, 1, 2]), ...(chance(0.5) && { n: { x: pick([0, 1, 2]) } }) });
+  const change = (ids: string[]) => () => {
+    const w = random();
+    return w < 0.15 || ids.length < 8 ? ["insert", "searched", few()] : w < 0.45 ? ["patch", pick(ids), few()] : w < 0.8 ? ["replace", pick(ids), few()] : ["delete", pick(ids)];
+  };
+  const f = new Followed(s), by = (index: string, end: string, range: unknown[][], more = {}) => f.add("docs:read", { table: "searched", order: "asc", n: 2, index, end, range, ...more });
+  await f.open();
+  await call(s.url, "docs:write", { steps: times(12, () => ["insert", "searched", few()]) });
+  for (const a of ["a", "b", "c"]) {
+    by("by_a", "collect", [["eq", "a", a]]);
+    by("by_a", "first", [["eq", "a", a]]);
+    by("by_a", "page", [["eq", "a", a]], { page: { cursor: null, numItems: 3 }, filter: [["eq", "n.x", 2]] });
+    for (const b of [0, 1, 2]) by("by_a_b", "collect", [["eq", "a", a], ["gte", "b", b]], { order: "desc" });
+  }
+  for (const x of [0, 1, 2]) by("by_x", "collect", [["eq", "n.x", x]]);
+  await f.quiet();
+  let old: string[] = [], done = 0, failed = 0;
+  for (const until = Date.now() + Number(process.env.FIGHTS ?? 8000); Date.now() < until && !old.length; done++) {
+    const ids: string[] = (await call(s.url, "docs:read", { plan: { table: "searched", end: "collect" }, nonce: ++nonce })).map((d: any) => d._id);
+    const writes = times(24, () => ({ steps: times(1 + Math.floor(random() * 2), change(ids)), way: pick(["", "", "", "nested", "caught", "scheduled"]) }));
+    // Some fail, as another has just deleted their document.
+    await Promise.all(times(8, async (lane) => {
+      for (let i = lane; i < writes.length; i += 8) await call((lane % 2 ? s : other).url, "docs:write", writes[i]).catch(() => failed++);
+    }));
+    old = await stale(s, f, 2500);
+    if (old.length) console.log(`      after ${text(writes)}`);
+  }
+  say(!old.length, `${s.name}: two servers fought over the same documents ${done} times, and ${failed} writes failed: ${old.length} of ${f.queries.size} live queries have an old answer${old.slice(0, 2).map((o) => `\n      ${o}`).join("")}`);
+  f.close();
+}
+
 // ---------- Many come and go ----------
 
 /** 100 clients come at once while others write. About half are cut off, before they have their answers or after. What the rest have
@@ -329,6 +387,7 @@ for (const [i, which] of SERVERS.entries()) {
   await call(s.url, "docs:write", { steps: times(30, () => [["insert", "plain", doc()], ["insert", "searched", doc()]]).flat() });
   s = await sameTimes(s, port);
   const other = process.env.COMPARE_DB ? await start(which, port + 5, undefined, "ranges") : undefined;
+  if (other) await told(s, other), await fights(s, other);
   await anything(s, codes, other);
   await other?.stop();
   await s.stop();

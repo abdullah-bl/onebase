@@ -1577,11 +1577,18 @@ export class DatabaseImpl {
     await this.writeDoc(table, doc, this.patched(table, doc, rest[1]));
   }
 
-  /** patch() of a document that holds totals, saying which item came and went (see totals.ts). */
-  async patchTotals(id: string, value: unknown, items: ItemChange): Promise<void> {
+  /**
+   * patch() of a document that holds totals, saying which item came and went (see totals.ts). For
+   * several at once it's written once, and told as one write for each, as if they came one by one.
+   */
+  async patchTotals(id: string, value: unknown, items: ItemChange | ItemChange[]): Promise<void> {
     await this.patch(id, value);
     const write = this.writes?.findLast((w) => w.id === id);
-    if (write) write.items = items;
+    if (!write) return;
+    const [first, ...rest] = Array.isArray(items) ? items : [items];
+    write.items = first;
+    const { table, before, after } = write;
+    for (const more of rest) this.writes!.push({ table, id, before, after, items: more });
   }
 
   async replace(...args: unknown[]): Promise<void> {

@@ -54,10 +54,12 @@ const forgetting = (runtime: Runtime) => (runtime as any).scheduler.forgetting.s
 
 type Statement = { write: number; sql: string; changes: number };
 /** What this driver's writes run from now on. `each` runs after a statement of the clean-up, inside its write. */
-function watch(driver: Driver, each: (seen: Statement[]) => void = () => {}): { all: Statement[]; deleted: Statement[]; writes: () => number } {
+function watch(driver: Driver, each: (seen: Statement[]) => void = () => {}): { all: Statement[]; deleted: Statement[]; writes: () => number; mostAtOnce: () => number } {
   const all: Statement[] = [];
   const deleted: Statement[] = [];
   let writes = 0;
+  let running = 0;
+  let mostAtOnce = 0;
   const write = driver.write.bind(driver);
   driver.write = ((fn: (tx: Exec) => Promise<unknown>, ...rest: any[]) => {
     const id = ++writes;
@@ -66,7 +68,8 @@ function watch(driver: Driver, each: (seen: Statement[]) => void = () => {}): { 
         fn({
           ...tx,
           run: async (sql, params) => {
-            const result = await tx.run(sql, params);
+            mostAtOnce = Math.max(mostAtOnce, ++running);
+            const result = await tx.run(sql, params).finally(() => running--);
             const statement = { write: id, sql, changes: result.changes };
             all.push(statement);
             if (/^DELETE FROM _auth_\w+ WHERE \S+ IN/.test(sql)) {
@@ -79,7 +82,7 @@ function watch(driver: Driver, each: (seen: Statement[]) => void = () => {}): { 
       ...rest,
     );
   }) as typeof driver.write;
-  return { all, deleted, writes: () => writes };
+  return { all, deleted, writes: () => writes, mostAtOnce: () => mostAtOnce };
 }
 
 for (const D of DRIVERS) {
@@ -114,8 +117,9 @@ for (const D of DRIVERS) {
     test("go a few at a time, and no others with them", async () => {
       await insert(runtime, "old", 5 * MOST + 7, 1000);
       await insert(runtime, "live", 30, -HOUR / 2);
-      const { deleted, writes } = watch(driver);
+      const { deleted, writes, mostAtOnce } = watch(driver);
       expect(await forget(runtime)).toBe(3 * (5 * MOST + 7));
+      expect(mostAtOnce()).toBe(1); // after a deadlock MySQL would run the others outside of the transaction
       expect(Math.max(...deleted.map((d) => d.changes))).toBe(MOST);
       expect(writes()).toBe(6);
       expect(await left(runtime, "old")).toEqual([0, 0, 0]);

@@ -178,9 +178,12 @@ export class Scheduler {
       for (let left of groups) {
         while (!this.stopped && !this.draining) {
           let started = 0;
-          const deleted = await this.runtime.withWriter((tx) => {
+          const deleted = await this.runtime.withWriter(async (tx) => {
             started = performance.now();
-            return Promise.all(left.map(async ({ sql, params }) => (await tx.run(sql, [...params, FORGET_ROWS])).changes));
+            const counts: number[] = [];
+            // Not all at once: a deadlock makes MySQL undo the transaction, and those already sent would run outside of it.
+            for (const { sql, params } of left) counts.push((await tx.run(sql, [...params, FORGET_ROWS])).changes);
+            return counts;
           });
           for (const changes of deleted) forgotten += changes;
           left = left.filter((_, i) => deleted[i]! >= FORGET_ROWS);

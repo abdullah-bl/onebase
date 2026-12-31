@@ -114,6 +114,8 @@ type Entry = {
   /** The execution in progress, and the commits made since it started. */
   execution: Promise<Run> | null;
   pending: CommitEvent[];
+  /** Where rehome() put its subscriptions. */
+  moved: Entry[];
   /** Index keys this entry is filed under (see SubscriptionIndex). */
   keys: string[];
   /** What this entry counts for in the cache. */
@@ -358,13 +360,13 @@ export class SubscriptionManager {
     const entry: Entry = {
       cached: false, older: null, newer: null,
       key, name, args, identity, shared: this.anonymous.has(name), source, listeners: new Map(), owners: new Map(), stale: false, ranAt: 0,
-      readSet: null, lastJson: null, result: null, ok: false, running: null, dirty: false, urgent: false, execution: null, pending: [], keys: [], bytes: 0,
+      readSet: null, lastJson: null, result: null, ok: false, running: null, dirty: false, urgent: false, execution: null, pending: [], moved: [], keys: [], bytes: 0,
     };
     this.entries.set(key, entry);
     if (owner && this.mustWait(owner)) {
       this.arrivals.add(entry);
       if (!this.welcoming) void this.welcome();
-      return entry; // no commit concerns it: it's in the index once it has run
+      return entry; // no commit concerns it: it's in the index once it runs
     }
     this.index.add(entry);
     void this.refresh(entry);
@@ -480,7 +482,7 @@ export class SubscriptionManager {
     for (const [listener, sub] of subs) this.detach(listener, sub);
     this.discard(entry);
     let last: Entry | null = null;
-    for (const [listener, sub] of subs) last = this.join(entry.name, entry.args, listener, sub);
+    for (const [listener, sub] of subs) entry.moved.push((last = this.join(entry.name, entry.args, listener, sub)));
     return last;
   }
 
@@ -562,22 +564,28 @@ export class SubscriptionManager {
 
   /** `background`: nobody waits for this run, so it may go to a query worker. */
   private refresh(entry: Entry, background = false): Promise<void> {
-    if (this.arrivals.delete(entry)) for (const owner of entry.owners.keys()) this.leaveLine(entry, owner);
+    if (this.arrivals.delete(entry)) {
+      for (const owner of entry.owners.keys()) this.leaveLine(entry, owner);
+      if (this.entries.get(entry.key) === entry) this.index.add(entry); // from now on commits concern it
+    }
     if (!background) entry.urgent = true;
     if (entry.running) {
       entry.dirty = true;
       return entry.running;
     }
     entry.running = (async () => {
-      do {
-        entry.dirty = false;
-        await this.execute(entry, !entry.urgent);
-      } while (entry.dirty && entry.listeners.size > 0);
-    })().finally(() => {
-      entry.running = null;
-      entry.urgent = false;
-      if (entry.listeners.size === 0 && this.entries.get(entry.key) === entry) this.park(entry);
-    });
+      try {
+        do {
+          entry.dirty = false;
+          await this.execute(entry, !entry.urgent);
+        } while (entry.dirty && entry.listeners.size > 0);
+      } finally {
+        // Not in a .finally(): that's a moment later, and a commit in between would only mark a run that's over as dirty.
+        entry.running = null;
+        entry.urgent = false;
+        if (entry.listeners.size === 0 && this.entries.get(entry.key) === entry) this.park(entry);
+      }
+    })();
     return entry.running;
   }
 
@@ -736,16 +744,26 @@ export class SubscriptionManager {
         this.counts.shared++;
         started = target.running;
       }
-      if (settle === "all" || (settle && target.owners.has(settle))) waiting.push(started ?? this.refresh(target));
+      if (settle === "all" || (settle && target.owners.has(settle))) waiting.push(this.delivered(target, settle, started ?? this.refresh(target)));
       else if (!started) this.soon(target);
     }
     // What the old code read doesn't tell what the new code reads: a caller waits for all of its
     // queries that haven't run on the new code yet, whatever it wrote.
     // The same goes for its queries that wait for their first run.
     const first = settle === "all" ? this.arrivals : settle && this.inLine.get(settle);
-    if (first) for (const e of [...first]) waiting.push(this.refresh(e));
-    if (settle) for (const e of this.outdated) if (settle === "all" || e.owners.has(settle)) waiting.push(e.running ?? this.refresh(e));
+    if (first) for (const e of [...first]) waiting.push(this.delivered(e, settle!, this.refresh(e)));
+    if (settle) for (const e of this.outdated) if (settle === "all" || e.owners.has(settle)) waiting.push(this.delivered(e, settle, e.running ?? this.refresh(e)));
     await Promise.all(waiting);
+  }
+
+  /** Resolves once `run`, a run of `entry`, has told those it's for, also where its subscriptions have moved meanwhile. */
+  private async delivered(entry: Entry, settle: object | "all", run: Promise<void> | null): Promise<void> {
+    await run;
+    for (const to of new Set(entry.moved)) {
+      if (settle !== "all" && !to.owners.has(settle)) continue;
+      const due = to.stale || this.arrivals.has(to) || this.outdated.has(to);
+      await this.delivered(to, settle, to.running ?? (due ? this.refresh(to) : null));
+    }
   }
 
   /**

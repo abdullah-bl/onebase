@@ -2144,7 +2144,7 @@ export class Runtime {
     const db = writerView(reader.withScope(scope), state.db.withScope(scope), (write) => turns.write(write));
     const scheduler = this.schedulerFor(within, mount);
     if (mount) {
-      const totals = { patch: (id: string, value: unknown, items: ItemChange) => turns.write(() => state.db.withScope(scope).patchTotals(id, value, items)) };
+      const totals = { patch: (id: string, value: unknown, items: ItemChange | ItemChange[]) => turns.write(() => state.db.withScope(scope).patchTotals(id, value, items)) };
       return { db, totals, ...this.componentBase(mount, id, reads), scheduler, runQuery, runMutation };
     }
     return {

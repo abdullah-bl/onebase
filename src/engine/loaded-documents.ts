@@ -11,6 +11,8 @@ import type { Row } from "./driver";
 
 /** How db.get() and the methods that change a document load it. */
 export const LOAD_DOCUMENT = "SELECT id, tbl, ct, doc FROM documents WHERE id = ?";
+/** The same, with `doc` as text, so everybody who gets it can have a copy. */
+export const LOAD_DOCUMENT_TEXT = "SELECT id, tbl, ct, doc::text AS doc FROM documents WHERE id = ?";
 /** Which parameter is the id of the document that a statement changes. */
 const CHANGES = new Map([
   ["INSERT INTO documents (id, tbl, ct, doc) VALUES (?, ?, ?, ?::text::jsonb)", 0],

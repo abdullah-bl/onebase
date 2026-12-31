@@ -13,7 +13,7 @@ import { MYSQL_ADDED_INDEXES, mysqlDialect, newId, postgresDialect, sqliteDialec
 import { alreadyFinished, unguardedFetch, unguardedNow } from "./guard";
 import { IndexStats } from "./index-stats";
 import { memoryGauge } from "./memory";
-import { comesEarly, LOAD_DOCUMENT, LOAD_SMALL_DOCUMENT, LoadedDocuments } from "./loaded-documents";
+import { comesEarly, LOAD_DOCUMENT, LOAD_DOCUMENT_TEXT, LOAD_SMALL_DOCUMENT, LoadedDocuments } from "./loaded-documents";
 import type { Logger } from "./runtime";
 import { copyDatabase, findDamage, LogBudget, snapshotOnThread } from "./snapshot";
 import { VectorScanner, type VectorScan } from "./vector-scan";
@@ -36,6 +36,8 @@ export interface Exec {
   all(sql: string, params?: unknown[], choose?: Choose): Promise<Row[]>;
   get(sql: string, params?: unknown[]): Promise<Row | null>;
   run(sql: string, params?: unknown[]): Promise<{ changes: number }>;
+  /** all(), for what may turn out not to be needed: a read ends without waiting for it, or minding that it failed (Postgres only). */
+  early?(sql: string, params: unknown[]): Promise<Row[]>;
 }
 
 /** A connection of its own, outside any transaction (PostgresDriver.connect). */
@@ -205,6 +207,7 @@ export async function whileOpen<T>(tx: Exec, fn: (tx: Exec) => Promise<T>): Prom
       all: (sql, params, choose) => (open ? tx.all(sql, params, choose) : Promise.reject(alreadyFinished())),
       get: (sql, params) => (open ? tx.get(sql, params) : Promise.reject(alreadyFinished())),
       run: (sql, params) => (open ? tx.run(sql, params) : Promise.reject(alreadyFinished())),
+      early: tx.early && ((sql, params) => (open ? tx.early!(sql, params) : Promise.reject(alreadyFinished()))),
     });
   } finally {
     open = false;
@@ -1355,7 +1358,7 @@ class PgWrites {
     };
     const loaded = new LoadedDocuments(
       async (id) => {
-        const [row] = await ask("SELECT id, tbl, ct, doc::text AS doc FROM documents WHERE id = ?", [id]);
+        const [row] = await ask(LOAD_DOCUMENT_TEXT, [id]);
         return row ?? null;
       },
       this.readsAhead && !careful
@@ -1513,18 +1516,30 @@ export class PostgresDriver implements Driver {
     let beginning = 1;
     const begun = conn`BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY`.execute().then(() => (open--, (beginning = 0)));
     begun.catch(() => {});
+    /** Statements sent with early() that aren't answered yet. */
+    let early = 0;
+    // Bun doesn't overlap a statement that has no parameters with others, unless it's prepared.
+    const beside = (sql: string) => conn(Object.defineProperty([sql], "raw", { value: [sql] }));
     const unsafe = async (sql: string, params: unknown[]) => {
-      // Bun doesn't overlap a statement that has no parameters with others, unless it's prepared.
-      const beside = open > beginning && !params.length;
+      const overlaps = (open > beginning || early > 0) && !params.length;
       open++;
-      const rows = await (beside ? conn(Object.defineProperty([sql], "raw", { value: [sql] })) : conn.unsafe(sql, params));
+      const rows = await (overlaps ? beside(sql) : conn.unsafe(sql, params));
       open--;
       return rows;
+    };
+    // Not in `open`: if it fails, every statement after it fails too, and what came before it stands.
+    const sendEarly = async (sql: string, params: unknown[]) => {
+      early++;
+      try {
+        return [...(await (params.length ? conn.unsafe(numbered(sql), params) : beside(sql)))];
+      } finally {
+        early--;
+      }
     };
     let ended: Promise<{ command: string }>;
     let result: T;
     try {
-      result = await whileOpen(this.exec({ unsafe }), fn);
+      result = await whileOpen({ ...this.exec({ unsafe }), early: sendEarly }, fn);
     } finally {
       // The next one to use the connection gets it once all of this has been answered.
       ended = conn`COMMIT`.execute();

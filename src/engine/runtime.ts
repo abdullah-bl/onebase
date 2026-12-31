@@ -16,7 +16,7 @@ import type { CodeSource } from "./action-wire";
 import { checkArgs, checkReturn, indexCode, lookupFunction, lookupRoute, type MountCode } from "./code";
 import { buildCatalog, covers, TableScope, tableMount, validatesTable, type Catalog } from "./catalog";
 import { CronRunner } from "./crons";
-import { ReadAhead } from "./read-ahead";
+import { QueriesAhead, ReadAhead, type EarlyReads } from "./read-ahead";
 import { Scheduler } from "./scheduler";
 import type { Watchdog } from "./watchdog";
 import { BACKFILL_BATCH, backfilled, coalesce, hookState, readProgress, writeProgress, type HookProgress, type ResolvedHook } from "./hooks";
@@ -285,7 +285,7 @@ class Deadline {
 
   /** `tx`, refused once the deadline has passed. */
   exec(tx: Exec): Exec {
-    return { all: this.guard(tx.all.bind(tx)), get: this.guard(tx.get.bind(tx)), run: this.guard(tx.run.bind(tx)) };
+    return { all: this.guard(tx.all.bind(tx)), get: this.guard(tx.get.bind(tx)), run: this.guard(tx.run.bind(tx)), early: tx.early && this.guard(tx.early.bind(tx)) };
   }
 }
 
@@ -481,6 +481,7 @@ export class Runtime {
   private readonly afterCommit = new AfterCommit();
   private readonly copies: UploadCopies;
   private readonly readAhead = new ReadAhead();
+  private readonly queriesAhead = new QueriesAhead();
   /** Calls of finish() still at it. */
   private finishing = 0;
   private sweeping = false;
@@ -2417,31 +2418,48 @@ export class Runtime {
   // ---- Entry points ----
 
   /** Runs a query against a committed snapshot and reports what it read. */
-  async runQuery(ref: FunctionLike, args: unknown, opts: CallOptions & { /** Filled in as the query runs, so it's known even if the query throws. */ readSet?: ReadSet } = {}): Promise<{ value: unknown; readSet: ReadSet }> {
+  async runQuery(
+    ref: FunctionLike,
+    args: unknown,
+    opts: CallOptions & { /** Filled in as the query runs, so it's known even if the query throws. */ readSet?: ReadSet; /** What the same query read the last time. */ before?: ReadSet | null } = {},
+  ): Promise<{ value: unknown; readSet: ReadSet }> {
     const { name, fn, mount } = this.resolve(ref, "query", opts.allowInternal ?? false, this.callerOf(opts));
     return this.calls.track(name, "query", opts.source ?? "function", () => this.queryHere(name, fn, mount, args, opts), fn.expectedMs);
   }
 
   /** runQuery() without the call record, on this thread's reader connection. */
-  private queryHere(name: string, fn: RegisteredFunction, mount: MountRuntime | null, args: unknown, opts: CallOptions & { readSet?: ReadSet }) {
+  private queryHere(name: string, fn: RegisteredFunction, mount: MountRuntime | null, args: unknown, opts: CallOptions & { readSet?: ReadSet; before?: ReadSet | null }) {
     const lines = callLines();
     const before = lines?.length;
+    let early: EarlyReads | null = null;
     // The limit starts once the query has a snapshot: time spent waiting for one isn't its fault.
-    return this.withSharedReader(name, (tx) =>
+    const run = (tx: Exec, ahead: boolean) =>
       this.withinLimit("query", name, async (deadline) => {
         if (lines) lines.length = before!; // a second run's lines replace the first's
         const started = performance.now();
         try {
           const readSet: ReadSet = opts.readSet ?? { ids: new Set(), ranges: [] };
           const budget = new CallBudget(name, "query", this.callLimits);
-          const db = this.newDb(deadline.exec(tx), { readSet, budget });
+          const own = deadline.exec(tx);
+          early = ahead ? this.queriesAhead.start(own, name, args, opts.identity?.subject, opts.before?.ids) : null;
+          const db = this.newDb(early?.exec ?? own, { readSet, budget });
           const value = await this.invoke(name, fn, this.queryCtx(db, opts.identity ?? null, mount), args, readSet);
           budget.check(); // a limit error the function caught still fails the query
           return { value, readSet };
         } finally {
+          early?.done();
           this.queryPool?.took(name, performance.now() - started);
         }
-      }),
+      });
+    if (!this.driver.readsAhead || !this.queriesAhead.worth(name)) return this.withSharedReader(name, (tx) => run(tx, false));
+    // What was asked early must never be why a query fails. Should it be, it runs again without.
+    const alone = () => this.driver.read((tx) => run(tx, false));
+    return this.withSharedReader(name, (tx) => run(tx, true)).then(
+      (result) => (early?.failed ? alone() : result),
+      (err) => {
+        if (early?.failed || (early?.unasked.size && err instanceof TimeLimitError)) return alone();
+        throw err;
+      },
     );
   }
 

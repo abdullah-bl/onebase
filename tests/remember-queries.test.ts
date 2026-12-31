@@ -133,11 +133,11 @@ const kept = () => [...store.entries()].filter(([k]) => k.startsWith("onebase:pa
 const id = "abcdefghjkmnpqrstv12";
 
 test("the next visit asks for all of them behind the token, and each is an ordinary live query", async () => {
-  await learn("ann", ["t:me"], ["t:list", { of: "open" }], ["t:item", { id }]);
+  await learn("ann", ["t:me"], ["t:list", { of: 7 }], ["t:item", { id }]);
   const v = visit("ann");
-  expect(await v.asked()).toEqual([["t:me", {}], ["t:list", { of: "open" }], ["t:item", { id }]]);
+  expect(await v.asked()).toEqual([["t:me", {}], ["t:list", { of: 7 }], ["t:item", { id }]]);
   expect(v.sent[0].type).toBe("auth");
-  await v.uses(["t:me"], ["t:list", { of: "open" }]);
+  await v.uses(["t:me"], ["t:list", { of: 7 }]);
   expect(v.subs().length).toBe(3); // nothing twice
   expect(v.seen.map((s) => [s.name, s.who])).toEqual([["me", "ann"], ["list", "ann"]]);
   // The one nothing used ends, the others stay.
@@ -148,12 +148,12 @@ test("the next visit asks for all of them behind the token, and each is an ordin
   // It isn't remembered any longer.
   fire(3000);
   v.client.close();
-  expect(await visit("ann").asked()).toEqual([["t:me", {}], ["t:list", { of: "open" }]]);
+  expect(await visit("ann").asked()).toEqual([["t:me", {}], ["t:list", { of: 7 }]]);
 });
 
 test("they're there before the connection is, and learning waits for it", async () => {
   await learn("ann", ["t:me"]);
-  await learn(null, ["t:list", { of: "public" }]);
+  await learn(null, ["t:list", { of: 639 }]);
   store.set(`onebase:auth:${url}`, "ob_s_session");
   const v = visit(null);
   await v.uses(["t:me"]);
@@ -203,7 +203,7 @@ test("arguments that change every time are guessed wrong once at most", async ()
 
 test("a query that failed, or that the page left again, isn't remembered", async () => {
   const v = visit("ann");
-  const [, stop] = await v.uses(["t:broken"], ["t:list", { of: "left" }], ["t:me"]);
+  const [, stop] = await v.uses(["t:broken"], ["t:list", { of: 427 }], ["t:me"]);
   stop!();
   fire(3000);
   v.client.close();
@@ -291,7 +291,7 @@ describe("nobody else's", () => {
       const v = visit(null);
       v.client.clearAuth();
       expect((await v.asked()).length).toBe(i);
-      await v.uses(["t:list", { of: "public" }]);
+      await v.uses(["t:list", { of: 639 }]);
       fire(3000);
       v.client.close();
     }
@@ -301,23 +301,37 @@ describe("nobody else's", () => {
     v.client.clearAuth();
     expect(kept()).not.toContain(id);
     v.client.close();
-    expect(await visit(null).asked()).toEqual([["t:list", { of: "public" }]]);
+    expect(await visit(null).asked()).toEqual([["t:list", { of: 639 }]]);
   });
 });
 
 describe("storage", () => {
-  test("no results, no text that could be typed, no secrets; ids, numbers, flags and short words are fine", async () => {
+  test("no results, no text, no secrets; only ids, numbers, flags and null", async () => {
     const refused: object[] = [
-      { search: "ann" }, { search: "internationalization" }, { filter: "two words" }, { filter: "a@b.c" }, { filter: "x".repeat(33) }, { filter: "555123456" }, { filter: 555123456 },
+      { search: "ann" }, { search: "internationalization" }, { filter: "two words" }, { filter: "a@b.c" }, { filter: "x".repeat(33) }, { filter: "555123456" }, { filter: 555123456 }, { filter: 123456 }, { filter: "open" }, { filter: ["a", "b-c"] },
+      { filter: { at: "2026-12-31" } }, { filter: "internationalizatio1" }, { filter: { passcode: 1234 } },
       { apiToken: "abc" }, { apiToken: id }, { filter: { name: "ann" } }, { filter: { password: id } }, { filter: ["ok", "not ok"] }, { filter: { "a key": 1 } },
     ];
-    const fine: object[] = [{}, { filter: "open" }, { filter: 20 }, { filter: null }, { filter: ["a", "b-c"] }, { search: id }, { filter: { done: false, at: "2026-12-31" } }];
+    const fine: object[] = [{}, { filter: 20 }, { filter: null }, { filter: [1, id] }, { search: id }, { filter: { done: false, size: 0.5 } }];
     await learn("ann", ...[...refused, ...fine].map((args): Use => ["t:find", args]));
     const pages = Object.values(JSON.parse(kept()).valueOf() as object).flatMap((p) => Object.values(p as object)).flat() as any[];
     expect(pages.map(([, args]) => args)).toEqual(fine);
     expect(kept()).not.toContain('"who"');
     expect(kept()).not.toContain("app.test");
     expect(kept()).not.toContain("ann");
+  });
+
+  test("text that's part of the address is kept as its place there", async () => {
+    page.href = "http://app.test/c/general?tag=caf%C3%A9+au+lait&token=s3cret#open";
+    const uses: Use[] = [["t:list", { of: "general" }], ["t:find", { search: "café au lait", filter: ["open", ""] }], ["t:find", { apiToken: "s3cret" }], ["t:find", { filter: "gener" }]];
+    await learn("ann", ...uses);
+    for (const text of ["general", "caf", "s3cret", "open", "gener"]) expect(kept()).not.toContain(text);
+    const next = visit("ann");
+    expect(await next.asked()).toEqual(uses.slice(0, 3));
+    next.client.close();
+    page.href = "http://app.test/c/%zz/general";
+    await learn("ann", ["t:list", { of: "%zz" }]);
+    expect(await visit("ann").asked()).toEqual([["t:list", { of: "%zz" }]]);
   });
 
   test("bounded: pages, queries of a page, and characters", async () => {
@@ -331,7 +345,7 @@ describe("storage", () => {
     expect(pages(all).at(-1)!.length).toBe(30);
     for (let i = 0; i < 12; i++) {
       page.href = `http://app.test/long/${i}`;
-      await learn("ann", ...Array.from({ length: 10 }, (_, k): Use => ["t:find", { filter: Array.from({ length: 10 }, () => `${"x".repeat(20)}-${k}`) }]));
+      await learn("ann", ...Array.from({ length: 10 }, (_, k): Use => ["t:find", { filter: Array.from({ length: 10 }, () => id.slice(0, 19) + k) }]));
     }
     expect(kept().length).toBeLessThanOrEqual(16_000);
     expect((await visit("ann").asked()).length).toBe(10); // the newest page is there

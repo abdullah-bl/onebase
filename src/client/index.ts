@@ -338,9 +338,10 @@ type Remembered = [path: string, args: unknown, ask: 0 | 1];
 type RememberedPages = Record<string, Record<string, Remembered[]>>;
 
 /** What a page used the last time. Storage can hold anything: what isn't a query is left out. */
-const usedOn = (all: RememberedPages, user: string, page: string): Remembered[] => {
+const usedOn = (all: RememberedPages, user: string, { page, words }: { page: string; words: string[] }): Remembered[] => {
   const queries: unknown = all[user]?.[page];
-  return Array.isArray(queries) ? queries.filter((q) => Array.isArray(q) && typeof q[0] === "string" && isRecord(q[1])) : [];
+  if (!Array.isArray(queries)) return [];
+  return queries.filter((q) => Array.isArray(q) && typeof q[0] === "string" && isRecord(q[1])).map(([path, args, ask]) => [path, fromKept(args, words), ask]);
 };
 
 /** Tells things apart without keeping them. */
@@ -356,19 +357,49 @@ function tokenUser(token: string): string | null {
   }
 }
 
-/** Arguments with these names can hold a secret, or what someone typed. */
+/** Numbers and ids with these names can be a secret. */
 const SECRET = /pass|secret|token|code|key|pin|otp/i;
-const TYPED = /search|query|text|term|title|name|mail|phone|address|cursor|^q$/i;
-const ID = /^(?=.*\d)([0-9a-z]{20}|[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12})$/;
+const ID = /^(?=.*\d)([0-9a-hjkmnp-tv-z]{20}|[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12})$/;
 
-/** Whether arguments may be written to storage: ids, numbers, flags and short words like "open", nothing else. */
-function storable(value: unknown, name = ""): boolean {
-  if (value === null || value === undefined || typeof value === "boolean") return true;
-  if (SECRET.test(name)) return false;
-  if (typeof value === "string") return ID.test(value) || (!TYPED.test(name) && /^[\w.:-]{0,32}$/.test(value) && !/\d{6}/.test(value));
-  if (typeof value === "number") return Math.abs(value) < 1e6;
-  if (Array.isArray(value)) return value.every((v) => storable(v, name));
-  return isRecord(value) && Object.entries(value).every(([k, v]) => /^\w{1,40}$/.test(k) && storable(v, k));
+/** The words of an address: what stands between its separators. */
+const wordsOf = (href: string) =>
+  href.split(/[/?&=#]/).map((word) => {
+    try {
+      return decodeURIComponent(word.replace(/\+/g, " "));
+    } catch {
+      return word;
+    }
+  });
+
+const NOT_KEPT = Symbol();
+
+/**
+ * Arguments as they're written to storage: ids, numbers, flags and null. Text can be something a
+ * person typed, so none is written. Where it's a word of the page's address, its place there is.
+ */
+function toKeep(value: unknown, words: string[], name = ""): unknown {
+  if (value === null || value === undefined || typeof value === "boolean") return value;
+  if (typeof value === "number") return Math.abs(value) < 100_000 && !SECRET.test(name) ? value : NOT_KEPT;
+  if (typeof value === "string") {
+    if (ID.test(value) && !SECRET.test(name)) return value;
+    const at = words.indexOf(value);
+    return at < 0 ? NOT_KEPT : { "@": at };
+  }
+  if (Array.isArray(value)) {
+    const list = value.map((v) => toKeep(v, words, name));
+    return list.includes(NOT_KEPT) ? NOT_KEPT : list;
+  }
+  if (!isRecord(value)) return NOT_KEPT;
+  const entries = Object.entries(value).map(([k, v]) => [k, /^\w{1,40}$/.test(k) ? toKeep(v, words, k) : NOT_KEPT] as const);
+  return entries.some(([, v]) => v === NOT_KEPT) ? NOT_KEPT : Object.fromEntries(entries);
+}
+
+/** The arguments again, on a page with the same address. */
+function fromKept(value: unknown, words: string[]): unknown {
+  if (Array.isArray(value)) return value.map((v) => fromKept(v, words));
+  if (!isRecord(value)) return value;
+  if ("@" in value) return words[value["@"] as number];
+  return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, fromKept(v, words)]));
 }
 
 /** About how many bytes a result takes, counting only until it's more than `limit`. */
@@ -437,7 +468,7 @@ export class OnebaseClient {
   /** Results from before the server's last word on who is asking: perhaps another user's, so never kept. */
   private readonly earlier = new WeakSet<QueryResult>();
   /** While this page is opening: the queries used so far. */
-  private opening: { page: string; used: Map<string, Sub> } | null = null;
+  private opening: { page: string; words: string[]; used: Map<string, Sub> } | null = null;
   /** Who the remembered queries are for: a fingerprint, "" when signed out, "?" for a token that doesn't say, null when not known yet. */
   private pagesUser: string | null = null;
   private learnTimer: ReturnType<typeof setTimeout> | undefined;
@@ -471,7 +502,7 @@ export class OnebaseClient {
     }
     void this.completeRedirect();
     if (opts.rememberQueries !== false && this.storage && browserLocation && browserEvents.document) {
-      this.opening = { page: fingerprint(browserLocation.href), used: new Map() };
+      this.opening = { page: fingerprint(browserLocation.href), words: wordsOf(browserLocation.href), used: new Map() };
       this.askEarly(this.sessionToken);
     }
     this.connect();
@@ -647,7 +678,7 @@ export class OnebaseClient {
     this.pagesUser = user;
     if (user === "?") this.opening = null;
     if (!this.opening) return;
-    for (const [path, args, ask] of usedOn(all, user, this.opening.page)) {
+    for (const [path, args, ask] of usedOn(all, user, this.opening)) {
       const key = subKey(path, args);
       if (!ask || this.subs.has(key)) continue;
       const stop = this.listen(path, args, () => {});
@@ -673,16 +704,17 @@ export class OnebaseClient {
     const { opening, pagesUser: user } = this;
     this.opening = null;
     if (!opening || user === null || (user && !this._authState.isAuthenticated)) return;
-    const { page } = opening;
+    const { page, words } = opening;
     const all = this.readPages();
-    const before = usedOn(all, user, page);
+    const before = usedOn(all, user, opening);
     const queries: Remembered[] = [];
     for (const [key, sub] of opening.used) {
       if (queries.length === REMEMBER.queries) break;
       if (this.subs.get(key) !== sub || this.kept.has(key) || !sub.server?.ok) continue; // left again, or failed
-      if (!storable(sub.args) || JSON.stringify(sub.args).length > REMEMBER.args) continue;
+      const args = toKeep(sub.args, words);
+      if (args === NOT_KEPT || JSON.stringify(args).length > REMEMBER.args) continue;
       const last = before.filter(([path]) => path === sub.path);
-      queries.push([sub.path, sub.args, !last.length || last.some(([path, args]) => subKey(path, args) === key) ? 1 : 0]);
+      queries.push([sub.path, args, !last.length || last.some(([path, args]) => subKey(path, args) === key) ? 1 : 0]);
     }
     const pages = { ...all[user] };
     delete pages[page];

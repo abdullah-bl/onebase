@@ -337,8 +337,8 @@ const FEW_WRITES = 500;
 /** From this many documents on (about 10 ms to scan), the dashboard's scans of a table run on a query worker. */
 const LARGE_TABLE = 20_000;
 
-/** What changed in a commit: exact writes, or (when too large to broadcast) just the tables. */
-export type CommitEvent = ({ writes: Write[]; tables?: undefined } | { tables: string[]; writes?: undefined }) & { settle?: Settle };
+/** What changed in a commit: exact writes, or (when too large to broadcast) just the tables. `missed`: not even those are known. */
+export type CommitEvent = ({ writes: Write[]; tables?: undefined } | { tables: string[]; missed?: boolean; writes?: undefined }) & { settle?: Settle };
 
 /** `idle`: whether it has nothing to do about any commit at the moment. */
 export type CommitListener = ((event: CommitEvent) => Promise<void>) & { idle?: () => boolean };
@@ -616,7 +616,10 @@ export class Runtime {
     const newest = await this.driver.read((tx) => newestCreationTime(tx, this.driver.dialect));
     this.lastCreationTime = Math.max(this.lastCreationTime, newest);
     if (this.driver.shared && this.driver.subscribe) {
-      await this.driver.subscribe((message) => void this.onRemoteCommit(message));
+      await this.driver.subscribe(
+        (message) => void this.onRemoteCommit(message),
+        () => void this.afterMissed(),
+      );
       // A deploy that committed before we were listening was never announced to us.
       await this.syncDeployment();
     }
@@ -1508,10 +1511,22 @@ export class Runtime {
     }
     if (parsed.o === this.instanceId) return;
     if (parsed.d) return this.onRemoteDeploy(parsed.d);
-    if (parsed.e) return void this.refreshEnv().catch((err) => this.log.error(`Couldn't apply environment variables from another instance: ${err instanceof Error ? err.message : String(err)}`));
+    if (parsed.e) return void this.refreshOthersEnv();
     if (parsed.s) this.pokeScheduler();
     if (parsed.r?.length) this.notifyRevoked(parsed.r);
     if (parsed.w || parsed.t) await this.notifyCommit(parsed.w ? { writes: parsed.w } : { tables: parsed.t ?? [] });
+  }
+
+  private refreshOthersEnv() {
+    return this.refreshEnv().catch((err) => this.log.error(`Couldn't apply environment variables from another instance: ${err instanceof Error ? err.message : String(err)}`));
+  }
+
+  /** Catches up with whatever other instances said while nobody could hear it here (sessions are checked every minute anyway). */
+  private async afterMissed() {
+    this.pokeScheduler();
+    void this.refreshOthersEnv();
+    void this.syncDeployment();
+    await this.notifyCommit({ tables: Object.keys(this.catalog?.tables ?? {}), missed: true });
   }
 
   /** Calls `listener` with the ids of auth sessions that end (sign-out here or on another instance). */

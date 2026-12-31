@@ -281,7 +281,8 @@ export class Scheduler {
         const limit = only ? room[only.kind] : Math.max(room.mutation, room.other);
         const due = await this.due(tx, limit, only);
         // More may be due than these. Mutations don't wait for the actions that are ahead of them.
-        if (!only && due.length === limit && room.mutation > 0) {
+        const mutations = due.filter((job) => this.kindOf(job.fn) === "mutation").length;
+        if (!only && due.length === limit && mutations < room.mutation) {
           const taken = new Set(due.map((job) => job.id));
           const fns = await this.pendingOf(tx, "mutation");
           for (const job of await this.due(tx, room.mutation, { kind: "mutation", fns })) if (!taken.has(job.id)) due.push(job);
@@ -341,17 +342,24 @@ export class Scheduler {
 
   private async runJob(job: Job) {
     const { runtime } = this;
+    let lost = false;
     try {
       const args = JSON.parse(job.args);
       const fn = runtime.functions.get(job.fn);
       if (fn?.type === "mutation") {
-        // Exactly once: the job is marked done in the mutation's own transaction.
-        await runtime.runMutation(job.fn, args, { allowInternal: true, source: "scheduler", settle: "none", inTransaction: (tx) => tx.run("UPDATE _scheduled SET state = 'done', error = NULL WHERE id = ?", [job.id]) });
+        // Exactly once: the job is marked done in the mutation's own transaction. If this process was paused until its lease
+        // ran out (renewLeases), another instance has the job or has run it, and nothing of this run is saved.
+        const inTransaction = async (tx: Exec) => {
+          lost = !(await tx.run("UPDATE _scheduled SET state = 'done', error = NULL WHERE id = ? AND state = 'running'", [job.id])).changes;
+          if (lost) throw new Error("Another server took this job.");
+        };
+        await runtime.runMutation(job.fn, args, { allowInternal: true, source: "scheduler", settle: "none", inTransaction });
       } else {
         await runtime.call(job.fn, args, { allowInternal: true, source: "scheduler" });
         await this.end(job.id, null);
       }
     } catch (err) {
+      if (lost) return;
       if (this.stopped) return; // cut off by the shutdown: it stays `running`, so it runs again (recoverInterrupted)
       const message = err instanceof Error ? err.message : String(err);
       runtime.logFailure(`Scheduled ${job.fn} failed`, err);

@@ -224,7 +224,7 @@ One query or mutation may read and write only so much. The defaults are far abov
 
 Set any of them to `off` to remove it. Sizes are of the document as stored JSON.
 
-- **Reads** are the documents `db.get()` and `db.query()` hand your function. Unlike Convex, documents that `.filter()` leaves out don't count, because the database drops them before your code sees them. The [time limit](#time-limits) covers a slow scan. A query never loads more rows than it has left, so `.collect()` on a huge table fails without loading the whole table into memory.
+- **Reads** are the documents `db.get()` and `db.query()` hand your function. Unlike Convex, documents that `.filter()` leaves out don't count, because the database drops them before your code sees them. `.count()` counts as reading every document it counts, though it loads none. The [time limit](#time-limits) covers a slow scan. A query never loads more rows than it has left, so `.collect()` on a huge table fails without loading the whole table into memory.
 - **Writes** are every insert, patch, replace and delete, including those made by mutations called with `ctx.runMutation()`, components and table hooks in the same transaction.
 - **Going over a total fails the call.** The error is thrown again on every later read or write and when the function returns, so catching it doesn't help. A mutation's writes are rolled back.
 - **A document over the size limit** is refused like an invalid one. Nothing is written, and the function may catch the error and carry on.

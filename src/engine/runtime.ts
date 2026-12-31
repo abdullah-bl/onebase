@@ -1539,7 +1539,7 @@ export class Runtime {
    */
   private readonly authCtx: AuthenticateCtx = (() => {
     const read = <T>(fn: (db: ReturnType<typeof readerView>) => Promise<T>) => this.withReader((tx) => fn(readerView(this.newDb(tx, {}))));
-    const terminal = new Set(["collect", "take", "first", "unique", "paginate"]);
+    const terminal = new Set(["collect", "count", "take", "first", "unique", "paginate"]);
     const query = (table: string) => {
       const steps: [string, unknown[]][] = [];
       const replay = (db: any) => steps.reduce((q, [method, args]) => q[method](...args), db.query(table));

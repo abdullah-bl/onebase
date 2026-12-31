@@ -1162,6 +1162,32 @@ class QueryImpl {
     return (await this.run({})).docs;
   }
 
+  /**
+   * How many documents .collect() would return, counted by the database instead of loaded. In everything else it's like
+   * .collect(): they count towards the read limit, and the same writes re-run a live query.
+   */
+  async count(): Promise<number> {
+    // A search returns 1,024 documents at most: few enough to load.
+    if (this.search || this.sortField) return (await this.collect()).length;
+    const { dialect: d, budget } = this.db;
+    const params: unknown[] = [];
+    const where = [`tbl = ${tableLiteral(this.table)}`, ...this.rangeConds.map((c) => this.condSql(c, params))];
+    const compiler = new ExprCompiler(d, params);
+    for (const f of this.filters) where.push(compiler.bool(f));
+    // As in run(): one more than the call may still read is enough to know it's over.
+    const left = budget?.readsLeft() ?? Infinity;
+    const matches = `FROM documents WHERE ${where.join(" AND ")}`;
+    const sql = left === Infinity ? `SELECT COUNT(*) AS n ${matches}` : `SELECT COUNT(*) AS n FROM (SELECT 1 ${matches} LIMIT ${left + 1}) AS matches`;
+    const index = this.indexToRead(false);
+    const choose = !index && d.indexedBy && this.filters.length ? shorterWay(d, () => this.waysToRead(undefined), sql, params, null, false) : undefined;
+    await this.db.checkPlan(sql, params, this.table, index?.fields.length ? [] : this.filters);
+    const [row] = await this.rows(sql, params, index?.name, choose);
+    const n = Number(row!.n);
+    budget?.read(n);
+    this.recordRead({ keys: [] });
+    return n;
+  }
+
   async take(n: number): Promise<Doc[]> {
     if (!Number.isInteger(n) || n < 0) throw new OnebaseError(`.take(n) needs a non-negative integer, got ${describeValue(n)}.`);
     return (await this.run({ limit: n })).docs;

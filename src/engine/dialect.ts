@@ -4,6 +4,7 @@
 
 import type { VectorIndexDef } from "../schema";
 import type { Exec } from "./driver";
+import type { IndexStats } from "./index-stats";
 import type { VectorScan } from "./vector-scan";
 
 export const IDENT = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -55,6 +56,8 @@ export interface Dialect {
    * planner would rather sort the table). The query fails when that index doesn't exist.
    */
   indexedBy?(name: string): string;
+  /** What the database knows about the values in each index, where its planner doesn't use that (Postgres). */
+  indexStats?: IndexStats;
   /** Drops an index made by createIndex() or searchIndex(). */
   dropIndex(name: string): string;
   /** Statements that create a search index and fill it from existing documents; `def` changes when they do. */

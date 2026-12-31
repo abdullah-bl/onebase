@@ -18,7 +18,7 @@ const schema = defineSchema({
   counters: defineTable({ value: v.number() }),
 });
 
-type Step = { op: "add" | "bump" | "drop" | "fail" | "nested" | "swallow" | "read"; at: number; steps?: Step[] };
+type Step = { op: "add" | "bump" | "drop" | "fail" | "nested" | "swallow" | "read" | "edit" | "together" | "byId"; at: number; steps?: Step[] };
 const step = v.any();
 
 /** A made-up mutation: what it does, and what it saw. */
@@ -35,6 +35,24 @@ async function perform(ctx: any, steps: Step[], seen: unknown[]) {
       const doc = docs[s.at % (docs.length || 1)];
       if (doc && s.op === "bump") await ctx.db.patch(doc._id, { n: doc.n + 1000 });
       if (doc && s.op === "drop") await ctx.db.delete(doc._id);
+    }
+    if (s.op === "edit" || s.op === "together" || s.op === "byId") {
+      const docs = await all();
+      const id = docs[s.at % (docs.length || 1)]?._id;
+      if (!id) continue;
+      const see = async () => {
+        const doc = await ctx.db.get(id);
+        seen.push(doc && [doc.text, doc.n]);
+        if (doc) doc.n = -1; // it's this caller's own
+      };
+      await see();
+      if (s.op === "edit") {
+        await ctx.db.patch(id, { n: s.at });
+        await see();
+        await ctx.db.replace(id, { text: `t${s.at % 7}`, n: s.at + 1 });
+      }
+      if (s.op === "together") await Promise.all([ctx.db.get(id), ctx.db.patch(id, { n: s.at + 2 }), ctx.db.get(id)]);
+      await see();
     }
   }
   return seen;
@@ -57,6 +75,23 @@ const modules = {
           await ctx.db.insert("notes", { text: "instead", n: 0 });
           return (err as Error).message;
         }
+      },
+    }),
+  },
+  byId: {
+    read: mutation({ args: { id: v.id("notes") }, handler: (ctx, { id }) => ctx.db.get(id) }),
+    bump: mutation({
+      args: { id: v.id("notes") },
+      handler: async (ctx, { id }) => {
+        const doc = (await ctx.db.get(id))!;
+        await ctx.db.patch(id, { n: doc.n + 1 });
+      },
+    }),
+    nested: mutation({ args: { id: v.id("notes") }, handler: (ctx, { id }) => ctx.runMutation("byId:bump" as any, { id }) }),
+    deeper: mutation({
+      args: { id: v.id("notes") },
+      handler: async (ctx, { id }) => {
+        for (let i = 0; i < 3; i++) await ctx.runMutation("byId:nested" as any, { id });
       },
     }),
   },
@@ -192,6 +227,28 @@ describe.skipIf(!URL_)("postgres: writes share transactions", () => {
     expect(await trips(() => runtime.runMutation("notes:addMany", { count: 100 }))).toBeLessThanOrEqual(8);
   });
 
+  test("a document is loaded once, and a nested mutation costs no trip of its own", async () => {
+    const proxy = await between(URL_!);
+    cleanup.push(proxy.close);
+    process.env.ONEBASE_DB_POOL = "2";
+    const { runtime } = await start(() => createDriver(proxy.url)).finally(() => delete process.env.ONEBASE_DB_POOL);
+    const id = await runtime.runMutation("notes:add", { text: "one", n: 0 });
+    const fewest = async (name: string) => {
+      const trips = [];
+      for (let i = 0; i < 12; i++) {
+        const before = proxy.state.trips;
+        await runtime.runMutation(name, { id });
+        trips.push(proxy.state.trips - before);
+      }
+      return Math.min(...trips);
+    };
+    const read = await fewest("byId:read");
+    expect(await fewest("byId:bump")).toBe(read); // it was one more
+    expect(await fewest("byId:nested")).toBe(read); // and three more
+    expect(await fewest("byId:deeper")).toBeLessThanOrEqual(read + 2); // a load after each change; it was 17 more
+    expect((await list(runtime))[0]).toEqual(["one", 12 + 12 + 36]);
+  });
+
   test("they run in the order they were asked for", async () => {
     const { runtime } = await start(() => createDriver(URL_!));
     await Promise.all(Array.from({ length: 150 }, (_, n) => runtime.runMutation("notes:add", { text: "in order", n })));
@@ -207,7 +264,7 @@ describe.skipIf(!URL_)("postgres: writes share transactions", () => {
     const random = (n: number) => (seed = (seed * 48271) % 2147483647) % n;
     const steps = (depth: number): Step[] =>
       Array.from({ length: 1 + random(4) }, () => {
-        const ops = ["add", "add", "add", "bump", "drop", "read", "fail", ...(depth ? ["nested", "swallow", "swallow"] : [])] as Step["op"][];
+        const ops = ["add", "add", "add", "bump", "drop", "read", "fail", "edit", "edit", "together", "byId", ...(depth ? ["nested", "swallow", "swallow"] : [])] as Step["op"][];
         const op = ops[random(ops.length)]!;
         return { op, at: random(1000), ...(op === "nested" || op === "swallow" ? { steps: steps(depth - 1) } : {}) };
       });

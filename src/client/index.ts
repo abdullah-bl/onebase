@@ -438,7 +438,7 @@ export class OnebaseClient {
   private readonly earlier = new WeakSet<QueryResult>();
   /** While this page is opening: the queries used so far. */
   private opening: { page: string; used: Map<string, Sub> } | null = null;
-  /** Who the remembered queries are for: a fingerprint, "" when signed out, null when not known yet. */
+  /** Who the remembered queries are for: a fingerprint, "" when signed out, "?" for a token that doesn't say, null when not known yet. */
   private pagesUser: string | null = null;
   private learnTimer: ReturnType<typeof setTimeout> | undefined;
   /** Queries asked for early that nothing uses yet, by key: ends one. */
@@ -472,6 +472,7 @@ export class OnebaseClient {
     void this.completeRedirect();
     if (opts.rememberQueries !== false && this.storage && browserLocation && browserEvents.document) {
       this.opening = { page: fingerprint(browserLocation.href), used: new Map() };
+      this.askEarly(this.sessionToken);
     }
     this.connect();
     browserEvents.addEventListener?.("online", this.onOnline);
@@ -632,17 +633,20 @@ export class OnebaseClient {
    */
   private askEarly(token: string | null) {
     const who = token === null || this.fetchToken === this.sessionFetcher ? token : tokenUser(token);
-    const user = who === null ? "" : fingerprint(who);
-    if (user === this.pagesUser) return; // reconnected
+    const user = who !== null ? fingerprint(who) : token === null ? "" : "?"; // "?": can't be told from the next one
+    // Learning starts once connected, however long that takes, and again for someone else.
+    if (this.opening && this.ws?.readyState === 1 && (!this.learnTimer || user !== this.pagesUser)) {
+      clearTimeout(this.learnTimer);
+      this.learnTimer = setTimeout(() => this.learn(), REMEMBER.learnMs);
+    }
+    if (user === this.pagesUser) return; // connected, or reconnected
     const all = this.readPages();
     // Someone else than before, or than the last time: nothing of theirs is asked for or kept.
     if (this.pagesUser || (user && Object.keys(all).some((other) => other && other !== user))) this.forgetPages();
     this.endEarly();
-    clearTimeout(this.learnTimer);
     this.pagesUser = user;
-    if (token !== null && !user) this.opening = null; // can't be told from the next one
+    if (user === "?") this.opening = null;
     if (!this.opening) return;
-    this.learnTimer = setTimeout(() => this.learn(), REMEMBER.learnMs);
     for (const [path, args, ask] of usedOn(all, user, this.opening.page)) {
       const key = subKey(path, args);
       if (!ask || this.subs.has(key)) continue;
@@ -707,8 +711,10 @@ export class OnebaseClient {
 
   /** Signed out, or someone else: nothing of the last user stays behind. What pages use when signed out may. */
   private forgetPages() {
-    this.endEarly();
-    if (this.pagesUser) this.opening = null;
+    if (this.pagesUser) {
+      this.endEarly();
+      this.opening = null;
+    }
     const { "": open, ...users } = this.readPages();
     if (!Object.keys(users).length) return;
     if (open && Object.keys(open).length) this.writeStorage(this.pagesKey, JSON.stringify({ "": open }));
@@ -1244,8 +1250,8 @@ export class OnebaseClient {
   /** Sets a token (or a function returning one) sent with every request; re-runs subscriptions as that user. */
   setAuth(token: string | TokenFetcher | null) {
     this.endKept();
-    this.endEarly();
     if (token === null) this.forgetPages();
+    else this.endEarly();
     this.fetchToken = token === null ? null : typeof token === "function" ? token : () => token;
     this.authSubject = undefined; // unknown until the server answers for this token
     // Not connected yet: the next connection authenticates first anyway.

@@ -151,6 +151,20 @@ test("the next visit asks for all of them behind the token, and each is an ordin
   expect(await visit("ann").asked()).toEqual([["t:me", {}], ["t:list", { of: "open" }]]);
 });
 
+test("they're there before the connection is, and learning waits for it", async () => {
+  await learn("ann", ["t:me"]);
+  await learn(null, ["t:list", { of: "public" }]);
+  store.set(`onebase:auth:${url}`, "ob_s_session");
+  const v = visit(null);
+  await v.uses(["t:me"]);
+  fire(3000);
+  v.client.close();
+  const next = new OnebaseClient(url, { authStorage: storage, webSocketConstructor: class { readyState = 0; close() {} } as any });
+  open.push(next);
+  expect([...(next as any).subs.values()].map((s: any) => s.path)).toEqual(["t:me"]);
+  expect(fire(3000)).toBe(0); // or a slow connection would leave the page with nothing learned
+});
+
 test("unsubscribing from one that was asked for early ends it at once", async () => {
   await learn("ann", ["t:me"]);
   const v = visit("ann");
@@ -259,6 +273,15 @@ describe("nobody else's", () => {
     const v = visit(null);
     v.client.setAuth("ann");
     await v.uses(["t:me"]);
+    fire(3000);
+    expect(kept()).toBe("");
+    v.client.close();
+    // Neither when the page was connected, signed out, before.
+    const later = visit(null);
+    await later.asked();
+    later.client.setAuth("ann");
+    await until(() => later.client.authState.isAuthenticated);
+    await later.uses(["t:item", { id }]);
     fire(3000);
     expect(kept()).toBe("");
   });

@@ -298,6 +298,9 @@ const ONLINE_SPREAD_MS = 250;
  */
 const ONLINE_SILENCE_MS = 60_000;
 
+/** A token fetched while connecting is used if the connection opens within this long. */
+const AHEAD_MS = 10_000;
+
 /** Renewing a token from setAuth() before it runs out. */
 const RENEW = {
   /** At its end, the server still takes it for a minute. Tabs and devices that got theirs together ask spread over this long. */
@@ -386,6 +389,8 @@ export class OnebaseClient {
   private readonly storageKey: string;
   private _authState: AuthState = { isLoading: false, isAuthenticated: false, error: null };
   private authListeners = new Set<(state: AuthState) => void>();
+  /** A token being fetched while the connection opens, so that neither waits for the other. */
+  private ahead: { from: TokenFetcher; at: number; token: ReturnType<TokenFetcher> } | null = null;
   /** The last token sent, the one the server goes by, and one it refused for good. Not used for built-in sessions, which don't run out in use. */
   private sentToken: string | null = null;
   private acceptedToken: string | null = null;
@@ -468,6 +473,7 @@ export class OnebaseClient {
   private connect() {
     if (this.closed) return;
     this.setState("connecting");
+    if (this.retryMs <= 200) this.fetchAhead(); // the first attempts only, in case the server is away for long
     const ws = new this.WS(this.url);
     this.ws = ws;
     ws.onopen = () => {
@@ -568,7 +574,10 @@ export class OnebaseClient {
     let token: string | null = null;
     if (this.fetchToken) {
       try {
-        token = (await (ranOut ? this.fetchSoon(this.fetchToken) : this.fetchToken())) ?? null;
+        const ahead = this.ahead;
+        this.ahead = null;
+        const early = !ranOut && ahead?.from === this.fetchToken && Date.now() - ahead.at < AHEAD_MS;
+        token = (await (ranOut ? this.fetchSoon(this.fetchToken) : early ? ahead!.token : this.fetchToken())) ?? null;
         if (ranOut && token !== null && token === this.refusedToken) throw new Error("It's the one that ran out.");
       } catch (err) {
         token = null;
@@ -607,6 +616,18 @@ export class OnebaseClient {
     }
     this.ready = true;
     if (this._state !== "open") this.setState("open");
+  }
+
+  private fetchAhead() {
+    const from = this.fetchToken;
+    this.ahead = null;
+    if (!from || from === this.sessionFetcher) return;
+    const token = (async () => from())();
+    this.ahead = { from, at: Date.now(), token };
+    // Without one, a sign-in form can show before the connection is open. authenticate() handles the error.
+    void token.then((t) => t ?? null, () => null).then((t) => {
+      if (t === null && this.ahead?.token === token && !this._authState.isAuthenticated) this.updateAuth({ isLoading: this.exchanging });
+    });
   }
 
   /** The token, or an error if it takes too long: the server treats this client as signed out meanwhile. */
@@ -1235,8 +1256,11 @@ export class OnebaseClient {
     this.renewTries = 0;
     clearTimeout(this.renewTimer);
     this.authSubject = undefined; // unknown until the server answers for this token
+    // From here on, not only once the token is there: "signed out" would show a sign-in form meanwhile.
+    if (token !== null && !this._authState.isAuthenticated) this.updateAuth({ isLoading: true });
     // Not connected yet: the next connection authenticates first anyway.
     if (this.ws?.readyState === 1) void this.authenticate();
+    else if (this.ws) this.fetchAhead();
   }
 
   clearAuth() {

@@ -390,6 +390,80 @@ describe("it has already run out", () => {
   });
 });
 
+describe("signing in while connecting", () => {
+  /** A socket that opens when the test says so. */
+  const sockets = () => {
+    const all: any[] = [];
+    class Slow {
+      readyState = 0;
+      sent: any[] = [];
+      constructor() {
+        all.push(this);
+      }
+      send = (text: string) => this.sent.push(JSON.parse(text));
+      close() {}
+      open() {
+        this.readyState = 1;
+        (this as any).onopen();
+      }
+      drop() {
+        this.readyState = 3;
+        (this as any).onclose();
+      }
+    }
+    return { all, WS: Slow as any };
+  };
+
+  test("the token is fetched while the socket opens, once, and nobody sees a sign-in form", async () => {
+    const net = sockets();
+    const client = new OnebaseClient(url, { authStorage: null, webSocketConstructor: net.WS });
+    open.push(client);
+    const states: object[] = [];
+    client.onAuthChange((s) => states.push(s));
+    let asked = 0;
+    client.setAuth(async () => `token ${++asked}`);
+    expect(client.authState).toMatchObject({ isLoading: true, isAuthenticated: false });
+    expect(asked).toBe(1);
+    net.all[0].open();
+    await Bun.sleep(5);
+    expect(net.all[0].sent).toEqual([{ type: "auth", token: "token 1" }]);
+    expect(states.length).toBe(1);
+
+    // Every reconnect has a new one. While the server is away, only the first attempt asks.
+    for (const attempt of [1, 2, 3]) {
+      net.all.at(-1).drop();
+      await until(() => net.all.length === attempt + 1);
+    }
+    expect(asked).toBe(2);
+    const now = Date.now;
+    Date.now = () => now() + 60_000; // by now that one may have run out
+    try {
+      net.all.at(-1).open();
+      await Bun.sleep(5);
+    } finally {
+      Date.now = now;
+    }
+    expect(net.all.at(-1).sent).toEqual([{ type: "auth", token: "token 3" }]);
+  });
+
+  test("another setAuth() before it's open, an error, and no token", async () => {
+    for (const [fetcher, token] of [[() => "second", "second"], [() => { throw new Error("offline"); }, null], [async () => { throw new Error("offline"); }, null], [() => null, null]] as const) {
+      const net = sockets();
+      const client = new OnebaseClient(url, { authStorage: null, webSocketConstructor: net.WS });
+      open.push(client);
+      client.setAuth(() => new Promise(() => {}));
+      client.setAuth(fetcher);
+      await Bun.sleep(1);
+      expect(client.authState.isLoading).toBe(token !== null); // signed out shows before it's open
+      net.all[0].open();
+      await Bun.sleep(5);
+      expect(net.all[0].sent).toEqual(token ? [{ type: "auth", token }] : []);
+      expect(client.authState.isLoading).toBe(token !== null);
+      expect(client.connectionState).toBe("open");
+    }
+  });
+});
+
 describe("an older server", () => {
   /** What the client gets from a server that knows nothing of `renew`, `kept` and `unasked`. */
   const older = () => {

@@ -13,12 +13,12 @@ import { VERSION } from "./version";
 
 /**
  * Bundles the functions in `dir` and the npm packages they import into one ES module. The
- * onebase modules stay external: the server provides its own.
+ * onebase modules stay external: the server provides its own. `entry`: where to put the file that
+ * imports them all, by default next to `dir`.
  */
-export async function bundleProject(dirInput: string): Promise<{ code: string; files: number }> {
+export async function bundleProject(dirInput: string, entry = join(dirname(resolve(dirInput)), ".onebase", "deploy.ts")): Promise<{ code: string; files: number }> {
   const dir = resolve(dirInput);
   const { imports, fields, files } = await projectEntry(dir);
-  const entry = join(dirname(dir), ".onebase", "deploy.ts");
   mkdirSync(dirname(entry), { recursive: true });
   // The version goes with the code, so a server can tell what it was built against.
   writeFileSync(entry, `${imports.join("\n")}\nexport default { ${fields}, onebaseVersion: ${JSON.stringify(VERSION)} };\n`);

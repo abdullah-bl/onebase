@@ -67,6 +67,8 @@ type Message =
   | { gone: number }
   | { here: number; subscriptions: number; mb: number }
   | { commit: 1 }
+  /** The server is about to stop: how long jobs that run may still take, in ms. */
+  | { drain: number }
   | { wake: 1 };
 
 const emit = (about: object, value: unknown = null) => native.emit(JSON.stringify(about), value);
@@ -603,6 +605,8 @@ function writeKeys(writes: Write[]): string {
 // ---------- Startup ----------
 
 let code: ProjectCode;
+/** ONEBASE_APP's code, which src/main.blood puts before the script. */
+const given = globalThis as { onebaseApp?: string };
 /** The function each scheduled job runs in: see `runJob` below. */
 type Job = { fn: string };
 
@@ -651,13 +655,18 @@ async function boot(deployment: string | null, pushed?: Uint8Array) {
   };
   hooks.notices = noticesOf;
   hooks.forget = forgetSearches;
-  const dir = postgres ? `${(env.ONEBASE_DATA || "./onebase_data").replace(/\/$/, "")}/` : options.path.replace(/[^/]*$/, "") || "./";
-  if (postgres && !options.reader) native.file(dir, 2);
+  const data = env.ONEBASE_DATA || (postgres ? "./onebase_data" : "");
+  const dir = data ? `${data.replace(/\/$/, "")}/` : options.path.replace(/[^/]*$/, "") || "./";
+  if (data && !options.reader) native.file(dir, 2);
   if (options.reader && deployment) {
     const source = pushed ? native.decode(pushed) : (await driver.read((tx) => tx.get("SELECT code FROM _deployments WHERE id = ?", [deployment])))?.code;
     if (!source) throw new Error(`Deployment ${deployment} isn't stored any more.`);
     code = await load(source, deployment, options.ms);
+  } else if (!pushed && typeof given.onebaseApp === "string") {
+    // Stored code takes its place, if there is any and deploys aren't off. Then `init` loads that.
+    code = { ...(await load(given.onebaseApp, "app", options.ms)), source: { embedded: true } };
   }
+  delete given.onebaseApp;
   const blobs = options.reader ? ({} as BlobBackend) : env.ONEBASE_FILES ? new S3Blobs(parseS3Url(env.ONEBASE_FILES)) : new LocalBlobs(join(dir, "files"));
   if (blobs instanceof LocalBlobs && !rehearses) native.file(join(dir, "files"), 7);
   // What came from the database is in `env` already, and mustn't count as the server's own.
@@ -1109,6 +1118,10 @@ function step(m: Message, body?: Uint8Array<ArrayBuffer>) {
     const told = body && JSON.parse(native.decode(body));
     if (told) notes.merge(runtime.calls, "known" in told ? notes.fromKnown(told) : told);
     else tellNotes();
+  } else if ("drain" in m) {
+    beginTurn(undefined);
+    // Starts no more jobs, and waits for those that run. The Blood half knows of all other calls, and how long they may take.
+    void runtime.drain(m.drain).then((all) => all && emit({ drained: 1 }));
   } else if ("commit" in m) {
     beginTurn();
     driver.commit();

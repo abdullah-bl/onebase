@@ -3,7 +3,8 @@ namespace onebase
 const USAGE: str = "Usage: onebase_blood [app bundle] [port] [database file] [address] [folder of files to serve]
 App bundle: made by js/build.ts. A program with an app inside runs that one if none is given. In what's offered for download it's an
 empty one, for `onebase deploy` to push an app to.
-Database: a SQLite file, or a postgres:// URL. Without one, ONEBASE_DB says which; with Postgres, files are kept in ONEBASE_DATA.
+ONEBASE_APP is a file with an app as `onebase deploy` would push it, which `onebase serve --blood` makes.
+Database: a SQLite file, or a postgres:// URL. Without one, or with \"\", ONEBASE_DB says which. Files are kept in ONEBASE_DATA, or beside the SQLite file.
 Address: 127.0.0.1 (the default), 0.0.0.0 for every one of this machine, or :: for every one with IPv6 too. The app sees this program's environment variables;
 ONEBASE_SITE_URL is where people reach it, and ONEBASE_ADMIN_KEY the key for the dashboard at /_admin.
 ONEBASE_RATE_LIMIT, like 100/10s or 600/m, is how often one client may call functions. Behind a proxy that sets
@@ -55,7 +56,8 @@ pub fn main() -> u8 {
             let _ = args.remove(0) ?? ""
         }
         let port = std.num.parse_u64(args.get(0) ?? "8090") ?? 0
-        let path = args.get(1) ?? (try std.os.env("ONEBASE_DB")).ok() ?? "onebase.sqlite"
+        let named = args.get(1) ?? ""
+        let path = if named.is_empty() { (try std.os.env("ONEBASE_DB")).ok() ?? "onebase.sqlite" } else { named.clone() }
         if port == 0 || port > 65_535 {
             std.sys.Stdio.eprintln(USAGE)
             return 2
@@ -107,7 +109,7 @@ pub fn main() -> u8 {
                 // There are two at least, so that an endless query doesn't hold up all others.
                 let readers = if remote { std.num.min(std.num.max(2, std.num.min(cores(), READERS)), std.num.max(2, most_memory() / ROOMY) - 1) } else { 0 }
                 let limits = limits(cores(), readers)
-                let script = if own is .Some(text) { text } else { std.sys.Fs.read_text(bundle ?? "")? }
+                let script = with_app(move if own is .Some(text) { text } else { std.sys.Fs.read_text(bundle ?? "")? }, env("ONEBASE_APP"))?
                 let plan = onebase.app.Plan {
                     script, limits, quick: std.num.min(QUICK_MEMORY, limits.memory),
                     boot: boot_message(path, site, args.get(3) ?? "", hops, false, limits), boot_reader: boot_message(path, site, "", hops, true, limits),
@@ -115,6 +117,10 @@ pub fn main() -> u8 {
                 let megabytes = std.num.parse_u64((try std.os.env("ONEBASE_QUERY_CACHE_MB")).ok() ?? "") ?? CACHE_MB
                 let cache = std.num.min(megabytes << 20, onebase.engine.Js.memory_limit() / CACHE_SHARE)
                 run(address, path, database, plan, cache, move doors, if remote { .Some(std.num.max(2, pool)) } else { .None }, readers, "Listening on port $port")?
+                if onebase.engine.Js.stopping() == 1 {
+                    onebase.engine.Js.end_wal()
+                    return 0
+                }
                 .Some("The server stopped.")
             } catch {
                 std.sys.IoError { path, kind } => .Some("Can't be opened: $path ($kind)")
@@ -126,6 +132,17 @@ pub fn main() -> u8 {
         }
         1
     }
+}
+
+/// The script with the app in that file put before it, for `boot` in runtime.ts to load in each engine.
+priv fn with_app(move script: str, file: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if file.is_empty() { return script }
+    let out = std.bytes.Bytes.new()
+    out.push_str("\"use strict\";globalThis.onebaseApp=")
+    std.json.push_str(mut out, std.sys.Fs.read_text(file)?)
+    out.push_str(";")
+    out.push_str(script)
+    std.bytes.Bytes.into_str_lossy(move out)
 }
 
 /// A variable of this program's environment; empty if it isn't set.
@@ -172,6 +189,7 @@ priv fn run(address: std.sys.SocketAddr, path: str, target: Option<onebase.targe
             lines.slow.close()
             lines.rehearsals.close()
             lines.acts.close()
+            onebase.engine.Js.ring_all()
             let _ = lines.to_writer.try_send(onebase.writer.Message.Stop)
             onebase.engine.Js.ring(onebase.engine.Js.first_bell())
             for at in 0..readers {

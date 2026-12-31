@@ -110,6 +110,12 @@ const START_NS: u64 = 1_000_000_000
 const SETTLE_NS: u64 = 2_000_000_000
 /// So many writes are noted for the queries under way before it's looked at which are too old to matter.
 const MANY_WRITTEN: u64 = 4096
+/// When the server stops, running calls and jobs may go on for so long, and then the last answers have so long to get to their clients.
+const GRACE_NS: u64 = 10_000_000_000
+const FINISH_NS: u64 = 2_000_000_000
+/// How often it's looked at meanwhile, and how long the threads may take to end after that, in ms.
+const LOOK_NS: u64 = 20_000_000
+const END_MS: i64 = 2_000
 
 @derive(Copy, Eq)
 priv enum Phase { Free, Http, Open }
@@ -415,6 +421,10 @@ priv struct Server {
     /// Goes up when the app's code or the variables it sees change.
     version: u64 = 0
     now: u64 = 0
+    /// Since when it has been about to stop, and since when nothing runs any more. And whether that goes for jobs too.
+    stopping_ns: u64 = 0
+    finished_ns: u64 = 0
+    drained: bool = false
     /// Subscriptions, and reads with large answers, there wasn't room for. They're tried again shortly.
     waiting: Vec<Job>
 }
@@ -543,6 +553,7 @@ pub fn serve(address: std.sys.SocketAddr, move app: onebase.app.App, ready: str,
     defer { let _ = try std.sys.Poll.close(mut poller) }
     std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
     std.sys.Poll.register(mut poller, onebase.engine.Js.loop_fd(), std.sys.Token { raw: WAKE }, std.sys.Interest.of(.Readable))?
+    onebase.engine.Js.stops()
     std.sys.Stdio.write_out("$ready\n")?
 
     let fds = Vec.new_linear<Option<std.os.Fd>>()
@@ -558,6 +569,7 @@ pub fn serve(address: std.sys.SocketAddr, move app: onebase.app.App, ready: str,
         let rest = if s.notes.is_empty() && s.jobs.is_empty() && s.resumed.is_empty() && s.leaving.is_empty() { if s.waiting.is_empty() && s.held_back.is_empty() && s.joining.is_empty() && s.refused.is_empty() { 1_000_000_000 } else { GAUGE_NS } } else { 0 }
         if s.readers_wait { rest = std.num.min(rest, STUCK_NS) }
         if has_news(s) { rest = std.num.min(rest, LOG_NS) }
+        if s.stopping_ns > 0 { rest = std.num.min(rest, LOOK_NS) }
         onebase.engine.Js.loop_rests(1)
         if (try std.sys.Poll.wait(mut poller, mut events, .Some(rest))) is .Err(e) {
             std.sys.Stdio.eprintln("Polling failed: ${e.kind}")
@@ -566,6 +578,14 @@ pub fn serve(address: std.sys.SocketAddr, move app: onebase.app.App, ready: str,
         onebase.engine.Js.loop_rests(0)
         let now = std.sys.Clock.now()
         s.now = now
+        if s.stopping_ns == 0 && onebase.engine.Js.stopping() == 1 {
+            s.stopping_ns = now
+            // Those that are connected already are still let in.
+            accept(mut s, mut fds, mut poller, listener, now)
+            let _ = try std.sys.Poll.deregister_fd(mut poller, listener.borrow())
+            onebase.engine.Js.deafen(listener.borrow().raw_fd())
+            s.notes.push("{\"drain\":${GRACE_NS / 1_000_000}}")
+        }
         if now - gauged > GAUGE_NS {
             gauged = now
             guard_memory(mut s, now)
@@ -609,6 +629,10 @@ pub fn serve(address: std.sys.SocketAddr, move app: onebase.app.App, ready: str,
                 close_some(mut s, mut fds)
             }
         }
+        if s.stopping_ns > 0 && is_over(mut s) {
+            onebase.engine.Js.end_within(END_MS)
+            running = false
+        }
         if now - s.logged_ns > LOG_NS && has_news(s) { tell_log(mut s, lines) }
         // For the dashboard: only this half knows. Most of the time nothing has changed.
         if now - told > TELL_NS {
@@ -641,6 +665,37 @@ pub fn serve(address: std.sys.SocketAddr, move app: onebase.app.App, ready: str,
     Vec.drain_with<Option<std.os.Fd>>(move fds) { move fd =>
         if move fd is .Some(open) { std.sys.Net.close_quiet(move open) }
     }
+}
+
+/// Whether the server may stop now: nothing runs any more and everybody has their answer, or they've had their time.
+priv fn is_over(mut s: Server) -> bool needs { std.sys.Stdio, onebase.engine.Js } {
+    let left = calls_left(s)
+    if left > 0 || !s.drained {
+        s.finished_ns = 0
+        if s.now - s.stopping_ns < GRACE_NS { return false }
+        std.sys.Stdio.eprintln("warn Shutting down with ${if left > 0 { "$left call(s)" } else { "scheduled jobs" }} still running after ${GRACE_NS / 1_000_000_000}s.")
+        onebase.engine.Js.end_within(0)
+    }
+    if s.finished_ns == 0 { s.finished_ns = s.now }
+    if s.now - s.finished_ns > FINISH_NS { return true }
+    for c in s.conns {
+        if !(c.phase is .Free) && !c.parts && (unsent(c) > 0 || c.file > 0) { return false }
+    }
+    true
+}
+
+/// How many calls somebody waits for. Not live queries, nor an answer that comes in parts: some of those never end.
+priv fn calls_left(s: Server) -> u64 {
+    let n = s.pending.len() + s.held_back.len()
+    for c in s.conns {
+        if c.parts && c.asked > 0 && n > 0 { n -= 1 }
+    }
+    for j in s.jobs { if !(j.what is .Sub) { n += 1 } }
+    for j in s.waiting { if !(j.what is .Sub) { n += 1 } }
+    for x in s.slow {
+        for j in x.jobs { if !(j.what is .Sub) { n += 1 } }
+    }
+    n
 }
 
 priv fn accept(mut s: Server, mut fds: Vec<Option<std.os.Fd>>, mut poller: std.sys.Poller, listener: std.os.Fd, now: u64)
@@ -1694,6 +1749,7 @@ priv fn round(mut s: Server, lines: onebase.app.Lines) needs { std.sys.Clock, on
             renewed = true
         }
         for number in n.unused { s.app.drop_tried(number, lines) }
+        if n.drained { s.drained = true }
         if n.reader is .Some(r) {
             // Unless it has been told to start with yet other code since.
             if s.readers[r.reader].told is .Some(code) && code == r.code {

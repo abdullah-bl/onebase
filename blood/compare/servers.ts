@@ -4,7 +4,7 @@ import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-export type Server = { name: string; url: string; pid: number; data: string; stop(): Promise<void>; crash(): Promise<void> };
+export type Server = { name: string; url: string; pid: number; data: string; end(signal?: "SIGTERM" | "SIGINT"): Promise<{ code: number | null; ms: number }>; stop(): Promise<void>; crash(): Promise<void> };
 
 export type Which = "onebase" | "blood" | "rust";
 /** The app's bundle (see blood/js/build.ts), for a Blood server that runs it. One with the functions ported by hand takes none. */
@@ -62,6 +62,14 @@ export async function start(which: Which, port: number, data = mkdtempSync(join(
       ends = true;
       proc.kill("SIGKILL");
       await proc.exited;
+    },
+    /** As a system does that stops it. Its data stays. */
+    async end(signal: "SIGTERM" | "SIGINT" = "SIGTERM") {
+      ends = true;
+      const from = performance.now();
+      proc.kill(signal);
+      await proc.exited;
+      return { code: proc.exitCode, ms: performance.now() - from };
     },
     async stop() {
       // One that no longer answers may be about to say why.

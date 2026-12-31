@@ -29,6 +29,7 @@
 #include <sys/random.h>
 #include <sys/sendfile.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -75,6 +76,12 @@ int ob_bell(void) {
 void ob_ring(int bell) {
     uint64_t one = 1;
     if (write(bell, &one, sizeof one) < 0) {} /* it has been rung often enough */
+}
+/* For every thread with an engine: there's something new to see. */
+void ob_ring_all(void) {
+    pthread_mutex_lock(&lock);
+    for (int i = 0; i < OB_OWNERS; i++) if (owners[i].bell > 0) ob_ring(owners[i].bell);
+    pthread_mutex_unlock(&lock);
 }
 static void slept(int bell) {
     uint64_t n;
@@ -248,6 +255,32 @@ __attribute__((constructor)) static void end_in_containers(void) {
     if (getpid() != 1) return;
     signal(SIGTERM, end_now);
     signal(SIGINT, end_now);
+}
+
+/* Once it serves, the first signal only asks it to stop: the event loop lets what runs end first. The second one ends it. */
+static atomic_int stopping;
+static void stop_soon(int signal) {
+    int before = errno;
+    if (atomic_exchange(&stopping, 1)) _exit(128 + signal);
+    ob_ring(loop_wake);
+    errno = before;
+}
+void ob_stops(void) {
+    struct sigaction act = {.sa_handler = stop_soon, .sa_flags = SA_RESTART};
+    ob_loop_fd();
+    sigaction(SIGTERM, &act, NULL);
+    sigaction(SIGINT, &act, NULL);
+}
+int ob_stopping(void) { return atomic_load_explicit(&stopping, memory_order_relaxed); }
+/* Nobody can connect any more, and another server may listen there. */
+void ob_deafen(int listener) { shutdown(listener, SHUT_RDWR); }
+/* Whatever still runs by then is cut off, as by a crash: what was confirmed is saved, and jobs run again. 0: right now. */
+static void cut_off(int signal) { (void)signal, _exit(0); }
+void ob_end_within(int64_t ms) {
+    if (ms <= 0) _exit(0);
+    struct itimerval when = {.it_value = {.tv_sec = ms / 1000, .tv_usec = ms % 1000 * 1000}};
+    signal(SIGALRM, cut_off);
+    setitimer(ITIMER_REAL, &when, NULL);
 }
 
 /* Some tasks mostly wait: the first engine's, the background's, the one for pushed code and the two for slow queries, and those for actions. With
@@ -502,6 +535,14 @@ static void *copier(void *with) {
 void ob_wal_watch(sqlite3 *db) {
     writer_db = db;
     sqlite3_wal_hook(db, committed, NULL);
+}
+
+/* When all other threads are done, at the end: the database is one file again, that can be copied. */
+void ob_wal_end(void) {
+    if (!writer_db) return;
+    pthread_mutex_lock(&copying);
+    sqlite3_busy_timeout(writer_db, 500);
+    sqlite3_wal_checkpoint_v2(writer_db, NULL, SQLITE_CHECKPOINT_TRUNCATE, NULL, NULL);
 }
 
 /* For the writer's thread, between transactions. */

@@ -141,13 +141,74 @@ type Clients = {
   fcm: ReturnType<typeof createFcmClient> | null;
   /** How many more sends may run at once, over the one each call always has. */
   spare: number;
+  /** How fast Google takes them, for all calls together. */
+  pace: Pace;
 };
 
 /** Sends that run at the same time over the first of each call, for all calls with one config together. */
 const SPARE_SENDS = 49;
 
-/** The longest `Retry-After` a call waits for; past that, the refused sends are reported. */
-const MAX_WAIT_MS = 10_000;
+/** The first wait after FCM's 429, unless `Retry-After` asks for more. It doubles while nothing gets through. */
+const FIRST_WAIT_MS = 1_000;
+/** The most a call waits for FCM in all. After that, what is refused is reported. */
+const MAX_WAIT_MS = 15_000;
+/** Without a 429 for this long, sends run at the same time again: a few at first, twice as many each second. */
+const CALM_MS = 5_000;
+/** While sends go one after another, one that takes longer than this doesn't hold up the next. */
+const TURN_MS = 2_000;
+
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+/** What FCM's 429s ask of all calls with one config: a pause, then one send after another until it's calm. */
+class Pace {
+  /** Milliseconds of pauses so far. */
+  waited = 0;
+  private refusedAt = -Infinity;
+  private resumeAt = -Infinity;
+  private wait = FIRST_WAIT_MS;
+  private last: Promise<void> = Promise.resolve();
+
+  get slow() {
+    return performance.now() < this.resumeAt + CALM_MS;
+  }
+
+  /** How many of the spare sends may be in use. */
+  get spare() {
+    return this.slow ? 0 : 2 ** Math.min(10, (performance.now() - this.resumeAt - CALM_MS) / 1000);
+  }
+
+  /** Runs `send` when it's its turn, over all calls, and the pause is over. */
+  async turn<T>(send: () => Promise<T>): Promise<T> {
+    const before = this.last;
+    let done = () => {};
+    this.last = new Promise((resolve) => (done = resolve));
+    await before;
+    for (let ms; (ms = this.resumeAt - performance.now()) > 0; ) await sleep(ms);
+    const late = setTimeout(done, TURN_MS);
+    try {
+      return await send();
+    } finally {
+      clearTimeout(late);
+      done();
+    }
+  }
+
+  /** A send that started at `startedAt` got a 429. False when the wait is more than `most`. */
+  refused(startedAt: number, retryAfterMs: number, most: number): boolean {
+    if (startedAt < this.refusedAt) return true; // Sent before the pause that is on already.
+    const wait = Math.max(this.wait, retryAfterMs);
+    if (wait > most) return false;
+    this.refusedAt = performance.now();
+    this.resumeAt = this.refusedAt + wait;
+    this.waited += wait;
+    this.wait = Math.min(this.wait * 2, 8 * FIRST_WAIT_MS);
+    return true;
+  }
+
+  accepted(startedAt: number) {
+    if (startedAt > this.refusedAt) this.wait = FIRST_WAIT_MS;
+  }
+}
 
 /** One set of clients per mount, kept so that sends share the providers' access tokens. */
 const kept = new WeakMap<PushConfig, Clients>();
@@ -163,6 +224,7 @@ function clientsFor(config: PushConfig): Clients {
       apns: config.apns ? createApnsClient({ ...config.apns }) : null,
       fcm: config.fcm ? createFcmClient({ ...config.fcm, credentials: { ...config.fcm.credentials } }) : null,
       spare: SPARE_SENDS,
+      pace: new Pace(),
     };
     kept.set(config, clients);
   }
@@ -197,38 +259,42 @@ async function sendToDevices(ctx: any, devices: Device[], payload: PushPayload):
     if (result.dead) await ctx.runMutation(forget, { token: device.token }).catch(() => {});
   };
 
-  let next = 0;
-  let tooFast = false;
-  let waitMs = 0;
-  const work = async (): Promise<void> => {
+  const { pace } = clients;
+  const waitedBefore = pace.waited;
+  let patient = true;
+
+  /** A send to FCM; null when it was refused for the pace and is to be tried again. */
+  const sendPaced = async (device: Device): Promise<SendResult | null> => {
+    let startedAt = 0;
+    const start = () => ((startedAt = performance.now()), send(device));
+    const result = await (patient && pace.slow ? pace.turn(start) : start());
+    if (result.ok) pace.accepted(startedAt);
+    // "Device message rate exceeded" is about one phone, and waiting would hold up all others.
+    if (result.status !== 429 || /device/i.test(result.reason!) || !patient) return result;
+    patient = pace.refused(startedAt, result.retryAfterMs ?? 0, MAX_WAIT_MS - (pace.waited - waitedBefore));
+    return patient ? null : result;
+  };
+
+  /** Sends to all in `queue`: one at a time, plus as many as there are spare sends. */
+  const work = async (queue: Device[], google: boolean, helper = false): Promise<void> => {
     const helpers: Promise<void>[] = [];
-    while (next < devices.length && !tooFast) {
-      const device = devices[next++]!;
-      if (next < devices.length && clients.spare > 0) {
+    while (queue.length && !(helper && google && (pace.slow || !patient))) {
+      const device = queue.shift()!;
+      if (queue.length && clients.spare > 0 && (!google || (patient && SPARE_SENDS - clients.spare < pace.spare))) {
         clients.spare--;
-        helpers.push(work().finally(() => clients.spare++));
+        helpers.push(work(queue, google, true).finally(() => clients.spare++));
       }
-      const result = await send(device);
-      // FCM's 429 is about the pace (Apple's is about one device). Too long a wait is reported.
-      if (result.status === 429 && device.platform !== "ios" && devices.length > 1) {
-        tooFast = true;
-        const wait = result.retryAfterMs ?? 0;
-        if (wait <= MAX_WAIT_MS) {
-          waitMs = Math.max(waitMs, wait);
-          continue;
-        }
-      }
-      await record(device, result);
+      const result = await (google ? sendPaced(device) : send(device));
+      if (result) await record(device, result);
+      else queue.push(device);
     }
     await Promise.all(helpers);
+    // What a helper had refused after this one was through.
+    if (!helper && queue.length) await work(queue, google);
   };
-  await work();
-
-  // Too fast for FCM: the refused ones again and the rest, now one after another.
-  if (tooFast) {
-    if (waitMs) await new Promise((resolve) => setTimeout(resolve, waitMs));
-    for (const device of devices) if (!results.has(device)) await record(device, await send(device));
-  }
+  // Apart, so that Google's pace doesn't hold up what goes to Apple.
+  const ios = devices.filter((device) => device.platform === "ios");
+  await Promise.all([work(ios, false), work(devices.filter((device) => device.platform !== "ios"), true)]);
 
   const failures = devices.flatMap((device) => {
     const result = results.get(device)!;

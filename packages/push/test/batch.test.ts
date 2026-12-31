@@ -251,20 +251,69 @@ describe("FCM says it's too fast", () => {
     expect(seen.sends.length).toBeLessThanOrEqual(150);
   });
 
-  test("a wait that's too long, or a second refusal, is reported and keeps the device", async () => {
+  test("calls share a quota: they wait on their own, go one at a time together, and lose nobody", async () => {
+    await open({ push: { fcm: fcm(), apns: apns() } });
+    for (const u of people(90)) await register(device(u), u);
+    for (const u of people(5)) await register(device(`${u}-phone`), u, "ios");
+    let left = 20; // sends let through before the first refusal, then 100 a second
+    let at = performance.now();
+    const refusals: number[] = [];
+    let openAfter = 0;
+    let apples = 0;
+    google = () => {
+      const now = performance.now();
+      left = Math.min(20, left + (now - at) / 10);
+      at = now;
+      if (left < 1) return refusals.push(now), { status: 429, message: "Quota exceeded" };
+      left--;
+      if (refusals.length && now - refusals.at(-1)! > 500) openAfter = Math.max(openAfter, seen.open);
+      return { status: 200 };
+    };
+    apple = () => (apples++, { status: 200 });
+    const calls = [send(people(30)), send(people(30, 30)), send(people(30, 60))];
+    await Bun.sleep(500);
+    expect(apples).toBe(5); // Google's pause doesn't hold up Apple's.
+    const reports = await Promise.all(calls);
+    expect(refusals.length).toBeGreaterThan(5);
+    expect(reports).toEqual([35, 30, 30].map((sent) => ({ sent, failures: [] })));
+    expect(openAfter).toBe(1);
+    // Refused in the first wave at most; after the pause only one by one.
+    expect(seen.sends.length).toBeLessThan(200);
+  });
+
+  test("a wait that's too long is reported at once, and the devices are kept", async () => {
     await open({ push: { fcm: fcm() } });
     for (const u of people(60)) await register(device(u), u);
     google = () => ({ status: 429, message: "Quota exceeded", headers: { "retry-after": "60" } });
     const started = performance.now();
     const report = await send(people(60));
-    expect(performance.now() - started).toBeLessThan(5_000);
+    expect(performance.now() - started).toBeLessThan(4_000);
     expect(report.sent).toBe(0);
     expect(report.failures.map((f) => f.token)).toEqual(people(60).map(device));
     expect(seen.sends).toHaveLength(60);
-    google = () => ({ status: 429, message: "Quota exceeded" });
-    expect((await send(people(60))).failures).toHaveLength(60);
     google = () => ({ status: 200 });
     expect((await send(people(60))).sent).toBe(60);
+  });
+
+  test("what is refused until the waits are used up is reported, too", async () => {
+    await open({ push: { fcm: fcm() } });
+    for (const u of people(60)) await register(device(u), u);
+    google = () => ({ status: 429, message: "Quota exceeded", headers: { "retry-after": "8" } });
+    const started = performance.now();
+    const report = await send(people(60)); // 8 seconds, and 8 more would be over 15
+    expect(performance.now() - started).toBeLessThan(12_000);
+    expect(report.failures.map((f) => f.token)).toEqual(people(60).map(device));
+    expect(seen.sends.length).toBeLessThanOrEqual(111);
+  }, 20_000);
+
+  test("one phone that got too many slows nobody down", async () => {
+    await open({ push: { fcm: fcm() } });
+    for (const u of people(60)) await register(device(u), u);
+    google = (token) => (token === device("u0") ? { status: 429, message: "Device message rate exceeded" } : { status: 200 });
+    const started = performance.now();
+    expect(await send(people(60))).toEqual({ sent: 59, failures: [{ token: device("u0"), reason: "Device message rate exceeded" }] });
+    expect(performance.now() - started).toBeLessThan(900);
+    expect(seen.sends).toHaveLength(60);
   });
 });
 

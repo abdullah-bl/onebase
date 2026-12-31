@@ -51,6 +51,8 @@ describe("loaded documents", () => {
       "ALTER TABLE documents RENAME TO old",
       "ROLLBACK TO SAVEPOINT onebase_nested_1",
       "INSERT INTO _scheduled (id, fn, args, run_at, state) SELECT * FROM changing()",
+      "UPDATE _scheduled SET state = 'done', error = NULL WHERE id = changing(?) AND state = 'running'",
+      "UPDATE _scheduled SET state = 'done', error = changing(?) WHERE id = ? AND state = 'running'",
       "SELECT changing(?)",
     ])
       expect([sql, await knownAfter(sql)]).toEqual([sql, ""]);
@@ -58,7 +60,7 @@ describe("loaded documents", () => {
     expect(await knownAfter("WITH gone AS (DELETE FROM documents RETURNING id) SELECT * FROM gone", [], false)).toBe("");
     expect(await knownAfter("DELETE FROM documents WHERE tbl = ? RETURNING id", [], false)).toBe("");
     expect(await knownAfter("SELECT 1", [], false)).toBe("ab");
-    for (const sql of ["SELECT pg_notify(?, ?)", "INSERT INTO _scheduled (id, fn, args, run_at, state) VALUES (?, ?, ?, ?, 'pending')", "SAVEPOINT onebase_nested_1", "RELEASE SAVEPOINT onebase_nested_1"])
+    for (const sql of ["SELECT pg_notify(?, ?)", "INSERT INTO _scheduled (id, fn, args, run_at, state) VALUES (?, ?, ?, ?, 'pending')", "UPDATE _scheduled SET state = 'done', error = NULL WHERE id = ? AND state = 'running'", "SAVEPOINT onebase_nested_1", "RELEASE SAVEPOINT onebase_nested_1"])
       expect([sql, await knownAfter(sql)]).toEqual([sql, "ab"]);
   });
 

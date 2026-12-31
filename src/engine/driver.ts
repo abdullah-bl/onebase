@@ -1030,7 +1030,9 @@ const PG_SLOW_MS = 250;
 /** How long to go on asking whether a transaction was saved, when the connection was lost while saving it. */
 const PG_UNSURE_MS = 2000;
 /** Changes whose answer the engine doesn't look at, so nothing waits for it (see PgWrites). */
-const PG_UNSEEN = /^(INSERT INTO documents|UPDATE documents|DELETE FROM documents|INSERT INTO _scheduled|SELECT pg_notify)\b/;
+const PG_UNSEEN = /^(INSERT INTO documents|UPDATE documents|DELETE FROM documents|INSERT INTO _scheduled|UPDATE _scheduled SET state = 'done|SELECT pg_notify)\b/;
+/** The one of them that counts all the same: a scheduled mutation has run, if the job was still this server's (see Scheduler.runJob). */
+const PG_JOB_DONE = /^UPDATE _scheduled SET state = 'done\b/;
 /** After this many of them, or this much, a write waits for the database to catch up. */
 const PG_UNSEEN_MAX = 256;
 const PG_UNSEEN_CHARS = 1 << 20;
@@ -1278,6 +1280,12 @@ class PgWrites {
         outcomes.push(outcome);
         if (until === Infinity) until = performance.now() + PG_GROUP_MS;
       }
+      // One wait for all the jobs in it. By then the transaction's name is known too: should the connection be lost while saving, only
+      // that can tell whether they have run, and nobody is there to ask for them again.
+      if (exec.job()) {
+        await exec.job();
+        check();
+      }
       // COMMIT waits for others that are sending a notice, however long they take to save.
       if (hurried) tell(conn`SET LOCAL lock_timeout TO DEFAULT`);
       const took = performance.now() - started;
@@ -1326,8 +1334,9 @@ class PgWrites {
   /**
    * `next` is called before every statement, and may throw. `useful` is told which documents were loaded by id, and are small enough to load ahead.
    * `begin` has to be called before each write, and `loadEarly` may be, before the first.
+   * `job`: the answer for the last job that was marked done without waiting for it.
    */
-  private exec(conn: any, careful: boolean, failed: (err: unknown) => void, useful: (id: string) => void, next: () => void): Exec & { begin(): void; loadEarly(ids: string[]): void } {
+  private exec(conn: any, careful: boolean, failed: (err: unknown) => void, useful: (id: string) => void, next: () => void): Exec & { begin(): void; loadEarly(ids: string[]): void; job(): Promise<void> | undefined } {
     /** Reads that aren't answered yet. */
     let asking = 0;
     const ask = async (sql: string, params: unknown[] = [], write = false) => {
@@ -1382,9 +1391,11 @@ class PgWrites {
     };
     let unseen = 0;
     let chars = 0;
+    let job: Promise<void> | undefined;
     /** Sends a statement without waiting for its answer, unless the database has too many to catch up with. */
-    const unwaited = async (query: any, params: unknown[] = []) => {
-      const sent = query.execute().catch(failed);
+    const unwaited = async (query: any, params: unknown[] = [], answered?: (result: { count: number }) => void) => {
+      const sent = query.execute().then(answered, failed);
+      if (answered) job = sent;
       for (const p of params) if (typeof p === "string") chars += p.length;
       if (++unseen >= PG_UNSEEN_MAX || chars >= PG_UNSEEN_CHARS) {
         unseen = chars = 0;
@@ -1397,6 +1408,7 @@ class PgWrites {
         open = [];
       },
       loadEarly: (ids) => loaded.loadEarly(ids),
+      job: () => job,
       all: async (sql, params) => {
         const rows = [...(await ask(sql, params))];
         loaded.listed(rows);
@@ -1416,7 +1428,9 @@ class PgWrites {
         if (careful || asking || !PG_UNSEEN.test(sql)) return { changes: (await ask(sql, params, true)).count ?? 0 };
         next();
         loaded.sending(sql, params, true);
-        await unwaited(conn.unsafe(numbered(sql), params), params);
+        // Then it all runs again, waiting for each answer, and the job's own mutation hears of it.
+        const lost = ({ count }: { count: number }) => void (count || failed(new Error("A job in this transaction was no longer this server's.")));
+        await unwaited(conn.unsafe(numbered(sql), params), params, PG_JOB_DONE.test(sql) ? lost : undefined);
         return { changes: 1 };
       },
     };

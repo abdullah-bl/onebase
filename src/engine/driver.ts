@@ -428,6 +428,8 @@ export class SqliteDriver implements Driver {
     };
     if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
     this.writer = new Database(path, { create: true, strict: true });
+    // First: the statements below fail at once if another process holds the database, as a server that is just stopping does.
+    this.writer.run("PRAGMA busy_timeout = 5000");
     // What a killed server left in the log can be a lot: not for the first commit below to move.
     this.writer.run("PRAGMA wal_autocheckpoint = 0");
     // Only takes effect before the first table exists; `onebase vacuum` turns it on for older files.
@@ -440,7 +442,6 @@ export class SqliteDriver implements Driver {
       ? process.env.ONEBASE_SYNCHRONOUS!
       : "NORMAL";
     this.writer.run(`PRAGMA synchronous = ${this.synchronous}`);
-    this.writer.run("PRAGMA busy_timeout = 5000");
     if (path !== ":memory:") useMmap(this.writer);
     addVectorFunctions(this.writer);
     for (const sql of this.dialect.ddl) this.writer.run(sql);

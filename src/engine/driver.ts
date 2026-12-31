@@ -11,6 +11,7 @@ import { describeFullDisk, diskRoom, StorageFullError } from "./disk";
 import { MYSQL_ADDED_INDEXES, mysqlDialect, newId, postgresDialect, sqliteDialect, vector32, vectorDistanceCos, type Dialect } from "./dialect";
 import { alreadyFinished, unguardedFetch, unguardedNow } from "./guard";
 import { memoryGauge } from "./memory";
+import { LOAD_DOCUMENT, LoadedDocuments } from "./loaded-documents";
 import type { Logger } from "./runtime";
 import { copyDatabase, findDamage, LogBudget, snapshotOnThread } from "./snapshot";
 import { VectorScanner, type VectorScan } from "./vector-scan";
@@ -986,6 +987,8 @@ const PG_UNSEEN = /^(INSERT INTO documents|UPDATE documents|DELETE FROM document
 /** After this many of them, or this much, a write waits for the database to catch up. */
 const PG_UNSEEN_MAX = 256;
 const PG_UNSEEN_CHARS = 1 << 20;
+/** A nested mutation's savepoint, as savepoint() names it. */
+const PG_SAVEPOINT = /^(SAVEPOINT|RELEASE SAVEPOINT|ROLLBACK TO SAVEPOINT) (sp_\w+)$/;
 
 const converted = new Map<string, string>();
 /** Converts `?` placeholders to $1, $2... (our SQL never has `?` inside literals). */
@@ -1200,6 +1203,7 @@ class PgWrites {
         running = w;
         const point: Promise<unknown> | null = shared ? conn`SAVEPOINT onebase_write`.execute().catch(failed) : null;
         let outcome: PgOutcome;
+        exec.begin();
         try {
           outcome = { value: await whileOpen(exec, w.fn) };
         } catch (err) {
@@ -1268,12 +1272,13 @@ class PgWrites {
     }
   }
 
-  /** `next` is called before every statement, and may throw. */
-  private exec(conn: any, careful: boolean, failed: (err: unknown) => void, next: () => void): Exec {
+  /** `next` is called before every statement, and may throw; `begin` has to be, before each write. */
+  private exec(conn: any, careful: boolean, failed: (err: unknown) => void, next: () => void): Exec & { begin(): void } {
     /** Reads that aren't answered yet. */
     let asking = 0;
-    const ask = async (sql: string, params: unknown[] = []) => {
+    const ask = async (sql: string, params: unknown[] = [], write = false) => {
       next();
+      loaded.sending(sql, params, write);
       asking++;
       try {
         return await conn.unsafe(numbered(sql), params);
@@ -1285,21 +1290,60 @@ class PgWrites {
         asking--;
       }
     };
+    const loaded = new LoadedDocuments(async (id) => {
+      const [row] = await ask("SELECT id, tbl, ct, doc::text AS doc FROM documents WHERE id = ?", [id]);
+      return row ?? null;
+    });
+    /**
+     * The savepoints that are open, by name. In the database they're numbered: Bun overlaps a statement
+     * without parameters with others only if it's prepared, and a name of its own each time would be
+     * prepared each time. They end in the opposite order (see turns.ts), so a number is free again then.
+     */
+    let open: string[] = [];
+    const savepoint = async (verb: string, name: string) => {
+      const points = open; // this write's: the next one starts with none
+      if (verb === "SAVEPOINT") points.push(name);
+      const at = points.indexOf(name);
+      const sql = `${verb} onebase_nested_${at + 1}`;
+      // Whether undoing worked is what savepoint() goes by. The others fail only after another failure, and then nothing is saved.
+      if (careful || asking || verb.startsWith("ROLLBACK")) await ask(sql, [], true);
+      else {
+        next();
+        await unwaited(conn(Object.defineProperty([sql], "raw", { value: [sql] })));
+      }
+      if (verb === "RELEASE SAVEPOINT") points.splice(at);
+      return { changes: 0 };
+    };
     let unseen = 0;
     let chars = 0;
+    /** Sends a statement without waiting for its answer, unless the database has too many to catch up with. */
+    const unwaited = async (query: any, params: unknown[] = []) => {
+      const sent = query.execute().catch(failed);
+      for (const p of params) if (typeof p === "string") chars += p.length;
+      if (++unseen >= PG_UNSEEN_MAX || chars >= PG_UNSEEN_CHARS) {
+        unseen = chars = 0;
+        await sent;
+      }
+    };
     return {
+      begin: () => {
+        loaded.forget();
+        open = [];
+      },
       all: async (sql, params) => [...(await ask(sql, params))],
-      get: async (sql, params) => (await ask(sql, params))[0] ?? null,
-      run: async (sql, params = []) => {
-        // While a call that the handler may not wait for is reading, the handler's own writes give it the time they take.
-        if (careful || asking || !PG_UNSEEN.test(sql)) return { changes: (await ask(sql, params)).count ?? 0 };
+      get: async (sql, params) => {
+        if (careful || sql !== LOAD_DOCUMENT || typeof params?.[0] !== "string") return (await ask(sql, params))[0] ?? null;
         next();
-        const sent = conn.unsafe(numbered(sql), params).execute().catch(failed);
-        for (const p of params) if (typeof p === "string") chars += p.length;
-        if (++unseen >= PG_UNSEEN_MAX || chars >= PG_UNSEEN_CHARS) {
-          unseen = chars = 0;
-          await sent;
-        }
+        return loaded.load(params[0]);
+      },
+      run: async (sql, params = []) => {
+        const [, verb, name] = PG_SAVEPOINT.exec(sql) ?? [];
+        if (verb) return savepoint(verb, name!);
+        // While a call that the handler may not wait for is reading, the handler's own writes give it the time they take.
+        if (careful || asking || !PG_UNSEEN.test(sql)) return { changes: (await ask(sql, params, true)).count ?? 0 };
+        next();
+        loaded.sending(sql, params, true);
+        await unwaited(conn.unsafe(numbered(sql), params), params);
         return { changes: 1 };
       },
     };

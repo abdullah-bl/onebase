@@ -269,11 +269,11 @@ describe.skipIf(!process.env.TEST_POSTGRES_URL)("postgres: a filter on a field w
     const { indexStats } = on.driver.dialect;
     const odd = (owner: string) => (db: any) => owned(db, "tasks", owner).filter({ status: "odd" }).collect();
     const ranged = (from: number) => (db: any) => db.query("tasks").withIndex("by_score", (q: any) => q.gt("score", from)).filter({ status: "odd" }).collect();
-    expect(await same(odd("u8"))).toBe(false);
+    // Not u8: on a busy machine that would be slow, so its few documents would be counted, and not again for a minute.
+    expect(await same(odd("u9"))).toBe(false);
     // A tenth of the documents, which Postgres doesn't run ANALYZE for.
     const moved = "id IN (SELECT 'tasks' || i FROM generate_series(1, 4000) i)";
     await on.driver.write((tx) => tx.run(`UPDATE documents SET doc = doc || '{"owner": "u8", "score": 50000}' WHERE ${moved}`));
-    await indexStats!.load(); // a machine so busy that the query above was slow has counted u8's few documents, and wouldn't again for a minute
     /** Whether the SQL is as it was once a slow query had its documents counted. */
     const asked = async (q: typeof build) => {
       slower = 10;

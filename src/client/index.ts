@@ -711,8 +711,8 @@ export class OnebaseClient {
     if (this.authAcks > 0) return; // a newer token is on the way
     const external = this.fetchToken !== null && this.fetchToken !== this.sessionFetcher;
     if (!msg.ok && external && this._authState.isAuthenticated) {
-      // The server couldn't check the new token just now, and still goes by the last one.
-      if (msg.kept) {
+      // The server couldn't check the new token just now, and still goes by the last one (unless it said that one ran out).
+      if (msg.kept && !this.quiet) {
         this.authConfirmed = true;
         this.releaseOutbox(this.lastSubject ?? null);
         return this.renewLater();

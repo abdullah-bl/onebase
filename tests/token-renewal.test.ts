@@ -358,6 +358,132 @@ describe("it has already run out", () => {
     expect([asked, client.authState.isAuthenticated, timers().length]).toEqual([1, false, 0]);
   });
 
+  /** An app of its own, whose provider answers when the test says so. */
+  const withApp = async (opts: object, fn: (address: string, provider: { hold: Promise<void> | null }) => Promise<void>) => {
+    const dir = mkdtempSync(join(tmpdir(), "onebase-token-renewal-"));
+    const provider: { hold: Promise<void> | null } = { hold: null };
+    const { AuthError } = await import("../src/engine/auth");
+    const own = await startApp({
+      schema: defineSchema({ notes: defineTable({ by: v.string() }) }),
+      modules,
+      dataDir: dir,
+      port: 0,
+      hostname: "127.0.0.1",
+      dev: false,
+      quiet: true,
+      sessionRecheckMs: 30,
+      auth: {
+        authenticate: async (token) => {
+          if (token.startsWith("slow")) await provider.hold;
+          if (token === "slow, not checked") throw new Error("The provider's keys didn't load.");
+          const identity = valid.get(token);
+          if (!identity) throw new AuthError("Auth token expired.", 401);
+          return { ...identity };
+        },
+      },
+      ...opts,
+    });
+    held = []; // the app's own timers aren't the client's
+    try {
+      await fn(`http://127.0.0.1:${own.server.port}`, provider);
+    } finally {
+      for (const c of open.splice(0)) c.close();
+      await own.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  };
+  const storage = { getItem: () => null, setItem() {}, removeItem() {} };
+
+  test("signed out by the server, then the renewal hits the rate limit: signed out, and a queued mutation waits for its user", async () => {
+    // The first auth message and the query fit, more only after 10 minutes (the clock is moved for that).
+    await withApp({ rateLimit: { max: 2, windowMs: 600_000 } }, async (address) => {
+      const now = Date.now;
+      let token = "";
+      const { client, seen, states, got, sent } = await start(() => (token = jwt("ann", 86_400)), { offline: { storage } }, address);
+      const first = token;
+      // The server's sign-out is on its way while the renewal goes out: the client gets it second.
+      const handle = (client as any).handle.bind(client);
+      const late: any[] = [];
+      (client as any).handle = (msg: any, text: any) => (late.length || msg.unasked ? void late.push([msg, text]) : handle(msg, text));
+      valid.delete(first);
+      await until(() => late.length > 0);
+      fire();
+      await until(() => auths(sent).length === 2);
+      const wrote = client.mutation("t:note", {});
+      let by: unknown = "nobody yet";
+      void wrote.then((who) => (by = who), (err) => (by = err));
+      (client as any).handle = handle;
+      for (const [msg, text] of late.splice(0)) handle(msg, text);
+      await until(() => auths(got).length === 3);
+      expect(auths(got)[1]).toMatchObject({ ended: true, unasked: true });
+      expect(auths(got)[2]).toMatchObject({ ok: false, ended: false });
+      expect(auths(got)[2].kept).toBeUndefined(); // the server goes by nobody now
+      await until(() => seen.at(-1) === null);
+      expect(client.authState.isAuthenticated).toBe(false);
+      await Bun.sleep(30);
+      expect([by, client.queuedMutations]).toEqual(["nobody yet", 1]);
+      expect(sent.some((m) => m.type === "call")).toBe(false);
+
+      expect(timers().length).toBe(1);
+      Date.now = () => now() + 3_600_000;
+      try {
+        fire();
+        await until(() => by !== "nobody yet");
+      } finally {
+        Date.now = now;
+      }
+      expect(auths(got)[3].ok).toBe(true);
+      expect([by, client.queuedMutations]).toEqual(["ann", 0]);
+      await until(() => seen.at(-1) === "ann");
+      expect(states).toEqual([true, false, true]);
+    });
+  });
+
+  test("it runs out while the server checks the new one: signed out if that can't be checked, everything run again if it can", async () => {
+    for (const next of ["slow, not checked", "slow"]) {
+      await withApp({}, async (address, provider) => {
+        let release!: () => void;
+        provider.hold = new Promise((r) => (release = r));
+        let token = "";
+        const { client, seen, states, got, sent } = await start(() => (token = token ? next : jwt("ann")), {}, address);
+        const first = token;
+        valid.set("slow", { subject: "ann", tokenIdentifier: "test|ann" });
+        fire();
+        await until(() => auths(sent).length === 2);
+        valid.delete(first);
+        await until(() => auths(got).length === 2 && got.filter((m) => m.type === "update").length === 2);
+        expect(auths(got)[1].unasked).toBe(true);
+        expect(seen).toEqual(["ann"]); // held back until the new one is answered
+        release();
+        await until(() => auths(got).length === 3);
+        expect(auths(got)[2].kept).toBeUndefined();
+        if (next === "slow") {
+          await until(() => got.filter((m) => m.type === "update").length === 3);
+          expect(got.at(-1).value).toBe("ann"); // the server had gone over to signed-out results
+          expect([seen.at(-1), seen.includes(null), states]).toEqual(["ann", false, [true]]);
+        } else {
+          await until(() => seen.at(-1) === null);
+          expect(client.authState.isAuthenticated).toBe(false);
+        }
+      });
+    }
+  });
+
+  test("the client doesn't take 'kept' for signed in once it heard the last token ran out", async () => {
+    const { client, seen, sent } = await start(() => jwt("ann"), { offline: { storage } });
+    const c = client as any;
+    c.authAcks = 1; // a renewal on its way
+    c.authConfirmed = false;
+    c.handle({ type: "auth", ok: false, ended: true, unasked: true, error: "expired" }, "");
+    void client.mutation("t:note", {}).catch(() => {});
+    c.handle({ type: "auth", ok: false, ended: false, kept: true, error: "too many" }, "");
+    expect(client.authState.isAuthenticated).toBe(false);
+    expect(client.queuedMutations).toBe(1);
+    expect(sent.some((m) => m.type === "call")).toBe(false);
+    expect(c.quiet).toBeNull();
+    expect(seen).toEqual(["ann"]);
+  });
+
   test("signing out meanwhile: signed-out results, and the late token is dropped", async () => {
     let give!: (token: string) => void;
     let asked = 0;

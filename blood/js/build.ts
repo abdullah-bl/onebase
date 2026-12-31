@@ -163,7 +163,7 @@ const REPEATED: Record<string, Record<string, string>> = {
     sqliteEncode: "ba8a4296", tableLiteral: "16e2e97", sqliteDialect: "5f1ee6ac",
   },
   "engine/driver.ts": {
-    retrying: "a48f4710", savepoint: "f1ba3605", whileOpen: "a65e248e", "PostgresDriver.read": "affc02f4", "PostgresDriver.write": "570eab8a", "SqliteDriver.exec": "78b95d4f", "SqliteDriver.write": "7c0e3e70",
+    retrying: "a48f4710", savepoint: "f1ba3605", whileOpen: "4e2a42a2", "PostgresDriver.read": "7f7df143", "PostgresDriver.write": "570eab8a", "SqliteDriver.exec": "78b95d4f", "SqliteDriver.write": "7c0e3e70",
   },
   "engine/files.ts": {
     fileMetadata: "63f17386",
@@ -181,7 +181,7 @@ const REPEATED: Record<string, Record<string, string>> = {
     CallBudget: "ba730852",
   },
   "engine/runtime.ts": {
-    nextCreationTime: "a4728045", identify: "62c87c66", actionCtx: "23b07a2c", runHttpAction: "3fdd5170", runAction: "39303499", withWriter: "edbae67b", notifyCommit: "9def0777", checkArgs: "e002cc24", checkReturn: "e1372692", newDb: "6673794a", queryCtx: "fb8420a0", mutationCtx: "1f44197f", invoke: "a5ff0439", runQuery: "6e4e7f9", queryHere: "40cc4abb", runMutation: "3bb467be", transact: "d0a79e8a", "Deadline.guard": "a4297755", "Deadline.exec": "fd3e8e48", withinLimit: "7f557be9", nestedMutation: "abe2c4b2", flushHooks: "5076a107", resolve: "5346546a", identityFor: "ad5cfafc", authFor: "925336a", schedulerFor: "4b65d0b5", pokeScheduler: "6dbee971", storageReader: "83d066e4", fileUrl: "cae79ba7",
+    nextCreationTime: "a4728045", identify: "62c87c66", actionCtx: "23b07a2c", runHttpAction: "3fdd5170", runAction: "39303499", withWriter: "edbae67b", notifyCommit: "9def0777", checkArgs: "e002cc24", checkReturn: "e1372692", newDb: "6673794a", queryCtx: "fb8420a0", mutationCtx: "1f44197f", invoke: "a5ff0439", runQuery: "47c6e364", queryHere: "ecff069d", runMutation: "3bb467be", transact: "d0a79e8a", "Deadline.guard": "a4297755", "Deadline.exec": "39eb16d1", withinLimit: "7f557be9", nestedMutation: "abe2c4b2", flushHooks: "5076a107", resolve: "5346546a", identityFor: "ad5cfafc", authFor: "925336a", schedulerFor: "4b65d0b5", pokeScheduler: "6dbee971", storageReader: "83d066e4", fileUrl: "cae79ba7",
   },
   "engine/turns.ts": {
     Turns: "1ec76e4f",

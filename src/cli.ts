@@ -6,6 +6,7 @@ import { dirname, join, relative, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { directoryAssets, embeddedAssets, startApp, VERSION } from "./app";
 import { backupNow, listBackups, restore } from "./backup";
+import { serveBlood } from "./blood";
 import { codegen } from "./codegen";
 import { deploy } from "./deploy";
 import { upgrade } from "./upgrade";
@@ -78,6 +79,8 @@ Options (each $NAME can also come from a .env file):
   --trust-proxy     Take the client IP from X-Forwarded-For (when behind a reverse proxy; $ONEBASE_TRUST_PROXY=1)
   --proxy-hops <n>  With --trust-proxy: how many proxies append to X-Forwarded-For (default: 1;
                     $ONEBASE_TRUST_PROXY=<n> sets both). The client is the n-th entry from the right.
+  --blood           serve: run on the Blood server, a preview for Linux: the program onebase_blood next to this one, in $PATH
+                    or at $ONEBASE_BLOOD. It has no --backup and --cors yet
   --at <time>       restore: snapshot to use, e.g. 20261022T0300 (default: newest)
   --force           restore: overwrite an existing database
   --admin-host <h>  Serve the dashboard and admin API only on this host name, e.g. admin.example.com, so they
@@ -157,6 +160,7 @@ function options(argv: string[]) {
       "from-file": { type: "string" },
       out: { type: "string", default: "./app" },
       target: { type: "string" },
+      blood: { type: "boolean", default: false },
       dev: { type: "boolean", default: false },
       help: { type: "boolean", short: "h", default: false },
     },
@@ -348,6 +352,7 @@ async function serveCommand(opts: ReturnType<typeof options>) {
   const empty: Project = { dir: resolve(opts.dir), schema: null, modules: {}, http: null, crons: null, authConfig: null, components: null, sources: {} };
   const local = opts.givenDir || existsSync(opts.dir) || opts.dev;
   const pub = publicDir(opts.public);
+  if (opts.blood && !opts.dev) return serveOnBlood(opts, local, pub);
   await startApp({
     schema: null,
     modules: {},
@@ -367,6 +372,29 @@ async function serveCommand(opts: ReturnType<typeof options>) {
     assets: pub ? directoryAssets(pub) : null,
     // Action workers load the same files.
     source: local ? { dir: resolve(opts.dir) } : null,
+  });
+}
+
+async function serveOnBlood(opts: ReturnType<typeof options>, local: boolean, pub: string | null) {
+  const { trustProxy } = serverOptions(opts); // it also checks the others
+  if (local && !existsSync(opts.dir)) throw new Error(`Functions directory not found: ${resolve(opts.dir)}\nCreate it (e.g. mkdir onebase) or pass --dir <path>.`);
+  const limits = ["ONEBASE_QUERY_TIMEOUT", "ONEBASE_MUTATION_TIMEOUT", "ONEBASE_ACTION_TIMEOUT"].filter((name) => process.env[name]?.trim());
+  await serveBlood({
+    dir: local ? opts.dir : null,
+    public: pub,
+    data: resolve(opts.data),
+    db: opts.db ?? join(resolve(opts.data), "db.sqlite"),
+    port: opts.port,
+    host: opts.host,
+    siteUrl: opts.url,
+    files: opts.files,
+    rateLimit: opts["rate-limit"],
+    hops: Number(trustProxy) || false,
+    maxUpload: opts["max-upload"],
+    adminHost: opts["admin-host"]?.trim() || undefined,
+    dashboard: !opts["no-dashboard"],
+    deploys: !opts["no-deploy"],
+    unknown: [...(opts.backup ? ["--backup"] : []), ...(opts.cors ? ["--cors"] : []), ...limits.map((name) => `$${name}`)],
   });
 }
 
@@ -500,6 +528,7 @@ async function buildCommand(opts: ReturnType<typeof options>) {
 export async function runEmbedded(project: EmbeddedProject, argv = process.argv.slice(2)) {
   const opts = options(argv);
   if (opts.help) return console.log(HELP);
+  if (opts.blood) throw new Error("--blood works with onebase serve, not in an app from onebase build.");
   await startApp({
     schema: null,
     modules: {},
@@ -526,6 +555,7 @@ export async function main(argv = process.argv.slice(2)) {
     case "serve":
       return serveCommand(opts);
     case "dev":
+      if (opts.blood) throw new Error("--blood works with onebase serve, not with onebase dev.");
       return devCommand(opts, argv);
     case "codegen": {
       const changed = await codegen(opts.dir);

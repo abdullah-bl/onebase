@@ -501,8 +501,20 @@ These still differ from onebase:
 - **Ranges of dates that run backwards** to before 1582. Bun writes the end in the Julian calendar, this server doesn't.
 - **Time zones long ago.** Where clocks weren't a whole number of minutes from UTC, as in Riyadh before 1947, `toString()` of a `Date` is up to a minute off. `Intl` has it right.
 
+## Stopping it
+
+`SIGTERM` or `SIGINT` (Ctrl-C) stops the server as it stops onebase:
+
+1. No new connections are accepted, and no more scheduled jobs start.
+2. Calls and jobs that run have up to 10 seconds to end, and clients get their answers. Those that are connected can still call meanwhile. Uploads finish too, which onebase cuts off.
+3. What still runs then is cut off, and the server says so. A job that was cut off runs again after the next start.
+4. With SQLite, everything is moved from the log into the database file, so that file alone can be copied. The exit code is 0.
+
+A second signal ends it at once. If nothing runs, it takes about 20 ms, whoever is connected. [`compare/stopping.ts`](compare/stopping.ts) compares all of this with onebase.
+
 ## What's missing
 
+- **Options of `onebase serve`:** `--backup`, `--cors`, and `ONEBASE_QUERY_TIMEOUT`, `ONEBASE_MUTATION_TIMEOUT` and `ONEBASE_ACTION_TIMEOUT`. `--blood` refuses them.
 - **`Temporal`,** which Bun has. For languages and regions [little is missing](#languages-and-regions).
 - **The dashboard** doesn't say when a newer onebase is out. Queries appear in its logs up to a quarter of a second late, and when there are very many, only the first 250 of each quarter of a second from each engine. The counts have them all.
 - **Live queries** run again in a few cases where onebase knows better: for a document created in the same moment as the last one of a page, and for one that reads more than 200 parts of indexes. Clients don't notice: an answer that didn't change isn't sent.
@@ -524,6 +536,8 @@ Each of these makes the same calls to onebase and to this server and compares ev
 - [`compare/writes.ts`](compare/writes.ts), 2,500 answers: odd values, every form of query right and wrong, signed-in requests over HTTP before and after signing out, functions that call each other three deep, scheduled jobs, live queries and single documents that are followed while they change, the call log and its counts, what an app can do with `ctx`, how many steps each call takes, and hundreds of made-up mutations that write side by side, also after they have returned or failed. 6,000 more of those didn't differ either. On Postgres the made-up ones are left out: what comes back first depends on the network, and there onebase differs from itself just as often.
 - [`compare/calls.ts`](compare/calls.ts), 19 answers: queries in the dashboard's logs and counts, over HTTP and sockets, live, from the cache, and failing in every way.
 - [`compare/endless.ts`](compare/endless.ts): endless mutations next to other writes, called by clients, actions, jobs and other mutations. No confirmed write was lost, and nothing of a mutation that was only tried was saved.
+- [`compare/stopping.ts`](compare/stopping.ts): stopping while nothing runs, during calls and jobs of every kind, while 20 clients go on writing, with an endless action and job, and with two signals. Every answer that was under way arrives, no confirmed write is lost, and no job is lost or done twice. On SQLite and Postgres.
+- [`compare/serve.ts`](compare/serve.ts): one app and one data folder, served by `onebase serve` and `onebase serve --blood` in turn. Documents, files, variables and deploys stay. On SQLite and Postgres.
 - [`compare/actions.ts`](compare/actions.ts), 159 answers: actions and HTTP routes, every kind of value they can get and give, URLs and headers, what they call, their errors and what they log. Once on threads of their own and once in the first engine, and on SQLite and Postgres. In the first engine a function, a symbol or an object of the app's own class may pass between functions, which threads refuse: those nine cases are left out there. Then endless and greedy ones next to other calls, also one that used to be quick and one that calls something endless. After 60,000 short ones memory is where it was. On SQLite also mutations side by side, one of which goes over a limit, and `kill -9` in the middle of many.
 - [`compare/bodies.ts`](compare/bodies.ts), 81 answers: large bodies for an app's own routes, with and without a length, read whole, bit by bit, halfway or not at all, sent back while they arrive, and clients that leave. Then memory, and how long others wait.
 - [`compare/platform.ts`](compare/platform.ts), 91 answers: scheduler, crons, HTTP routes, variables, `fetch`, timers, components, accounts over HTTP and sockets, files, `kill -9`, and a new schema.
@@ -604,6 +618,20 @@ ONEBASE_DEPLOY_KEY=<key> onebase deploy --url http://127.0.0.1:8090
 - **Any 64-bit processor.** It's built with `BLOOD_CPU=generic`, which was as fast as the usual build on the ARM machine where both were measured.
 - **For `fetch`, passwords and signed tokens** it uses the system's libraries: `apt install ca-certificates libcurl4 libargon2-1 libssl3`.
 - `NOTICES` has the licences of everything that's in it.
+
+### With onebase serve
+
+`onebase serve --blood` runs your functions folder on this server. It finds the program next to `onebase`, in `$PATH` or at `$ONEBASE_BLOOD`. It has to be from the same release as `onebase`, and newer than 0.4.2:
+
+```sh
+onebase serve --blood --port 8090
+```
+
+All other options mean the same, also those from `.env` files, and it uses the same data folder: leave `--blood` out, and onebase goes on with that data. `onebase` bundles the functions as for a deploy, writes them to `blood/app.js` in the data folder, and then becomes this program: there is one process, with one number, and signals go straight to it. The program reads that file through `ONEBASE_APP`. As with onebase, code pushed by `onebase deploy` comes before the folder, unless there's `--no-deploy`.
+
+What this server doesn't have is refused, not ignored: see [what's missing](#whats-missing).
+
+### Checksums
 
 `SHA256SUMS-blood` has the checksums, and `gh attestation verify <file> --repo abdullah-bl/onebase` says whether GitHub built a file from this repository. [`blood.yml`](../.github/workflows/blood.yml) builds them. It does the same for every change, with all the tests, and keeps those files for a week.
 

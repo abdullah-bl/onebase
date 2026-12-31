@@ -54,6 +54,13 @@ pub shareable extern service Js {
     fn loop_fd() -> i32 = "ob_loop_fd";
     fn wake_loop() = "ob_loop_wake";
     fn woken() = "ob_loop_woken";
+    /// From now on SIGTERM and SIGINT only wake the event loop, and `stopping` says 1. A second one ends the program.
+    fn stops() = "ob_stops";
+    fn stopping() -> i32 = "ob_stopping";
+    /// Takes no more connections from here on.
+    fn deafen(listener: i32) = "ob_deafen";
+    /// Ends the program in so many ms at the latest, or with 0 right now.
+    fn end_within(ms: i64) = "ob_end_within";
     /// Says that the event loop is about to wait, or no longer does.
     fn loop_rests(waits: i32) = "ob_loop_rests";
     /// 1: it waits, and has a core of its own to go on with as soon as there's something for it.
@@ -64,10 +71,13 @@ pub shareable extern service Js {
     fn bell() -> i32 = "ob_bell";
     fn first_bell() -> i32 = "ob_first_bell";
     fn ring(bell: i32) = "ob_ring";
+    fn ring_all() = "ob_ring_all";
     /// Sleeps until it's rung or `ms` have gone by; below 0, without end.
     fn rest(bell: i32, ms: i64) = "ob_rest";
     /// Between two transactions of the first engine: starts a checkpoint, or finishes one, if it's time.
     fn tend_wal() = "ob_wal_tend";
+    /// The last thing before the program ends: puts all of it into the database.
+    fn end_wal() = "ob_wal_end";
     fn say_done(id: i64, fine: i32, @ptr text: [u8], len: u64) = "ob_done_say";
     /// Postgres instead of SQLite, for every engine: the database's URL, ending in a zero. The rest is for postgres.blood.
     fn use_postgres() = "ob_pg_use";

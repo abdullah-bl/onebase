@@ -52,6 +52,7 @@ Each flag can also be set with an environment variable, which can come from a [.
 | `--proxy-hops <n>` | `1` / `$ONEBASE_TRUST_PROXY=<n>` | With `--trust-proxy`: how many proxies in front append to `X-Forwarded-For` (e.g. `2` for a CDN plus a load balancer). The client is the n-th entry from the right |
 | `--admin-host <host>` | any host / `$ONEBASE_ADMIN_HOST` | Serve the dashboard and admin API only on this host name |
 | `--no-dashboard` | dashboard on / `$ONEBASE_DASHBOARD=off` | Don't serve the dashboard or admin API at `/_admin` (this also turns off deploys) |
+| `--blood` | off | `serve` only: run on the [Blood server](./blood.md), a preview for Linux. It needs the program `onebase_blood` next to `onebase`, in `$PATH` or at `$ONEBASE_BLOOD` |
 | `--no-deploy` | deploys on / `$ONEBASE_DEPLOY=off` | Refuse `onebase deploy` and run the local code instead of what was pushed |
 | `--no-update-check` | on in the binary / `$ONEBASE_UPDATE_CHECK=off` | Don't ask GitHub once a day whether a newer onebase is out, for the dashboard's [update notice](./deployment.md#upgrading-onebase). `onebase dev` and source checkouts never check |
 | `--check` | | `upgrade`: only say whether a newer release exists |

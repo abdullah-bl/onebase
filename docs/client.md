@@ -183,7 +183,7 @@ await client.signOut();
 With an external provider:
 
 ```ts
-client.setAuth(async () => await getTokenFromYourAuthProvider()); // called on every (re)connect
+client.setAuth(async () => await getTokenFromYourAuthProvider()); // called on every (re)connect, and when the token runs out
 client.clearAuth();
 ```
 

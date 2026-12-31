@@ -200,7 +200,7 @@ export class RateLimiter {
 }
 
 type ClientMessage =
-  | { type: "auth"; token: string | null }
+  | { type: "auth"; token: string | null; renew?: boolean }
   | { type: "sub"; id: number; path: string; args?: unknown; delta?: boolean; have?: string }
   | { type: "unsub"; id: number }
   | { type: "call"; requestId: number; kind: "query" | "mutation" | "action"; path: string; args?: unknown };
@@ -625,7 +625,7 @@ export function serve(opts: ServeOptions): Server<SocketData> {
   const signOutSocket = (ws: ServerWebSocket<SocketData>, error: string) => {
     ws.data.identity = null;
     ws.data.token = null;
-    send(ws, { type: "auth", ok: false, ended: true, error });
+    send(ws, { type: "auth", ok: false, ended: true, unasked: true, error }); // not the answer to an auth message
     for (const [id, sub] of ws.data.subs) subscribe(ws, id, sub.path, sub.args, false);
   };
 
@@ -697,19 +697,32 @@ export function serve(opts: ServeOptions): Server<SocketData> {
       // Each one re-runs every query on the connection, so with a rate limit set it counts like a call.
       // Signing out (no token) always goes through: a refused one would leave the connection signed in.
       const limit = msg.token ? limited(ws.data.ip) : null;
-      if (limit) return send(ws, { type: "auth", ok: false, ended: false, error: limit.message });
+      const renew = msg.renew === true;
       const token = msg.token ?? null;
       // After the auth messages before it, however long their checks take: otherwise a slow check
       // could finish last and sign the connection back in as someone who has since signed out.
       const before = ws.data.ready;
       ws.data.ready = (async () => {
         await before;
+        // Whether the last token still counts is only known when answering: it can run out while the new one waits or is checked.
+        const kept = () => (renew && ws.data.identity ? true : undefined);
+        if (limit) return send(ws, { type: "auth", ok: false, ended: false, kept: kept(), error: limit.message });
         try {
           const identity = await identifySocket(token);
+          const last = ws.data.identity;
           ws.data.token = token;
           ws.data.identity = identity;
+          // A new token for the same user, when their last one is about to run out: their queries go on as they are.
+          if (renew && last && identity && stableStringify(identity) === stableStringify(last)) {
+            ws.data.identity = last;
+            return send(ws, { type: "auth", ok: true, identity: { subject: last.subject } });
+          }
           send(ws, { type: "auth", ok: true, identity: ws.data.identity ? { subject: ws.data.identity.subject } : null });
         } catch (err) {
+          // It couldn't be checked (say, the provider's keys didn't load): the last one goes on, and is still checked every minute.
+          if (kept() && !endsSession(err)) {
+            return send(ws, { type: "auth", ok: false, ended: false, kept: true, error: runtime.toClientError(err).message });
+          }
           ws.data.token = null;
           ws.data.identity = null;
           // `ended`: the session is gone for good. Anything else (say, the database timing out) may pass.

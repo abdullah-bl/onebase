@@ -269,6 +269,27 @@ describe("nobody else's", () => {
     expect(kept()).toBe("");
   });
 
+  test("a token that runs out: the next one of the same user changes nothing, another user's forgets everything", async () => {
+    for (const next of ["ann", "bob"]) {
+      await learn("ann", ["t:me"], ["t:item", { id }]);
+      let user = "ann";
+      const v = visit(null);
+      v.client.setAuth(() => jwt(user));
+      await v.asked();
+      await v.uses(["t:me"]);
+      user = next;
+      v.sent.length = 0;
+      await (v.client as any).renew();
+      await until(() => v.seen.at(-1)?.who === next && (v.client as any).authConfirmed);
+      expect(v.sent.map((m) => m.type)).toEqual(next === "ann" ? ["auth"] : ["unsub", "auth"]);
+      expect(kept().includes(id)).toBe(next === "ann");
+      fire(3000);
+      expect(kept().includes(id)).toBe(false); // ann didn't use it this time, bob never did
+      v.client.close();
+      store.clear();
+    }
+  });
+
   test("a token that doesn't say whose it is: nothing is kept", async () => {
     const v = visit(null);
     v.client.setAuth("ann");

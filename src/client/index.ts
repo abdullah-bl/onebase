@@ -317,6 +317,40 @@ const ONLINE_SPREAD_MS = 250;
  */
 const ONLINE_SILENCE_MS = 60_000;
 
+/** A token fetched while connecting is used if the connection opens within this long. */
+const AHEAD_MS = 10_000;
+
+/** Renewing a token from setAuth() before it runs out. */
+const RENEW = {
+  /** At its end, the server still takes it for a minute. Tabs and devices that got theirs together ask spread over this long. */
+  spreadMs: 5_000,
+  /** Never sooner than this after the last one, whatever the token says. */
+  soonestMs: 10_000,
+  /** No new token to be had: asks again after this long, then twice as long each time up to the longest, this many times. */
+  retryMs: 5_000,
+  longestMs: 300_000,
+  tries: 10,
+  /** When the server has already let go of the old token: how long to wait for a new one before showing signed out. */
+  patienceMs: 10_000,
+};
+
+/**
+ * How long a token the server has just accepted is good for, in ms; null when it doesn't say (not a
+ * JWT). A clock that is off by more than the token lasts would make every token look finished, or
+ * not begun: then it counts as new.
+ */
+function tokenLife(token: string): number | null {
+  try {
+    const { iat, exp } = JSON.parse(atob(token.split(".")[1]!.replace(/-/g, "+").replace(/_/g, "/"))) as { iat?: number; exp?: number };
+    const now = Date.now() / 1000;
+    let left = exp! - now;
+    if (left <= 0 || now < iat! - 60) left = exp! - iat!;
+    return left > 0 ? left * 1000 : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * What the React hooks may keep live (see keep()). Each kept query costs the server re-runs, the
  * network new results and the page memory, for something that may never be shown again.
@@ -460,6 +494,21 @@ export class OnebaseClient {
   private readonly storageKey: string;
   private _authState: AuthState = { isLoading: false, isAuthenticated: false, error: null };
   private authListeners = new Set<(state: AuthState) => void>();
+  /** A token being fetched while the connection opens, so that neither waits for the other. */
+  private ahead: { from: TokenFetcher; at: number; token: ReturnType<TokenFetcher> } | null = null;
+  /** The last token sent, the one the server goes by, and one it refused for good. Not used for built-in sessions, which don't run out in use. */
+  private sentToken: string | null = null;
+  private acceptedToken: string | null = null;
+  private refusedToken: string | null = null;
+  private renewTimer: ReturnType<typeof setTimeout> | undefined;
+  private renewTries = 0;
+  /** Who the server last said is asking; undefined before it has said so, and from setAuth() until it does. */
+  private lastSubject: string | null | undefined = undefined;
+  /**
+   * While a new token is fetched for one that ran out: the signed-out results the server sends
+   * meanwhile, shown only if there turns out to be none.
+   */
+  private quiet: Map<Sub, QueryResult> | null = null;
   /** Auth messages sent but not yet answered; only the answer to the latest one counts. */
   private authAcks = 0;
   /** An OAuth redirect's code is being exchanged for a session. */
@@ -556,6 +605,7 @@ export class OnebaseClient {
   private connect() {
     if (this.closed) return;
     this.setState("connecting");
+    if (this.retryMs <= 200) this.fetchAhead(); // the first attempts only, in case the server is away for long
     const ws = new this.WS(this.url);
     this.ws = ws;
     ws.onopen = () => {
@@ -572,6 +622,8 @@ export class OnebaseClient {
       this.ready = false;
       this.endFirst();
       this.authConfirmed = false;
+      this.quiet = null;
+      clearTimeout(this.renewTimer); // the next connection fetches a token anyway
       this.endKept(); // no longer live
       // A call that was sent but not answered may or may not have run; don't silently retry it.
       const lost: Pending[] = [];
@@ -645,9 +697,13 @@ export class OnebaseClient {
   /**
    * Sends the current token, then the subscriptions and calls that were waiting for it. Runs on
    * every (re)connect and on setAuth(); if setAuth() is called again meanwhile, the newer run wins.
+   * `ranOut`: the server has just stopped accepting the last token.
    */
-  private async authenticate() {
+  private async authenticate(ranOut = false) {
     const run = ++this.authRun;
+    const wasSignedIn = this._authState.isAuthenticated;
+    let failed = false;
+    clearTimeout(this.renewTimer);
     this.endKept();
     this.ready = false;
     this.authConfirmed = false;
@@ -655,8 +711,14 @@ export class OnebaseClient {
     let token: string | null = null;
     if (this.fetchToken) {
       try {
-        token = (await this.fetchToken()) ?? null;
+        const ahead = this.ahead;
+        this.ahead = null;
+        const early = !ranOut && ahead?.from === this.fetchToken && Date.now() - ahead.at < AHEAD_MS;
+        token = (await (ranOut ? this.fetchSoon(this.fetchToken) : early ? ahead!.token : this.fetchToken())) ?? null;
+        if (ranOut && token !== null && token === this.refusedToken) throw new Error("It's the one that ran out.");
       } catch (err) {
+        token = null;
+        failed = true;
         console.warn("onebase: fetching the auth token failed; continuing signed out.", err);
       }
     }
@@ -668,6 +730,12 @@ export class OnebaseClient {
       this.raw({ type: "auth", token });
     }
     this.authSent = token !== null;
+    this.sentToken = token;
+    if (token === null) {
+      this.acceptedToken = null;
+      if (!this.authAcks) this.lastSubject = null; // nothing was sent: signed out, without an answer to say so
+      if (failed && wasSignedIn) this.renewLater(); // the network, say, may not be back yet
+    }
     // Signed out right away; a new token is "loading" until the server confirms it (unless
     // already signed in, e.g. a refreshed token on reconnect, so the UI doesn't flash).
     if (token === null) this.updateAuth({ isLoading: this.exchanging, isAuthenticated: false });
@@ -686,6 +754,58 @@ export class OnebaseClient {
     }
     this.ready = true;
     if (this._state !== "open") this.setState("open");
+  }
+
+  private fetchAhead() {
+    const from = this.fetchToken;
+    this.ahead = null;
+    if (!from || from === this.sessionFetcher) return;
+    const token = (async () => from())();
+    this.ahead = { from, at: Date.now(), token };
+    // Without one, a sign-in form can show before the connection is open. authenticate() handles the error.
+    void token.then((t) => t ?? null, () => null).then((t) => {
+      if (t === null && this.ahead?.token === token && !this._authState.isAuthenticated) this.updateAuth({ isLoading: this.exchanging });
+    });
+  }
+
+  /** The token, or an error if it takes too long: the server treats this client as signed out meanwhile. */
+  private fetchSoon(fetchToken: TokenFetcher): Promise<string | null | undefined> {
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("It took too long.")), RENEW.patienceMs);
+      const fetched = (async () => fetchToken())();
+      fetched.then(resolve, reject).finally(() => clearTimeout(timer));
+    });
+  }
+
+  private renewIn(ms: number) {
+    clearTimeout(this.renewTimer);
+    if (ms < 2 ** 31) this.renewTimer = setTimeout(() => void this.renew(), ms); // a longer timer would fire at once
+  }
+
+  private renewLater() {
+    if (this.renewTries < RENEW.tries) this.renewIn(Math.min(RENEW.retryMs * 2 ** this.renewTries++, RENEW.longestMs) * (1 + Math.random() / 5));
+  }
+
+  /**
+   * Replaces a token from setAuth() that is about to run out. Everything goes on as the same user
+   * meanwhile; if the new token says the same about them, the server doesn't run their queries again.
+   */
+  private async renew() {
+    const { ws, authRun: run, fetchToken } = this;
+    if (!fetchToken || !this.ready) return;
+    let token: string | null = null;
+    try {
+      token = (await fetchToken()) ?? null;
+    } catch {} // asked again below
+    // Reconnected, signed out or signed in as someone else meanwhile.
+    if (run !== this.authRun || this.ws !== ws || ws?.readyState !== 1 || !this.ready) return;
+    if (token === null || token === this.acceptedToken || token === this.refusedToken) return this.renewLater();
+    this.authAcks++;
+    this.authSent = true;
+    this.authConfirmed = false; // it could be someone else's
+    this.sentToken = token;
+    this.askEarly(token); // if it's someone else's, what the last user's pages used is forgotten first
+    this.raw({ type: "auth", token, renew: true });
   }
 
   // ---- The queries this page used the last time it was opened ----
@@ -797,7 +917,7 @@ export class OnebaseClient {
     const { first } = this;
     if (!first) return;
     first.timer = undefined;
-    // Another provider's token is fetched when the WebSocket is open, once.
+    // Another provider's token is only sent over the WebSocket.
     if (this.ready || this.exchanging || (this.fetchToken && this.fetchToken !== this.sessionFetcher)) return;
     const token = this.fetchToken ? this.sessionToken : null;
     for (const sub of this.subs.values()) {
@@ -860,14 +980,63 @@ export class OnebaseClient {
     } else if (msg.type === "auth") this.onAuthAnswer(msg as any);
   }
 
-  private onAuthAnswer(msg: { ok: boolean; ended?: boolean; identity?: unknown; error?: string }) {
+  private onAuthAnswer(msg: { ok: boolean; ended?: boolean; kept?: boolean; unasked?: boolean; identity?: unknown; error?: string }) {
+    if (msg.unasked && this.authAcks > 0 && this.fetchToken !== this.sessionFetcher) {
+      // About the last token, just when its successor is on the way: that one's answer decides.
+      if (this._authState.isAuthenticated) this.quiet ??= new Map();
+      return;
+    }
     if (this.authAcks > 0) this.authAcks--;
     if (this.authAcks > 0) return; // a newer token is on the way
+    const external = this.fetchToken !== null && this.fetchToken !== this.sessionFetcher;
+    if (!msg.ok && external && this._authState.isAuthenticated) {
+      // The server couldn't check the new token just now, and still goes by the last one (unless it said that one ran out).
+      if (msg.kept && !this.quiet) {
+        this.authConfirmed = true;
+        this.releaseOutbox(this.lastSubject ?? null);
+        return this.renewLater();
+      }
+      // It ran out, perhaps while the device slept. Signed out only if there's no new one, or that is refused too.
+      if (!this.quiet) {
+        this.quiet = new Map();
+        this.refusedToken = msg.ended ? this.sentToken : null;
+        return void this.authenticate(true);
+      }
+    }
+    const quiet = this.quiet;
+    this.quiet = null;
+    const subject = msg.ok ? (((msg.identity as { subject?: string } | null)?.subject as string | null) ?? null) : null;
+    const sameUser = subject !== null && subject === this.lastSubject;
+    this.lastSubject = subject;
+    this.acceptedToken = msg.ok ? this.sentToken : null;
     if (!msg.ok) this.endFirst();
-    this.endKept();
-    for (const sub of this.subs.values()) if (sub.server) this.earlier.add(sub.server);
+    if (!sameUser) {
+      this.endKept();
+      for (const sub of this.subs.values()) if (sub.server) this.earlier.add(sub.server);
+    }
+    try {
+      this.authSettled(msg, subject, external);
+    } finally {
+      if (quiet && !sameUser) this.showQuiet(quiet);
+    }
+  }
+
+  private showQuiet(quiet: Map<Sub, QueryResult>) {
+    for (const [sub, result] of quiet) {
+      if (this.subs.get(sub.key) !== sub) continue;
+      sub.server = result;
+      if (this.layers.length) continue;
+      sub.last = result;
+      for (const l of sub.listeners) l(result);
+    }
+    if (this.layers.length) this.applyLayers();
+  }
+
+  private authSettled(msg: { ok: boolean; ended?: boolean; identity?: unknown; error?: string }, subject: string | null, external: boolean) {
     if (msg.ok) {
-      const subject = ((msg.identity as { subject?: string } | null)?.subject as string | null) ?? null;
+      const life = external && this.sentToken !== null ? tokenLife(this.sentToken) : null;
+      this.renewTries = 0;
+      if (life !== null) this.renewIn(Math.max(life, RENEW.soonestMs) + Math.random() * RENEW.spreadMs);
       this.authAnswered(subject);
       this.releaseHydrations(subject);
       this.releaseOutbox(subject);
@@ -891,6 +1060,7 @@ export class OnebaseClient {
       this.authSent = false;
     } else {
       console.warn(`onebase auth failed: ${msg.error}`);
+      if (!msg.ended && this._authState.isAuthenticated) this.renewLater();
     }
     this.updateAuth({ isLoading: false, isAuthenticated: false });
   }
@@ -1368,6 +1538,10 @@ export class OnebaseClient {
         if (!sub) continue;
         const result = this.serverResult(sub, u, text);
         if (!result) continue;
+        if (this.quiet) {
+          this.quiet.set(sub, result);
+          continue;
+        }
         if (result.ok) this.cacheResult(sub.key, result.value);
         this.earlier.delete(result); // the same as before, and now this user's for sure
         if (result === sub.server) continue;
@@ -1456,9 +1630,16 @@ export class OnebaseClient {
     else this.endEarly();
     if (token !== null || this.fetchToken) this.endFirst(); // someone else than who it's for
     this.fetchToken = token === null ? null : typeof token === "function" ? token : () => token;
+    this.refusedToken = null;
+    this.lastSubject = undefined;
+    this.renewTries = 0;
+    clearTimeout(this.renewTimer);
     this.authSubject = undefined; // unknown until the server answers for this token
+    // From here on, not only once the token is there: "signed out" would show a sign-in form meanwhile.
+    if (token !== null && !this._authState.isAuthenticated) this.updateAuth({ isLoading: true });
     // Not connected yet: the next connection authenticates first anyway.
     if (this.ws?.readyState === 1) void this.authenticate();
+    else if (this.ws) this.fetchAhead();
   }
 
   clearAuth() {
@@ -1674,11 +1855,13 @@ export class OnebaseClient {
 
   close() {
     this.closed = true;
+    this.authRun++; // a token still being fetched is dropped, whatever the socket says of itself
     this.endFirst();
     this.endKept();
     this.endEarly();
     clearTimeout(this.learnTimer);
     clearTimeout(this.silenceTimer);
+    clearTimeout(this.renewTimer);
     browserEvents.removeEventListener?.("online", this.onOnline);
     browserEvents.document?.removeEventListener?.("visibilitychange", this.onVisible);
     if (this.cacheTimer) {

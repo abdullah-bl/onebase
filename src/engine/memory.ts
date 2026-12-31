@@ -5,8 +5,8 @@
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
-/** Bytes in use and the limit they count against. */
-export type MemoryUse = { used: number; limit: number };
+/** Bytes in use, the limit they count against, and how many of them the system holds for sockets. */
+export type MemoryUse = { used: number; limit: number; sockets?: number };
 
 const read = (path: string) => {
   try {
@@ -45,8 +45,8 @@ export function memoryGauge(root = "/sys/fs/cgroup", self = "/proc/self/cgroup")
         if (!(limit > 0) || !(current > 0) || !stat) return null;
         // Cached file pages count towards the limit too, but the kernel takes them back when it
         // needs to. A database bigger than the limit would otherwise look like a full server.
-        const cached = (name: string) => Number(new RegExp(`^${name} (\\d+)$`, "m").exec(stat)?.[1] ?? 0);
-        return { used: Math.max(0, current - cached("active_file") - cached("inactive_file")), limit };
+        const held = (name: string) => Number(new RegExp(`^${name} (\\d+)$`, "m").exec(stat)?.[1] ?? 0);
+        return { used: Math.max(0, current - held("active_file") - held("inactive_file")), limit, sockets: held("sock") };
       };
     }
     if (path === "/") return null;

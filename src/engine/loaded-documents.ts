@@ -1,7 +1,7 @@
 // The documents a mutation on Postgres has loaded. `db.get(id)` and then `db.patch(id)` each load the
 // document, one trip to the database apart, though nothing can have changed it in between: a
 // transaction reads one snapshot, and only its own statements change what that shows. So the second
-// one gets what the first one did.
+// one gets what the first one did. The same goes for a query that finds the document to change.
 //
 // A document is forgotten as soon as a statement is sent that may change it. The three statements the
 // engine writes documents with say which one that is. Any other that isn't known to leave documents
@@ -33,6 +33,10 @@ export const LOAD_SMALL_DOCUMENT =
 export const comesEarly = (row: Row | null) => !row || row.doc.length <= SMALL;
 /** So many of a query's documents are loaded at once when a mutation goes through them one by one. */
 const NEXT = 64;
+/** The documents themselves are kept of a query that found no more than this: one looked up by an index, mostly. */
+const FEW = 4;
+/** The table that a query reads whole documents from. */
+const FROM_TABLE = /^SELECT id, ct, doc, .*? FROM documents WHERE tbl = '([^']+)'/;
 /** So many ids are remembered of what a query found, and of so many queries. */
 const LISTED = 1000;
 const LISTS = 4;
@@ -50,6 +54,8 @@ export class LoadedDocuments {
   private early = new Map<string, Promise<Row | null>>();
   /** The ids that this write's queries found, and how far it has gone through them. */
   private lists: { ids: string[]; at: number }[] = [];
+  /** Goes up with everything that may change a document, or what is kept of them. */
+  private changes = 0;
 
   /**
    * `ask` loads a document's row, with `doc` as text. `askEarly` does the same for one that may not
@@ -86,7 +92,23 @@ export class LoadedDocuments {
     }
   }
 
-  /** A query found these. Only their ids are kept. */
+  /** Call this before a query is sent, and what it returns with the rows it found. */
+  finding(sql: string): (rows: Row[]) => void {
+    const { changes } = this;
+    return (rows) => {
+      this.listed(rows);
+      const table = this.askEarly && rows.length && rows.length <= FEW ? FROM_TABLE.exec(sql)?.[1] : undefined;
+      // Something was sent since that may have changed them.
+      if (!table || changes !== this.changes) return;
+      for (const { id, ct, doc } of rows) {
+        if (this.rows.has(id) || this.early.has(id)) continue;
+        const text = JSON.stringify(doc);
+        if (text.length <= SMALL) void this.keep(id, Promise.resolve({ id, tbl: table, ct, doc: text }));
+      }
+    };
+  }
+
+  /** A query found these. Only their ids are kept here. */
   listed(rows: Row[]) {
     if (!this.askEarly || rows.length < 3 || typeof rows[0]!.id !== "string") return;
     this.lists.unshift({ ids: rows.slice(0, LISTED).map((row) => row.id), at: -1 });
@@ -120,6 +142,7 @@ export class LoadedDocuments {
   /** Called before a statement is sent: with run(), which may change anything, or as a read. */
   sending(sql: string, params: unknown[], write: boolean) {
     const changes = CHANGES.get(sql);
+    if (write) this.changes++;
     if (changes !== undefined) {
       this.rows.delete(params[changes] as string);
       this.early.delete(params[changes] as string);
@@ -132,6 +155,7 @@ export class LoadedDocuments {
 
   /** Another write begins. */
   begin() {
+    this.changes++;
     this.drop();
     this.lists = [];
   }

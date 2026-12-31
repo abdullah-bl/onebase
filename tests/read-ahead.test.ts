@@ -115,6 +115,42 @@ describe("documents loaded ahead", () => {
     expect(asked.length + early.length).toBe(200);
   });
 
+  const QUERY = `SELECT id, ct, doc, doc #> '{by}' AS k0 FROM documents WHERE tbl = 'notes' AND doc #> '{by}' = ?::text::jsonb ORDER BY ct ASC LIMIT 2`;
+
+  test("the few that a query found aren't loaded again, until something may have changed them", async () => {
+    const { loaded, asked } = start();
+    const find = (rows: { id: string; ct: number; doc: unknown }[], sql = QUERY) => {
+      const found = loaded.finding(sql);
+      loaded.sending(sql, [], false);
+      return () => found(rows);
+    };
+    const doc = { by: { deep: [1] } };
+    loaded.begin();
+    find([{ id: "a", ct: 7, doc }])();
+    doc.by.deep.push(2); // the handler's own
+    expect(await loaded.load("a")).toEqual({ id: "a", tbl: "notes", ct: 7, doc: '{"by":{"deep":[1]}}' });
+    expect(asked).toEqual([]);
+    loaded.sending(UPDATE, ["{}", "a"], true);
+    await loaded.load("a");
+    expect(asked).toEqual(["a"]);
+    // Changed, undone, or another mutation's turn, while the query was on its way.
+    for (const meanwhile of [() => loaded.sending(UPDATE, ["{}", "b"], true), () => loaded.sending("ROLLBACK TO SAVEPOINT onebase_nested_1", [], true), () => loaded.begin()]) {
+      asked.length = 0;
+      const answer = find([{ id: "b", ct: 1, doc }]);
+      meanwhile();
+      answer();
+      await loaded.load("b");
+      expect(asked).toEqual(["b"]);
+      loaded.begin();
+    }
+    asked.length = 0;
+    find(["c", "d", "e", "f", "g"].map((id) => ({ id, ct: 1, doc })))(); // too many
+    find([{ id: "h", ct: 1, doc: { text: "x".repeat(40_000) } }])(); // too large
+    find([{ id: "i", ct: 1, doc }], "SELECT id, ct, doc FROM other o JOIN documents d ON o.doc_id = d.id")(); // who knows
+    for (const id of ["c", "h", "i"]) await loaded.load(id);
+    expect(asked).toEqual(["c", "h", "i"]);
+  });
+
   test("nothing is loaded ahead for one that picks some of them", async () => {
     const { loaded, early } = start();
     loaded.begin();

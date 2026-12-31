@@ -2614,6 +2614,11 @@ export class Runtime {
     return this.driver.read((tx) => body(this.newDb(tx, {}, TableScope.admin), tx));
   }
 
+  /** A count that reads a whole table, for the dashboard: on a thread of its own where that's worth one. */
+  async adminCount(sql: string): Promise<Record<string, any>[]> {
+    return (await this.driver.countAside?.(sql)) ?? this.adminRead((_db, tx) => tx.all(sql));
+  }
+
   /** adminRead(), as withSharedReader(). */
   adminReadShared<T>(name: string, body: (db: DatabaseImpl, tx: Exec) => Promise<T>): Promise<T> {
     return this.withSharedReader(name, (tx) => body(this.newDb(tx, {}, TableScope.admin), tx));

@@ -197,6 +197,12 @@ if (URL_) describe("postgres: two servers", () => {
     const write = (...ops: any[]) => here.runtime.runMutation("m:write", { ops }) as Promise<any>;
     return { there, write, live: new SubscriptionManager(there) };
   };
+  /** Ends the connections that hear of commits, as a restart of the database or a network fault does. */
+  const cutListeners = async () => {
+    const sql = new Bun.SQL(URL_, { max: 1 });
+    await sql`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = current_database() AND query ILIKE 'LISTEN%'`;
+    await sql.close();
+  };
   const plain = (org: string, text: string, n = 0) => ({ org, text, n, meta: null });
 
   test("a large document or twenty small ones re-run only the queries they may affect", async () => {
@@ -224,6 +230,18 @@ if (URL_) describe("postgres: two servers", () => {
     const runs20 = await runs(write(...twenty), () => shown.get("list9").length === 21);
     expect(runs20).toBeGreaterThanOrEqual(1);
     expect(runs20).toBeLessThanOrEqual(8);
+  }, 30_000);
+
+  test("queries catch up with what was written while the connection that hears of it was lost", async () => {
+    const { live, write } = await servers();
+    let shown: any = null;
+    live.subscribe("m:list", { table: "docs", order: "asc" }, null, (u) => (shown = u.ok ? u.value : u));
+    await until(() => shown?.length === 0);
+    await cutListeners();
+    await write({ do: "insert", table: "docs", doc: plain("o1", "while nobody listens") });
+    await until(() => shown.length === 1);
+    await write({ do: "insert", table: "docs", doc: plain("o1", "after") });
+    await until(() => shown.length === 2);
   }, 30_000);
 
   for (const seed of [1, 2]) test(`every kind of live query shows what asking again does, after random writes on the other server (${seed})`, async () => {
@@ -270,6 +288,7 @@ if (URL_) describe("postgres: two servers", () => {
       return q;
     });
     for (let step = 0; step < 25; step++) {
+      if (step % 8 === 7) await cutListeners();
       await commit(r.pick([1, 1, 2, 5, 20, 40, 80]));
       let behind = shown;
       await until(async () => {

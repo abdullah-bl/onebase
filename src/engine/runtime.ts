@@ -337,8 +337,8 @@ const FEW_WRITES = 500;
 /** From this many documents on (about 10 ms to scan), the dashboard's scans of a table run on a query worker. */
 const LARGE_TABLE = 20_000;
 
-/** What changed in a commit: exact writes, or (when too large to broadcast) just the tables. */
-export type CommitEvent = ({ writes: Write[]; tables?: undefined } | { tables: string[]; writes?: undefined }) & { settle?: Settle };
+/** What changed in a commit: exact writes, or (when too large to broadcast) just the tables. `missed`: not even those are known. */
+export type CommitEvent = ({ writes: Write[]; tables?: undefined } | { tables: string[]; missed?: boolean; writes?: undefined }) & { settle?: Settle };
 
 /** `idle`: whether it has nothing to do about any commit at the moment. */
 export type CommitListener = ((event: CommitEvent) => Promise<void>) & { idle?: () => boolean };
@@ -619,7 +619,10 @@ export class Runtime {
     const newest = await this.driver.read((tx) => newestCreationTime(tx, this.driver.dialect));
     this.lastCreationTime = Math.max(this.lastCreationTime, newest);
     if (this.driver.shared && this.driver.subscribe) {
-      await this.driver.subscribe((message) => void this.onRemoteCommit(message));
+      await this.driver.subscribe(
+        (message) => void this.onRemoteCommit(message),
+        () => void this.notifyCommit({ tables: Object.keys(this.catalog?.tables ?? {}), missed: true }),
+      );
       // A deploy that committed before we were listening was never announced to us.
       await this.syncDeployment();
     }

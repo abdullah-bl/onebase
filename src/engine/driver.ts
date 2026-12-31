@@ -69,8 +69,8 @@ export interface Driver {
   readonly readsAhead?: boolean;
   /** Sends a message to other instances once the transaction commits. */
   publish?(tx: Exec, message: string): Promise<void>;
-  /** Receives messages published by any instance (including this one). */
-  subscribe?(onMessage: (message: string) => void): Promise<void>;
+  /** Receives messages published by any instance (including this one). `onMissed`: some may have been lost. */
+  subscribe?(onMessage: (message: string) => void, onMissed?: () => void): Promise<void>;
   /** Query plan lines, used for missing-index warnings (SQLite only). */
   explain?(tx: Exec, sql: string, params: unknown[]): Promise<string[]>;
   /** Refreshes the planner's statistics (SQLite only); called after indexes are created. */
@@ -1546,11 +1546,17 @@ export class PostgresDriver implements Driver {
     await tx.run("SELECT pg_notify(?, ?)", [CHANNEL, this.sharing ? message + PG_TAKES_TURNS : message]);
   }
 
-  async subscribe(onMessage: (message: string) => void) {
-    await this.sql.listen(CHANNEL, (message: string) => {
+  async subscribe(onMessage: (message: string) => void, onMissed?: () => void) {
+    const heard = (message: string) => {
       if (message.endsWith(PG_TAKES_TURNS)) return onMessage(message.slice(0, -1));
       this.rest.older = performance.now() + PG_OLDER_MS;
       onMessage(message);
+    };
+    let before = false;
+    // Bun connects again by itself when the connection is lost, but nobody keeps what was said meanwhile.
+    await this.sql.listen(CHANNEL, heard, () => {
+      if (before) onMissed?.();
+      before = true;
     });
   }
 

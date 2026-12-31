@@ -96,7 +96,7 @@ const reset = internalMutation({
   args: {},
   handler: async (ctx) => {
     const batch = await ctx.db.query("derived").take(200);
-    for (const doc of batch) await ctx.db.delete(doc._id);
+    await Promise.all(batch.map((doc) => ctx.db.delete(doc._id)));
     return { done: batch.length === 0 };
   },
 });

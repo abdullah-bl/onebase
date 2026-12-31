@@ -19,6 +19,7 @@ import {
   type Mount,
   type MountOptions,
 } from "..";
+import { deleteAll } from "../portions";
 import { defineSchema, defineTable, type DataModelFromSchema } from "../../schema";
 import { v } from "../../values";
 import type { Cover, ItemChange } from "../../engine/totals";
@@ -337,7 +338,7 @@ const reset = internalMutation({
   args: {},
   handler: async (ctx) => {
     const batch = [...(await ctx.db.query("nodes").take(200)), ...(await ctx.db.query("trees").take(200))];
-    for (const doc of batch) await ctx.db.delete(doc._id);
+    await deleteAll(ctx.db, batch);
     return { done: batch.length === 0 };
   },
 });

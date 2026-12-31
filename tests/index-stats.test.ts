@@ -135,7 +135,7 @@ describe.skipIf(!process.env.TEST_POSTGRES_URL)("postgres: a filter on a field w
     few: task().index("by_owner", ["owner"]).index("by_status", ["status"]),
   });
   let build: (db: any) => Promise<any>;
-  const modules = { t: { run: query({ handler: async (ctx) => (await build(ctx.db)).map((d: any) => d._id) }) } };
+  const modules = { t: { run: query({ handler: async (ctx) => { const found = await build(ctx.db); return Array.isArray(found) ? found.map((d) => d._id) : found; } }) } };
   type Server = { driver: PostgresDriver; runtime: Runtime; sent: [string, unknown[]][] };
   let on: Server;
   let off: Server;
@@ -146,7 +146,7 @@ describe.skipIf(!process.env.TEST_POSTGRES_URL)("postgres: a filter on a field w
     const sent: Server["sent"] = [];
     const read = driver.read.bind(driver);
     const all = async (tx: Exec, sql: string, params: unknown[]) => {
-      if (/^SELECT id, ct, doc, /.test(sql)) {
+      if (/^SELECT id, ct, doc, | AS matches$/.test(sql)) {
         sent.push([sql, params]);
         await Bun.sleep(slower);
       }
@@ -265,6 +265,38 @@ describe.skipIf(!process.env.TEST_POSTGRES_URL)("postgres: a filter on a field w
     expect(on.sent[0]![0]).not.toContain("DESC LIMIT 1)");
   });
 
+  test(".count() goes through as little, and leaves the SQL as it was in the same cases", async () => {
+    const counts = async (q: (db: any) => any) => {
+      const as = await same((db) => q(db).count());
+      expect(on.sent[0]![0]).toStartWith("SELECT COUNT(");
+      const [read, n] = [await goesThrough(on), await run(on, (db) => q(db).count())];
+      expect(n).toEqual((await run(on, (db) => q(db).collect())).length as any);
+      return { as, read };
+    };
+    const above = (part: number) => (db: any) => db.query("tasks").withIndex("by_score", (f: any) => f.gte("score", DOCS * (1 - part)));
+    for (const q of [
+      (db: any) => owned(db).filter({ status: "done" }),
+      (db: any) => owned(db).filter((f: any) => f.and(f.eq(f.field("status"), "done"), f.gt(f.field("score"), 10))),
+      (db: any) => owned(db, "tasks", "nobody").filter({ status: "done" }),
+      (db: any) => above(0.001)(db).filter({ status: "done" }),
+    ]) {
+      const { as, read } = await counts(q);
+      expect(as).toBe(false);
+      expect(read).toBeLessThanOrEqual(2 * 40 + 1);
+    }
+    for (const q of [
+      (db: any) => owned(db),
+      (db: any) => owned(db).filter({ status: "nope" }),
+      (db: any) => owned(db).filter((f: any) => f.or(f.eq(f.field("status"), "done"), f.eq(f.field("score"), 1))),
+      (db: any) => owned(db, "few").filter({ status: "done" }),
+      (db: any) => db.query("tasks").withIndex("by_status", (f: any) => f.eq("status", "done")).filter({ owner: "u7" }),
+      above(0.03),
+    ]) expect([String(q), (await counts(q)).as]).toEqual([String(q), true]);
+    expect(on.sent[0]![0]).toContain("ORDER BY");
+    await counts(above(0.3));
+    expect(on.sent[0]![0]).not.toContain("DESC LIMIT 1)");
+  });
+
   test("when a value turns out to have many documents, Postgres decides until ANALYZE has run again", async () => {
     const { indexStats } = on.driver.dialect;
     const odd = (owner: string) => (db: any) => owned(db, "tasks", owner).filter({ status: "odd" }).collect();
@@ -283,7 +315,8 @@ describe.skipIf(!process.env.TEST_POSTGRES_URL)("postgres: a filter on a field w
       return same(q);
     };
     expect(await asked(odd("u10"))).toBe(false); // slow, but not because of many
-    expect(await asked(odd("u8"))).toBe(true);
+    expect(await asked((db) => owned(db, "tasks", "u8").filter({ status: "odd" }).count())).toBe(true); // .count() asks as well
+    expect(await same(odd("u8"))).toBe(true);
     expect(await same(odd("u9"))).toBe(false); // only that value
     expect(await asked(ranged(45_000))).toBe(true);
     expect(await same(ranged(45_001))).toBe(true); // any start of the range

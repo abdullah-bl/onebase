@@ -204,10 +204,8 @@ const prune = internalMutation({
     // Oldest first; a compound-index range can't be used without a subject, so scan
     // a bounded batch from the front and stop at the first survivor.
     const oldest = await ctx.db.query("events").order("asc").take(500);
-    for (const row of oldest) {
-      if ((row.createdAtMs as number) >= before) break;
-      await ctx.db.delete(row._id);
-    }
+    const survivor = oldest.findIndex((row: any) => row.createdAtMs >= before);
+    await Promise.all((survivor < 0 ? oldest : oldest.slice(0, survivor)).map((row: any) => ctx.db.delete(row._id)));
     return null;
   },
 });

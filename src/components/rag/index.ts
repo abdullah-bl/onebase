@@ -16,6 +16,7 @@
 
 import type { FunctionHandle, FunctionReference } from "../../api";
 import { componentServer, defineComponent, splitMountOptions, type ComponentFn, type Mount, type MountOptions } from "..";
+import { deleteAll } from "../portions";
 import { paginationOptsValidator } from "../../server";
 import { defineSchema, defineTable, type DataModelFromSchema } from "../../schema";
 import { v, type GenericId } from "../../values";
@@ -299,9 +300,7 @@ export function rag<const E extends keyof RagApi = never>(opts: Config & MountOp
   }
 
   async function removeEntry(ctx: { db: any }, entry: any) {
-    for (const chunk of await ctx.db.query("chunks").withIndex("by_entry", (q: any) => q.eq("entryId", entry._id)).collect()) {
-      await ctx.db.delete(chunk._id);
-    }
+    await deleteAll(ctx.db, await ctx.db.query("chunks").withIndex("by_entry", (q: any) => q.eq("entryId", entry._id)).collect());
     await ctx.db.delete(entry._id);
   }
 

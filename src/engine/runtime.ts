@@ -16,6 +16,7 @@ import type { CodeSource } from "./action-wire";
 import { checkArgs, checkReturn, indexCode, lookupFunction, lookupRoute, type MountCode } from "./code";
 import { buildCatalog, covers, TableScope, tableMount, validatesTable, type Catalog } from "./catalog";
 import { CronRunner } from "./crons";
+import { ReadAhead } from "./read-ahead";
 import { Scheduler } from "./scheduler";
 import type { Watchdog } from "./watchdog";
 import { BACKFILL_BATCH, backfilled, coalesce, hookState, readProgress, writeProgress, type HookProgress, type ResolvedHook } from "./hooks";
@@ -24,7 +25,7 @@ import { applySchema, DatabaseImpl, newestCreationTime, OnebaseError, readerView
 import { besideCreation, isIdForTable, newId } from "./dialect";
 import { IndexBuilds } from "./index-build";
 import { Turns } from "./turns";
-import { envNumber, PostgresDriver, savepoint, Semaphore, SerialQueue, SqliteDriver, type Driver, type Exec, type Row } from "./driver";
+import { envNumber, PostgresDriver, savepoint, Semaphore, SerialQueue, SqliteDriver, type Ahead, type Driver, type Exec, type Row } from "./driver";
 import { PostgresIndexes } from "./postgres-indexes";
 import {
   CONFIRMED,
@@ -476,6 +477,7 @@ export class Runtime {
   private uploadSweeper: ReturnType<typeof setInterval> | null = null;
   private readonly afterCommit = new AfterCommit();
   private readonly copies: UploadCopies;
+  private readonly readAhead = new ReadAhead();
   /** Calls of finish() still at it. */
   private finishing = 0;
   private sweeping = false;
@@ -1433,11 +1435,11 @@ export class Runtime {
   }
 
   /** Runs `fn` in a write transaction, queued behind this process's mutations. */
-  withWriter<T>(fn: (tx: Exec) => Promise<T>): Promise<T> {
+  withWriter<T>(fn: (tx: Exec) => Promise<T>, ahead?: Ahead): Promise<T> {
     const timed = this.timedWrite(fn);
     // A pipelined driver keeps the order itself, and lets queued writes share a commit.
-    if (this.driver.pipelined) return this.driver.write(timed);
-    return this.mutations.run(() => this.driver.write(timed));
+    if (this.driver.pipelined) return this.driver.write(timed, undefined, ahead);
+    return this.mutations.run(() => this.driver.write(timed, undefined, ahead));
   }
 
   /**
@@ -2510,7 +2512,7 @@ export class Runtime {
           await opts.inTransaction?.(state.tx);
           return value;
         },
-        { beforeCommit: opts.beforeCommit, limit: name, settle: opts.settle === "none" ? undefined : (opts.settle ?? "all"), confirming },
+        { beforeCommit: opts.beforeCommit, limit: name, ahead: this.driver.readsAhead ? this.readAhead.for(name, args) : undefined, settle: opts.settle === "none" ? undefined : (opts.settle ?? "all"), confirming },
       );
     // With S3, one that confirms uploads runs again once they're copied: see upload-copies.ts.
     const run = this.files.backend.direct ? () => this.copies.run(typeof opts.settle === "object" ? opts.settle : undefined, once) : () => once();
@@ -2535,6 +2537,7 @@ export class Runtime {
       scope?: TableScope;
       /** The function this runs, under the mutation time limit; none for the system's own writes. */
       limit?: string;
+      ahead?: Ahead;
       settle?: Settle;
       confirming?: Confirming;
     } = {},
@@ -2576,6 +2579,7 @@ export class Runtime {
     const { value, writes, scheduled, afterCommit, revoked } = await this.withWriter((tx) =>
       // Each attempt gets the whole time limit, counted from when it has the write lock.
       limit ? this.withinLimit("mutation", limit, (deadline) => attempt(deadline.exec(tx))) : attempt(tx),
+      opts.ahead,
     );
     if (revoked.length) this.notifyRevoked(revoked);
     if (scheduled) this.pokeScheduler();

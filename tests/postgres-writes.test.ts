@@ -18,7 +18,7 @@ const schema = defineSchema({
   counters: defineTable({ value: v.number() }),
 });
 
-type Step = { op: "add" | "bump" | "drop" | "fail" | "nested" | "swallow" | "read" | "edit" | "together" | "byId"; at: number; steps?: Step[] };
+type Step = { op: "add" | "bump" | "drop" | "fail" | "nested" | "swallow" | "read" | "edit" | "together" | "byId" | "each"; at: number; steps?: Step[] };
 const step = v.any();
 
 /** A made-up mutation: what it does, and what it saw. */
@@ -36,6 +36,7 @@ async function perform(ctx: any, steps: Step[], seen: unknown[]) {
       if (doc && s.op === "bump") await ctx.db.patch(doc._id, { n: doc.n + 1000 });
       if (doc && s.op === "drop") await ctx.db.delete(doc._id);
     }
+    if (s.op === "each") for (const doc of (await all()).slice(s.at % 3)) await ctx.db.patch(doc._id, { n: doc.n + 1 });
     if (s.op === "edit" || s.op === "together" || s.op === "byId") {
       const docs = await all();
       const id = docs[s.at % (docs.length || 1)]?._id;
@@ -79,6 +80,49 @@ const modules = {
     }),
   },
   byId: {
+    /** Changes some of `ids`, and compares each with what a query finds, which always asks the database. */
+    compare: mutation({
+      args: { ids: v.array(v.id("notes")), steps: v.array(v.number()), depth: v.number() },
+      handler: async (ctx, { ids, steps, depth }) => {
+        for (const s of steps) {
+          const id = ids[s % ids.length]!;
+          if (s % 7 === 1) await ctx.db.patch(id, { n: s }).catch(() => {});
+          if (s % 7 === 2) await ctx.db.replace(id, { text: "replaced", n: s }).catch(() => {});
+          if (s % 7 === 3 && s % 5 === 0) await ctx.db.delete(id).catch(() => {});
+          if (s % 7 >= 4 && depth) await ctx.runMutation("byId:compare" as any, { ids, steps: steps.map((n) => n + 1), depth: depth - 1 }).catch((err: Error) => { if (err.message !== "undone") throw err; });
+          const found = (await ctx.db.query("notes").order("asc").collect()).find((d) => d._id === id) ?? null;
+          const got = await ctx.db.get(id);
+          if (JSON.stringify(got) !== JSON.stringify(found)) throw new Error(`different: ${JSON.stringify([got, found])}`);
+          if (got) got.n = -1;
+        }
+        if (steps[0]! % 3 === 0) throw new Error("undone");
+      },
+    }),
+    /** Sees a change of a nested mutation, which is then undone. */
+    undone: mutation({
+      args: { id: v.id("notes"), depth: v.number() },
+      handler: async (ctx, { id, depth }): Promise<unknown> => {
+        const seen: unknown[] = [];
+        const see = async () => seen.push((await ctx.db.get(id))?.n);
+        await see();
+        if (depth) {
+          await ctx.runMutation("byId:undone" as any, { id, depth: depth - 1 }).catch((err: Error) => seen.push(JSON.parse(err.message)));
+          await see();
+          return seen;
+        }
+        await ctx.db.patch(id, { n: 100 });
+        await see();
+        throw new Error(JSON.stringify(seen));
+      },
+    }),
+    mine: mutation({
+      args: { id: v.id("notes"), who: v.string() },
+      handler: async (ctx, { id, who }) => {
+        if (who !== "owner") throw new Error("not yours");
+        return (await ctx.db.get(id))?.n ?? "nothing";
+      },
+    }),
+    each: mutation({ args: {}, handler: async (ctx) => { for (const d of await ctx.db.query("notes").collect()) await ctx.db.patch(d._id, { n: d.n + 1 }); } }),
     read: mutation({ args: { id: v.id("notes") }, handler: (ctx, { id }) => ctx.db.get(id) }),
     bump: mutation({
       args: { id: v.id("notes") },
@@ -142,7 +186,26 @@ const modules = {
   made: { up: mutation({ args: { steps: v.array(step) }, handler: (ctx, { steps }) => perform(ctx, steps as Step[], []) }) },
 };
 
-/** Between a driver and the database: counts the times the driver had to wait for an answer before it sent more, and can cut connections. */
+/** Counts the messages of these kinds in what one side of a connection sends, wherever the network cuts it into pieces. */
+function counter(kinds: string) {
+  let rest = Buffer.alloc(0);
+  return (bytes: Buffer) => {
+    rest = Buffer.concat([rest, bytes]);
+    let n = 0;
+    let at = 0;
+    while (rest.length >= at + 5 && rest.length > at + rest.readUInt32BE(at + 1)) {
+      if (kinds.includes(String.fromCharCode(rest[at]!))) n++;
+      at += 1 + rest.readUInt32BE(at + 1);
+    }
+    rest = rest.subarray(at);
+    return n;
+  };
+}
+
+/**
+ * Between a driver and the database: counts the times the driver had every answer before it sent more, and can cut connections.
+ * Answers may come one by one, with more sent after each of them: that's still one trip, as nobody waited for the last of them.
+ */
 async function between(url: string) {
   const target = new URL(url);
   const state = { trips: 0, cutAt: null as string | null, cuts: 0, /** Cut before that gets to the database, not after. */ early: false };
@@ -150,13 +213,18 @@ async function between(url: string) {
   const server = net.createServer((client) => {
     const db = net.connect({ host: target.hostname, port: Number(target.port || 5432) });
     let answered = true;
+    let ready = false; // signed in: what a client says before that has another form
+    let asked = 0;
+    const asks = counter("SQ"); // Sync and Query, each answered with a ReadyForQuery
+    const answers = counter("Z");
     const end = () => (open.delete(end), client.destroy(), db.destroy());
     open.add(end);
     for (const socket of [client, db]) socket.on("error", end).on("close", end);
     let cut = false;
-    client.on("data", (bytes) => {
+    client.on("data", (bytes: Buffer) => {
       if (answered) state.trips++;
       answered = false;
+      if (ready) asked += asks(bytes);
       if (state.early && state.cutAt && bytes.includes(state.cutAt)) {
         state.cutAt = null;
         state.cuts++;
@@ -166,14 +234,17 @@ async function between(url: string) {
       // Prepared statements go by a name later on, so this looks for what is written with it.
       if (state.cutAt && bytes.includes(state.cutAt)) cut = true;
     });
-    db.on("data", (bytes) => {
+    db.on("data", (bytes: Buffer) => {
       // Saved, says the database.
       if (cut && bytes.includes("COMMIT\0")) {
         state.cutAt = null;
         state.cuts++;
         return end();
       }
-      answered = true;
+      const n = answers(bytes);
+      if (ready) asked -= n;
+      ready ||= n > 0;
+      answered = asked === 0;
       client.write(bytes);
     });
   });
@@ -222,7 +293,7 @@ describe.skipIf(!URL_)("postgres: writes share transactions", () => {
     for (let i = 0; i < 5; i++) one.push(await trips(() => add(i)));
     expect(Math.min(...one)).toBe(1);
     expect(Math.max(...one)).toBeLessThanOrEqual(2);
-    // The first goes alone, then 64 and 35 of them; answers that come while more is being sent count too. One after another they took 500.
+    // The first goes alone, then 64 and 35 of them. One after another they took 500.
     expect(await trips(() => Promise.all(Array.from({ length: 100 }, (_, i) => add(i))))).toBeLessThanOrEqual(25);
     expect(await trips(() => runtime.runMutation("notes:addMany", { count: 100 }))).toBeLessThanOrEqual(8);
   });
@@ -249,6 +320,82 @@ describe.skipIf(!URL_)("postgres: writes share transactions", () => {
     expect((await list(runtime))[0]).toEqual(["one", 12 + 12 + 36]);
   });
 
+  for (const off of [false, true]) {
+    test(`documents named in the arguments, and those a loop goes through, are ${off ? "loaded one by one with $ONEBASE_READ_AHEAD=off" : "loaded together"}`, async () => {
+      const proxy = await between(URL_!);
+      cleanup.push(proxy.close);
+      process.env.ONEBASE_DB_POOL = "2";
+      if (off) process.env.ONEBASE_READ_AHEAD = "off";
+      const { runtime } = await start(() => createDriver(proxy.url)).finally(() => (delete process.env.ONEBASE_DB_POOL, delete process.env.ONEBASE_READ_AHEAD));
+      const ids = (await Promise.all(Array.from({ length: 100 }, (_, n) => runtime.runMutation("notes:add", { text: "one", n })))) as string[];
+      const fewest = async (fn: () => Promise<unknown>) => {
+        const trips = [];
+        for (let i = 0; i < 6; i++) {
+          const before = proxy.state.trips;
+          await fn();
+          trips.push(proxy.state.trips - before);
+        }
+        return Math.min(...trips);
+      };
+      const bumps = await fewest(() => Promise.all(ids.slice(0, 40).map((id) => runtime.runMutation("byId:bump", { id }))));
+      const each = await fewest(() => runtime.runMutation("byId:each", {}));
+      if (off) {
+        expect(bumps).toBeGreaterThanOrEqual(40);
+        expect(each).toBeGreaterThanOrEqual(100);
+      } else {
+        expect(bumps).toBeLessThanOrEqual(20);
+        expect(each).toBeLessThanOrEqual(25);
+      }
+      expect((await list(runtime)).map(([, n]) => n)).toEqual(Array.from({ length: 100 }, (_, n) => n + (n < 40 ? 6 : 0) + 6));
+    }, 20_000);
+  }
+
+  test("what a mutation gets by an id in its arguments is what a query finds, whatever the ones before it did", async () => {
+    const { runtime } = await start(() => createDriver(URL_!));
+    const other = await another(runtime, () => createDriver(URL_!));
+    let seed = 99;
+    const random = (n: number) => (seed = (seed * 48271) % 2147483647) % n;
+    const ids: string[] = [];
+    const results = new Map<string, number>();
+    for (let round = 0; round < 25; round++) {
+      while (ids.length < 12) ids.push((await runtime.runMutation("notes:add", { text: "x", n: 0 })) as string);
+      await Promise.all(
+        Array.from({ length: 24 }, async (_, i) => {
+          const args = { ids: Array.from({ length: 3 }, () => ids[random(ids.length)]!), steps: Array.from({ length: 1 + random(4) }, () => random(1000)), depth: 2 };
+          const said = await (i % 6 ? runtime : other).runMutation("byId:compare", args).then(() => "saved", (err: Error) => err.message);
+          results.set(said, (results.get(said) ?? 0) + 1);
+        }),
+      );
+      ids.splice(0, 2);
+    }
+    expect([...results.keys()].sort()).toEqual(["saved", "undone"]);
+  }, 60_000);
+
+  test("a document is as it was once the nested mutation that changed it is undone", async () => {
+    const { runtime } = await start(() => createDriver(URL_!));
+    const id = await runtime.runMutation("notes:add", { text: "x", n: 1 });
+    // The first loads it when it's asked for, the others before they run.
+    for (let i = 0; i < 3; i++) expect(await runtime.runMutation("byId:undone", { id, depth: 1 })).toEqual([1, [1, 100], 1]);
+    const together = await Promise.all(Array.from({ length: 10 }, (_, i) => runtime.runMutation(i % 2 ? "byId:undone" : "byId:bump", i % 2 ? { id, depth: 2 } : { id })));
+    expect(together.filter((_, i) => i % 2)).toEqual(Array.from({ length: 5 }, (_, i) => [i + 2, i + 2]));
+  });
+
+  test("one that refuses its caller does so as before, and an id that names nothing finds nothing", async () => {
+    const { runtime } = await start(() => createDriver(URL_!));
+    const id = (await runtime.runMutation("notes:add", { text: "mine", n: 7 })) as string;
+    const counter = await runtime.runMutation("counters:increment", {}).then(() => id.slice(0, 16) + "0000");
+    for (let i = 0; i < 6; i++) expect(await runtime.runMutation("byId:mine", { id, who: "owner" })).toBe(7);
+    const results = await Promise.allSettled([
+      ...Array.from({ length: 5 }, () => runtime.runMutation("byId:mine", { id, who: "somebody" })),
+      runtime.runMutation("byId:mine", { id: "00000000000000000000", who: "owner" }),
+      runtime.runMutation("byId:mine", { id: counter, who: "owner" }),
+      runtime.runMutation("byId:mine", { id, who: "owner" }),
+    ]);
+    expect(results.slice(0, 5).map((r) => (r as PromiseRejectedResult).reason.message)).toEqual(Array(5).fill("not yours"));
+    expect((results[7] as PromiseFulfilledResult<unknown>).value).toBe(7);
+    for (const r of results.slice(5, 7)) expect(r.status === "rejected" ? r.reason.message : r.value).toMatch(/nothing|id/i);
+  });
+
   test("they run in the order they were asked for", async () => {
     const { runtime } = await start(() => createDriver(URL_!));
     await Promise.all(Array.from({ length: 150 }, (_, n) => runtime.runMutation("notes:add", { text: "in order", n })));
@@ -264,7 +411,7 @@ describe.skipIf(!URL_)("postgres: writes share transactions", () => {
     const random = (n: number) => (seed = (seed * 48271) % 2147483647) % n;
     const steps = (depth: number): Step[] =>
       Array.from({ length: 1 + random(4) }, () => {
-        const ops = ["add", "add", "add", "bump", "drop", "read", "fail", "edit", "edit", "together", "byId", ...(depth ? ["nested", "swallow", "swallow"] : [])] as Step["op"][];
+        const ops = ["add", "add", "add", "bump", "drop", "read", "fail", "edit", "edit", "together", "byId", "each", ...(depth ? ["nested", "swallow", "swallow"] : [])] as Step["op"][];
         const op = ops[random(ops.length)]!;
         return { op, at: random(1000), ...(op === "nested" || op === "swallow" ? { steps: steps(depth - 1) } : {}) };
       });

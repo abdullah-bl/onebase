@@ -9,16 +9,20 @@ import { reasonOf, SLOW_MS, type CallSource } from "../../src/engine/calllog";
 import { functionPathSymbol } from "../../src/api";
 import { indexIdent, TableScope, validatesTable, type Catalog } from "../../src/engine/catalog";
 import { DatabaseImpl, readerView, wellFormed, type Doc, type ReadSet, type Write as Written } from "../../src/engine/database";
-import type { Exec } from "../../src/engine/driver";
-import { currentFunction, type FunctionFrame } from "../../src/engine/guard";
+import type { Exec, Row } from "../../src/engine/driver";
+import { alreadyFinished, currentFunction, type FunctionFrame } from "../../src/engine/guard";
 import { CallBudget } from "../../src/engine/limits";
 import { Turns } from "../../src/engine/turns";
 import type { RegisteredFunction, UserIdentity } from "../../src/server";
 import type { AsyncLocalStorage } from "./async_hooks";
 import { failure, PUT_OFF, READER, RUN, Tx, type HostDriver, type Write } from "./driver";
+import { type Held, inStoredOrder, MOST_TOLD } from "./held";
 import { counted, gather, lines as captured, merge, note, something, take } from "./log";
 import { native } from "./native";
+import { Searches } from "./searches";
 import { beginTurn, clearTimeout, later, type setTimeout } from "./tasks";
+import { searchOf } from "./windows";
+import type { Try } from "./writes";
 
 /** The clocks without onebase's guard, which only looks at what queries do. */
 const now = Date.now;
@@ -37,6 +41,8 @@ export type Host = {
   driver: HostDriver;
   /** Whether queries and mutations may go this way: only with SQLite. Actions may in any case. */
   short: boolean;
+  /** Whether the engine tries mutations of clients, with Postgres: see writes.ts. */
+  tries: boolean;
   scopes: AsyncLocalStorage<any>;
   running: Set<any>;
   done(scope: Scope, value: unknown, about?: object): void;
@@ -49,6 +55,8 @@ export type Host = {
   slow: Set<string>;
   /** Whether an action or HTTP route runs in this engine, and not on a thread of its own. */
   isHere(fn: object, scope: Scope): boolean;
+  /** The engine has run what it tried, or couldn't. */
+  tried(done: boolean): void;
   /** Whether the query that runs now won't run again if it takes too long. */
   last(is: boolean): void;
   /** With Postgres: a client begins to wait for a query, or no longer does. It isn't left to wait for long. */
@@ -76,8 +84,8 @@ export class Asked {
 
 // ---------- The code as it is now ----------
 
-/** One of the app's functions, and what's the same for all its calls. `inside`: clients can't call it. For HTTP routes see acts.ts. */
-export type Known = { name: string; type: "query" | "mutation" | "action" | "http"; inside: boolean; fn: RegisteredFunction; frame: FunctionFrame; budget: CallBudget | null };
+/** One of the app's functions, and what's the same for all its calls. `inside`: clients can't call it. `misses`: see tryMutation(). For HTTP routes see acts.ts. */
+export type Known = { name: string; type: "query" | "mutation" | "action" | "http"; inside: boolean; fn: RegisteredFunction; frame: FunctionFrame; budget: CallBudget | null; misses?: number };
 /** Tables whose queries the engine takes (engines/hot.c and hot.blood), by their numbers there. */
 let queried: { name: string; indexes: string[] }[] = [];
 let numbers = new Map<string, number>();
@@ -95,7 +103,7 @@ function readCode() {
   generation = runtime.codeGeneration;
   known = new Map();
   tables = new Map();
-  if (!host.short) return;
+  if (!host.short && !host.tries) return;
   hooked = [...runtime.mounts.values()].some((m) => m.hooks.length > 0);
   const catalog = runtime.catalog as Catalog | null;
   for (const [name, def] of Object.entries((catalog?.tables ?? {}) as Record<string, any>)) {
@@ -182,7 +190,7 @@ function learn(name: string): Known | null {
   const budget = fn.type === "action" ? null : new CallBudget(name, fn.type, runtime.callLimits);
   const k = { name, type: fn.type, inside: fn.visibility === "internal", fn, frame, budget };
   known.set(name, k);
-  if (host.short) {
+  if (host.short || host.tries) {
     const type = k.type === "query" ? 1 : k.type === "mutation" && !hooked ? 0 : 2;
     native.knows(k, name, fn, fn.handler, fn.args, !!fn.returns, fn.expectedMs ?? SLOW_MS[k.type], type, k.inside);
   }
@@ -788,7 +796,7 @@ const ran = {
 function letEngine() {
   const { driver, slow } = host;
   const { calls } = runtime;
-  driver.ran = ran;
+  if (host.short) driver.ran = ran;
   const database = (m: Mutation | Query) => (m.kind === "query" ? m.ctxDb : m.reader) as Local;
   const ofDb = (m: Mutation | Query, part: number) => (m.kind === "query" ? readerParts[WRITER[part] as "get"](m) : m.whole().db[WRITER[part]!]);
   // In the order of the names in call.c.
@@ -843,8 +851,13 @@ function letEngine() {
     (asked: Asked, value: unknown, later: boolean) => (later ? asked.later(() => native.fulfil(asked.promise, value, false)) : asked.answer(value, false)),
     // Each in a turn of its own: if that goes over a limit, only what it does is lost.
     () => later(proceed),
-  ]);
-  driver.earlier = earlier;
+    (done: boolean) => host.tried(done),
+    inStoredOrder,
+    ({ scope }: Call, value: unknown) => host.done(scope!, value),
+    (table: string) => trying!.db.query(table),
+    () => { throw alreadyFinished(); },
+  ], host.tries);
+  if (host.short) driver.earlier = earlier;
   // Whoever looks at the call log gets to see them.
   for (const name of ["recent", "metrics", "listen"] as const) {
     const look = calls[name].bind(calls);
@@ -868,12 +881,109 @@ export function setUp(by: Host) {
   host = by;
   runtime = by.runtime;
   ({ add } = runtime.calls);
-  if (!by.short) return;
+  if (!by.short && !by.tries) return;
   runtime.nextCreationTime = () => {
     const at = now();
     return (runtime.lastCreationTime = at > runtime.lastCreationTime ? at : runtime.lastCreationTime + 0.001);
   };
   letEngine();
+}
+
+// ---------- Mutations on Postgres: see attempt() in engines/call.c ----------
+
+/** After so many more calls that the engine couldn't run than it could, a mutation isn't tried any more, but for one call in so many. */
+const MISSES = 8;
+const LOOK_AGAIN = 64;
+
+/** Whether somebody here wants to hear of every write. */
+const listens = () => runtime.commitListeners.some((l: any) => !l.idle?.());
+
+/** App code may change its arguments, and may run again. */
+function copyOf(value: any): any {
+  if (typeof value !== "object" || !value) return value;
+  if (Array.isArray(value)) return value.map(copyOf);
+  const copy: any = {};
+  for (const key in value) {
+    if (key === "__proto__") Object.defineProperty(copy, key, { value: copyOf(value[key]), enumerable: true, configurable: true, writable: true });
+    else copy[key] = copyOf(value[key]);
+  }
+  return copy;
+}
+
+const searches = new Searches();
+export const forgetSearches = () => searches.forget();
+/** With what the engine's mutation searches: only what's here already. */
+let trying: { db: any } | null = null;
+function searchHere(k: Known, held: Held) {
+  const mine: { db: any } = { db: null };
+  trying = mine;
+  const all = (sql: string, params: unknown[] = []): Row[] => {
+    if (trying !== mine) throw alreadyFinished();
+    const search = searchOf(sql, params);
+    if (!search) return native.leave();
+    held.asked!.push([sql, params]);
+    return (!native.wrote(search.shape.table) && held.answer(sql, params)) || native.leave();
+  };
+  const tx: Exec = { all: async (sql, params) => all(sql, params), get: async (sql, params) => all(sql, params)[0] ?? null, run: async () => native.leave() };
+  Object.defineProperty(mine, "db", { configurable: true, get() {
+    const db = runtime.newDb(tx, { budget: Object.create(k.budget!) });
+    Object.defineProperty(mine, "db", { value: db });
+    return db;
+  } });
+}
+
+/** A client's mutation, for writes.ts. null: only onebase's own code can run it. `whole` has it do so. */
+export function mutationToTry(name: string, call: Call, whole: () => Promise<unknown>): Try | null {
+  if (!host.tries || host.slow.has(name) || listens()) return null;
+  const k = find(name, "mutation");
+  if (!k) return null;
+  k.misses ??= 0;
+  const args = call.args, user = call.who?.subject, early = searches.for(name, args, user);
+  const known = k.misses >= MISSES && k.misses++ % LOOK_AGAIN > 0;
+  if (known && !early.length) return null;
+  const at = now(), start = native.now(), scope = call.scope!;
+  const { id, who, from } = call;
+  return {
+    id,
+    message: {},
+    begin() {
+      return (this.message = { id, call: name, kind: "mutation", args: copyOf(call.args), who, from, scope } as any);
+    },
+    ahead: runtime.readAhead.for(name, args),
+    searches: early,
+    searched: (asked) => (early.length || asked.length) && searches.learn(name, args, user, early, asked),
+    known,
+    starts: (held) => searchHere(k, held),
+    whole,
+    tried(done) {
+      if (!done) k.misses!++;
+      else if (k.misses! > 0) k.misses = k.misses! >= MISSES ? 0 : k.misses! - 1;
+    },
+    failed(err) {
+      record(k, (from ?? "client") as CallSource, at, start, [], true, err);
+      host.failed(scope, err);
+    },
+    wrote: "",
+  };
+}
+
+/** What they wrote is saved. */
+export function answerTried(all: Try[]) {
+  native.cut();
+  const heard = listens() ? all.map((t) => t.wrote).filter(Boolean) : [];
+  runtime.stats.writes += native.answer();
+  for (const { message } of all) (message as unknown as { scope: Scope }).scope.over = true;
+  if (runtime.calls.listeners.size) tellCalls();
+  // Somebody has begun to listen since they ran.
+  for (const l of heard.length ? runtime.commitListeners.filter((l: any) => !l.idle?.()) : []) void l({ writes: JSON.parse(`[${heard.join()}]`) });
+}
+
+/** As onebase tells other servers of it: see broadcastMessages() in runtime.ts. */
+export function noticesOf(wrote: string, scheduled: boolean): string[] {
+  if (!wrote && !scheduled) return [];
+  const text = `{"o":"${runtime.instanceId}","w":[${wrote}]${scheduled ? ',"s":true' : ""}}`;
+  if (text.length * 3 <= MOST_TOLD || Buffer.byteLength(text) <= MOST_TOLD) return [text];
+  return runtime.broadcastMessages({ writes: JSON.parse(`[${wrote}]`), scheduled, direct: [], revoked: [] });
 }
 
 // For a function that an action calls. They return null if onebase has to do it.

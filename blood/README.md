@@ -140,7 +140,7 @@ Per second, 120 clients, the median of three rounds:
 | Read one and change it | 37,323 | **127,357** | 36,189 | **74,386** |
 | Change one field | 47,713 | **138,274** | 46,946 | **98,566** |
 
-That's 2.1 to 3.2 times as many on one core and 2.9 to 3.7 on two. In a larger database, 100 clients that each like any of 60,000 messages get 56,300 a second on one core and 96,500 on two. onebase does 23,600 and 22,400. Mutations that use more of `ctx` are [further down](#how-the-rest-of-ctx-got-faster). With Postgres, mutations still go through onebase's own code.
+That's 2.1 to 3.2 times as many on one core and 2.9 to 3.7 on two. In a larger database, 100 clients that each like any of 60,000 messages get 56,300 a second on one core and 96,500 on two. onebase does 23,600 and 22,400. Mutations that use more of `ctx` are [further down](#how-the-rest-of-ctx-got-faster). With Postgres the engine runs them too, [if what they need is there already](#writes-that-wait-together).
 
 When SQLite's log is full, all writes wait until the rest of it is in the database. That took about 20 ms each time and now takes about 6: the other thread copies until little is left and waits for the disk itself, and SQLite uses `fdatasync`.
 
@@ -282,7 +282,7 @@ Queries run in engines of their own (`reader.blood`), one for each core, but two
 
 A query goes to the engine that has the fewest. If an engine hasn't looked for messages for 20 ms, because a function computes, others get what it hadn't begun. Next to an endless query, 500 other reads took 23 ms at most, also on one core. With an endless one in every engine, other queries have to wait for the first to be stopped, 5 seconds at most; writes go on.
 
-On December 31, 2026, next to onebase 0.4.2, which saves many Postgres writes together since 0.4.0: reading one document is 1.4 times as fast as in onebase on two cores and reading ten by an index 2.4 times, inserting is level, and **changing one field is about six times slower** (1,599 a second, onebase 9,440). The older numbers in this part are from before that.
+On December 31, 2026, next to onebase 0.4.2, which saves many Postgres writes together since 0.4.0: reading one document is 1.4 times as fast as in onebase on two cores and reading ten by an index 2.4 times, and [writes 1.4 to 2 times](#writes-that-wait-together). On one core, reading one document is level. The older numbers in this part are from before that.
 
 Reads per second, 40 clients that each read another channel's last 50 messages, with Postgres on the same machine:
 
@@ -320,6 +320,25 @@ Sending took a transaction each, and each waited about 3 ms for the disk, one af
 - **What one turn of the engine asks leaves in one packet** (`postgres.blood`). Statements nobody waits for aren't confirmed one by one, and a statement's columns are only asked for once.
 
 Identical reads that arrive together run once.
+
+### Writes that wait together
+
+onebase 0.4.0 learned to save many Postgres writes in one transaction, and for a while changing one field was six times slower here. Mutations a second from 120 clients on December 31, 2026, next to onebase 0.4.2, the median of three rounds by turns:
+
+| | One core: onebase | Blood | Two cores: onebase | Blood |
+|---|---|---|---|---|
+| Insert a document | 12,099 | **18,002** | 12,600 | **17,029** |
+| Change one field | 8,047 | **15,143** | 8,400 | **16,366** |
+| Find one by an index and change it | 3,700 | **6,923** | 3,500 | **6,963** |
+| Insert four documents | 6,441 | **10,073** | 6,447 | **9,534** |
+
+Reads and SQLite are as fast as before. What does it:
+
+- **What the group needs is asked for at once** (`js/held.ts`): the documents of all waiting mutations, by the ids in their arguments, in one trip to the database. What they write is kept here until the end, and sent together.
+- **The engine runs a mutation in C, but only as a try** (`attempt` in `engines/call.c`). It reads what's here already and what those before it wrote. If it needs anything else, takes longer than 20 ms or does anything unusual, that was all for nothing: it has changed nothing, and runs again by onebase's own code, in its place in the queue.
+- **Searches are asked for early too** (`js/searches.ts`): each mutation's, going by what it searched for the last time with such arguments. When one of the group writes a document that belongs in another's result, the result is put right here (`js/windows.ts`). Where the database's order isn't certain, as with texts, it's asked again.
+
+**Few clients gain nothing.** With up to about ten at once both servers are level, from 40 on this one is ahead. One client on its own waits longer than with onebase: 2.2 ms instead of 1.9 for an insert, 2.6 instead of 2.0 for a change. The database takes equally long for both, but the connections have a thread of their own here, so each trip wakes two more threads. On one core that makes no difference.
 
 ### Small reads
 
@@ -508,6 +527,7 @@ Each of these makes the same calls to onebase and to this server and compares ev
 - [`compare/actions.ts`](compare/actions.ts), 159 answers: actions and HTTP routes, every kind of value they can get and give, URLs and headers, what they call, their errors and what they log. Once on threads of their own and once in the first engine, and on SQLite and Postgres. In the first engine a function, a symbol or an object of the app's own class may pass between functions, which threads refuse: those nine cases are left out there. Then endless and greedy ones next to other calls, also one that used to be quick and one that calls something endless. After 60,000 short ones memory is where it was. On SQLite also mutations side by side, one of which goes over a limit, and `kill -9` in the middle of many.
 - [`compare/bodies.ts`](compare/bodies.ts), 81 answers: large bodies for an app's own routes, with and without a length, read whole, bit by bit, halfway or not at all, sent back while they arrive, and clients that leave. Then memory, and how long others wait.
 - [`compare/platform.ts`](compare/platform.ts), 91 answers: scheduler, crons, HTTP routes, variables, `fetch`, timers, components, accounts over HTTP and sockets, files, `kill -9`, and a new schema.
+- [`compare/groups.ts`](compare/groups.ts): 25 kinds of mutations that search and change the same documents, called in bursts, against the same calls one by one on onebase. Every answer, the live queries and all tables have to be the same. Then two servers on one database, also onebase and Blood: no task taken twice, no number counted twice. On SQLite and Postgres.
 - [`compare/ranges.ts`](compare/ranges.ts): live queries that read a part of an index, which only run again if something is written there. 120 made-up ones at a time are followed while documents of every kind come, go and move, and after each write all are asked again and compared. In more than 50,000 rounds of writes on SQLite, 4,000 of them with deploys that change the indexes meanwhile, and 5,000 on Postgres with a second server, no answer was old. It also counts which run again for a write that concerns some of 240. Then 100 clients come at once, three times, half of them are cut off, and what the rest have is worked out from the documents.
 - [`compare/files.ts`](compare/files.ts), 363 answers: files in S3-compatible storage, here SeaweedFS, also in parts, 24 at once, and when it's down, silent or cut off halfway. 41 signed links are the same as those of Bun's own client. AWS and R2 themselves weren't tested.
 - [`compare/answers.ts`](compare/answers.ts), 42 answers: results around and far over the size from which they aren't copied, over HTTP and sockets, for clients that read slowly or leave halfway, and live ones that change meanwhile. On SQLite and Postgres.

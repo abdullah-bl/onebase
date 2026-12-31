@@ -107,7 +107,8 @@ export type Native = {
    * From now on the engine runs ordinary queries and mutations of clients itself: see engines/call.c. With what it needs for that, in the order there.
    * A `call` is such a query or mutation, for as long as nothing about it is out of the ordinary.
    */
-  runs(needs: unknown[]): void;
+  /** `tries`: the database is Postgres, and it only tries mutations. */
+  runs(needs: unknown[], tries: boolean): void;
   /** The code is another, with these tables: for each its name, its number, whether its documents can be written there, and what they have to be. */
   knows(none: null, generation: number, tables: unknown[]): void;
   /** One of its functions. `slow`: when it takes longer than that. `type`: 0, a mutation that can run there; 1, such a query; 2, any other. `inside`: no client can call it. */
@@ -116,6 +117,19 @@ export type Native = {
   impure(): boolean;
   /** Runs a query or mutation that an action calls, and tells its `asked`. false: it can't, and nothing has happened. */
   begin(call: object): 0 | 1 | 2;
+  /**
+   * With Postgres: tries a client's mutation with the documents that are here, a Map of what held.ts keeps. false: it can't. Otherwise a host hears in the
+   * same turn if it could. `look`: took() is to say which documents it asked for.
+   */
+  attempt(call: object, there: Map<string, unknown>, look: boolean): boolean;
+  /** What that has done: what it wrote as onebase tells other servers, the ids, and then for each change what it is, the id, the table, the creation time and the text. */
+  took(): [wrote: string, ids: string[] | undefined, ...changes: any[]];
+  /** Whether the one that's tried has written in this table, or is about to write something. */
+  wrote(table: string): boolean;
+  /** Stops the one that's tried: it needs something that isn't here. */
+  leave(): never;
+  /** Those that were tried since the last answer() weren't saved, and run again. */
+  dropped(): void;
   /** The mutation that it runs, if there's one, goes on in the script: something else wants to write. */
   rests(): void;
   /** What a mutation inside another still did is over: see closeInside() in fast.ts. */

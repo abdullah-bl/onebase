@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { checkDatabase, type Finding } from "../src/doctor";
 import { applySchema } from "../src/engine/database";
-import { LibsqlDriver, MysqlDriver, openSqliteReader, SqliteDriver } from "../src/engine/driver";
+import { defaultMmapSize, LibsqlDriver, MysqlDriver, openSqliteReader, SqliteDriver } from "../src/engine/driver";
 import { Runtime } from "../src/engine/runtime";
 import { defineSchema, defineTable, mutation, query } from "../src/server";
 import { v } from "../src/values";
@@ -348,18 +348,26 @@ describe("sqlite memory-mapped reads", () => {
     }
   }
 
-  test("the writer, the reader and query-worker readers map 256 MB by default", async () => {
+  test("the writer, the reader and query-worker readers map the default for this machine's memory", async () => {
+    const size = defaultMmapSize();
+    expect(size).toBeGreaterThan(0);
     await withDriver(undefined, async (driver, path) => {
-      expect(mmapSize(driver.writer)).toBe(256 * 2 ** 20);
-      expect(mmapSize(driver.reader)).toBe(256 * 2 ** 20);
+      expect(mmapSize(driver.writer)).toBe(size);
+      expect(mmapSize(driver.reader)).toBe(size);
       // Query workers, and the reader optimize() reopens, both come from openSqliteReader().
       const worker = openSqliteReader(path);
       try {
-        expect(mmapSize(worker)).toBe(256 * 2 ** 20);
+        expect(mmapSize(worker)).toBe(size);
       } finally {
         worker.close();
       }
     });
+  });
+
+  test("the default is 256 MB, and an eighth of the memory where there's little", () => {
+    const mb = (limit: number) => defaultMmapSize(limit * 2 ** 20) / 2 ** 20;
+    expect([65_536, 1024, 960, 769].map(mb)).toEqual([256, 256, 256, 256]);
+    expect([768, 512, 256].map(mb)).toEqual([96, 64, 32]);
   });
 
   test("ONEBASE_SQLITE_MMAP_MB sets the size, and 0 turns it off", async () => {

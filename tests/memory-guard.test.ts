@@ -4,9 +4,10 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import net from "node:net";
-import { tmpdir } from "node:os";
+import { tmpdir, totalmem } from "node:os";
 import { join } from "node:path";
 import { startApp } from "../src/app";
+import { memoryLimit } from "../src/engine/driver";
 import { memoryGauge, memoryStatFile } from "../src/engine/memory";
 import { defineSchema, defineTable, mutation, query } from "../src/server";
 import { v } from "../src/values";
@@ -278,4 +279,12 @@ test("the gauge reads the nearest cgroup limit, without the file cache", () => {
   expect(memoryStatFile(cgroup, self)).toBe(join(cgroup, "system.slice/onebase.service/memory.stat"));
   expect(memoryStatFile(join(root, "missing"), self)).toBeNull();
   expect(memoryStatFile(cgroup, join(root, "missing"))).toBeNull();
+});
+
+test("the server may use the machine's memory, or less where a limit is set", () => {
+  const gauge = (limit: number) => () => ({ used: 1, limit });
+  expect(memoryLimit(null)).toBe(totalmem()); // no limit, or not Linux
+  expect(memoryLimit(() => null)).toBe(totalmem()); // one that was lifted
+  expect(memoryLimit(gauge(64 * MB))).toBe(64 * MB);
+  expect(memoryLimit(gauge(totalmem() * 2))).toBe(totalmem()); // more than there is
 });

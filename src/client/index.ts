@@ -121,6 +121,13 @@ export type ClientOptions = {
    */
   keepQueriesMs?: number;
   /**
+   * In a browser, the client remembers which queries a page used when it opened, and asks for them
+   * right behind the sign-in the next time, instead of one step after another (default true). It
+   * keeps function names and arguments next to the session token (`authStorage`), never results,
+   * and leaves out queries whose arguments could be text someone typed. Forgotten on sign-out.
+   */
+  rememberQueries?: boolean;
+  /**
    * Offline support (default off): the newest query results are cached and served stale while
    * disconnected (and after a reload), and mutations made while disconnected are queued and sent
    * in order once the connection returns. Set to true for localStorage, or pass options.
@@ -312,6 +319,58 @@ const KEEP = {
   changes: 2,
 };
 
+/** Remembering the queries a page uses when it opens (see askEarly()). */
+const REMEMBER = {
+  /** The ones in use this long after it connected. */
+  learnMs: 3_000,
+  /** One asked for early ends after this long, unless something uses it by then. */
+  waitMs: 10_000,
+  /** At most this many pages, queries on each, and characters of one's arguments and of everything. */
+  pages: 20,
+  queries: 30,
+  args: 300,
+  total: 16_000,
+};
+
+/** A query a page used, and whether to ask for it the next time. */
+type Remembered = [path: string, args: unknown, ask: 0 | 1];
+/** By user ("" when signed out), then by page (fingerprints of both), the page learned last at the end. */
+type RememberedPages = Record<string, Record<string, Remembered[]>>;
+
+/** What a page used the last time. Storage can hold anything: what isn't a query is left out. */
+const usedOn = (all: RememberedPages, user: string, page: string): Remembered[] => {
+  const queries: unknown = all[user]?.[page];
+  return Array.isArray(queries) ? queries.filter((q) => Array.isArray(q) && typeof q[0] === "string" && isRecord(q[1])) : [];
+};
+
+/** Tells things apart without keeping them. */
+const fingerprint = (text: string) => checksum(text).toString(36) + checksum(`~${text}`).toString(36);
+
+/** The user a JWT stands for: the same from one of their tokens to the next. Null for any other token. */
+function tokenUser(token: string): string | null {
+  try {
+    const { iss, sub } = JSON.parse(atob(token.split(".")[1]!.replace(/-/g, "+").replace(/_/g, "/"))) as { iss?: unknown; sub?: unknown };
+    return typeof sub === "string" ? JSON.stringify([iss, sub]) : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Arguments with these names can hold a secret, or what someone typed. */
+const SECRET = /pass|secret|token|code|key|pin|otp/i;
+const TYPED = /search|query|text|term|title|name|mail|phone|address|cursor|^q$/i;
+const ID = /^(?=.*\d)([0-9a-z]{20}|[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12})$/;
+
+/** Whether arguments may be written to storage: ids, numbers, flags and short words like "open", nothing else. */
+function storable(value: unknown, name = ""): boolean {
+  if (value === null || value === undefined || typeof value === "boolean") return true;
+  if (SECRET.test(name)) return false;
+  if (typeof value === "string") return ID.test(value) || (!TYPED.test(name) && /^[\w.:-]{0,32}$/.test(value) && !/\d{6}/.test(value));
+  if (typeof value === "number") return Math.abs(value) < 1e6;
+  if (Array.isArray(value)) return value.every((v) => storable(v, name));
+  return isRecord(value) && Object.entries(value).every(([k, v]) => /^\w{1,40}$/.test(k) && storable(v, k));
+}
+
 /** About how many bytes a result takes, counting only until it's more than `limit`. */
 function roughSize(value: unknown, limit: number): number {
   const todo = [value];
@@ -377,6 +436,14 @@ export class OnebaseClient {
   private readonly kept = new Map<string, { size: number; end: () => void }>();
   /** Results from before the server's last word on who is asking: perhaps another user's, so never kept. */
   private readonly earlier = new WeakSet<QueryResult>();
+  /** While this page is opening: the queries used so far. */
+  private opening: { page: string; used: Map<string, Sub> } | null = null;
+  /** Who the remembered queries are for: a fingerprint, "" when signed out, null when not known yet. */
+  private pagesUser: string | null = null;
+  private learnTimer: ReturnType<typeof setTimeout> | undefined;
+  /** Queries asked for early that nothing uses yet, by key: ends one. */
+  private readonly early = new Map<string, () => void>();
+  private readonly pagesKey: string;
   private readonly url: string;
   private readonly WS: typeof WebSocket;
 
@@ -387,6 +454,7 @@ export class OnebaseClient {
     this.keepMs = opts.keepQueriesMs ?? 10_000;
     this.storage = opts.authStorage !== undefined ? opts.authStorage : defaultStorage();
     this.storageKey = `onebase:auth:${this.httpUrl}`;
+    this.pagesKey = `onebase:pages:${this.httpUrl}`;
     if (opts.offline) {
       const o = opts.offline === true ? {} : opts.offline;
       const storage = o.storage !== undefined ? o.storage : defaultStorage();
@@ -402,6 +470,9 @@ export class OnebaseClient {
       this._authState = { isLoading: true, isAuthenticated: false, error: null };
     }
     void this.completeRedirect();
+    if (opts.rememberQueries !== false && this.storage && browserLocation && browserEvents.document) {
+      this.opening = { page: fingerprint(browserLocation.href), used: new Map() };
+    }
     this.connect();
     browserEvents.addEventListener?.("online", this.onOnline);
     browserEvents.document?.addEventListener?.("visibilitychange", this.onVisible);
@@ -535,6 +606,7 @@ export class OnebaseClient {
     // already signed in, e.g. a refreshed token on reconnect, so the UI doesn't flash).
     if (token === null) this.updateAuth({ isLoading: this.exchanging, isAuthenticated: false });
     else if (!this._authState.isAuthenticated) this.updateAuth({ isLoading: true });
+    this.askEarly(token);
     for (const sub of this.subs.values()) {
       if (!sub.sent) {
         this.sendSub(sub);
@@ -548,6 +620,99 @@ export class OnebaseClient {
     }
     this.ready = true;
     if (this._state !== "open") this.setState("open");
+  }
+
+  // ---- The queries this page used the last time it was opened ----
+
+  /**
+   * A page often finds out step by step what it needs: first who is signed in, then a list, then
+   * the details of an entry. What it used last time is asked for right behind the token, as the
+   * live queries they will be: whoever uses one finds it there or on its way. The server answers
+   * them like any other, after checking the token.
+   */
+  private askEarly(token: string | null) {
+    const who = token === null || this.fetchToken === this.sessionFetcher ? token : tokenUser(token);
+    const user = who === null ? "" : fingerprint(who);
+    if (user === this.pagesUser) return; // reconnected
+    const all = this.readPages();
+    // Someone else than before, or than the last time: nothing of theirs is asked for or kept.
+    if (this.pagesUser || (user && Object.keys(all).some((other) => other && other !== user))) this.forgetPages();
+    this.endEarly();
+    clearTimeout(this.learnTimer);
+    this.pagesUser = user;
+    if (token !== null && !user) this.opening = null; // can't be told from the next one
+    if (!this.opening) return;
+    this.learnTimer = setTimeout(() => this.learn(), REMEMBER.learnMs);
+    for (const [path, args, ask] of usedOn(all, user, this.opening.page)) {
+      const key = subKey(path, args);
+      if (!ask || this.subs.has(key)) continue;
+      const stop = this.listen(path, args, () => {});
+      const end = () => {
+        clearTimeout(timer);
+        this.early.delete(key);
+        stop();
+      };
+      const timer = setTimeout(end, REMEMBER.waitMs);
+      this.early.set(key, end);
+    }
+  }
+
+  private endEarly() {
+    for (const end of [...this.early.values()]) end();
+  }
+
+  /**
+   * The page has opened: notes what it uses. A query that had other arguments the last time (the time
+   * of day, say) isn't asked for until they're the same twice in a row, so it's guessed wrong once at most.
+   */
+  private learn() {
+    const { opening, pagesUser: user } = this;
+    this.opening = null;
+    if (!opening || user === null || (user && !this._authState.isAuthenticated)) return;
+    const { page } = opening;
+    const all = this.readPages();
+    const before = usedOn(all, user, page);
+    const queries: Remembered[] = [];
+    for (const [key, sub] of opening.used) {
+      if (queries.length === REMEMBER.queries) break;
+      if (this.subs.get(key) !== sub || this.kept.has(key) || !sub.server?.ok) continue; // left again, or failed
+      if (!storable(sub.args) || JSON.stringify(sub.args).length > REMEMBER.args) continue;
+      const last = before.filter(([path]) => path === sub.path);
+      queries.push([sub.path, sub.args, !last.length || last.some(([path, args]) => subKey(path, args) === key) ? 1 : 0]);
+    }
+    const pages = { ...all[user] };
+    delete pages[page];
+    if (queries.length) pages[page] = queries;
+    // Of signed-in users, only the one who is.
+    const next: RememberedPages = { "": all[""] ?? {}, [user]: pages };
+    let text = JSON.stringify(next);
+    // Room is made by dropping the pages learned longest ago.
+    for (const name of Object.keys(pages)) {
+      if (Object.keys(pages).length <= REMEMBER.pages && text.length <= REMEMBER.total) break;
+      delete pages[name];
+      text = JSON.stringify(next);
+    }
+    if (text.length > REMEMBER.total) text = JSON.stringify({ [user]: pages });
+    if (text !== JSON.stringify(all)) this.writeStorage(this.pagesKey, text); // full, or not allowed: the page opens step by step
+  }
+
+  private readPages(): RememberedPages {
+    try {
+      const all = JSON.parse(this.readStorage(this.pagesKey) ?? "{}");
+      return isRecord(all) ? all : {};
+    } catch {
+      return {};
+    }
+  }
+
+  /** Signed out, or someone else: nothing of the last user stays behind. What pages use when signed out may. */
+  private forgetPages() {
+    this.endEarly();
+    if (this.pagesUser) this.opening = null;
+    const { "": open, ...users } = this.readPages();
+    if (!Object.keys(users).length) return;
+    if (open && Object.keys(open).length) this.writeStorage(this.pagesKey, JSON.stringify({ "": open }));
+    else this.removeStorage(this.pagesKey);
   }
 
   /**
@@ -603,6 +768,7 @@ export class OnebaseClient {
       }, 1000);
       return this.updateAuth({ isLoading: true, isAuthenticated: false });
     }
+    if (msg.ended !== false) this.forgetPages();
     // Rejected, or signed out from elsewhere. A built-in session that ended is forgotten.
     if (this.fetchToken === this.sessionFetcher) {
       this.forgetSession();
@@ -686,6 +852,7 @@ export class OnebaseClient {
   }
 
   private forgetSession() {
+    this.forgetPages();
     this.sessionToken = null;
     this.removeStorage(this.storageKey);
   }
@@ -1077,6 +1244,8 @@ export class OnebaseClient {
   /** Sets a token (or a function returning one) sent with every request; re-runs subscriptions as that user. */
   setAuth(token: string | TokenFetcher | null) {
     this.endKept();
+    this.endEarly();
+    if (token === null) this.forgetPages();
     this.fetchToken = token === null ? null : typeof token === "function" ? token : () => token;
     this.authSubject = undefined; // unknown until the server answers for this token
     // Not connected yet: the next connection authenticates first anyway.
@@ -1159,6 +1328,14 @@ export class OnebaseClient {
 
   /** Like subscribe(), but also called with null when an optimistic update shows the query as loading. */
   watch(query: FunctionLike, args: unknown, listener: Watcher): () => void {
+    const key = subKey(getFunctionName(query), args);
+    const stop = this.listen(query, args, listener);
+    this.early.get(key)?.(); // in use now
+    this.opening?.used.set(key, this.subs.get(key)!);
+    return stop;
+  }
+
+  private listen(query: FunctionLike, args: unknown, listener: Watcher): () => void {
     const path = getFunctionName(query);
     const key = subKey(path, args);
     let sub = this.subs.get(key);
@@ -1212,7 +1389,7 @@ export class OnebaseClient {
     const size = roughSize(sub.server.value, KEEP.size);
     if (size > KEEP.size) return no;
     let told = 0; // the result it has now comes first
-    const stop = this.watch(query, args, (r) => {
+    const stop = this.listen(query, args, (r) => {
       if ((r && !r.ok) || ++told > KEEP.changes + 1) end();
     });
     const end = () => {
@@ -1289,6 +1466,8 @@ export class OnebaseClient {
   close() {
     this.closed = true;
     this.endKept();
+    this.endEarly();
+    clearTimeout(this.learnTimer);
     clearTimeout(this.silenceTimer);
     browserEvents.removeEventListener?.("online", this.onOnline);
     browserEvents.document?.removeEventListener?.("visibilitychange", this.onVisible);

@@ -16,7 +16,8 @@ const app = {
   modules: {
     m: {
       later: mutation({ args: { n: v.number() }, handler: (ctx, { n }) => ctx.scheduler.runAfter(0, "m:run" as any, { n }) }),
-      run: internalMutation({ args: { n: v.number() }, handler: (ctx, { n }) => ctx.db.insert("ran", { n }) }),
+      // Not a quick one: those aren't taken from the queue on Postgres (see direct-jobs.test.ts).
+      run: internalMutation({ args: { n: v.number() }, expectedMs: 1000, handler: (ctx, { n }) => ctx.db.insert("ran", { n }) }),
     },
   },
 };

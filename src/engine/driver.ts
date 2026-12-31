@@ -58,6 +58,8 @@ export interface Driver {
    * it, so callers may queue the next write before the last one commits.
    */
   readonly pipelined?: boolean;
+  /** True when it's worth running a due job without claiming it first: see Scheduler.reserve. */
+  readonly directJobs?: boolean;
   init(): Promise<void>;
   /** Runs `fn` on a consistent read-only snapshot. */
   read<T>(fn: (tx: Exec) => Promise<T>): Promise<T>;
@@ -1453,6 +1455,7 @@ export class PostgresDriver implements Driver {
   /** $ONEBASE_READ_AHEAD=off: a mutation's documents are loaded when it asks for them, and no sooner. */
   readonly readsAhead: boolean = this.sharing && !["0", "false", "no", "off"].includes(process.env.ONEBASE_READ_AHEAD?.toLowerCase() ?? "");
   readonly pipelined: boolean = this.sharing && !((envNumber("ONEBASE_WRITE_CONCURRENCY") ?? 1) >= 2);
+  readonly directJobs: boolean = this.pipelined;
   private readonly sql: InstanceType<typeof Bun.SQL>;
   /** Shared by all writes, also those that run side by side. */
   private readonly rest = { until: 0, older: 0 };

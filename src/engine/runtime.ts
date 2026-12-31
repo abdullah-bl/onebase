@@ -2078,7 +2078,7 @@ export class Runtime {
     const meta = await this.withReader((tx) => this.files.metadata(tx, id));
     if (!meta) return null;
     if (meta.sha256 && request.headers.get("If-None-Match") === `"${meta.sha256}"`) return new Response(null, { status: 304 });
-    return this.files.backend.serve(id, meta);
+    return this.files.backend.serve(id, meta, request);
   }
 
   /** A component sees the caller's identity only when mounted with `auth: true`. */

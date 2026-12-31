@@ -68,6 +68,7 @@ Each flag can also be set with an environment variable, which can come from a [.
 | | |
 |---|---|
 | `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `S3_ENDPOINT`, `S3_REGION` | S3 credentials for `--files` and `--backup` (`AWS_*` equivalents also work) |
+| `ONEBASE_FILE_LINK_HOURS` | With files in S3, for how many hours everyone gets the same link to a file, so that browsers find it in their cache (default `12`, at most `167`; `0` for a new link each time). A link works for up to an hour longer than that. See [Links to the bucket](./file-storage.md#links-to-the-bucket). |
 | `TURSO_AUTH_TOKEN` / `LIBSQL_AUTH_TOKEN` | Token for `--db libsql://…` |
 | `ONEBASE_ADMIN_KEY` | Dashboard and deploy key (default: generated into `<data>/admin.key`) |
 | `ONEBASE_DEPLOY_URL`, `ONEBASE_DEPLOY_KEY` | `deploy` and `env`: the server, and its admin key. Keep them in `.env.local`. |

@@ -9,7 +9,7 @@ import type { UserIdentity } from "../server";
 import { validate, type AnyValidator } from "../values";
 import { OnebaseError, type DatabaseImpl } from "./database";
 import { newId } from "./dialect";
-import type { Exec } from "./driver";
+import type { Exec, Row } from "./driver";
 import type { AuthConfig } from "./jwt";
 import type { Runtime } from "./runtime";
 
@@ -210,12 +210,12 @@ export class AuthService {
   /** The identity for a session token; throws if it's expired, signed out or its user is gone. */
   async identifySession(token: string): Promise<UserIdentity> {
     // After a restart thousands of clients come back at once, each with its session.
-    const { row, user } = await this.runtime.adminReadShared("auth sessions", async (db, tx) => {
-      const row = await tx.get("SELECT id, user_id, expires, last_used FROM _auth_sessions WHERE token_hash = ?", [sha256(token)]);
-      return { row, user: row && Number(row.expires) >= Date.now() ? await db.get(row.user_id) : null };
-    });
+    const found = await this.runtime.adminReadShared("auth sessions", (db) =>
+      db.rowAndUser("_auth_sessions", ["id", "user_id", "expires", "last_used"], "token_hash = ?", [sha256(token)]),
+    );
     const now = Date.now();
-    if (!row || Number(row.expires) < now) throw new AuthError("Your session has expired or you were signed out. Sign in again.", 401);
+    if (!found || Number(found.row.expires) < now) throw new AuthError("Your session has expired or you were signed out. Sign in again.", 401);
+    const { row, user } = found;
     if (!user) {
       await this.runtime.withWriter((tx) => tx.run("DELETE FROM _auth_sessions WHERE user_id = ?", [row.user_id]));
       throw new AuthError("This account no longer exists.", 401);
@@ -397,31 +397,31 @@ export class AuthService {
 
   /** The user behind an email's password account, or null. */
   private async passwordUser(email: string): Promise<{ user: Record<string, any>; secret: string } | null> {
-    const account = await this.runtime.withReader((tx) =>
-      tx.get("SELECT user_id, secret FROM _auth_accounts WHERE provider = 'password' AND account_id = ?", [email]),
-    );
-    const user = account ? await this.runtime.adminRead((db) => db.get(account.user_id)) : null;
-    return user ? { user, secret: account!.secret } : null;
+    const found = await this.runtime.adminRead((db) => db.rowAndUser("_auth_accounts", ["user_id", "secret"], "provider = 'password' AND account_id = ?", [email]));
+    return found?.user ? { user: found.user, secret: found.row.secret } : null;
   }
 
   private async passwordSignIn(method: PasswordMethod, email: string, password: string, client: string): Promise<SignInResult> {
     // Wrong passwords are counted per email and network, so nobody can lock someone else out by
     // guessing at their address from elsewhere.
     const key = `password:${email}|${client}`;
-    await this.countAttempt(key, MAX_FAILURES, "failed sign-in attempts");
     // And per email across every network, so many addresses don't buy unlimited guesses.
-    await this.countAttempt(`password:${email}`, MAX_EMAIL_FAILURES, "failed sign-in attempts");
+    await this.countAttempts([[key, MAX_FAILURES], [`password:${email}`, MAX_EMAIL_FAILURES]], "failed sign-in attempts");
     const found = await this.passwordUser(email);
     // Verify against a dummy hash for unknown emails, so timing doesn't reveal which emails have accounts.
     const valid = found ? await hashing.run(() => Bun.password.verify(password, found.secret)) : (await hashing.run(async () => Bun.password.verify(password, await this.dummy())), false);
     if (!valid) throw new AuthError("Invalid email or password.", 401);
-    await this.runtime.withWriter((tx) => tx.run("DELETE FROM _auth_attempts WHERE \"key\" = ?", [key]));
     const user = found!.user;
+    const forget = (tx: Exec) => tx.run("DELETE FROM _auth_attempts WHERE \"key\" = ?", [key]);
     if (method.verifyEmail && typeof user.emailVerificationTime !== "number") {
+      await this.runtime.withWriter(forget);
       await this.sendEmailCode(method, email, "verify", client, false, found!.secret);
       return { codeSent: true };
     }
-    return this.runtime.withWriter(async (tx) => ({ userId: user._id, token: await this.createSession(tx, user._id) }));
+    return this.runtime.withWriter(async (tx) => {
+      await forget(tx);
+      return { userId: user._id, token: await this.createSession(tx, user._id) };
+    });
   }
 
   private async signUp(method: PasswordMethod, email: string, password: string, params: Record<string, unknown>, client: string): Promise<SignInResult> {
@@ -984,33 +984,56 @@ export class AuthService {
    * within the hour. Counting first, in one write, means parallel requests can't all slip under the
    * limit. A success clears the count.
    */
-  private async countAttempt(key: string, max: number, what: string) {
+  private countAttempt(key: string, max: number, what: string) {
+    return this.countAttempts([[key, max]], what);
+  }
+
+  /** countAttempt() for several keys, in one transaction. One over its limit isn't counted for the keys after it. */
+  private async countAttempts(limits: [key: string, max: number][], what: string) {
     const now = Date.now();
-    const { count, start } = await this.bump(key);
-    if (count > max) {
-      const minutes = Math.max(1, Math.ceil((start + FAILURE_WINDOW - now) / 60_000));
+    const over = await this.runtime.withWriter(async (tx) => {
+      const rows = await Promise.all(limits.map(([key]) => this.attempts(tx, key)));
+      let begun = false;
+      for (const [i, [key, max]] of limits.entries()) {
+        const { count, start } = await this.bumpIn(tx, key, rows[i]!);
+        if (count > max) return { start }; // returned, not thrown: the count has to be saved
+        begun ||= count === 1;
+      }
+      // Not sooner: it may delete rows that are changed above.
+      if (begun && Math.random() < AuthService.cleanupChance) await this.cleanup(tx);
+    });
+    if (over) {
+      const minutes = Math.max(1, Math.ceil((over.start + FAILURE_WINDOW - now) / 60_000));
       throw new AuthError(`Too many ${what}. Try again in ${minutes} minute${minutes === 1 ? "" : "s"}.`, 429);
     }
   }
 
+  private attempts(tx: Exec, key: string) {
+    return tx.get("SELECT count, window_start FROM _auth_attempts WHERE \"key\" = ?", [key]);
+  }
+
   /** Adds one to `key`'s count for the current hour-long window and returns the count. */
-  private async bump(key: string): Promise<{ count: number; start: number }> {
-    const now = Date.now();
+  private bump(key: string): Promise<{ count: number; start: number }> {
     return this.runtime.withWriter(async (tx) => {
-      const row = await tx.get("SELECT count, window_start FROM _auth_attempts WHERE \"key\" = ?", [key]);
-      if (!row) {
-        await tx.run("INSERT INTO _auth_attempts (\"key\", count, window_start) VALUES (?, 1, ?)", [key, now]);
-        if (Math.random() < AuthService.cleanupChance) await this.cleanup(tx);
-        return { count: 1, start: now };
-      }
-      if (Number(row.window_start) < now - FAILURE_WINDOW) {
-        await tx.run("UPDATE _auth_attempts SET count = 1, window_start = ? WHERE \"key\" = ?", [now, key]);
-        if (Math.random() < AuthService.cleanupChance) await this.cleanup(tx);
-        return { count: 1, start: now };
-      }
-      await tx.run("UPDATE _auth_attempts SET count = count + 1 WHERE \"key\" = ?", [key]);
-      return { count: Number(row.count) + 1, start: Number(row.window_start) };
+      const counted = await this.bumpIn(tx, key, await this.attempts(tx, key));
+      if (counted.count === 1 && Math.random() < AuthService.cleanupChance) await this.cleanup(tx);
+      return counted;
     });
+  }
+
+  /** bump() in a transaction that has read `row`, the attempts so far. */
+  private async bumpIn(tx: Exec, key: string, row: Row | null): Promise<{ count: number; start: number }> {
+    const now = Date.now();
+    if (!row) {
+      await tx.run("INSERT INTO _auth_attempts (\"key\", count, window_start) VALUES (?, 1, ?)", [key, now]);
+      return { count: 1, start: now };
+    }
+    if (Number(row.window_start) < now - FAILURE_WINDOW) {
+      await tx.run("UPDATE _auth_attempts SET count = 1, window_start = ? WHERE \"key\" = ?", [now, key]);
+      return { count: 1, start: now };
+    }
+    await tx.run("UPDATE _auth_attempts SET count = count + 1 WHERE \"key\" = ?", [key]);
+    return { count: Number(row.count) + 1, start: Number(row.window_start) };
   }
 
   // ---- OAuth ----

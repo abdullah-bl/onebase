@@ -1561,7 +1561,10 @@ export class DatabaseImpl {
 
   private async loadRaw(id: string): Promise<{ table: string; doc: Doc } | null> {
     const row = await this.tx.get("SELECT id, tbl, ct, doc FROM documents WHERE id = ?", [id]);
-    if (!row) return null;
+    return row && this.rawOf(row);
+  }
+
+  private rawOf(row: Row): { table: string; doc: Doc } {
     return { table: row.tbl, doc: { _id: row.id, _creationTime: Number(row.ct), ...this.dialect.parseDoc(row.doc) } };
   }
 
@@ -1596,8 +1599,28 @@ export class DatabaseImpl {
     const raw = await this.loadRaw(docId);
     this.budget?.read(raw ? 1 : 0);
     if (raw && table && raw.table !== table) throw new OnebaseError(`db.get("${args[0]}", id): "${docId}" is a "${raw.table}" document.`);
-    // Another component's (or the app's) documents don't exist as far as this scope is concerned.
+    return this.owned(raw);
+  }
+
+  /** Another component's (or the app's) documents don't exist as far as this scope is concerned. */
+  private owned(raw: { table: string; doc: Doc } | null): Doc | null {
     return raw && this.scope.owns(raw.table) ? raw.doc : null;
+  }
+
+  /**
+   * For built-in auth: a row of `table`, and the user it belongs to as get() gives it, or null.
+   * On Postgres that's one trip to the database instead of two.
+   */
+  async rowAndUser(table: "_auth_sessions" | "_auth_accounts", columns: string[], where: string, params: unknown[]): Promise<{ row: Row; user: Doc | null } | null> {
+    if (this.dialect.name !== "postgres") {
+      const row = await this.tx.get(`SELECT ${columns.join(", ")} FROM ${table} WHERE ${where}`, params);
+      return row && { row, user: await this.get(row.user_id) };
+    }
+    const row = await this.tx.get(
+      `SELECT a.*, d.id AS doc_id, d.tbl, d.ct, d.doc FROM (SELECT ${columns.join(", ")} FROM ${table} WHERE ${where}) a LEFT JOIN documents d ON d.id = a.user_id`,
+      params,
+    );
+    return row && { row, user: this.owned(row.doc_id === null ? null : this.rawOf({ ...row, id: row.doc_id })) };
   }
 
   query(table: unknown) {

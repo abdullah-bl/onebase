@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { startApp } from "../src/app";
 import { emailCode, oauth, password } from "../src/auth";
 import { OnebaseClient, type AuthStorage } from "../src/client/index";
-import { AuthService, sha256 } from "../src/engine/auth";
+import { AuthService, identityFor, sha256 } from "../src/engine/auth";
 import { createDriver } from "../src/engine/driver";
 import { Runtime } from "../src/engine/runtime";
 import { action, authTables, defineSchema, defineTable, getAuthUserId, mutation, query } from "../src/server";
@@ -475,6 +475,53 @@ for (const DB of DATABASES) describe(`${DB.name}: built-in auth`, () => {
     await app.runtime.runMutation("auth:deleteUser", { id: other.userId });
     expect((await ask("auth:whoami", other.token)).error).toContain("signed out");
     expect((await signUp("deleted@example.com")).status).toBe(200); // the email is free again
+  });
+
+  test("a session is what it is in the tables: valid, expired, ended, or without its user", async () => {
+    const { runtime } = app;
+    const auth = runtime.auth!;
+    /** As two reads, one after the other. */
+    const expected = async (token: string) => {
+      const row = await runtime.withReader((tx) => tx.get("SELECT id, user_id, expires FROM _auth_sessions WHERE token_hash = ?", [sha256(token)]));
+      if (!row || Number(row.expires) < Date.now()) return "Your session has expired or you were signed out. Sign in again.";
+      const user = await runtime.adminRead((db) => db.get(row.user_id));
+      return user ? identityFor(user, row.id) : "This account no longer exists.";
+    };
+    const users: { token: string; userId: string }[] = [];
+    for (let i = 0; i < 4; i++) users.push((await signUp(`many${i}@example.com`, "correct horse", i % 2 ? { name: `Many ${i}` } : {})).body);
+    const tokens = [users[0]!.token, "ob_s_nobody"];
+    for (const { userId } of users) for (let i = 0; i < 6; i++) tokens.push(await auth.sessionFor(userId));
+    const gone = users[3]!.userId;
+    const seen = new Set<string>();
+    for (let round = 0; round < 12; round++) {
+      const token = tokens[(round * 7) % tokens.length]!;
+      if (round % 3 === 0) await runtime.withWriter((tx) => tx.run("UPDATE _auth_sessions SET expires = ? WHERE token_hash = ?", [Date.now() - 1, sha256(token)]));
+      if (round % 3 === 1) await post("signout", {}, token);
+      if (round === 6) await runtime.withWriter((tx) => tx.run("DELETE FROM documents WHERE id = ?", [gone])); // its sessions are still there
+      if (round === 8) await runtime.withWriter((tx) => tx.run("UPDATE documents SET tbl = ? WHERE id = ?", ["elsewhere", users[2]!.userId]));
+      for (const t of tokens) {
+        const now = await expected(t); // each time: the first that finds no user ends all the sessions of it
+        const got = await auth.identifySession(t).catch((err: Error) => err.message);
+        expect(got).toEqual(now);
+        seen.add(typeof got === "string" ? got.slice(0, 12) : "signed in");
+      }
+    }
+    expect([...seen].sort()).toEqual(["This account", "Your session", "signed in"]);
+    // Ended at the same moment: it's still that user, or signed out, and nothing else.
+    for (let round = 0; round < 10; round++) {
+      const token = await auth.sessionFor(users[0]!.userId);
+      const look = () => auth.identifySession(token).then((i) => i.subject, (err: Error) => err.message.slice(0, 12));
+      const [first, ...rest] = await Promise.all([look(), post("signout", { everywhere: round % 2 === 1 }, token), ...Array.from({ length: 5 }, look)]);
+      for (const got of [first, ...rest.slice(1)]) expect([users[0]!.userId, "Your session"]).toContain(got as string);
+      expect(await look()).toBe("Your session");
+    }
+  });
+
+  test("one over its limit for a network isn't counted for the email", async () => {
+    await signUp("counted@example.com");
+    for (let i = 0; i < 14; i++) await signIn("counted@example.com", "nope nope");
+    const rows = await app.runtime.withReader((tx) => tx.all("SELECT \"key\" AS k, count FROM _auth_attempts WHERE \"key\" LIKE ?", ["password:counted@example.com%"]));
+    expect(Object.fromEntries(rows.map((r) => [r.k.includes("|") ? "network" : "email", Number(r.count)]))).toEqual({ network: 14, email: 10 });
   });
 
   test("authenticate(token, ctx) can look tokens up in the database", async () => {

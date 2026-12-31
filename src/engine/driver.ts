@@ -1007,7 +1007,7 @@ const PG_SLOW_MS = 250;
 /** How long to go on asking whether a transaction was saved, when the connection was lost while saving it. */
 const PG_UNSURE_MS = 2000;
 /** Changes whose answer the engine doesn't look at, so nothing waits for it (see PgWrites). */
-const PG_UNSEEN = /^(INSERT INTO documents|UPDATE documents|DELETE FROM documents|INSERT INTO _scheduled|SELECT pg_notify)\b/;
+const PG_UNSEEN = /^(INSERT INTO documents|UPDATE documents|DELETE FROM documents|INSERT INTO _scheduled|SELECT pg_notify|INSERT INTO _auth_sessions|(INSERT INTO|UPDATE|DELETE FROM) _auth_attempts)\b/;
 /** After this many of them, or this much, a write waits for the database to catch up. */
 const PG_UNSEEN_MAX = 256;
 const PG_UNSEEN_CHARS = 1 << 20;
@@ -1375,8 +1375,9 @@ class PgWrites {
       },
       loadEarly: (ids) => loaded.loadEarly(ids),
       all: async (sql, params) => {
+        const found = loaded.finding(sql);
         const rows = [...(await ask(sql, params))];
-        loaded.listed(rows);
+        found(rows);
         return rows;
       },
       get: async (sql, params) => {

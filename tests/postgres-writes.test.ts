@@ -7,7 +7,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createDriver, SqliteDriver, type Driver, type Exec } from "../src/engine/driver";
 import type { Runtime } from "../src/engine/runtime";
-import { defineSchema, defineTable, mutation, query } from "../src/server";
+import { password } from "../src/auth";
+import { authTables, defineSchema, defineTable, mutation, query } from "../src/server";
 import { v } from "../src/values";
 import { openRuntime } from "./helpers";
 
@@ -89,6 +90,11 @@ const modules = {
           if (s % 7 === 1) await ctx.db.patch(id, { n: s }).catch(() => {});
           if (s % 7 === 2) await ctx.db.replace(id, { text: "replaced", n: s }).catch(() => {});
           if (s % 7 === 3 && s % 5 === 0) await ctx.db.delete(id).catch(() => {});
+          // A query that finds few keeps them: `got` below may be from here, and `found` never is.
+          const few = () => ctx.db.query("notes").withIndex("by_text", (q) => q.eq("text", s % 2 ? "x" : "replaced")).order(s % 3 ? "asc" : "desc").take(1 + (s % 4));
+          if (s % 11 < 4) for (const d of await few()) d.n = -1;
+          if (s % 11 === 4) await Promise.all([few(), ctx.db.patch(id, { n: s + 1 }).catch(() => {}), few()]);
+          if (s % 11 === 5) for (const d of await few()) await ctx.db.patch(d._id, { n: d.n + 1 });
           if (s % 7 >= 4 && depth) await ctx.runMutation("byId:compare" as any, { ids, steps: steps.map((n) => n + 1), depth: depth - 1 }).catch((err: Error) => { if (err.message !== "undone") throw err; });
           const found = (await ctx.db.query("notes").order("asc").collect()).find((d) => d._id === id) ?? null;
           const got = await ctx.db.get(id);
@@ -120,6 +126,13 @@ const modules = {
       handler: async (ctx, { id, who }) => {
         if (who !== "owner") throw new Error("not yours");
         return (await ctx.db.get(id))?.n ?? "nothing";
+      },
+    }),
+    byText: mutation({
+      args: { text: v.string(), change: v.boolean() },
+      handler: async (ctx, { text, change }) => {
+        const doc = (await ctx.db.query("notes").withIndex("by_text", (q) => q.eq("text", text)).unique())!;
+        if (change) await ctx.db.patch(doc._id, { n: doc.n + 1 });
       },
     }),
     each: mutation({ args: {}, handler: async (ctx) => { for (const d of await ctx.db.query("notes").collect()) await ctx.db.patch(d._id, { n: d.n + 1 }); } }),
@@ -321,6 +334,26 @@ describe.skipIf(!URL_)("postgres: writes share transactions", () => {
   });
 
   for (const off of [false, true]) {
+    test(`a document that a query found is ${off ? "loaded once more with $ONEBASE_READ_AHEAD=off" : "changed without loading it again"}`, async () => {
+      const proxy = await between(URL_!);
+      cleanup.push(proxy.close);
+      process.env.ONEBASE_DB_POOL = "2";
+      if (off) process.env.ONEBASE_READ_AHEAD = "off";
+      const { runtime } = await start(() => createDriver(proxy.url)).finally(() => (delete process.env.ONEBASE_DB_POOL, delete process.env.ONEBASE_READ_AHEAD));
+      await runtime.runMutation("notes:add", { text: "only", n: 0 });
+      const fewest = async (change: boolean) => {
+        const trips = [];
+        for (let i = 0; i < 12; i++) {
+          const before = proxy.state.trips;
+          await runtime.runMutation("byId:byText", { text: "only", change });
+          trips.push(proxy.state.trips - before);
+        }
+        return Math.min(...trips);
+      };
+      expect((await fewest(true)) - (await fewest(false))).toBe(off ? 1 : 0);
+      expect(await list(runtime)).toEqual([["only", 12]]);
+    });
+
     test(`documents named in the arguments, and those a loop goes through, are ${off ? "loaded one by one with $ONEBASE_READ_AHEAD=off" : "loaded together"}`, async () => {
       const proxy = await between(URL_!);
       cleanup.push(proxy.close);
@@ -349,6 +382,31 @@ describe.skipIf(!URL_)("postgres: writes share transactions", () => {
       expect((await list(runtime)).map(([, n]) => n)).toEqual(Array.from({ length: 100 }, (_, n) => n + (n < 40 ? 6 : 0) + 6));
     }, 20_000);
   }
+
+  test("a session and its user are read in one trip, and signing in takes few", async () => {
+    const proxy = await between(URL_!);
+    cleanup.push(proxy.close);
+    process.env.ONEBASE_DB_POOL = "2";
+    const opened = await openRuntime(() => createDriver(proxy.url), { schema: defineSchema({ ...authTables }), modules: {}, auth: { methods: [password()] }, actionWorkers: 0, queryWorkers: 0 }).finally(() => delete process.env.ONEBASE_DB_POOL);
+    cleanup.push(() => opened.driver.close(), () => opened.runtime.stop());
+    const auth = opened.runtime.auth!;
+    await opened.runtime.withWriter(async (tx) => { for (const t of ["_auth_accounts", "_auth_sessions", "_auth_attempts"]) await tx.run(`DELETE FROM ${t}`); });
+    const flow = (flow: string): Promise<{ token: string }> =>
+      (auth as any).signIn({ provider: "password", params: { flow, email: "trips@example.com", password: "correct horse" } }, null, "here");
+    const { token } = await flow("signUp");
+    const fewest = async (fn: () => Promise<unknown>, times: number) => {
+      const trips = [];
+      for (let i = 0; i < times; i++) {
+        const before = proxy.state.trips;
+        await fn();
+        trips.push(proxy.state.trips - before);
+      }
+      return Math.min(...trips);
+    };
+    const one = await fewest(() => opened.runtime.withReader((tx) => tx.get("SELECT id FROM documents WHERE id = ?", ["none"])), 12);
+    expect(await fewest(() => auth.identifySession(token), 12)).toBe(one); // it was one more
+    expect(await fewest(() => flow("signIn"), 16)).toBeLessThanOrEqual(5); // it was 13
+  }, 30_000);
 
   test("what a mutation gets by an id in its arguments is what a query finds, whatever the ones before it did", async () => {
     const { runtime } = await start(() => createDriver(URL_!));

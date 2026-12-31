@@ -395,7 +395,7 @@ type TxState = {
   hookCursors: Map<string, number>;
 };
 
-/** Commit broadcasts above this size only list the tables (Postgres NOTIFY caps payloads at 8000 bytes). */
+/** Commit broadcasts of more bytes than this only list the tables: Postgres refuses a NOTIFY of 8000, and the write with it. */
 const MAX_BROADCAST = 7000;
 /** Ended sessions per broadcast message; more go in extra messages, so the cap above holds. */
 const REVOKED_PER_MESSAGE = 100;
@@ -2675,7 +2675,7 @@ export class Runtime {
     for (let i = 0; i < state.revoked.length; i += REVOKED_PER_MESSAGE) revoked.push(state.revoked.slice(i, i + REVOKED_PER_MESSAGE));
     const extra = { s: state.scheduled || undefined, r: revoked[0] };
     const full = JSON.stringify({ o: this.instanceId, w: state.writes, ...extra });
-    const first = full.length <= MAX_BROADCAST ? full : JSON.stringify({ o: this.instanceId, t: [...new Set(state.writes.map((w) => w.table))], ...extra });
+    const first = Buffer.byteLength(full) <= MAX_BROADCAST ? full : JSON.stringify({ o: this.instanceId, t: [...new Set(state.writes.map((w) => w.table))], ...extra });
     // Signing out a user with many sessions ends them all; the rest of the ids follow on their own.
     return [first, ...revoked.slice(1).map((r) => JSON.stringify({ o: this.instanceId, r }))];
   }

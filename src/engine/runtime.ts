@@ -21,7 +21,7 @@ import { Scheduler } from "./scheduler";
 import type { Watchdog } from "./watchdog";
 import { BACKFILL_BATCH, backfilled, coalesce, hookState, readProgress, writeProgress, type HookProgress, type ResolvedHook } from "./hooks";
 import { StorageFullError } from "./disk";
-import { applySchema, DatabaseImpl, newestCreationTime, OnebaseError, readerView, writerView, type ReadSet, type VectorSearchQuery, type Write } from "./database";
+import { applySchema, DatabaseImpl, newestCreationTime, OnebaseError, readerView, shortWrite, writerView, type ReadSet, type VectorSearchQuery, type Write } from "./database";
 import { besideCreation, isIdForTable, newId } from "./dialect";
 import { IndexBuilds } from "./index-build";
 import { Turns } from "./turns";
@@ -395,8 +395,11 @@ type TxState = {
   hookCursors: Map<string, number>;
 };
 
-/** Commit broadcasts of more bytes than this only list the tables: Postgres refuses a NOTIFY of 8000, and the write with it. */
+/** Commit broadcasts take up to this many bytes: Postgres refuses a NOTIFY of 8000, and the write with it. A commit that needs more: see largeCommit(). */
 const MAX_BROADCAST = 7000;
+/** A commit with more writes than this, or that needs more messages, only lists its tables. */
+const MAX_TOLD = 200;
+const MAX_PARTS = 8;
 /** Ended sessions per broadcast message; more go in extra messages, so the cap above holds. */
 const REVOKED_PER_MESSAGE = 100;
 
@@ -1503,7 +1506,7 @@ export class Runtime {
   }
 
   private async onRemoteCommit(message: string) {
-    let parsed: { o: string; w?: Write[]; t?: string[]; s?: boolean; r?: string[]; d?: string; e?: boolean };
+    let parsed: { o: string; w?: Write[]; c?: Write[]; t?: string[]; s?: boolean; r?: string[]; d?: string; e?: boolean };
     try {
       parsed = JSON.parse(message);
     } catch {
@@ -1514,7 +1517,8 @@ export class Runtime {
     if (parsed.e) return void this.refreshOthersEnv();
     if (parsed.s) this.pokeScheduler();
     if (parsed.r?.length) this.notifyRevoked(parsed.r);
-    if (parsed.w || parsed.t) await this.notifyCommit(parsed.w ? { writes: parsed.w } : { tables: parsed.t ?? [] });
+    const writes = parsed.w ?? parsed.c;
+    if (writes || parsed.t) await this.notifyCommit(writes ? { writes } : { tables: parsed.t ?? [] });
   }
 
   private refreshOthersEnv() {
@@ -2690,9 +2694,35 @@ export class Runtime {
     for (let i = 0; i < state.revoked.length; i += REVOKED_PER_MESSAGE) revoked.push(state.revoked.slice(i, i + REVOKED_PER_MESSAGE));
     const extra = { s: state.scheduled || undefined, r: revoked[0] };
     const full = JSON.stringify({ o: this.instanceId, w: state.writes, ...extra });
-    const first = Buffer.byteLength(full) <= MAX_BROADCAST ? full : JSON.stringify({ o: this.instanceId, t: [...new Set(state.writes.map((w) => w.table))], ...extra });
+    const commit = Buffer.byteLength(full) <= MAX_BROADCAST ? [full] : this.largeCommit(state.writes, extra);
     // Signing out a user with many sessions ends them all; the rest of the ids follow on their own.
-    return [first, ...revoked.slice(1).map((r) => JSON.stringify({ o: this.instanceId, r }))];
+    return [...commit, ...revoked.slice(1).map((r) => JSON.stringify({ o: this.instanceId, r }))];
+  }
+
+  /**
+   * The messages for a commit that doesn't fit in one as it is. The first lists its tables (`t`): that's
+   * all an older version reads, and it re-runs every query on them. On Postgres they also have the
+   * writes (`c`), without their long fields. Each write is whole in one message, so a message means
+   * the same whatever comes before or after it, or doesn't come. Older versions ignore the further ones.
+   */
+  private largeCommit(writes: Write[], extra: object): string[] {
+    const tables = JSON.stringify({ o: this.instanceId, t: [...new Set(writes.map((w) => w.table))], ...extra });
+    if (this.driver.kind !== "postgres" || writes.length > MAX_TOLD) return [tables];
+    const parts: string[] = [];
+    let part = `${tables.slice(0, -1)},"c":[`;
+    let empty = true;
+    for (const w of writes) {
+      const text = JSON.stringify(shortWrite(w));
+      if (!empty && Buffer.byteLength(part) + Buffer.byteLength(text) + 3 > MAX_BROADCAST) {
+        parts.push(`${part}]}`);
+        part = `{"o":${JSON.stringify(this.instanceId)},"c":[`;
+        empty = true;
+      }
+      part += empty ? text : `,${text}`;
+      empty = false;
+      if (Buffer.byteLength(part) + 2 > MAX_BROADCAST || parts.length === MAX_PARTS) return [tables];
+    }
+    return [...parts, `${part}]}`];
   }
 
   async runAction(ref: FunctionLike, args: unknown, opts: CallOptions = {}): Promise<unknown> {

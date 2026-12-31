@@ -38,7 +38,12 @@ export type Write = {
   after: Doc | null;
   /** The document holds totals: which item came and went, for a `cover`. */
   items?: ItemChange;
+  /** Fields that `before` and `after` leave out, whether or not they have them: too long to tell another server (see shortWrite). */
+  cut?: string[];
 };
+
+/** Whether a write says nothing about `path`: then it may have been, or become, any value. */
+export const isCut = ({ cut }: { cut?: string[] }, path: string) => cut !== undefined && cut.includes(path.split(".", 1)[0]!);
 
 export type DbOptions = {
   tx: Exec;
@@ -116,15 +121,16 @@ function compareKeys(a: unknown[], b: unknown[], paths: string[], d: Dialect): n
 }
 
 /** Could `doc` be part of what the query read? Anything undecidable counts as yes. */
-function inRange(range: ReadRange, doc: Doc | null, d: Dialect): boolean {
+function inRange(range: ReadRange, doc: Doc | null, d: Dialect, write: Write): boolean {
   if (!doc) return false;
-  if (!range.eq.every(([p, v]) => sameValue(getPath(doc, p), v))) return false;
+  if (!range.eq.every(([p, v]) => isCut(write, p) || sameValue(getPath(doc, p), v))) return false;
   for (const b of range.bounds ?? []) {
+    if (isCut(write, b.field)) continue;
     const c = d.compare(getPath(doc, b.field), b.value, systemKind(b.field) ?? "json");
     if (c !== null && !BOUND_OK[b.op](c)) return false;
   }
   const w = range.window;
-  if (w && (w.after || w.until)) {
+  if (w && (w.after || w.until) && !w.keys.some((k) => isCut(write, k))) {
     const key = w.keys.map((k) => getPath(doc, k));
     const dir = w.order === "asc" ? 1 : -1;
     if (w.after) {
@@ -143,7 +149,20 @@ function inRange(range: ReadRange, doc: Doc | null, d: Dialect): boolean {
 export function writeAffects(range: ReadRange, write: Write, dialect: Dialect): boolean {
   if (range.table !== write.table) return false;
   if (range.cover && write.items && !changesCovered(range.cover, write.items)) return false;
-  return inRange(range, write.before, dialect) || inRange(range, write.after, dialect);
+  return inRange(range, write.before, dialect, write) || inRange(range, write.after, dialect, write);
+}
+
+/** Longer fields than this (as JSON) are left out of a write that is told to other servers without them. */
+const TOLD_CHARS = 200;
+const isLong = (value: unknown) => (typeof value === "string" ? value : typeof value === "object" && value ? JSON.stringify(value) : "").length > TOLD_CHARS;
+
+/** The write without its long fields. What it's for, finding the live queries it may affect, rarely depends on those. */
+export function shortWrite(write: Write): Write {
+  const cut = new Set<string>();
+  for (const doc of [write.before, write.after]) for (const k in doc) if (!cut.has(k) && isLong(doc[k])) cut.add(k);
+  if (!cut.size) return write;
+  const short = (doc: Doc | null) => doc && (Object.fromEntries(Object.entries(doc).filter(([k]) => !cut.has(k))) as Doc);
+  return { ...write, before: short(write.before), after: short(write.after), cut: [...cut] };
 }
 
 /** How many arrays and objects may sit inside each other, the document itself included: SQLite's limit for JSON. */

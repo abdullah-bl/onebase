@@ -1,7 +1,7 @@
 import type { FunctionLike } from "../api";
 import type { UserIdentity } from "../server";
 import type { CallSource } from "./calllog";
-import { getPath, MAX_NESTING, NESTING_ERROR, OnebaseError, writeAffects, type ReadSet } from "./database";
+import { getPath, isCut, MAX_NESTING, NESTING_ERROR, OnebaseError, writeAffects, type ReadSet } from "./database";
 import { LiveResult } from "./delta";
 import { envNumber } from "./driver";
 import type { CommitEvent, Runtime } from "./runtime";
@@ -196,14 +196,17 @@ class SubscriptionIndex {
     entry.keys = [];
   }
 
-  candidates(writes: { table: string; id: string; before: Record<string, unknown> | null; after: Record<string, unknown> | null }[]) {
+  candidates(writes: { table: string; id: string; before: Record<string, unknown> | null; after: Record<string, unknown> | null; cut?: string[] }[]) {
     const out = new Set<Entry>(this.always);
+    /** What the keys start with that a write may affect whatever value they are for. */
+    const anyValue = new Set<string>();
     const take = (k: string) => this.byKey.get(k)?.forEach((e) => out.add(e));
     for (const w of writes) {
       take(`id|${w.id}`);
       take(`tbl|${w.table}`);
       const used = this.paths.get(w.table);
       if (!used) continue;
+      if (w.cut) for (const [fields, { paths }] of used) if (paths.some((path) => isCut(w, path))) anyValue.add(`eq|${w.table}|${fields}|`);
       for (const doc of [w.before, w.after]) {
         if (!doc) continue;
         for (const [fields, { paths }] of used) {
@@ -213,6 +216,7 @@ class SubscriptionIndex {
         }
       }
     }
+    if (anyValue.size) for (const k of this.byKey.keys()) for (const start of anyValue) if (k.startsWith(start)) take(k);
     return out;
   }
 }

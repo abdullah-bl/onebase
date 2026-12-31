@@ -186,7 +186,26 @@ const modules = {
   made: { up: mutation({ args: { steps: v.array(step) }, handler: (ctx, { steps }) => perform(ctx, steps as Step[], []) }) },
 };
 
-/** Between a driver and the database: counts the times the driver had to wait for an answer before it sent more, and can cut connections. */
+/** Counts the messages of these kinds in what one side of a connection sends, wherever the network cuts it into pieces. */
+function counter(kinds: string) {
+  let rest = Buffer.alloc(0);
+  return (bytes: Buffer) => {
+    rest = Buffer.concat([rest, bytes]);
+    let n = 0;
+    let at = 0;
+    while (rest.length >= at + 5 && rest.length > at + rest.readUInt32BE(at + 1)) {
+      if (kinds.includes(String.fromCharCode(rest[at]!))) n++;
+      at += 1 + rest.readUInt32BE(at + 1);
+    }
+    rest = rest.subarray(at);
+    return n;
+  };
+}
+
+/**
+ * Between a driver and the database: counts the times the driver had every answer before it sent more, and can cut connections.
+ * Answers may come one by one, with more sent after each of them: that's still one trip, as nobody waited for the last of them.
+ */
 async function between(url: string) {
   const target = new URL(url);
   const state = { trips: 0, cutAt: null as string | null, cuts: 0, /** Cut before that gets to the database, not after. */ early: false };
@@ -194,13 +213,18 @@ async function between(url: string) {
   const server = net.createServer((client) => {
     const db = net.connect({ host: target.hostname, port: Number(target.port || 5432) });
     let answered = true;
+    let ready = false; // signed in: what a client says before that has another form
+    let asked = 0;
+    const asks = counter("SQ"); // Sync and Query, each answered with a ReadyForQuery
+    const answers = counter("Z");
     const end = () => (open.delete(end), client.destroy(), db.destroy());
     open.add(end);
     for (const socket of [client, db]) socket.on("error", end).on("close", end);
     let cut = false;
-    client.on("data", (bytes) => {
+    client.on("data", (bytes: Buffer) => {
       if (answered) state.trips++;
       answered = false;
+      if (ready) asked += asks(bytes);
       if (state.early && state.cutAt && bytes.includes(state.cutAt)) {
         state.cutAt = null;
         state.cuts++;
@@ -210,14 +234,17 @@ async function between(url: string) {
       // Prepared statements go by a name later on, so this looks for what is written with it.
       if (state.cutAt && bytes.includes(state.cutAt)) cut = true;
     });
-    db.on("data", (bytes) => {
+    db.on("data", (bytes: Buffer) => {
       // Saved, says the database.
       if (cut && bytes.includes("COMMIT\0")) {
         state.cutAt = null;
         state.cuts++;
         return end();
       }
-      answered = true;
+      const n = answers(bytes);
+      if (ready) asked -= n;
+      ready ||= n > 0;
+      answered = asked === 0;
       client.write(bytes);
     });
   });
@@ -266,7 +293,7 @@ describe.skipIf(!URL_)("postgres: writes share transactions", () => {
     for (let i = 0; i < 5; i++) one.push(await trips(() => add(i)));
     expect(Math.min(...one)).toBe(1);
     expect(Math.max(...one)).toBeLessThanOrEqual(2);
-    // The first goes alone, then 64 and 35 of them; answers that come while more is being sent count too. One after another they took 500.
+    // The first goes alone, then 64 and 35 of them. One after another they took 500.
     expect(await trips(() => Promise.all(Array.from({ length: 100 }, (_, i) => add(i))))).toBeLessThanOrEqual(25);
     expect(await trips(() => runtime.runMutation("notes:addMany", { count: 100 }))).toBeLessThanOrEqual(8);
   });
@@ -316,7 +343,7 @@ describe.skipIf(!URL_)("postgres: writes share transactions", () => {
         expect(bumps).toBeGreaterThanOrEqual(40);
         expect(each).toBeGreaterThanOrEqual(100);
       } else {
-        expect(bumps).toBeLessThanOrEqual(20); // answers that come while more is being sent count too
+        expect(bumps).toBeLessThanOrEqual(20);
         expect(each).toBeLessThanOrEqual(25);
       }
       expect((await list(runtime)).map(([, n]) => n)).toEqual(Array.from({ length: 100 }, (_, n) => n + (n < 40 ? 6 : 0) + 6));

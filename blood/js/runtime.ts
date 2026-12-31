@@ -30,7 +30,7 @@ import { native } from "./native";
 import { basename, extname, join } from "./node/path";
 import { format } from "./node/util";
 import { hooks } from "./postgres";
-import { identifyFaster, query as queryThere, type Reading } from "./remote";
+import { identifyFaster, query as queryThere, statementsTake, type Reading } from "./remote";
 import { beginTurn, clearTimeout, enqueue, here, later, resumes, runNext, sayWhen, setInterval, setTimeout, since, turn, whenFinished } from "./tasks";
 import { AbortController, type AbortSignal, Headers, ReadableStream, Request, Response } from "./web";
 import { act, isQuick, LONG_MS, tellLong, tellVariables, tookLong, turns } from "./workers";
@@ -40,7 +40,9 @@ import { act, isQuick, LONG_MS, tellLong, tellVariables, tookLong, turns } from 
 type Identity = UserIdentity | null;
 /** `ms` and `mb`: the limits on one turn. */
 /** `long`: no call takes the way of fast.ts. For engines/train.c. */
-type Options = { path: string; site: string; public: string; hops: number; cores: number; reader: boolean; ms: number; mb: number; long?: boolean };
+type Options = { path: string; site: string; public: string; hops: number; cores: number; reader: boolean; ms: number; mb: number; long?: boolean; limits: Limits };
+/** What ONEBASE_QUERY_TIMEOUT and the other two say, in ms: 0 for no limit, null if they aren't there. */
+type Limits = Record<FunctionType, number | null>;
 
 /** A mutation that is only tried, in an engine of its own: see `rehearse`. `inside`: the app or its scheduler called it, not a client. */
 type Rehearsal = { rehearse: string; args: unknown; who: Identity; inside: boolean };
@@ -100,11 +102,14 @@ function callLimit(name: string, mb: boolean): number | undefined {
   return mb ? Math.round(n * 2 ** 20) : n;
 }
 
+/** Under `onebase dev`: errors are told as they are, and the app is always the one that came along, never a deployed one. */
+const dev = startupEnv.ONEBASE_DEV === "1";
+
 // ---------- Calls under way, and their limits ----------
 
 /** Something a client waits for. `expired`: why it no longer does. `saved`: a Postgres database has what it wrote. `heard`: when that last answered. */
-/** `lost`, `job`: see `turns` in workers.ts. `fn`: an action or HTTP route that runs in the first engine. `again`: a mutation that can be put off, and what it takes to run it again. */
-type Scope = { id: number; name: string; kind: FunctionType | "other"; over: boolean; expired?: Error; saved?: boolean; heard?: number; again?: Again; unlogged?: boolean; lost?: (err: Error) => void; job?: number; fn?: object };
+/** `lost`, `job`: see `turns` in workers.ts. `fn`: an action or HTTP route that runs in the first engine. `again`: a mutation that can be put off, and what it takes to run it again. `tried`: one that ends, as was seen in another engine. */
+type Scope = { id: number; name: string; kind: FunctionType | "other"; over: boolean; expired?: Error; saved?: boolean; heard?: number; again?: Again; tried?: boolean; unlogged?: boolean; lost?: (err: Error) => void; job?: number; fn?: object };
 const scopes = new AsyncLocalStorage<Scope>();
 
 function begin(id: number, name: string, kind: Scope["kind"]): Scope {
@@ -181,11 +186,14 @@ const running = new (class extends Set<Running> {
 
 function withinLimit(kind: FunctionType, name: string, body: (limit: Running) => Promise<unknown>): Promise<unknown> {
   return new Promise((resolve, reject) => {
+    // How long this turn may take depends on what it began with, which may have been an action.
+    const left = kind === "action" ? null : beginLimit(kind);
     const r = new Running(kind, name, scopes.getStore(), reject);
     running.add(r);
     if (kind === "action") startTimer(r);
     const end = () => {
       running.delete(r);
+      if (left !== null) native.patience(left);
       if (r.timer) clearTimeout(r.timer);
       if (kind === "action") r.expired ??= new OnebaseError("ctx was called after its action had returned. Await its calls before returning.");
     };
@@ -194,13 +202,15 @@ function withinLimit(kind: FunctionType, name: string, body: (limit: Running) =>
 }
 /** A query's own is for one that no client waits for by itself, like an action's: see limitWait() for the others. */
 const LIMIT_MS = { query: 10_000, mutation: 10_000, action: 10 * 60_000 };
+const outOfTime = (name: string, kind: FunctionType, ms: number) => new OnebaseError(`${name} didn't finish within the ${kind} time limit (${formatMs(ms)}).`);
 function startTimer(r: Running, again = false) {
   const ms = LIMIT_MS[r.kind];
+  if (!ms) return;
   r.timer = setTimeout(() => {
     // If it's the database that doesn't answer, the statement has a limit, and says so.
     if (r.kind === "query" && !again && waiting.has(r.scope) && r.scope && native.now() - (r.scope.heard ?? 0) >= LATELY_MS) return startTimer(r, true);
     running.delete(r);
-    r.end(new OnebaseError(`${r.name} didn't finish within the ${r.kind} time limit (${formatMs(ms)}).`));
+    r.end(outOfTime(r.name, r.kind, ms));
   }, ms);
 }
 
@@ -216,12 +226,38 @@ hooks.waiting = (by) => {
 
 /** How long a client waits at most when a Postgres database doesn't answer. That includes waiting for the writes before it. */
 const PATIENCE_MS = { query: 10_000, mutation: 30_000 };
-const PATIENCE_CHECK_MS = 1000;
+let patienceCheckMs = 1000;
 /** A database that has answered this query so lately isn't what it has waited for. */
 const LATELY_MS = 5000;
 /** How long one statement may take, in seconds, and one that no client waits for. */
-const STATEMENT_S = 10;
-const OWN_STATEMENT_S = 60;
+let statementS = 10;
+let ownStatementS = 60;
+/** With limits of one's own: these take the place of the numbers above. What a client waits for behind other writes isn't in its limit. */
+function setLimits(limits: Limits) {
+  const { query, mutation } = limits;
+  for (const kind of ["query", "mutation", "action"] as const) LIMIT_MS[kind] = limits[kind] ?? LIMIT_MS[kind];
+  if (query !== null) {
+    PATIENCE_MS.query = query || Infinity;
+    if (query) patienceCheckMs = Math.min(patienceCheckMs, Math.max(50, query / 4));
+  }
+  if (mutation !== null) PATIENCE_MS.mutation = mutation ? Math.max(PATIENCE_MS.mutation, mutation + 20_000) : Infinity;
+  const longest = Math.max(...[query, mutation].map((ms) => (ms === 0 ? Infinity : (ms ?? 0))));
+  statementS = longest === Infinity ? 0 : Math.max(statementS, Math.ceil(longest / 1000));
+  ownStatementS = statementS && Math.max(ownStatementS, statementS);
+  statementsTake(statementS);
+}
+/** If it has a limit of its own, that goes for the rest of this turn. Returns how long the turn had left before, for native.patience(), or null. */
+function beginLimit(kind: "query" | "mutation"): number | null {
+  const own = options.reader ? null : options.limits[kind]; // the others have it from the start, or on the event loop much less
+  return own === null ? null : native.patience(own);
+}
+/** What to say if it computed for too long. It's its own limit, or in the first engine, where actions run too, no less than usual. */
+function tooLong(name: string, kind: FunctionType | undefined): OnebaseError {
+  const { ms, limits, reader } = options;
+  const own = kind && (kind !== "action" || acts) ? limits[kind] : null;
+  if (own) return outOfTime(name, kind!, own);
+  return new OnebaseError(`${name} ran for more than ${formatMs(reader ? ms : Math.max(ms, limits.mutation ?? 0))}, the limit for one call.`);
+}
 /** The calls clients wait for, and until when. */
 const waited = { query: new Map<Scope, number>(), mutation: new Map<Scope, number>() };
 
@@ -247,7 +283,7 @@ function expire(scope: Scope, database: HostPostgres) {
   const mine = (context: unknown) => scopes.within(context) === scope;
   const long = scope.kind === "query" && takesLong(scope);
   if (long) {
-    const err = new OnebaseError(`${long} didn't finish within the query time limit (${formatMs(PATIENCE_MS.query)}).`);
+    const err = outOfTime(long, "query", PATIENCE_MS.query);
     endAll(scope, err); // whoever began it hears of that, and answers
     return database.stop(mine, err);
   }
@@ -277,7 +313,7 @@ function endAll(scope: Scope, err: Error) {
   }
 }
 
-hooks.seconds = () => (!ready ? 0 : scopes.getStore()?.id ? STATEMENT_S : OWN_STATEMENT_S);
+hooks.seconds = () => (!ready ? 0 : scopes.getStore()?.id ? statementS : ownStatementS);
 hooks.saved = () => {
   const scope = scopes.getStore();
   if (scope) scope.saved = true;
@@ -346,7 +382,8 @@ function stopped(why: number) {
   sayLong(scope, Infinity);
   const mine = [...running].filter((r) => r.scope === scope);
   const name = mine.at(-1)?.name ?? scope?.name ?? "A background task";
-  const err = new OnebaseError(`${name} ${over}, the limit for one call.`);
+  const kind = mine.at(-1)?.kind ?? (acts ? "action" : scope?.kind === "other" ? undefined : scope?.kind);
+  const err = why === 2 ? tooLong(name, kind) : new OnebaseError(`${name} ${over}, the limit for one call.`);
   if (rehearses) return rehearsed(scope, err.message);
   // On the event loop's engines a query gets little time, and then runs again in another.
   if (scope?.kind === "query" && !final && driver instanceof HostDriver) scope.unlogged = true;
@@ -434,7 +471,7 @@ function putOff(call: Again) {
 function rehearseInside() {
   const run = runtime.runMutation.bind(runtime);
   runtime.runMutation = async (ref, args, opts = {}) => {
-    if (slow.size && !scopes.getStore()?.again) {
+    if (slow.size && !scopes.getStore()?.again && !scopes.getStore()?.tried) {
       let name = "";
       try {
         name = runtime.resolve(ref, "mutation", opts.allowInternal ?? false, (runtime as any).callerOf(opts)).name;
@@ -620,6 +657,7 @@ async function boot(deployment: string | null, pushed?: Uint8Array) {
     isPlain,
     isDeploy,
     canWait: (context) => !!scopes.within(context)?.again,
+    beginLimit: () => beginLimit("mutation"),
     vectors: (changed, made) => {
       if (made.length) emit({ made });
       if (changed.length) emit({ vectors: changed });
@@ -640,6 +678,10 @@ async function boot(deployment: string | null, pushed?: Uint8Array) {
       const scope = scopes.within(context);
       const may = !!scope?.again && !scope.over && database.writing((c) => scopes.within(c) === scope);
       native.hurry(may ? HURRY_MS : 0, may && database.others);
+      if (options.limits.query === null && options.limits.mutation === null) return;
+      let last: Running | undefined;
+      for (const r of running) if (r.scope === scope) last = r;
+      if (last && last.kind !== "action") beginLimit(last.kind);
     };
   }
   hooks.resumed = () => {
@@ -675,7 +717,7 @@ async function boot(deployment: string | null, pushed?: Uint8Array) {
   const maxUpload = startupEnv.ONEBASE_MAX_UPLOAD?.trim() ? parseSize(startupEnv.ONEBASE_MAX_UPLOAD) : undefined;
   maxBody = maxUpload ?? DEFAULT_MAX_BODY_BYTES;
   runtime = new Runtime({
-    driver, ...code, blobs, envVars, siteUrl: options.site, loadCode: off(startupEnv.ONEBASE_DEPLOY) ? null : loadCode, actionWorkers: options.reader ? 0 : Math.min(callLimit("ONEBASE_ACTION_WORKERS", false) ?? Math.max(2, options.cores), MOST_WORKERS), queryWorkers: 0, timeLimits: { queryMs: 0, mutationMs: 0 },
+    driver, ...code, blobs, envVars, siteUrl: options.site, dev, loadCode: off(startupEnv.ONEBASE_DEPLOY) ? null : loadCode, actionWorkers: options.reader ? 0 : Math.min(callLimit("ONEBASE_ACTION_WORKERS", false) ?? Math.max(2, options.cores), MOST_WORKERS), queryWorkers: 0, timeLimits: { queryMs: 0, mutationMs: 0 },
     maxUploadBytes: maxUpload,
     callLimits: Object.fromEntries(Object.entries(CALL_LIMIT_ENV).map(([limit, name]) => [limit, callLimit(name, /_MB$/.test(name))])),
     log: rehearses ? { info() {}, warn() {}, error() {} } : { info: (m) => native.log(m, false), warn: (m) => native.log(`warn ${m}`, true), error: (m) => native.log(`error ${m}`, true) },
@@ -696,7 +738,7 @@ async function boot(deployment: string | null, pushed?: Uint8Array) {
   // For Postgres, the one engine that writes tries mutations of clients.
   const tries = driver instanceof HostPostgres && !options.long && !options.reader && !rehearses && !acts;
   const tried = tries ? (driver as HostPostgres).pool.tried : () => {};
-  setUp({ runtime, driver: driver as HostDriver, short, tries, tried, scopes, running, done, failed, wrote, readKeys, putOff, slow, isHere, last: (is) => void (final = is), patient });
+  setUp({ runtime, driver: driver as HostDriver, short, tries, tried, scopes, running, done, failed, wrote, readKeys, putOff, slow, isHere, beginLimit, last: (is) => void (final = is), patient });
   if (postgres) identifyFaster();
   if (postgres) (runtime as any).queriesAhead.worth = () => false; // a database for that is one trip away here: see remote.ts
   if (options.reader) {
@@ -704,7 +746,7 @@ async function boot(deployment: string | null, pushed?: Uint8Array) {
     const key = await driver.read((tx) => tx.get(`SELECT value FROM _meta WHERE "key" = 'handles'`));
     (runtime as any).handleKey = Buffer.from(key!.value, "base64");
     if (acts) return act(acts, code);
-    if (postgres) setInterval(losePatience, PATIENCE_CHECK_MS);
+    if (postgres) setInterval(losePatience, patienceCheckMs);
     return;
   }
 
@@ -726,7 +768,7 @@ async function boot(deployment: string | null, pushed?: Uint8Array) {
   scheduler.runJob = (job: Job) => scopes.run({ id: 0, name: job.fn, kind: "other", over: true }, () => runJob(job));
 
   const folder = options.public ? assets(options.public) : null;
-  const admin = off(startupEnv.ONEBASE_DASHBOARD) ? null : loadAdminKey(dir, { dev: false });
+  const admin = off(startupEnv.ONEBASE_DASHBOARD) ? null : loadAdminKey(dir, { dev });
   serveHttp({
     runtime,
     maxBodyBytes: maxBody,
@@ -734,12 +776,13 @@ async function boot(deployment: string | null, pushed?: Uint8Array) {
     clientBundle: clientBundle(),
     assets: (path) => (runtime.deployment?.assets ? deployments.serveAsset(runtime.deployment.assets, path) : (folder?.(path) ?? null)),
     trustProxy: options.hops,
+    cors: startupEnv.ONEBASE_CORS?.split(",").map((o) => o.trim()).filter(Boolean),
     adminHost: startupEnv.ONEBASE_ADMIN_HOST,
     admin: admin ? (createAdmin({ runtime, key: admin.key, assets: dashboard, version: VERSION }) as any) : null,
   });
-  if (postgres) setInterval(losePatience, PATIENCE_CHECK_MS);
+  if (postgres) setInterval(losePatience, patienceCheckMs);
   await runtime.startScheduler();
-  if (admin && !runtime.functions.size && !runtime.deployment && !off(startupEnv.ONEBASE_DEPLOY)) {
+  if (admin && !dev && !runtime.functions.size && !runtime.deployment && !off(startupEnv.ONEBASE_DEPLOY)) {
     native.log(`There's no app here yet. Push one from its folder: ONEBASE_DEPLOY_KEY=<key> onebase deploy --url ${options.site}\nThe key: ${admin.source}`, false);
   }
 }
@@ -1042,6 +1085,7 @@ async function whose(token: string) {
 function whole(id: number, name: string, args: unknown, who: Identity, source: any, canWait = true) {
   const scope = begin(id, name, "mutation");
   if (canWait) scope.again = { id, name, args, who, source };
+  else scope.tried = true;
   const result = runtime.runMutation(name, args, { identity: who, source, settle: "none" });
   limitWait(scope, "mutation", result);
   result.then((value) => done(scope, value), (err) => failed(scope, err));
@@ -1166,6 +1210,7 @@ function step(m: Message, body?: Uint8Array<ArrayBuffer>) {
   } else {
     const scope = begin(0, "startup", "other");
     options = { ...m.boot, mb: m.mb ?? m.boot.mb };
+    setLimits(options.limits);
     rehearses = !!m.rehearses;
     acts = m.acts ?? 0;
     boot(m.deployment ?? null, body).then(

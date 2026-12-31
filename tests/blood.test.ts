@@ -7,7 +7,7 @@ import { bloodCommand, bloodProgram, type BloodOptions } from "../src/blood";
 
 const work = mkdtempSync(join(tmpdir(), "onebase-blood-"));
 afterAll(() => rmSync(work, { recursive: true, force: true }));
-const base: BloodOptions = { dir: null, public: null, data: "/data", db: "/data/db.sqlite", port: 8090, host: "0.0.0.0", hops: false, dashboard: true, deploys: true, unknown: [] };
+const base: BloodOptions = { dir: null, public: null, data: "/data", db: "/data/db.sqlite", port: 8090, host: "0.0.0.0", hops: false, dashboard: true, deploys: true, dev: false };
 
 test("the options become arguments and variables, and the app keeps its own", () => {
   const plain = bloodCommand(base, null, { MINE: "1", GONE: undefined });
@@ -15,22 +15,32 @@ test("the options become arguments and variables, and the app keeps its own", ()
   expect(plain.env).toEqual({ MINE: "1", ONEBASE_DATA: "/data", ONEBASE_DB: "/data/db.sqlite" });
 
   const db = "postgres://user:secret@db/app";
-  const all = bloodCommand({ ...base, db, public: "pub", siteUrl: "https://a.example", files: "s3://b/c", rateLimit: "10/s", hops: 2, maxUpload: "5mb", adminHost: "admin.example", dashboard: false, deploys: false }, "/data/blood/app.js", {});
+  const all = bloodCommand({ ...base, db, public: "pub", siteUrl: "https://a.example", files: "s3://b/c", rateLimit: "10/s", hops: 2, maxUpload: "5mb", adminHost: "admin.example", dashboard: false, deploys: false, cors: "https://b.example", dev: true }, "/data/blood/app.js", {});
   expect(all.args).toEqual(["8090", "", "0.0.0.0", resolve("pub")]);
   expect(all.args.join(" ")).not.toContain("secret"); // others can read a program's arguments
   expect(all.env).toEqual({
     ONEBASE_APP: "/data/blood/app.js", ONEBASE_DATA: "/data", ONEBASE_DB: db, ONEBASE_SITE_URL: "https://a.example", ONEBASE_FILES: "s3://b/c", ONEBASE_RATE_LIMIT: "10/s",
     ONEBASE_TRUST_PROXY: "2", ONEBASE_MAX_UPLOAD: "5mb", ONEBASE_ADMIN_HOST: "admin.example", ONEBASE_DASHBOARD: "off", ONEBASE_DEPLOY: "off",
+    ONEBASE_CORS: "https://b.example", ONEBASE_DEV: "1",
   });
 });
 
 test("a flag wins over the variable it stands for", () => {
   // The options have it from the variable already, unless a flag says otherwise.
-  expect(bloodCommand(base, null, { ONEBASE_DEPLOY: "on", ONEBASE_APP: "/elsewhere", ONEBASE_DB: "other.sqlite" }).env).toEqual({ ONEBASE_DATA: "/data", ONEBASE_DB: "/data/db.sqlite" });
+  expect(bloodCommand(base, null, { ONEBASE_DEPLOY: "on", ONEBASE_DEV: "1", ONEBASE_CORS: "*", ONEBASE_BACKUP: "s3://a/b", ONEBASE_APP: "/elsewhere", ONEBASE_DB: "other.sqlite" }).env).toEqual({ ONEBASE_DATA: "/data", ONEBASE_DB: "/data/db.sqlite" });
+});
+
+test("time limits are the program's to read, and backups are for this one to take", () => {
+  const backup = { url: "s3://b/c", every: "15m", keep: 24, keepDaily: 7, command: ["/bin/bun", "/src/cli.ts"] };
+  expect(bloodCommand({ ...base, backup }, null, { ONEBASE_QUERY_TIMEOUT: "30s" }).env).toEqual({
+    ONEBASE_DATA: "/data", ONEBASE_DB: "/data/db.sqlite", ONEBASE_QUERY_TIMEOUT: "30s",
+    ONEBASE_BACKUP: "s3://b/c", ONEBASE_BACKUP_EVERY: "15m", ONEBASE_BACKUP_KEEP: "24", ONEBASE_BACKUP_KEEP_DAILY: "7", ONEBASE_BACKUP_COMMAND: "/bin/bun\n/src/cli.ts",
+  });
+  expect(() => bloodCommand({ ...base, backup, db: "postgres://db/app" }, null, {})).toThrow("--backup works with the SQLite driver");
+  expect(() => bloodCommand({ ...base, backup: { ...backup, url: "https://b/c" } }, null, {})).toThrow("s3://");
 });
 
 test("what that server doesn't have is refused, not left out", () => {
-  expect(() => bloodCommand({ ...base, unknown: ["--backup", "--cors"] }, null, {})).toThrow("doesn't have --backup, --cors yet");
   expect(() => bloodCommand({ ...base, db: "libsql://x.turso.io" }, null, {})).toThrow("SQLite and Postgres only");
   expect(() => bloodCommand({ ...base, port: 0 }, null, {})).toThrow("--port");
 });
@@ -54,7 +64,7 @@ test.skipIf(process.platform !== "linux")("onebase serve --blood bundles the fun
   await Bun.write(join(app, "onebase/notes.ts"), `import { query } from "onebase/server";\nexport const hello = query({ args: {}, handler: async () => "hello from the app" });\n`);
   await Bun.write(join(app, ".env"), "FROM_FILE=yes\n");
   const { ONEBASE_DB: _db, DATABASE_URL: _url, ...env } = process.env;
-  let says = "ONEBASE_APP is a file";
+  let says = "ONEBASE_APP is a file, ONEBASE_BACKUP";
   const run = (...more: string[]) => Bun.spawn([process.execPath, resolve("src/cli.ts"), "serve", "--blood", "--port", "4321", "--data", data, ...more], { cwd: app, env: { ...env, ONEBASE_BLOOD: program, HELP_SAYS: says }, stdout: "pipe", stderr: "pipe" });
   const ran = run();
   const out = await new Response(ran.stdout).text();
@@ -62,8 +72,8 @@ test.skipIf(process.platform !== "linux")("onebase serve --blood bundles the fun
   expect(out).toBe(`pid ${ran.pid} args 4321  0.0.0.0\ndb ${join(data, "db.sqlite")} from .env: yes\n`);
   expect(readFileSync(join(data, "blood/app.js"), "utf8")).toContain("hello from the app");
 
-  const refused = run("--cors", "https://a.example");
-  expect(await new Response(refused.stderr).text()).toContain("The Blood server doesn't have --cors yet");
+  const refused = run("--backup", "s3://a/b", "--db", "postgres://127.0.0.1:1/none");
+  expect(await new Response(refused.stderr).text()).toContain("--backup works with the SQLite driver");
   expect(await refused.exited).toBe(1);
 
   says = "Usage: an older one";

@@ -76,6 +76,10 @@ pub shareable extern service Js {
     fn rest(bell: i32, ms: i64) = "ob_rest";
     /// Between two transactions of the first engine: starts a checkpoint, or finishes one, if it's time.
     fn tend_wal() = "ob_wal_tend";
+    /// From now on "onebase backup" runs every so often. `command`: that program, and what comes before "backup", a line each, ending in a zero.
+    fn backups(@ptr command: [u8], every_ms: i64) = "ob_backups";
+    /// Gives up one that's under way.
+    fn backups_end() = "ob_backups_end";
     /// The last thing before the program ends: puts all of it into the database.
     fn end_wal() = "ob_wal_end";
     fn say_done(id: i64, fine: i32, @ptr text: [u8], len: u64) = "ob_done_say";

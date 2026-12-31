@@ -1,0 +1,39 @@
+/// Which web pages may read the answers, by onebase's rules (src/engine/http.ts): any, or those on a list.
+namespace onebase.origin
+
+pub const ANY: str = "Access-Control-Allow-Origin: *\r\n"
+/// For everyone else, when there's a list.
+pub const NOBODY: str = "Vary: Origin\r\n"
+
+/// Reads "https://a.example, https://b.example". None: any page may.
+pub fn parse(text: str) -> Option<Vec<str>> {
+    let all: Vec<str> = []
+    for part in text.split(",") {
+        let one = part.trim()
+        if one == "*" { return .None }
+        if !one.is_empty() { all.push(if one.ends_with("/") { one[0..one.len() - 1].clone() } else { one.clone() }) }
+    }
+    if all.is_empty() { .None } else { .Some(all) }
+}
+
+/// Whether a request may open a socket. One without an origin doesn't come from a web page.
+pub fn allowed(list: Option<Vec<str>>, origin: Option<str>) -> bool {
+    let .Some(all) = list else { return true }
+    let .Some(from) = origin else { return true }
+    from.is_empty() || is_on(all, from)
+}
+
+priv fn is_on(all: Vec<str>, from: str) -> bool {
+    for one in all {
+        if one == from { return true }
+    }
+    false
+}
+
+/// The header lines that tell the browser.
+pub fn lines(list: Option<Vec<str>>, origin: Option<str>) -> str {
+    let .Some(all) = list else { return ANY }
+    let from = origin ?? ""
+    if from.is_empty() || !is_on(all, from) { return NOBODY }
+    "Access-Control-Allow-Origin: $from\r\nVary: Origin\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\n"
+}

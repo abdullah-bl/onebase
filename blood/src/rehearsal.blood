@@ -24,6 +24,8 @@ const QUEUE_NS: u64 = 10_000_000_000
 
 /// How long it may take in all. That's more than the time limit: another thread may have the core, or the database be busy.
 const PATIENCE_NS: u64 = 20_000_000_000
+/// ...by at least this much.
+const MORE_NS: u64 = 10_000_000_000
 
 /// Runs what's asked until there's no more. The engine is started for the first one. `remote`: the database is a Postgres server.
 pub fn work(asked: std.sync.Channel<Asked>, path: str, plan: onebase.app.Plan, remote: bool)
@@ -32,6 +34,8 @@ pub fn work(asked: std.sync.Channel<Asked>, path: str, plan: onebase.app.Plan, r
     let engine: Option<onebase.engine.Engine> = .None
     let version: u64 = 0
     let bell = if remote { onebase.engine.Js.bell() } else { 0 }
+    let ms = onebase.times.computes(plan.times.mutation, plan.limits.ms)
+    let patience = if ms == 0 { std.u64.MAX } else { std.num.max(PATIENCE_NS, ms * 1_000_000 + MORE_NS) }
     while true {
         let next = match (try asked.recv()) {
             .Ok(a) => a
@@ -53,7 +57,7 @@ pub fn work(asked: std.sync.Channel<Asked>, path: str, plan: onebase.app.Plan, r
                 engine = .Some(e)
             }
         }
-        let said = if engine is .Some(js) { rehearse(js, next.text, plan.limits.ms, bell) } else { "{}" }
+        let said = if engine is .Some(js) { rehearse(js, next.text, ms, patience, bell) } else { "{}" }
         onebase.engine.Js.say_done(next.number.to_i64(), 1, said, said.len())
     }
     if engine is .Some(e) { onebase.engine.Js.end(e) }
@@ -61,7 +65,7 @@ pub fn work(asked: std.sync.Channel<Asked>, path: str, plan: onebase.app.Plan, r
 
 /// Returns what the first engine is told: `over`, what it would have told the caller, if it doesn't end; `ms`, how long it took.
 /// If something else comes in the way, nothing is known, and it runs for real.
-priv fn rehearse(js: onebase.engine.Engine, text: str, ms: u64, bell: i32) -> str needs { onebase.engine.Js, std.sys.Clock } {
+priv fn rehearse(js: onebase.engine.Engine, text: str, ms: u64, patience: u64, bell: i32) -> str needs { onebase.engine.Js, std.sys.Clock } {
     if bell == 0 && onebase.engine.Js.snapshot(js, 1) != 0 {
         let _ = onebase.engine.Js.snapshot(js, 0)
         return "{}"
@@ -76,7 +80,7 @@ priv fn rehearse(js: onebase.engine.Engine, text: str, ms: u64, bell: i32) -> st
         }
         let due = onebase.engine.Js.due(js)
         // With SQLite it doesn't wait for anything here.
-        if out is .Some(_) || (due != 0 && bell == 0) || std.sys.Clock.now() - from > PATIENCE_NS { break }
+        if out is .Some(_) || (due != 0 && bell == 0) || std.sys.Clock.now() - from > patience { break }
         if due != 0 { onebase.engine.Js.rest(bell, if due < 0 { 1000 } else { std.num.min(due, 1000) }) }
         said = js.step("{\"wake\":1}", b"", ms)
     }

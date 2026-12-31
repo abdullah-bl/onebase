@@ -24,7 +24,7 @@ pub fn work(asked: std.sync.Channel<Asked>, path: str, plan: onebase.app.Plan)
         }
         match onebase.trial.start(path, plan, plan.limits.memory, next.deployment, b"", bell, .Acts(next.number)) {
             .Ready(js) => {
-                run(js, bell, plan.limits.ms, asked)
+                run(js, bell, onebase.times.computes(plan.times.action, plan.limits.ms), asked)
                 onebase.engine.Js.end(js)
                 onebase.engine.Js.say_done(next.number.to_i64(), 1, "", 0)
             }

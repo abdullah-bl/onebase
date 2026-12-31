@@ -191,6 +191,8 @@ export type Host = {
   /** Whether whoever began the write runs only onebase's code once it's answered, so it needn't get a turn of its own. */
   isPlain(context: unknown): boolean;
   isDeploy(context: unknown): boolean;
+  /** How long the turn had left before a mutation with a limit of its own: see beginLimit() in runtime.ts. */
+  beginLimit(): number | null;
   /** Whether what it writes can be undone and done later: it's a client's mutation. */
   canWait(context: unknown): boolean;
   /** Vectors that may have changed, after the commit, and indexes that are others now. */
@@ -227,8 +229,8 @@ export class HostDriver implements Driver {
   /** Vector indexes made in the open transaction. */
   private made: string[] = [];
   private readonly vectorIndexes = new Map<string, { table: string; index: VectorIndexDef }>();
-  /** How long the turn could still go on when a deploy's write began. */
-  private left = 0;
+  /** How long the turn could still go on when a write began that has other limits; null, it doesn't. */
+  private left: number | null = null;
   /** A deploy has changed the indexes, and its code isn't in place yet. The old code doesn't know them: nothing writes until resume(). */
   private held = false;
 
@@ -333,7 +335,7 @@ export class HostDriver implements Driver {
   private start(w: Write) {
     this.running = w;
     this.alone = false;
-    if (w.deploys) this.left = native.patience(0);
+    this.left = w.deploys ? native.patience(0) : w.light ? this.host.beginLimit() : null;
     const before = native.context(w.context);
     try {
       if (this.partial) this.lose(new Error(INTERRUPTED));
@@ -433,7 +435,8 @@ export class HostDriver implements Driver {
 
   /** The next one gets no more time than it would have. */
   private over(w: Write) {
-    if (w.deploys) native.patience(this.left);
+    if (this.left !== null) native.patience(this.left);
+    this.left = null;
   }
 
   keep(w: Write) {

@@ -287,8 +287,13 @@ const VECTOR_MEMORY_MB = 2048;
 /** On a small server they leave this much for everything else: a server that runs out of memory is killed. */
 const OTHER_MEMORY_MB = 192;
 
+/** How much memory the server may use, in bytes: the machine's, or less where a limit is set on it. */
+export function memoryLimit(gauge = memoryGauge()): number {
+  return Math.min(os.totalmem(), gauge?.()?.limit ?? Infinity);
+}
+
 /** The default, in MB: `limit` is the machine's memory in bytes, or less where a limit is set on the server. */
-export function defaultVectorMemory(limit = Math.min(os.totalmem(), memoryGauge()?.()?.limit ?? Infinity)): number {
+export function defaultVectorMemory(limit = memoryLimit()): number {
   const mb = limit / 2 ** 20;
   return Math.min(VECTOR_MEMORY_MB, Math.max(mb - OTHER_MEMORY_MB, mb / 4));
 }
@@ -308,8 +313,24 @@ export function envNumber(name: string): number | null {
  * failing the call, so set 0 for a database on a network filesystem.
  */
 const SQLITE_MMAP_MB = 256;
+/**
+ * With up to this much memory each connection maps less, an eighth of it. The OS can take mapped
+ * pages back at any time, but they count as the process's own, and JavaScriptCore goes by that to
+ * decide how hard to collect garbage: with 512 MB, two connections mapping 256 MB each made that
+ * stop the server for three times as long. From 900 MB on it made no difference, and reading a
+ * whole big table is a little slower with less mapped.
+ */
+const SMALL_MEMORY_MB = 768;
 
-const mmapSize = () => Math.floor((envNumber("ONEBASE_SQLITE_MMAP_MB") ?? SQLITE_MMAP_MB) * 2 ** 20);
+/** The default, in bytes: `limit` is the machine's memory, or less where a limit is set on the server. */
+export function defaultMmapSize(limit = memoryLimit()): number {
+  return limit > SMALL_MEMORY_MB * 2 ** 20 ? SQLITE_MMAP_MB * 2 ** 20 : Math.floor(limit / 8);
+}
+
+const mmapSize = (byDefault = defaultMmapSize()) => {
+  const mb = envNumber("ONEBASE_SQLITE_MMAP_MB");
+  return mb === null ? byDefault : Math.floor(mb * 2 ** 20);
+};
 
 /** Turns on memory-mapped reads for one connection (see SQLITE_MMAP_MB). */
 function useMmap(db: Database) {
@@ -888,7 +909,8 @@ export class SqliteDriver implements Driver {
    * and writes go on meanwhile. Without a thread it's done on this one, and `log` says so.
    */
   async snapshot(path: string, opts: { signal?: AbortSignal; log?: Logger } = {}): Promise<void> {
-    const mmapBytes = mmapSize();
+    // The usual size on a small server too. It's mapped only while the copy is made, and that takes about a quarter less time.
+    const mmapBytes = mmapSize(SQLITE_MMAP_MB * 2 ** 20);
     // Another connection to an in-memory database would find it empty.
     const noThread = this.path === ":memory:" ? "in memory" : await this.snapshotAside(path, mmapBytes, opts.signal);
     if (noThread === null) return;

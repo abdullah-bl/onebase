@@ -7,6 +7,7 @@ import { mkdirSync, statSync } from "node:fs";
 import os from "node:os";
 import { dirname } from "node:path";
 import { CheckpointThread } from "./checkpoint";
+import { Counts } from "./count";
 import { describeFullDisk, diskRoom, StorageFullError } from "./disk";
 import { MYSQL_ADDED_INDEXES, mysqlDialect, newId, postgresDialect, sqliteDialect, vector32, vectorDistanceCos, type Dialect } from "./dialect";
 import { alreadyFinished, unguardedFetch, unguardedNow } from "./guard";
@@ -67,6 +68,8 @@ export interface Driver {
   explain?(tx: Exec, sql: string, params: unknown[]): Promise<string[]>;
   /** Refreshes the planner's statistics (SQLite only); called after indexes are created. */
   optimize?(): Promise<void>;
+  /** Runs a count that reads a whole table where it holds nobody up, or gives null: then read() does (SQLite only). */
+  countAside?(sql: string): Promise<Row[] | null>;
   /** Remembers this moment, for writtenSince() (Postgres only). */
   moment?(): Promise<string>;
   /** Ids of the documents that any instance wrote since then, `limit` at most, with maybe some from just before. */
@@ -330,6 +333,9 @@ function canReadLog(db: Database): boolean {
   return Bun.semver.order(version, "3.51.0") >= 0;
 }
 
+/** In a smaller file than this a count takes about a millisecond, so it isn't worth a thread. */
+const COUNT_ASIDE_BYTES = 16 << 20;
+
 export type SqliteSpace = { pages: number; free: number; pageSize: number; autoVacuum: "none" | "full" | "incremental" };
 
 /** How big a SQLite file is, in pages, and how many of them are free. */
@@ -382,6 +388,8 @@ export class SqliteDriver implements Driver {
   private nearlyFull = false;
   /** When a write last failed for lack of room. */
   private lastFull = -Infinity;
+  /** Null for a database in memory: only this connection can read it. */
+  readonly counts: Counts | null;
   /** Backups reading the database now: meanwhile their threads look after the log (see snapshot.ts). */
   private copying = 0;
   /** Ends the watch on the log that those backups share. */
@@ -404,6 +412,7 @@ export class SqliteDriver implements Driver {
     const vectorWorkers = envNumber("ONEBASE_VECTOR_WORKERS") ?? undefined;
     this.vectors = vectorMb > 0 ? new VectorCache(vectorMb * 2 ** 20, vectorWorkers) : null;
     this.scanner = path === ":memory:" || vectorWorkers === 0 ? null : new VectorScanner(path, mmapSize(), () => this.checkpoint());
+    this.counts = path === ":memory:" ? null : new Counts(path);
     this.dialect = {
       ...(this.vectors ? withVectorCache(this.vectors) : sqliteDialect),
       scanVectors: (tx, scan) => this.scanVectors(tx, scan),
@@ -903,6 +912,11 @@ export class SqliteDriver implements Driver {
     return statSync(`${this.path}-wal`, { throwIfNoEntry: false })?.size ?? 0;
   }
 
+  async countAside(sql: string): Promise<Row[] | null> {
+    if (!this.counts || (statSync(this.path, { throwIfNoEntry: false })?.size ?? 0) + this.logBytes() < COUNT_ASIDE_BYTES) return null;
+    return this.counts.run(sql);
+  }
+
   /** Holds writes back when they make the log grow too fast for a backup, until the returned function is called. */
   private paceLog(): () => void {
     const budget = new LogBudget(this.logBytes(), performance.now());
@@ -943,6 +957,7 @@ export class SqliteDriver implements Driver {
     if (this.optimizeTimer) clearInterval(this.optimizeTimer);
     if (this.maintainTimer) clearInterval(this.maintainTimer);
     this.stopPacing?.(); // a copy still being made has a connection of its own, and can finish
+    this.counts?.close();
     try {
       await this.optimize();
     } catch {}

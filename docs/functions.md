@@ -146,7 +146,7 @@ Every function runs in Bun, so `node:*` modules and npm packages work in queries
 
 Actions, including [HTTP actions](./http-actions.md), run on worker threads, so a CPU-heavy action doesn't hold up other requests. Queries and mutations run on the main thread. There is one worker per CPU core, up to 8. They start with the first action, and extra workers stop after 30 seconds without work. `ONEBASE_ACTION_WORKERS` sets how many there are, and `0` runs actions on the main thread.
 
-A worker runs several actions at once, since most of them spend their time waiting on `fetch()`. A new action goes to an idle worker while there are fewer than the maximum.
+A worker runs several actions at once, since most of them spend their time waiting on `fetch()`. A new action goes to an idle worker while there are fewer than the maximum. All workers together send a limited number of requests at a time: see [Calls to slow services](./deployment.md#calls-to-slow-services).
 
 Each worker loads its own copy of your code: the functions folder, or the bundle from `onebase deploy`. So:
 

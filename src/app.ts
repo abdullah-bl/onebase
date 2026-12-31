@@ -23,6 +23,7 @@ import { serveAsset } from "./engine/deployments";
 import { cacheControlFor, serveStatic } from "./engine/static";
 import { importBundle } from "./project";
 import { processEnvVars, readEnvVars } from "./engine/env-vars";
+import { watchOutgoing } from "./outgoing";
 import type { CodeSource } from "./engine/action-wire";
 
 export { VERSION } from "./version";
@@ -227,6 +228,7 @@ async function start(opts: AppOptions, log: Logger, closed: () => void) {
   runtime.siteUrl = (opts.siteUrl ?? `http://${host}:${server.port}`).replace(/\/$/, "");
   await runtime.startScheduler();
   const backups = opts.backup ? startBackups(driver, opts.backup, runtime.log, blobs) : null;
+  const stopOutgoing = watchOutgoing(runtime);
 
   if (!opts.quiet && json) {
     runtime.log.info(`onebase ${VERSION} is serving on http://${host}:${server.port} (${driver.description}, ${runtime.functions.size} functions)`);
@@ -284,6 +286,7 @@ async function start(opts: AppOptions, log: Logger, closed: () => void) {
   const close = async (graceMs = 10_000, othersMs = graceMs) => {
     backups?.stop();
     updates?.stop();
+    stopOutgoing();
     void server.stop();
     if (!(await runtime.drain(graceMs, othersMs))) {
       runtime.log.warn(`Shutting down with ${runtime.calls.active} call(s) still running after ${formatMs(runtime.calls.mutating ? graceMs : othersMs)}.`);

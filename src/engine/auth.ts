@@ -12,6 +12,7 @@ import { newId } from "./dialect";
 import type { Exec } from "./driver";
 import type { AuthConfig } from "./jwt";
 import type { Runtime } from "./runtime";
+import { forgetSql, type Forget } from "./scheduler";
 
 /** Session tokens start with this, so they're told apart from JWTs and custom tokens. */
 export const SESSION_PREFIX = "ob_s_";
@@ -67,6 +68,18 @@ const KNOWN_NETWORK_TTL = 90 * DAY;
 const MAX_EMAIL = 254;
 // Domain labels can't contain dots, so no input can make the matcher backtrack.
 const EMAIL = /^[^\s@]+@[^\s@.]+(?:\.[^\s@.]+)+$/;
+
+/**
+ * Deletes expired sessions and codes, and attempts outside the window. Any number of them may have
+ * expired and still be there, so whoever reads one of these rows checks its time.
+ */
+export function expired(now = Date.now()): Forget[] {
+  return [
+    { sql: forgetSql("_auth_sessions", "id", "expires"), params: [now] },
+    { sql: forgetSql("_auth_codes", "code_hash", "expires"), params: [now] },
+    { sql: forgetSql("_auth_attempts", '"key"', "window_start"), params: [now - FAILURE_WINDOW] },
+  ];
+}
 
 /** An error for the person signing in, with the HTTP status to send. */
 export class AuthError extends OnebaseError {
@@ -245,7 +258,7 @@ export class AuthService {
       now + this.sessionMs,
       now,
     ]);
-    if (Math.random() < AuthService.cleanupChance) await this.cleanup(tx);
+    if (Math.random() < AuthService.cleanupChance) this.runtime.forgetExpired();
     return token;
   }
 
@@ -286,7 +299,7 @@ export class AuthService {
   private async saveCode(code: string, kind: string, data: Record<string, unknown>, ttl: number) {
     await this.runtime.withWriter(async (tx) => {
       await tx.run("INSERT INTO _auth_codes (code_hash, kind, data, expires) VALUES (?, ?, ?, ?)", [sha256(code), kind, JSON.stringify(data), Date.now() + ttl]);
-      if (Math.random() < AuthService.cleanupChance) await this.cleanup(tx);
+      if (Math.random() < AuthService.cleanupChance) this.runtime.forgetExpired();
     });
   }
 
@@ -968,16 +981,8 @@ export class AuthService {
     return (this.dummyHash ??= Bun.password.hash(randomToken()));
   }
 
-  /** Chance any auth write also tidies expired rows, so the tables stay small without a timer. */
+  /** Chance any auth write also starts deleting expired rows, so the tables stay small without a timer. */
   static cleanupChance = 0.05;
-
-  /** Deletes expired sessions and codes, and attempts outside the window. */
-  private async cleanup(tx: Exec) {
-    const now = Date.now();
-    await tx.run("DELETE FROM _auth_sessions WHERE expires < ?", [now]);
-    await tx.run("DELETE FROM _auth_codes WHERE expires < ?", [now]);
-    await tx.run("DELETE FROM _auth_attempts WHERE window_start < ?", [now - FAILURE_WINDOW]);
-  }
 
   /**
    * Counts an attempt before it's made and throws once `key` has been counted more than `max` times
@@ -1000,12 +1005,12 @@ export class AuthService {
       const row = await tx.get("SELECT count, window_start FROM _auth_attempts WHERE \"key\" = ?", [key]);
       if (!row) {
         await tx.run("INSERT INTO _auth_attempts (\"key\", count, window_start) VALUES (?, 1, ?)", [key, now]);
-        if (Math.random() < AuthService.cleanupChance) await this.cleanup(tx);
+        if (Math.random() < AuthService.cleanupChance) this.runtime.forgetExpired();
         return { count: 1, start: now };
       }
       if (Number(row.window_start) < now - FAILURE_WINDOW) {
         await tx.run("UPDATE _auth_attempts SET count = 1, window_start = ? WHERE \"key\" = ?", [now, key]);
-        if (Math.random() < AuthService.cleanupChance) await this.cleanup(tx);
+        if (Math.random() < AuthService.cleanupChance) this.runtime.forgetExpired();
         return { count: 1, start: now };
       }
       await tx.run("UPDATE _auth_attempts SET count = count + 1 WHERE \"key\" = ?", [key]);

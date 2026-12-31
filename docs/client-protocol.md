@@ -17,8 +17,9 @@ anything else on every (re)connect: the server runs subscriptions under the iden
 when they (re)start.
 
 The server closes idle connections after 120 seconds, so a client pings (WebSocket ping frames
-are fine; the server answers them) at least once a minute, reconnects with backoff, and
-re-sends its auth token, subscriptions and queued calls in that order.
+are fine; the server answers them) at least once a minute, reconnects with backoff (after
+the first tries at random moments, or all clients return at once), and re-sends its auth token,
+subscriptions and queued calls in that order.
 
 A client that can't send ping frames, like a browser, can find out whether an open connection
 still works with `{ "type": "sub", "id": 0, "path": "" }`: every server answers it with an error

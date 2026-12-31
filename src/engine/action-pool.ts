@@ -432,6 +432,11 @@ export class ActionPool {
     return this.opts.size;
   }
 
+  /** Actions running now. */
+  get running() {
+    return this.threads.reduce((n, t) => n + t.jobs.size, 0);
+  }
+
   /** Workers running now (for tests and the dashboard). */
   get size() {
     return this.threads.filter((t) => !t.dead).length;

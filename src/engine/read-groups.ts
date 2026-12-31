@@ -163,6 +163,19 @@ export class ReadGroups {
         all: (sql, params) => send(() => tx.all(sql, params)),
         get: (sql, params) => send(() => tx.get(sql, params)),
         run: (sql, params) => send(() => tx.run(sql, params)),
+        // Answered in turn like the rest, so the others may have to wait for it. This run itself doesn't, once it has its result.
+        early:
+          tx.early &&
+          (async (sql, params) => {
+            const entry = { part };
+            sent.add(entry);
+            try {
+              return await tx.early!(sql, params);
+            } finally {
+              sent.delete(entry);
+              answered = now();
+            }
+          }),
       };
       let result: Promise<unknown>;
       let again = false;

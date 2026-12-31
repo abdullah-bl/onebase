@@ -5,7 +5,8 @@ import { join } from "node:path";
 import { OnebaseError } from "./database";
 import { newId } from "./dialect";
 import { describeFullDisk, diskRoom, StorageFullError } from "./disk";
-import type { Exec } from "./driver";
+import { envNumber, type Exec } from "./driver";
+import { resign } from "./s3-url";
 import { unguardedFetch } from "./guard";
 
 /** `sha256` is null for a file uploaded straight to the bucket (`generateUploadUrl({ direct: true })`): the server never saw its bytes. */
@@ -26,7 +27,7 @@ export interface BlobBackend {
    */
   get(id: string, contentType: string | null): Promise<Blob>;
   /** Response for GET /api/storage/<id>. */
-  serve(id: string, meta: FileMetadata): Response;
+  serve(id: string, meta: FileMetadata, request?: Request): Response;
   remove(id: string): Promise<void>;
   /** Size and type of the stored bytes, or null when there are none. */
   stat(id: string): Promise<BlobStat | null>;
@@ -143,6 +144,12 @@ export class LocalBlobs implements BlobBackend {
   }
 }
 
+/** For this long everyone gets the same link to a file in S3, so that browsers find the file in their cache ($ONEBASE_FILE_LINK_HOURS). */
+const LINK_HOURS = 12;
+/** How long a link works at least: for this long after those hours. A redirect to it is cached for a little less. */
+const LINK_SECONDS = 3600;
+/** S3 takes no link that works for more than 7 days. */
+const MAX_LINK_HOURS = 7 * 24 - 1;
 /** What Bun's S3 client may keep of an upload: five parts of 5 MB. A smaller one it keeps whole, to send it again if S3 is busy. */
 const S3_BUFFER = 25 * 1024 * 1024;
 /** The largest object that S3 takes in one request. */
@@ -197,7 +204,7 @@ export async function postableBlob(blob: Blob): Promise<Blob> {
   }
 }
 
-export type S3Location = { client: InstanceType<typeof Bun.S3Client>; bucket: string; prefix: string; description: string };
+export type S3Location = { client: InstanceType<typeof Bun.S3Client>; bucket: string; prefix: string; description: string; secretAccessKey?: string };
 
 /**
  * Parses s3://bucket/prefix. Credentials and endpoint come from the usual env vars
@@ -212,23 +219,26 @@ export function parseS3Url(url: string): S3Location {
   const bucket = u.hostname;
   const path = u.pathname.replace(/^\/+|\/+$/g, "");
   const prefix = path ? `${path}/` : "";
+  const secretAccessKey = q("secretAccessKey") ?? env.S3_SECRET_ACCESS_KEY ?? env.AWS_SECRET_ACCESS_KEY;
   const client = new Bun.S3Client({
     bucket,
     endpoint: q("endpoint") ?? env.S3_ENDPOINT ?? env.AWS_ENDPOINT_URL_S3 ?? env.AWS_ENDPOINT_URL,
     region: q("region") ?? env.S3_REGION ?? env.AWS_REGION,
     accessKeyId: q("accessKeyId") ?? env.S3_ACCESS_KEY_ID ?? env.AWS_ACCESS_KEY_ID,
-    secretAccessKey: q("secretAccessKey") ?? env.S3_SECRET_ACCESS_KEY ?? env.AWS_SECRET_ACCESS_KEY,
+    secretAccessKey,
   });
-  return { client, bucket, prefix, description: `s3://${bucket}/${prefix}` };
+  return { client, bucket, prefix, description: `s3://${bucket}/${prefix}`, secretAccessKey };
 }
 
 /**
  * Files in any S3-compatible store (AWS S3, R2, MinIO, B2, Spaces, Wasabi…). Downloads redirect to
- * short-lived presigned URLs, and direct uploads PUT to presigned URLs, so bytes don't pass through
- * the server. Only plain S3 calls are used: PUT, GET, HEAD and DELETE of single objects.
+ * presigned URLs that work for some hours, and direct uploads PUT to presigned URLs, so bytes don't pass
+ * through the server. Only plain S3 calls are used: PUT, GET, HEAD and DELETE of single objects.
  */
 export class S3Blobs implements BlobBackend {
   readonly remote = true;
+  /** 0: a new link each time. */
+  private readonly sameLinkSeconds = Math.floor(Math.min(envNumber("ONEBASE_FILE_LINK_HOURS") ?? LINK_HOURS, MAX_LINK_HOURS) * 3600);
   /** What Bun's client may hold for the uploads going on. */
   private buffered = 0;
   /** Whether the store takes uploads as they come. */
@@ -280,16 +290,31 @@ export class S3Blobs implements BlobBackend {
       throw new OnebaseError(`Couldn't read file "${id}" from ${this.description}: ${(err as Error).message}`, "A stored file couldn't be read.");
     }
   }
-  serve(id: string, meta: FileMetadata) {
+  serve(id: string, meta: FileMetadata, request?: Request) {
     // The type and disposition the bucket answers with are pinned here (response-content-type /
     // response-content-disposition, plain S3 GET parameters), not taken from the stored object:
     // a client that uploaded directly chose the object's own Content-Type.
     const url = this.loc.client.presign(this.key(id), {
-      expiresIn: 3600,
+      expiresIn: LINK_SECONDS,
       type: singleType(meta.contentType) ? meta.contentType! : "application/octet-stream",
       ...(isInline(meta.contentType) ? {} : { contentDisposition: "attachment" }),
     });
-    return new Response(null, { status: 302, headers: { Location: url, "Cache-Control": "private, max-age=3000" } });
+    // Asked for with CORS (fetch, <img crossorigin>), a file has a link of its own: S3 only sends the CORS headers when it's asked
+    // that way, and a browser would take the copy without them from its cache, and fail.
+    const cors = request?.headers.get("Sec-Fetch-Mode") === "cors" || Boolean(request?.headers.has("Origin"));
+    return new Response(null, {
+      status: 302,
+      headers: { Location: this.lasting(url, cors) ?? url, "Cache-Control": "private, max-age=3000", Vary: "Origin, Sec-Fetch-Mode" },
+    });
+  }
+  /** `url` as everyone gets it for some hours: signed when they began, and valid for LINK_SECONDS after they end. */
+  private lasting(url: string, cors: boolean): string | null {
+    const { sameLinkSeconds } = this;
+    if (!sameLinkSeconds || !this.loc.secretAccessKey) return null;
+    const began = Math.floor(Date.now() / 1000 / sameLinkSeconds) * sameLinkSeconds;
+    const seconds = sameLinkSeconds + LINK_SECONDS;
+    // Signed a second earlier, it's another link.
+    return resign(url, this.loc.secretAccessKey, (cors ? began - 1 : began) * 1000, seconds, `private, max-age=${seconds}, immutable`);
   }
   async remove(id: string) {
     await this.loc.client.delete(this.key(id));

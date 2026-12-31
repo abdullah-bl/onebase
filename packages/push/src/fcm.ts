@@ -23,9 +23,12 @@ export type FcmMessage = {
   apns?: { payload?: object };
 };
 
-export type FcmResult = { ok: true } | { ok: false; status: number; reason: string; dead: boolean };
+/** `retryAfterMs` is there when FCM said how long to wait (`Retry-After`), as it does with a 429. */
+export type FcmResult = { ok: true } | { ok: false; status: number; reason: string; dead: boolean; retryAfterMs?: number };
 
 const OAUTH_URL = "https://oauth2.googleapis.com/token";
+/** A token refused sooner than this wasn't refused for its age, and the next one would be refused too. */
+const MIN_TOKEN_AGE_MS = 60_000;
 const SCOPE = "https://www.googleapis.com/auth/firebase.messaging";
 
 /** Parses and validates the service-account JSON file's contents. */
@@ -57,14 +60,37 @@ function pemToDer(pem: string): ArrayBuffer {
   return bytes.buffer;
 }
 
+/** The `Retry-After` header, seconds or a date, in milliseconds from now. */
+function retryAfter(response: Response): { retryAfterMs?: number } {
+  const header = response.headers.get("retry-after")?.trim();
+  if (!header) return {};
+  const ms = /^\d+$/.test(header) ? Number(header) * 1000 : Date.parse(header) - Date.now();
+  return Number.isFinite(ms) ? { retryAfterMs: Math.max(0, ms) } : {};
+}
+
 export function createFcmClient(config: FcmConfig, options: { fetchImpl?: typeof fetch } = {}) {
-  const fetchImpl = options.fetchImpl ?? fetch;
+  // Looked up at each call: a client lives long, and tests swap the global fetch.
+  const fetchImpl = options.fetchImpl ?? ((url: string, init: RequestInit) => fetch(url, init));
   const projectId = config.projectId ?? config.credentials.project_id ?? "";
   let cached: { token: string; issuedAt: number } | null = null;
+  let signingIn: Promise<string> | null = null;
 
-  /** Exchanges a signed JWT assertion for an access token; Google allows the JWT for an hour. */
+  /** The access token in use, or a new one: sends that need it at the same time share one sign-in. */
   async function accessToken(now = Date.now()): Promise<string> {
     if (cached && now - cached.issuedAt < 50 * 60 * 1000) return cached.token;
+    return (signingIn ??= signIn(now).finally(() => (signingIn = null)));
+  }
+
+  /** Drops an access token Google refused; false when a new one wouldn't help. */
+  function dropToken(token: string): boolean {
+    if (cached?.token !== token) return true; // Replaced already, by another send.
+    if (Math.abs(Date.now() - cached.issuedAt) < MIN_TOKEN_AGE_MS) return false;
+    cached = null;
+    return true;
+  }
+
+  /** Exchanges a signed JWT assertion for an access token; Google allows the JWT for an hour. */
+  async function signIn(now: number): Promise<string> {
     const issuedAt = Math.floor(now / 1000);
     const header = base64url(JSON.stringify({ alg: "RS256", typ: "JWT" }));
     const claims = base64url(
@@ -96,9 +122,21 @@ export function createFcmClient(config: FcmConfig, options: { fetchImpl?: typeof
   /** Sends one message. `dead` on a failed result means the token should be forgotten. */
   async function send(message: FcmMessage): Promise<FcmResult> {
     if (!projectId) return { ok: false, status: 0, reason: "no fcm project id", dead: false };
-    const response = await fetchImpl(`https://fcm.googleapis.com/v1/projects/${projectId}/messages:send`, {
+    const token = await accessToken();
+    let response = await post(message, token);
+    // The token ran out or was revoked before its time: once more with a new one.
+    if (response.status === 401 && dropToken(token)) response = await post(message, await accessToken());
+    if (response.ok) return { ok: true };
+    const body = (await response.json().catch(() => null)) as { error?: { message?: string } } | null;
+    const reason = body?.error?.message ?? `HTTP ${response.status}`;
+    const dead = response.status === 404 || response.status === 410 || /not.*(registered|valid)|unregistered|invalid registration/i.test(reason);
+    return { ok: false, status: response.status, reason, dead, ...retryAfter(response) };
+  }
+
+  function post(message: FcmMessage, token: string): Promise<Response> {
+    return fetchImpl(`https://fcm.googleapis.com/v1/projects/${projectId}/messages:send`, {
       method: "POST",
-      headers: { authorization: `Bearer ${await accessToken()}`, "content-type": "application/json" },
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
       body: JSON.stringify({
         message: {
           token: message.token,
@@ -109,11 +147,6 @@ export function createFcmClient(config: FcmConfig, options: { fetchImpl?: typeof
         },
       }),
     });
-    if (response.ok) return { ok: true };
-    const body = (await response.json().catch(() => null)) as { error?: { message?: string } } | null;
-    const reason = body?.error?.message ?? `HTTP ${response.status}`;
-    const dead = response.status === 404 || response.status === 410 || /not.*(registered|valid)|unregistered|invalid registration/i.test(reason);
-    return { ok: false, status: response.status, reason, dead };
   }
 
   return { send, resetAccessTokenCache: () => (cached = null) };

@@ -17,6 +17,9 @@
 // chunks. A deploy uploads only the blobs the server doesn't already have, so re-deploying
 // a site where one file changed uploads one file.
 //
+// Text files of up to one chunk are sent gzipped to browsers that take it: compressed at their
+// first request, and kept in the memory of the thread that serves them (16 MB at most).
+//
 // Deploy protocol (all under <httpPrefix>/_deploy, X-Deploy-Token header):
 //   POST begin   { files: [{ path, hash, size, contentType? }], label? } → { deploymentId, missing: [hash] }
 //   PUT  blob/<hash>   raw bytes, verified against the hash

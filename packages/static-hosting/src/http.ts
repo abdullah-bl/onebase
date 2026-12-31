@@ -1,6 +1,8 @@
 // The HTTP side of serving a site, kept free of onebase so the component's route and an
 // app's own catch-all route (for serving at "/") share it: path rules, content types,
-// cache policy, conditional requests, and streaming a file's chunks into a Response.
+// cache policy, conditional requests, compression, and streaming a file's chunks into a Response.
+
+import { gzip } from "node:zlib";
 
 const MIME: Record<string, string> = {
   html: "text/html; charset=utf-8",
@@ -149,6 +151,70 @@ const SETUP_PAGE = `<!doctype html><meta charset="utf-8"><title>Nothing deployed
 <style>body{font:16px/1.5 system-ui,sans-serif;max-width:32rem;margin:4rem auto;padding:0 1rem;color:#333}code{background:#f2f2f2;padding:.1em .3em;border-radius:4px}</style>
 <h1>Nothing deployed yet</h1><p>This site has no deployment. Build it and run <code>onebase-static deploy ./dist --url &lt;site url&gt;</code>.</p>`;
 
+// Compression follows the rules onebase has for public/ (src/engine/static.ts there), which packages can't import.
+
+/** Smaller files fit in one packet anyway. */
+const MIN_GZIP = 1024;
+/** Most memory for compressed files, for each thread that serves them. Those used longest ago go first. */
+const MAX_KEPT = 16 * 1024 * 1024;
+/** What an entry takes besides its compressed file, roughly. */
+const ENTRY_BYTES = 512;
+
+/** Content types that are worth compressing: text, and formats that aren't compressed themselves. */
+export const COMPRESSIBLE = /^(text\/|application\/(javascript|json|xml|wasm|rtf)\b|image\/svg|font\/[ot]tf|[\w.]+\/[\w.-]+\+(json|xml|text)\b)/;
+
+/** Compressed files by content hash, null for those that compressing doesn't help: a changed file has another hash. */
+const kept = new Map<string, Uint8Array<ArrayBuffer> | null>();
+let keptBytes = 0;
+const compressing = new Map<string, Promise<Uint8Array<ArrayBuffer> | null>>();
+
+const cost = (packed: Uint8Array | null) => ENTRY_BYTES + (packed?.length ?? 0);
+
+/** How much is kept, for tests. */
+export const compressedKept = () => ({ files: kept.size, bytes: keptBytes });
+
+async function compress(hash: string, data: string): Promise<Uint8Array<ArrayBuffer> | null> {
+  const bytes = fromBase64(data);
+  const out = await new Promise<Uint8Array<ArrayBuffer>>((resolve, reject) => gzip(bytes, (err, packed) => (err ? reject(err) : resolve(packed))));
+  const packed = out.length <= bytes.length * 0.9 ? out : null;
+  kept.set(hash, packed);
+  keptBytes += cost(packed);
+  for (const [old, entry] of kept) {
+    if (keptBytes <= MAX_KEPT) break;
+    kept.delete(old);
+    keptBytes -= cost(entry);
+  }
+  return packed;
+}
+
+/** A file's compressed form, made once however many ask at the same time; null when it's hardly smaller. */
+function compressed(hash: string, data: string): Uint8Array<ArrayBuffer> | null | Promise<Uint8Array<ArrayBuffer> | null> {
+  const entry = kept.get(hash);
+  if (entry !== undefined) {
+    kept.delete(hash); // to the end: used last
+    kept.set(hash, entry);
+    return entry;
+  }
+  let running = compressing.get(hash);
+  if (!running) {
+    running = compress(hash, data).finally(() => compressing.delete(hash));
+    compressing.set(hash, running);
+  }
+  return running;
+}
+
+/** Whether an Accept-Encoding header takes gzip ("gzip;q=0" refuses it, "*" stands for any not named). */
+export function acceptsGzip(header: string | null): boolean {
+  let any = false;
+  for (const part of (header ?? "").toLowerCase().split(",")) {
+    const [name, ...params] = part.split(";").map((s) => s.trim());
+    const accepted = !params.some((p) => /^q\s*=\s*0(\.0*)?$/.test(p));
+    if (name === "gzip" || name === "x-gzip") return accepted;
+    if (name === "*") any = accepted;
+  }
+  return any;
+}
+
 const fromBase64 = (data: string) => Uint8Array.from(Buffer.from(data, "base64"));
 
 /** Answers a GET for a site file. */
@@ -167,13 +233,23 @@ export async function serveSite(reader: SiteReader, request: Request, opts: Serv
     return new Response("Not Found", { status: 404, headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": REVALIDATE, ...SECURITY_HEADERS } });
   }
 
-  const etag = `"${found.hash.slice(0, 32)}"`;
+  // Files of more than one chunk (4 MiB) are streamed as they are.
+  const packable = found.chunkCount <= 1 && found.size >= MIN_GZIP && COMPRESSIBLE.test(found.contentType);
+  // Weak where there's a compressed form too: one tag then stands for both.
+  const etag = `${packable ? "W/" : ""}"${found.hash.slice(0, 32)}"`;
   const cacheControl = found.status === 404 ? REVALIDATE : cacheControlFor(found.path, opts.immutablePrefixes);
   const headers: Record<string, string> = { ETag: etag, "Cache-Control": cacheControl, ...SECURITY_HEADERS };
+  if (packable) headers.Vary = "Accept-Encoding";
   if (found.status === 200 && etagMatches(request.headers.get("If-None-Match"), etag)) {
     return new Response(null, { status: 304, headers });
   }
   headers["Content-Type"] = found.contentType;
+  if (packable && !request.headers.has("Range") && acceptsGzip(request.headers.get("Accept-Encoding"))) {
+    const packed = await compressed(found.hash, found.data);
+    if (packed) {
+      return new Response(packed, { status: found.status, headers: { ...headers, "Content-Encoding": "gzip", "Content-Length": String(packed.length) } });
+    }
+  }
   headers["Content-Length"] = String(found.size);
 
   if (found.chunkCount <= 1) return new Response(fromBase64(found.data), { status: found.status, headers });

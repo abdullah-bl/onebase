@@ -259,10 +259,19 @@ static void reads_clear(struct Calls *all) {
     all->reads_of = 1;
 }
 
+/* After as many reads, a call only tells their keys and no longer which part of an index each was, so what's kept of it stays small. */
+enum { MOST_PARTS = 200 };
+
 /* Notes what a query of ctx.db read, by its key. 0: it isn't up to the engine. */
 static int call_noted(ObEngine *e, JSValueConst db, const char *key, size_t n) {
     if (!call_of(e, db) || has_left(e, db)) return 0;
-    if (is_query(e, db)) read_note(e->calls, key, n);
+    if (!is_query(e, db)) return 1;
+    if (e->calls->reads_n >= MOST_PARTS && n > 2 && !memcmp(key, "w|", 2)) {
+        const char *end = key + n;
+        for (int i = 0; i < 2; i++) key = (const char *)memmem(key, end - key, "!|", 2) + 2;
+        n = end - key;
+    }
+    read_note(e->calls, key, n);
     return 1;
 }
 
@@ -615,11 +624,11 @@ static JSValue insert_document(ObEngine *e, JSValueConst v, int argc, JSValueCon
     if (table < 0 || !all->tables[table].simple) return JS_UNDEFINED;
     JSValue id = native_id(ctx, JS_UNDEFINED, 1, argv), text, promise;
     if (JS_IsException(id)) return id;
-    int done = changed(e, 0, all->tables[table].number, id, JS_UNDEFINED, argv[1], all->tables[table].validator, &text);
-    if (done <= 0 || !may_write(e, root_call(e, v), e->bytes)) return JS_FreeValue(ctx, id), JS_FreeValue(ctx, text), done < 0 ? JS_EXCEPTION : JS_UNDEFINED;
-    /* nextCreationTime() */
+    /* nextCreationTime(). It's only set if there is a document. */
     double ct = floor(clock_ms(CLOCK_REALTIME)), before = number_of(ctx, all->runtime, all->atoms[A_LAST_TIME]);
     if (ct <= before) ct = before + 0.001;
+    int done = changed(e, 0, all->tables[table].number, id, JS_UNDEFINED, argv[1], all->tables[table].validator, ct, &text);
+    if (done <= 0 || !may_write(e, root_call(e, v), e->bytes)) return JS_FreeValue(ctx, id), JS_FreeValue(ctx, text), done < 0 ? JS_EXCEPTION : JS_UNDEFINED;
     if (JS_SetProperty(ctx, all->runtime, all->atoms[A_LAST_TIME], js_number(ct)) < 0) return JS_FreeValue(ctx, id), JS_FreeValue(ctx, text), JS_EXCEPTION;
     promise = new_promise(ctx);
     if (JS_IsException(promise)) return JS_FreeValue(ctx, id), JS_FreeValue(ctx, text), promise;
@@ -647,7 +656,7 @@ static JSValue change_job(JSContext *ctx, int argc, JSValueConst *argv) {
         JSValue text;
         double ct, row;
         JS_ToFloat64(ctx, &ct, argv[7]), JS_ToFloat64(ctx, &row, argv[9]);
-        done = changed(e, how, t->number, argv[4], argv[5], argv[6], t->validator, &text);
+        done = changed(e, how, t->number, argv[4], argv[5], argv[6], t->validator, ct, &text);
         if (done > 0 && !may_write(e, root_call(e, argv[2]), e->bytes)) JS_FreeValue(ctx, text), done = 0;
         if (done > 0 && write_document(e, argv[2], how == 3 ? 3 : 2, table, argv[4], argv[5], ct, text, how == 3 ? 0 : (int64_t)row, how == 1 && same_keys(e, argv[6]))) done = -1;
     }

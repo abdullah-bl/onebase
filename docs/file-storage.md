@@ -79,7 +79,7 @@ The presigned URL points at a staging object (`<prefix>uploads/<storageId>`), ne
 
 A rejection throws, which rolls back the rest of the mutation. The reservation lasts until its URL expires, so the client can send another file to the same URL.
 
-Mutations and actions can both call it. In an action, the copy and the `HEAD` happen before the write lock is taken.
+Mutations and actions can both call it, and other writes don't wait for S3 meanwhile. **A mutation that confirms an upload runs twice:** it stops at `confirmUpload`, nothing of it is saved, the file is copied, and it runs again from the start. Only the second run counts, as when a mutation is retried after a conflict, and S3's time isn't part of the mutation time limit. Later mutations of the same client wait for it, so they're still saved in the order they were called. To confirm several files in one mutation, call `confirmUpload` for all of them at once with `Promise.all`: one after another, the mutation runs again for each, and after 20 times the rest are copied while other writes wait.
 
 **Cleanup.** A reservation nobody confirms is deleted, bytes and all, two hours after its URL expires. For a confirmed one, the staging object is deleted on confirm, and again at that point in case the URL was used after the confirm. The server sweeps at startup and every 10 minutes, so you don't need a bucket lifecycle rule. Confirming still works for an hour after expiry, for an upload that started just in time.
 
@@ -122,9 +122,22 @@ export const list = query({
 
 `getUrl` returns a stable URL, `/api/storage/<id>`:
 - **On disk:** the server sends the file with long-lived caching headers. Images, audio, video, PDFs and plain text show in the browser; anything else (HTML, SVG, unknown types) downloads, so an uploaded file can't run script on your app's or the dashboard's origin.
-- **In S3:** the server redirects to a short-lived presigned URL, so the bytes come straight from S3.
+- **In S3:** the server redirects to a presigned link, so the bytes come straight from S3.
 
 Set `--url https://api.example.com` so these URLs use your public address.
+
+### Links to the bucket
+
+For 12 hours at a time (from 0:00 and 12:00 UTC) everyone is sent to the same link for a file. A browser that comes back in that time finds the file in its cache and doesn't download it again. The links are the same on every server and after a restart.
+
+Each link works for an hour after its 12 hours are over, so for 13 hours at most. Whoever has one can download the file until then, without asking your server. That makes a difference if your server can't be reached by everyone (it's in a private network, say) and the bucket can. Otherwise the file's own URL, `/api/storage/<id>`, gives away as much: it never runs out and needs no sign-in, and the id in it is also in the link.
+
+`ONEBASE_FILE_LINK_HOURS` sets the hours:
+
+- **`0`:** a new link every time, valid for an hour. Browsers download a file again when they come back after 50 minutes.
+- **More than 12**, up to 167: people who come back every day or two find more in their cache. With `72`, a link works for up to 73 hours.
+
+With temporary credentials (a session token) links are always made as with `0`, because they stop working when the credentials do.
 
 ## API
 
@@ -141,7 +154,7 @@ Set `--url https://api.example.com` so these URLs use your public address.
 
 A `delete` inside a mutation is transactional: the bytes are removed only if the mutation commits. From then on the file is gone for your app. `getUrl` and `get` answer `null`, and its URL answers 404.
 
-With S3 the mutation doesn't wait for the bytes. They're deleted in the background, 64 files at a time, so they can still be in the bucket for a moment after the mutation has answered. If S3 can't be reached or the server stops first, the files that are left are deleted when the server starts, or within 10 minutes. Links to the bucket that were handed out before (`getUrl` redirects to one, valid for an hour) work until then.
+With S3 the mutation doesn't wait for the bytes. They're deleted in the background, 64 files at a time, so they can still be in the bucket for a moment after the mutation has answered. If S3 can't be reached or the server stops first, the files that are left are deleted when the server starts, or within 10 minutes. [Links to the bucket](#links-to-the-bucket) that were handed out before work until then, unless they run out first. A browser that has shown the file may also keep its own copy.
 
 Actions can save generated content:
 

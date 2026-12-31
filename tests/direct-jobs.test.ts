@@ -100,9 +100,10 @@ describe.skipIf(!URL_)("postgres: due jobs run without being claimed", () => {
   let driver: Driver;
   let runtime: Runtime;
   const others: { runtime: Runtime; driver: Driver }[] = [];
-  const { headStartMs } = Scheduler;
+  const { headStartMs, lightMs } = Scheduler;
 
   beforeEach(async () => {
+    Scheduler.lightMs = Infinity; // however slow the machine is
     [ran, during] = [[], () => {}];
     ({ driver, runtime } = await openRuntime(() => createDriver(URL_!), { schema, modules, actionWorkers: 0, queryWorkers: 0 }));
     scheduler().forgetOld = async () => 0;
@@ -110,7 +111,7 @@ describe.skipIf(!URL_)("postgres: due jobs run without being claimed", () => {
     await clear(runtime);
   });
   afterEach(async () => {
-    Scheduler.headStartMs = headStartMs;
+    Object.assign(Scheduler, { headStartMs, lightMs });
     for (const s of [...others.splice(0), { runtime, driver }]) {
       s.runtime.stop();
       await s.driver.close();
@@ -225,6 +226,30 @@ describe.skipIf(!URL_)("postgres: due jobs run without being claimed", () => {
     expect(slots).toEqual([id!]); // the direct run is over, and this one still renews its lease
     expect(await notes()).toEqual(["late"]);
     expect((await rows())[0]!.state).toBe("done");
+  });
+
+  test("a function that kept the thread busy is claimed the next time, until it no longer does", async () => {
+    Scheduler.lightMs = lightMs;
+    const direct = spy();
+    const busy = () => {
+      for (const from = process.threadCpuUsage(); process.threadCpuUsage(from).user < 2000 * lightMs; );
+    };
+    during = busy;
+    await schedule({ text: "busy" });
+    await ended(1);
+    await clear();
+    await schedule({ text: "busy again" });
+    await ended(2);
+    expect(direct).toEqual(["busy"]);
+    during = () => {};
+    Scheduler.lightMs = Infinity;
+    await clear();
+    await schedule({ text: "from the queue" });
+    await ended(3);
+    await clear();
+    await schedule({ text: "quick" });
+    await ended(4);
+    expect(direct).toEqual(["busy", "quick"]);
   });
 
   test("only what's due, quick, alone and a mutation runs so", async () => {

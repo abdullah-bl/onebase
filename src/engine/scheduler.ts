@@ -27,7 +27,7 @@ export const FORGET_SQL = forgetSql("_scheduled", "id", "run_at", "state = ? AND
 /** A statement made by forgetSql(), and its parameters but the last. */
 export type Forget = { sql: string; params: unknown[] };
 
-/** Jobs run without being claimed only if their function took less than this the last time, waiting included. */
+/** Jobs run without being claimed only if their function took no longer than this the last time, waiting included. */
 const QUICK_MS = 250;
 
 type Job = { id: string; fn: string; args: string };
@@ -55,6 +55,8 @@ export class Scheduler {
   static jobLeaseMs = 150_000;
   /** A job that its own instance runs without claiming it (see reserve) is due this much later for everybody else, should that instance not get to it. */
   static headStartMs = 1000;
+  /** Nor is a job run so if its function's last one kept the thread busy longer (its share, next to other jobs): instances share those, and calls go in between. */
+  static lightMs = 10;
 
   private timer: ReturnType<typeof setTimeout> | null = null;
   private heartbeat: ReturnType<typeof setInterval> | null = null;
@@ -71,8 +73,8 @@ export class Scheduler {
   /** Until when no mutation is due in the queue, as far as this instance knows. Lookups up to `clearAfter` can't tell. */
   private clearUntil = 0;
   private clearAfter = 0;
-  /** How long each function's last job took. Infinity: its jobs have to be claimed. */
-  private readonly took = new Map<string, number>();
+  /** Whether each function's next job has to be claimed, by how the last one went. */
+  private readonly claims = new Map<string, boolean | "always">();
 
   constructor(private readonly runtime: Runtime) {}
 
@@ -177,8 +179,8 @@ export class Scheduler {
   reserve(id: string, fn: string, args: string): DirectJob | null {
     const { driver, functions } = this.runtime;
     if (!driver.directJobs || this.kindOf(fn) !== "mutation") return null;
-    const took = this.took.get(fn) ?? functions.get(fn)!.expectedMs ?? 0;
-    if (this.stopped || this.draining || !this.room("mutation") || Date.now() >= this.clearUntil || took > QUICK_MS) return null;
+    const claim = this.claims.get(fn) ?? (functions.get(fn)!.expectedMs ?? 0) > QUICK_MS;
+    if (claim || this.stopped || this.draining || !this.room("mutation") || Date.now() >= this.clearUntil) return null;
     this.runningJobs.set(slotOf(id), "mutation");
     return { id, fn, args, until: Date.now() + Scheduler.headStartMs };
   }
@@ -432,6 +434,7 @@ export class Scheduler {
   private async runJob(job: Job, from: "running" | "pending" = "running") {
     const { runtime } = this;
     const [started, began] = [Date.now(), performance.now()];
+    const cpu = runtime.driver.directJobs ? process.threadCpuUsage() : undefined;
     let lost = false;
     try {
       const args = JSON.parse(job.args);
@@ -460,7 +463,10 @@ export class Scheduler {
       runtime.logFailure(`Scheduled ${job.fn} failed`, err);
       await this.end(job.id, message).catch(() => {});
     } finally {
-      if (this.took.get(job.fn) !== Infinity) this.took.set(job.fn, performance.now() - began);
+      if (cpu && this.claims.get(job.fn) !== "always") {
+        const { user, system } = process.threadCpuUsage(cpu); // in microseconds
+        this.claims.set(job.fn, performance.now() - began > QUICK_MS || (user + system) / this.runningJobs.size > Scheduler.lightMs * 1000);
+      }
     }
   }
 
@@ -472,7 +478,7 @@ export class Scheduler {
       // Another instance has it, or somebody canceled it. If it's still there, that was the job itself, which can do nothing to
       // one that's running: so its function's jobs are claimed from now on.
       const again = await runtime.withWriter((tx) => tx.run("UPDATE _scheduled SET run_at = ? WHERE id = ? AND state = 'pending'", [now, job.id])).catch(() => null);
-      if (again?.changes) this.took.set(job.fn, Infinity);
+      if (again?.changes) this.claims.set(job.fn, "always");
     } else if (cutOff(err)) {
       // Not the job's fault, and nothing of it was saved if it's still there: it goes into the queue, now rather than when it's due for the others.
       await runtime.withWriter((tx) => tx.run("UPDATE _scheduled SET run_at = ? WHERE id = ? AND state = 'pending'", [now, job.id])).catch(() => {});

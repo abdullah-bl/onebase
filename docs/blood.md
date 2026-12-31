@@ -105,7 +105,7 @@ Your functions run in an engine **without a compiler**.
 - **A single client writing to Postgres** waits a little longer than with today's server: about 2.2 ms instead of 1.9 for an insert.
 - **MySQL, libSQL and Turso** stay with today's server.
 - **`Temporal`** is missing.
-- **Up to onebase 0.4.2, don't run it beside another server on one Postgres database.** When both change the same document, a mutation that catches an error of another one can be saved twice, and live queries can show an old result. That's fixed from the next release on.
+- **Up to onebase 0.4.2, don't run it beside another server on one Postgres database.** When both change the same document, a mutation that catches an error of another one can be saved twice, and live queries can show an old result. That's fixed in 0.4.3.
 - **It only runs on Linux,** with glibc 2.34 or newer (Debian 12, Ubuntu 22.04 or later). Alpine won't do.
 - **Cryptography in Blood is unaudited.** So passwords, signatures and encryption are left to libraries people trust, and HTTPS to a proxy in front.
 
@@ -127,7 +127,7 @@ Then, in your app's folder, with the key that the server wrote to `admin.key`:
 ONEBASE_DEPLOY_KEY=<key> onebase deploy --url http://127.0.0.1:8090
 ```
 
-From the release after 0.4.2 on, you can also run your functions folder with one flag. Put `onebase_blood` next to `onebase`, or anywhere in your `$PATH`:
+From 0.4.3 on, you can also run your functions folder with one flag. Put `onebase_blood` next to `onebase`, or anywhere in your `$PATH`:
 
 ```bash
 onebase serve --blood

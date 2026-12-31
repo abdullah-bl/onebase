@@ -2076,7 +2076,9 @@ export class Runtime {
       throw new OnebaseError("Upload URL is invalid or expired. Get a fresh one from ctx.storage.generateUploadUrl() (each works once, for 1 hour).");
     }
     if (!request.body) throw new OnebaseError("Upload body is empty. POST the file as the request body.");
-    const meta = await this.files.write(request.body, request.headers.get("Content-Type"));
+    // Set by the client or by nobody: without it the body comes in chunks. The server takes no more bytes than it says.
+    const length = Number(request.headers.get("Content-Length")) || undefined;
+    const meta = await this.files.write(request.body, request.headers.get("Content-Type"), undefined, length);
     await this.withWriter((tx) => this.files.insert(tx, meta));
     return meta._id;
   }

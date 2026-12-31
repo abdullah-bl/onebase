@@ -14,7 +14,7 @@ import { McpService } from "../src/engine/mcp";
 import type { Runtime } from "../src/engine/runtime";
 import { defineMcp, tool } from "../src/mcp";
 import { authTables, defineSchema } from "../src/server";
-import { DRIVERS, openRuntime } from "./helpers";
+import { DRIVERS, openRuntime, until } from "./helpers";
 
 const schema = defineSchema({ ...authTables });
 const modules = {
@@ -293,7 +293,7 @@ describe.each(DRIVERS)("how long a registration is kept ($name)", ({ make }) => 
     McpService.cleanupChance = 1;
     await start(id);
     const has = async (request: string) => Boolean(await runtime.withReader((tx) => tx.get("SELECT kind FROM _auth_codes WHERE code_hash = ?", [sha256(request)])));
-    expect(await has(old)).toBe(false);
+    await until(async () => !(await has(old))); // in the background
     expect(await has(pending)).toBe(true);
   });
 

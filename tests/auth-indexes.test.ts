@@ -15,6 +15,7 @@ const dir = mkdtempSync(join(tmpdir(), "onebase-auth-indexes-"));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
 const INDEXES: [table: string, name: string][] = [
+  ["_auth_attempts", "_auth_attempts_window"],
   ["_auth_codes", "_auth_codes_expires"],
   ["_auth_codes", "_auth_codes_kind"],
   ["_auth_sessions", "_auth_sessions_expires"],

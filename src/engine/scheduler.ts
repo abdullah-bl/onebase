@@ -17,11 +17,15 @@ const KEEP_FINISHED_MS = 7 * 86400_000;
 /** A running job's lease, as text that sorts by time (13 digits until the year 2286). */
 export const leaseMark = (at: number) => `lease:${String(Math.floor(at)).padStart(13, "0")}`;
 
-/** Jobs older than KEEP_FINISHED_MS are deleted this many at a time. More at once isn't faster, and everything else waits longer. */
-const FORGET_JOBS = 100;
-/** One state at a time, oldest first, reads only those jobs in the (state, run_at) index. MySQL takes a LIMIT only one level further in. */
-export const FORGET_SQL =
-  "DELETE FROM _scheduled WHERE id IN (SELECT id FROM (SELECT id FROM _scheduled WHERE state = ? AND run_at < ? ORDER BY run_at LIMIT ?) AS old)";
+/** Rows nobody needs any more are deleted this many at a time. More at once isn't faster, and everything else waits longer. */
+const FORGET_ROWS = 100;
+/** The oldest first, so that an index that ends with `at` finds them without reading others. MySQL takes a LIMIT only one level further in. */
+export const forgetSql = (table: string, key: string, at: string, where = "") =>
+  `DELETE FROM ${table} WHERE ${key} IN (SELECT ${key} FROM (SELECT ${key} FROM ${table} WHERE ${where}${at} < ? ORDER BY ${at} LIMIT ?) AS old)`;
+/** One state at a time reads only those jobs in the (state, run_at) index. */
+export const FORGET_SQL = forgetSql("_scheduled", "id", "run_at", "state = ? AND ");
+/** A statement made by forgetSql(), and its parameters but the last. */
+export type Forget = { sql: string; params: unknown[] };
 
 type Job = { id: string; fn: string; args: string };
 type Kind = "mutation" | "other";
@@ -156,35 +160,46 @@ export class Scheduler {
     if (this.heartbeat) clearInterval(this.heartbeat);
   }
 
-  private forgetting = false;
+  /** What is being deleted right now. */
+  private readonly forgetting = new Set<string>();
+
+  /** Deletes old jobs that finished, failed or were canceled. Resolves to how many. */
+  forgetOld(now = Date.now()): Promise<number> {
+    return this.forget("old jobs", ["done", "failed", "canceled"].map((state) => [{ sql: FORGET_SQL, params: [state, now - KEEP_FINISHED_MS] }]));
+  }
 
   /**
-   * Deletes old jobs that finished, failed or were canceled: a few at a time with pauses in between,
-   * so that nothing waits for all of them, however many there are. Resolves to how many it deleted.
-   * Instances that share a database may all do this at once: each job goes once.
+   * Deletes everything these statements find, one group of them after another: a few rows at a time
+   * with pauses in between, so that nothing waits for all of them, however many there are. Never
+   * fails; resolves to how many it deleted, or to 0 at once while it's already at `what`.
+   * Instances that share a database may all do this at once: each row goes once.
    */
-  async forgetOld(now = Date.now()): Promise<number> {
-    if (this.forgetting) return 0;
-    this.forgetting = true;
+  async forget(what: string, groups: Forget[][]): Promise<number> {
+    if (this.forgetting.has(what)) return 0;
+    this.forgetting.add(what);
     let forgotten = 0;
     try {
-      for (const state of ["done", "failed", "canceled"]) {
+      for (let left of groups) {
         while (!this.stopped && !this.draining) {
           let started = 0;
-          const { changes } = await this.runtime.withWriter((tx) => {
+          const deleted = await this.runtime.withWriter(async (tx) => {
             started = performance.now();
-            return tx.run(FORGET_SQL, [state, now - KEEP_FINISHED_MS, FORGET_JOBS]);
+            const counts: number[] = [];
+            // Not all at once: a deadlock makes MySQL undo the transaction, and those already sent would run outside of it.
+            for (const { sql, params } of left) counts.push((await tx.run(sql, [...params, FORGET_ROWS])).changes);
+            return counts;
           });
-          forgotten += changes;
-          if (changes < FORGET_JOBS) break;
+          for (const changes of deleted) forgotten += changes;
+          left = left.filter((_, i) => deleted[i]! >= FORGET_ROWS);
+          if (!left.length) break;
           await Bun.sleep(Math.max(5, performance.now() - started)); // everything else gets at least half the time
         }
       }
     } catch (err) {
       // On a shared database mostly because another instance is deleting the same ones.
-      if (!this.stopped) this.runtime.log.warn(`Scheduler: couldn't delete old jobs, will try again later: ${err instanceof Error ? err.message : String(err)}`);
+      if (!this.stopped) this.runtime.log.warn(`Couldn't delete ${what}, will try again later: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
-      this.forgetting = false;
+      this.forgetting.delete(what);
     }
     return forgotten;
   }

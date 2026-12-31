@@ -23,7 +23,14 @@ const FORGET_JOBS = 100;
 export const FORGET_SQL =
   "DELETE FROM _scheduled WHERE id IN (SELECT id FROM (SELECT id FROM _scheduled WHERE state = ? AND run_at < ? ORDER BY run_at LIMIT ?) AS old)";
 
+/** Jobs run without being claimed only if their function took less than this the last time, waiting included. */
+const QUICK_MS = 250;
+
 type Job = { id: string; fn: string; args: string };
+/** `until`: when it's due for the others. */
+export type DirectJob = Job & { until: number };
+/** Its key in runningJobs. Not its id: if writes had to wait long, this instance may have claimed it as well, and that run has a slot of its own. */
+const slotOf = (id: string) => `direct ${id}`;
 type Kind = "mutation" | "other";
 /** When the next job is due. `only`: the functions to take it from, while the other kind's slots are taken. */
 type Next = { at: number; only?: { kind: Kind; fns: { fn: string; at: number }[] } };
@@ -40,6 +47,8 @@ export class Scheduler {
   /** How often a shared database is checked for missed work, and how long a job's claim lasts without being renewed. */
   static heartbeatMs = 30_000;
   static jobLeaseMs = 150_000;
+  /** A job that its own instance runs without claiming it (see reserve) is due this much later for everybody else, should that instance not get to it. */
+  static headStartMs = 1000;
 
   private timer: ReturnType<typeof setTimeout> | null = null;
   private heartbeat: ReturnType<typeof setInterval> | null = null;
@@ -53,6 +62,11 @@ export class Scheduler {
   private poking = false;
   private stopped = false;
   private draining = false;
+  /** Until when no mutation is due in the queue, as far as this instance knows. Lookups up to `clearAfter` can't tell. */
+  private clearUntil = 0;
+  private clearAfter = 0;
+  /** How long each function's last job took. Infinity: its jobs have to be claimed. */
+  private readonly took = new Map<string, number>();
 
   constructor(private readonly runtime: Runtime) {}
 
@@ -106,13 +120,15 @@ export class Scheduler {
   private lookForNext() {
     if (this.stopped || this.draining) return;
     // Every slot is taken: a finishing job pokes the scheduler again.
-    if (!this.room("mutation") && !this.room("other")) return;
+    if (!this.room("mutation") && !this.room("other")) return this.unclear();
     const poke = ++this.pokes;
     void this.runtime
-      .withReader((tx) => this.next(tx))
-      .then((next) => {
+      // While mutations have no slot, it doesn't look for them.
+      .withReader(async (tx) => ({ looks: this.room("mutation") > 0, next: await this.next(tx) }))
+      .then(({ looks, next }) => {
         if (this.stopped || poke < this.answered) return;
         this.answered = poke;
+        this.clearUntil = looks && poke > this.clearAfter ? (next?.at ?? Infinity) : 0;
         if (this.timer) clearTimeout(this.timer);
         this.timer = null;
         if (!next) return;
@@ -138,6 +154,57 @@ export class Scheduler {
   private async pendingOf(tx: Exec, kind: Kind) {
     const fns = (await this.runtime.driver.dialect.pendingFunctions(tx)).map((f) => ({ fn: f.fn, at: Number(f.at) })).filter((f) => this.kindOf(f.fn) === kind);
     return fns.sort((a, b) => a.at - b.at);
+  }
+
+  /**
+   * On Postgres, finding and claiming a job takes several trips to the database. A mutation that schedules a job that's due
+   * asks for a slot here instead: with one, this instance runs the job as soon as that mutation is saved (runDirect), and
+   * it's `pending` until its own transaction marks it done. Its run_at gives it a head start: if this instance goes away
+   * first, the others, which hear of it like of any job, find it due a moment later.
+   *
+   * Null when it has to wait its turn in the queue: there's no free slot, others are waiting, or it may take long.
+   */
+  reserve(id: string, fn: string, args: string): DirectJob | null {
+    const { driver, functions } = this.runtime;
+    if (!driver.directJobs || this.kindOf(fn) !== "mutation") return null;
+    const took = this.took.get(fn) ?? functions.get(fn)!.expectedMs ?? 0;
+    if (this.stopped || this.draining || !this.room("mutation") || Date.now() >= this.clearUntil || took > QUICK_MS) return null;
+    this.runningJobs.set(slotOf(id), "mutation");
+    return { id, fn, args, until: Date.now() + Scheduler.headStartMs };
+  }
+
+  /** A job that's due goes into the queue. If it's a mutation, those after it don't overtake it. */
+  queued(fn: string): boolean {
+    if (this.kindOf(fn) !== "mutation") return false;
+    this.unclear();
+    return true;
+  }
+
+  /** Something may be due in the queue, whatever lookups say that have begun already. */
+  unclear() {
+    this.clearUntil = 0;
+    this.clearAfter = this.pokes;
+  }
+
+  /** Gives back the slots of jobs that weren't saved, or that it's too late for. */
+  release(jobs: DirectJob[]) {
+    for (const job of jobs) this.runningJobs.delete(slotOf(job.id));
+    if (jobs.length) this.poke(); // others may wait for a slot
+  }
+
+  /** Runs jobs with a slot from reserve(), now that they're saved. Also while draining: that waits for them. */
+  runDirect(jobs: DirectJob[]) {
+    for (const job of jobs) {
+      // Saving took long, so the others will claim it any moment, or have. Or a deploy has replaced the function by an action.
+      if (this.stopped || job.until - Date.now() < Scheduler.headStartMs / 2 || this.kindOf(job.fn) !== "mutation") {
+        this.release([job]);
+        continue;
+      }
+      void this.runJob(job, "pending").finally(() => {
+        this.runningJobs.delete(slotOf(job.id));
+        this.poke();
+      });
+    }
   }
 
   /** Before a shutdown: starts no more jobs. The ones already running finish on their own (see `running`). */
@@ -340,8 +407,10 @@ export class Scheduler {
     return group.marked;
   }
 
-  private async runJob(job: Job) {
+  /** `from`: what the job is until it's done. Actions are always claimed (`running`) first. */
+  private async runJob(job: Job, from: "running" | "pending" = "running") {
     const { runtime } = this;
+    const [started, began] = [Date.now(), performance.now()];
     let lost = false;
     try {
       const args = JSON.parse(job.args);
@@ -350,7 +419,11 @@ export class Scheduler {
         // Exactly once: the job is marked done in the mutation's own transaction. If this process was paused until its lease
         // ran out (renewLeases), another instance has the job or has run it, and nothing of this run is saved.
         const inTransaction = async (tx: Exec) => {
-          lost = !(await tx.run("UPDATE _scheduled SET state = 'done', error = NULL WHERE id = ? AND state = 'running'", [job.id])).changes;
+          const mark =
+            from === "running"
+              ? tx.run("UPDATE _scheduled SET state = 'done', error = NULL WHERE id = ? AND state = 'running'", [job.id])
+              : tx.run("UPDATE _scheduled SET state = 'done', error = NULL, run_at = ? WHERE id = ? AND state = 'pending'", [started, job.id]);
+          lost = !(await mark).changes;
           if (lost) throw new Error("Another server took this job.");
         };
         await runtime.runMutation(job.fn, args, { allowInternal: true, source: "scheduler", settle: "none", inTransaction });
@@ -359,11 +432,29 @@ export class Scheduler {
         await this.end(job.id, null);
       }
     } catch (err) {
-      if (lost) return;
+      if (lost && from === "running") return;
       if (this.stopped) return; // cut off by the shutdown: it stays `running`, so it runs again (recoverInterrupted)
       const message = err instanceof Error ? err.message : String(err);
+      if (from === "pending") return await this.endDirect(job, lost ? null : message, err);
       runtime.logFailure(`Scheduled ${job.fn} failed`, err);
       await this.end(job.id, message).catch(() => {});
+    } finally {
+      if (this.took.get(job.fn) !== Infinity) this.took.set(job.fn, performance.now() - began);
+    }
+  }
+
+  /** A job that ran without a claim, and nothing of it was saved. `error`: null if the job was no longer `pending` at its end. */
+  private async endDirect(job: Job, error: string | null, err: unknown) {
+    const { runtime } = this;
+    const now = Date.now();
+    if (error === null) {
+      // Another instance has it, or somebody canceled it. If it's still there, that was the job itself, which can do nothing to
+      // one that's running: so its function's jobs are claimed from now on.
+      const again = await runtime.withWriter((tx) => tx.run("UPDATE _scheduled SET run_at = ? WHERE id = ? AND state = 'pending'", [now, job.id])).catch(() => null);
+      if (again?.changes) this.took.set(job.fn, Infinity);
+    } else {
+      runtime.logFailure(`Scheduled ${job.fn} failed`, err);
+      await runtime.withWriter((tx) => tx.run("UPDATE _scheduled SET state = 'failed', run_at = ?, error = ? WHERE id = ? AND state = 'pending'", [now, error, job.id])).catch(() => {});
     }
   }
 }

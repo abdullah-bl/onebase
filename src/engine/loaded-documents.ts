@@ -18,7 +18,7 @@ const CHANGES = new Map([
   ["DELETE FROM documents WHERE id = ?", 0],
 ]);
 /** Other statements sent as writes that leave documents alone. */
-const ELSEWHERE = /^(SELECT pg_notify\(\?, \?\)$|INSERT INTO _scheduled \([\w, ]+\) VALUES \([^()]*\)$|UPDATE _scheduled SET state = 'done', error = NULL WHERE id = \? AND state = 'running'$|(RELEASE )?SAVEPOINT \w+$)/;
+const ELSEWHERE = /^(SELECT pg_notify\(\?, \?\)$|INSERT INTO _scheduled \([\w, ]+\) VALUES \([^()]*\)$|UPDATE _scheduled SET state = 'done', error = NULL(, run_at = \?)? WHERE id = \? AND state = '(running|pending)'$|(RELEASE )?SAVEPOINT \w+$)/;
 /** What was changed since a savepoint is as it was before it. */
 const UNDO = /^ROLLBACK TO SAVEPOINT \w+$/;
 /** A document of more characters than this isn't loaded ahead: it may not be needed, and there may be many. */

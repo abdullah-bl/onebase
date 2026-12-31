@@ -1680,14 +1680,14 @@ priv fn round(mut s: Server, lines: onebase.app.Lines) needs { std.sys.Clock, on
 
     let news: Vec<onebase.writer.News> = []
     let _ = lines.from_writer.drain(mut news)
-    let wrote: Vec<str> = []
+    let lines_written: Vec<str> = []
     let revoked: Vec<str> = []
     let renewed = false
     let code = s.app.code
     let found_there: Vec<onebase.slow.Found> = []
     Vec.drain_with<onebase.writer.News>(move news) { move n =>
         finish_done(mut s, move n.done, mut answered, mut found_there)
-        for key in n.wrote { wrote.push(key.clone()) }
+        for line in n.wrote { lines_written.push(line.clone()) }
         for id in n.revoked { revoked.push(id.clone()) }
         if n.functions is .Some(about) {
             s.app.renew(about, lines)
@@ -1705,11 +1705,12 @@ priv fn round(mut s: Server, lines: onebase.app.Lines) needs { std.sys.Clock, on
             }
         }
     }
-    if !wrote.is_empty() && s.slow.len() > 0 {
+    let wrote = onebase.live.Written.of(move lines_written)
+    if !wrote.keys.is_empty() && s.slow.len() > 0 {
         s.writes += 1
-        for key in wrote { let _ = s.written.put(key.clone(), s.writes) }
+        for key in wrote.keys { let _ = s.written.put(key.clone(), s.writes) }
     }
-    s.people.wrote(wrote)
+    s.people.wrote(wrote.keys)
     for id in revoked { s.people.over(id) }
     if renewed {
         s.people.forget_all()
@@ -1720,7 +1721,7 @@ priv fn round(mut s: Server, lines: onebase.app.Lines) needs { std.sys.Clock, on
         }
         let all = s.hub.stale_all()
         renew(mut s, all, lines)
-    } else if !wrote.is_empty() {
+    } else if !wrote.keys.is_empty() {
         let changed = s.hub.stale(wrote)
         renew(mut s, changed, lines)
     }
@@ -1787,6 +1788,7 @@ priv fn round(mut s: Server, lines: onebase.app.Lines) needs { std.sys.Clock, on
         s.hub.queries[q].wanted = 0
         let_go(mut s, q)
     }
+    onebase.engine.Js.asks(s.hub.asks)
     // One connection is kept for writes: see may_have in postgres.c.
     if s.app.remote is .Some(most) { run_remote(mut s, most - 1, lines) }
 }
@@ -2596,7 +2598,7 @@ priv fn take_slow(mut s: Server, move all: Vec<onebase.slow.Found>, lines: oneba
         note_size(mut s, x.ask.path, f.answer.tail.len())
         let old = x.version != s.version
         for r in f.answer.reads {
-            let at: Option<u64> = s.written.get_cloned_str(r)
+            let at: Option<u64> = s.written.get_cloned_str(onebase.live.key_of(r))
             if (at ?? 0) > x.since { old = true }
         }
         if x.renews is .Some(q) {

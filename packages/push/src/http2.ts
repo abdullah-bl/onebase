@@ -7,6 +7,9 @@ import type * as Http2 from "node:http2";
 
 type Session = Http2.ClientHttp2Session;
 
+/** Servers send their settings first thing; one that doesn't gets its requests after this. */
+const SETTINGS_WAIT_MS = 5_000;
+
 const sessions = new Map<string, Promise<Session>>();
 
 /** True where `node:http2` exists (Bun, Node); false on Workers and browsers. */
@@ -25,11 +28,17 @@ function session(origin: string): Promise<Session> {
         const drop = () => {
           if (sessions.get(origin) === created) sessions.delete(origin);
         };
-        s.once("connect", () => {
+        // Only the server's settings say how many streams it takes at once (Apple starts with one).
+        // Requests before that would all be sent, and those over the limit refused; later ones wait.
+        const ready = () => {
+          clearTimeout(late);
           // An idle session must not keep the process alive.
           s.unref();
           resolve(s);
-        });
+        };
+        let late: ReturnType<typeof setTimeout> | undefined;
+        s.once("connect", () => (late ??= setTimeout(ready, SETTINGS_WAIT_MS)));
+        s.once("remoteSettings", ready);
         s.once("error", (err) => {
           drop();
           reject(err);

@@ -11,7 +11,7 @@ import { OneBaseError, describeValue, isPlainObject, validate, type AnyValidator
 import { ActionPool, defaultActionWorkers, defaultWorkerEntry } from "./action-pool";
 import { AfterCommit } from "./after-commit";
 import { documentsPage, readsWholeTable, type DocumentsArgs } from "./admin-documents";
-import { defaultQueryWorkers, QUERY_WORKERS_AFTER_MS, QueryPool, type QueryOutcome } from "./query-pool";
+import { defaultQueryWorkers, QUERY_WORKERS_AFTER_MS, QueryPool, SLOW_QUERY_MS, type QueryOutcome } from "./query-pool";
 import type { CodeSource } from "./action-wire";
 import { checkArgs, checkReturn, indexCode, lookupFunction, lookupRoute, type MountCode } from "./code";
 import { buildCatalog, covers, TableScope, tableMount, validatesTable, type Catalog } from "./catalog";
@@ -173,8 +173,8 @@ export type RuntimeOptions = {
   /** The workers' program (default: onebase's own; a binary from `onebase build` has its own). */
   actionWorkerEntry?: string | URL;
   /**
-   * Worker threads that re-run live queries in the background, each with its own read-only
-   * connection (default: $ONEBASE_QUERY_WORKERS, else up to 2, by the machine's cores). 0 keeps
+   * Worker threads that run slow queries and re-run live ones in the background, each with its own
+   * read-only connection (default: $ONEBASE_QUERY_WORKERS, else up to 2, by the machine's cores). 0 keeps
    * every query on the main thread. Only for SQLite on a file, outside dev mode, and code with a
    * `source`. See query-pool.ts.
    */
@@ -185,6 +185,11 @@ export type RuntimeOptions = {
    * worker, even while the first one is still loading the code.
    */
   queryWorkersAfterMs?: number;
+  /**
+   * A query whose runs take this many ms runs on a query worker from then on (default:
+   * $ONEBASE_SLOW_QUERY_MS, else SLOW_QUERY_MS). 0: only background re-runs do.
+   */
+  slowQueryMs?: number;
   /** How much one query or mutation may read and write (default: DEFAULT_CALL_LIMITS). */
   callLimits?: Partial<CallLimits>;
   /** Applies stored environment variables to process.env (default: the process's one). */
@@ -447,12 +452,13 @@ export class Runtime {
   actionPool: ActionPool | null = null;
   private readonly actionWorkers: number;
   private readonly actionWorkerEntry: string | URL;
-  /** Re-runs the current code's live queries on worker threads; null: on the main thread. */
+  /** Runs the current code's slow queries, and re-runs its live ones, on worker threads; null: on the main thread. */
   queryPool: QueryPool | null = null;
   private readonly queryWorkers: number;
   /** See RuntimeOptions.queryWorkersAfterMs. */
   readonly queryWorkersAfterMs: number;
-  /** Live-query re-runs answered by a query worker, for /api/metrics. */
+  private readonly slowQueryMs: number;
+  /** Queries answered by a query worker, for /api/metrics. */
   queryWorkerRuns = 0;
   /**
    * Goes up each time the code is replaced (deploy, rollback, environment variables). A query
@@ -531,6 +537,7 @@ export class Runtime {
     this.actionWorkerEntry = opts.actionWorkerEntry ?? defaultWorkerEntry();
     this.queryWorkers = Math.floor(opts.queryWorkers ?? envNumber("ONEBASE_QUERY_WORKERS") ?? defaultQueryWorkers());
     this.queryWorkersAfterMs = opts.queryWorkersAfterMs ?? QUERY_WORKERS_AFTER_MS;
+    this.slowQueryMs = opts.slowQueryMs ?? envNumber("ONEBASE_SLOW_QUERY_MS") ?? SLOW_QUERY_MS;
     this.timeLimits = { ...DEFAULT_TIME_LIMITS };
     for (const [key, ms] of Object.entries(opts.timeLimits ?? {}) as [keyof TimeLimits, number | undefined][]) {
       if (ms === undefined) continue; // unset: keep the default
@@ -1084,10 +1091,12 @@ export class Runtime {
             path: driver.path,
             siteUrl: () => this.siteUrl,
             callLimits: this.callLimits,
+            slowMs: this.slowQueryMs,
             log: this.log,
             functions: () => prepared.functions.keys(),
           })
         : null;
+    if (driver instanceof SqliteDriver) driver.onStatistics = () => this.queryPool?.reopen();
   }
 
   /** Swaps in new code, restarts crons, and lets the HTTP layer re-run live queries. */
@@ -1535,7 +1544,7 @@ export class Runtime {
    */
   private readonly authCtx: AuthenticateCtx = (() => {
     const read = <T>(fn: (db: ReturnType<typeof readerView>) => Promise<T>) => this.withReader((tx) => fn(readerView(this.newDb(tx, {}))));
-    const terminal = new Set(["collect", "take", "first", "unique", "paginate"]);
+    const terminal = new Set(["collect", "count", "take", "first", "unique", "paginate"]);
     const query = (table: string) => {
       const steps: [string, unknown[]][] = [];
       const replay = (db: any) => steps.reduce((q, [method, args]) => q[method](...args), db.query(table));
@@ -2398,22 +2407,44 @@ export class Runtime {
     return this.withSharedReader(name, (tx) =>
       this.withinLimit("query", name, async (deadline) => {
         if (lines) lines.length = before!; // a second run's lines replace the first's
-        const readSet: ReadSet = opts.readSet ?? { ids: new Set(), ranges: [] };
-        const budget = new CallBudget(name, "query", this.callLimits);
-        const db = this.newDb(deadline.exec(tx), { readSet, budget });
-        const value = await this.invoke(name, fn, this.queryCtx(db, opts.identity ?? null, mount), args, readSet);
-        budget.check(); // a limit error the function caught still fails the query
-        return { value, readSet };
+        const started = performance.now();
+        try {
+          const readSet: ReadSet = opts.readSet ?? { ids: new Set(), ranges: [] };
+          const budget = new CallBudget(name, "query", this.callLimits);
+          const db = this.newDb(deadline.exec(tx), { readSet, budget });
+          const value = await this.invoke(name, fn, this.queryCtx(db, opts.identity ?? null, mount), args, readSet);
+          budget.check(); // a limit error the function caught still fails the query
+          return { value, readSet };
+        } finally {
+          this.queryPool?.took(name, performance.now() - started);
+        }
       }),
     );
   }
 
+  /** Whether this query has proved slow, so that its next run goes to a query worker. */
+  isSlow(path: string): boolean {
+    return !!this.queryPool?.size && this.queryPool.isSlow(getFunctionName(path));
+  }
+
   /**
-   * Runs a live query's background re-run on a query worker (see query-pool.ts), answering with its
-   * value as JSON. Null when it runs on the main thread instead: there are no query workers, or this
-   * query was seen needing the main thread. `opts.readSet` is filled in as by runQuery().
+   * Runs a query that has proved slow on a query worker, so that it doesn't hold up everything else
+   * on the main thread. Null for any other: it runs on the main thread. As runQueryOnWorker().
    */
-  runQueryOnWorker(name: string, args: unknown, opts: CallOptions & { readSet: ReadSet }): Promise<{ json: string; readSet: ReadSet }> | null {
+  runSlowQuery(name: string, args: unknown, opts: CallOptions & { readSet?: ReadSet }) {
+    if (this.draining) return null; // clients that keep asking would keep a stopping server waiting
+    const patience = this.queryPool?.patience(name) ?? null;
+    return patience === null ? null : this.runQueryOnWorker(name, args, { ...opts, readSet: opts.readSet ?? { ids: new Set(), ranges: [] } }, patience);
+  }
+
+  /**
+   * Runs a query on a query worker (see query-pool.ts): a live query's background re-run, or a slow
+   * one (`patience`: see QueryPool.run). Answers with its value as JSON, or with null if the code was
+   * replaced while it ran. Null right away when it runs on the main thread instead: there are no
+   * query workers, or this query was seen needing the main thread. `opts.readSet` is filled in as by
+   * runQuery().
+   */
+  runQueryOnWorker(name: string, args: unknown, opts: CallOptions & { readSet: ReadSet }, patience: number | null = null): Promise<{ json: string; readSet: ReadSet } | null> | null {
     const pool = this.queryPool;
     if (!pool || !pool.accepts(name)) return null;
     // Loading the code takes a worker tens of milliseconds. Unless told to always use workers,
@@ -2425,11 +2456,11 @@ export class Runtime {
     const generation = this.codeGeneration;
     const { fn, mount } = this.resolve(name, "query", opts.allowInternal ?? false, this.callerOf(opts));
     return this.calls.track(name, "query", opts.source ?? "function", async () => {
-      const outcome = await pool.run({ name, args, identity: opts.identity ?? null }, this.timeLimits.queryMs);
+      const outcome = await pool.run({ name, args, identity: opts.identity ?? null }, this.timeLimits.queryMs, patience);
       const lines = callLines();
       if (lines) for (const line of outcome.lines) addLine(lines, line.level, line.text);
       if ("mainThread" in outcome) {
-        if (generation !== this.codeGeneration) throw new OnebaseError(`${name} was stopped: the code was replaced while it ran.`);
+        if (generation !== this.codeGeneration) return null;
         const { value, readSet } = await this.queryHere(name, fn, mount, args, opts);
         return { json: JSON.stringify(value) ?? "null", readSet };
       }

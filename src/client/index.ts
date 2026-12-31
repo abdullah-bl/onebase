@@ -48,6 +48,8 @@ type Sub = {
    * callers got for it. The delta needs the text, because an app may have changed the value in place.
    */
   base?: { tag: string; text: string; result: QueryResult } | null;
+  /** The result it has came over HTTP, and the WebSocket's is still to come. */
+  overHttp?: boolean;
   /** Offline cache for this query, held until the server confirms who is asking. */
   pendingHydration?: { value: unknown; subject: string | null };
 };
@@ -127,6 +129,13 @@ export type ClientOptions = {
    * and leaves out queries whose arguments could be text someone typed. Forgotten on sign-out.
    */
   rememberQueries?: boolean;
+  /**
+   * In a browser, while the WebSocket is being opened, a page's first queries are also asked over the
+   * HTTP connection it already has (POST /api/query), which takes fewer round trips (default true).
+   * Live updates come over the WebSocket as always. Only for pages on the server's own address. Not
+   * used with `offline`, or with a token from setAuth().
+   */
+  firstOverHttp?: boolean;
   /**
    * Offline support (default off): the newest query results are cached and served stale while
    * disconnected (and after a reload), and mutations made while disconnected are queued and sent
@@ -405,6 +414,9 @@ function fromKept(value: unknown, words: string[]): unknown {
   return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, fromKept(v, words)]));
 }
 
+/** This many of a page's first queries are asked over HTTP too: as many as a browser sends at once to one server. */
+const FIRST_QUERIES = 6;
+
 /** About how many bytes a result takes, counting only until it's more than `limit`. */
 function roughSize(value: unknown, limit: number): number {
   const todo = [value];
@@ -485,6 +497,8 @@ export class OnebaseClient {
   /** Queries asked for early that nothing uses yet, by key: ends one. */
   private readonly early = new Map<string, () => void>();
   private readonly pagesKey: string;
+  /** Until the WebSocket's first result: the queries asked over HTTP. */
+  private first: { asked: Set<Sub>; timer?: ReturnType<typeof setTimeout>; ended: AbortController } | null = null;
   private readonly url: string;
   private readonly WS: typeof WebSocket;
 
@@ -514,6 +528,11 @@ export class OnebaseClient {
     if (opts.rememberQueries !== false && this.storage && browserLocation && browserEvents.document) {
       this.opening = { page: fingerprint(browserLocation.href), words: wordsOf(browserLocation.href), used: new Map() };
       this.askEarly(this.sessionToken);
+    }
+    // On another address the browser would first ask whether it may, which takes as long as this saves.
+    if (opts.firstOverHttp !== false && !this.offline && browserLocation?.origin === this.httpUrl && browserEvents.document) {
+      this.first = { asked: new Set(), ended: new AbortController() };
+      this.askFirst();
     }
     this.connect();
     browserEvents.addEventListener?.("online", this.onOnline);
@@ -551,6 +570,7 @@ export class OnebaseClient {
       if (this.ws !== ws) return;
       this.ws = null;
       this.ready = false;
+      this.endFirst();
       this.authConfirmed = false;
       this.endKept(); // no longer live
       // A call that was sent but not answered may or may not have run; don't silently retry it.
@@ -767,6 +787,46 @@ export class OnebaseClient {
     else this.removeStorage(this.pagesKey);
   }
 
+  // ---- First results over HTTP, while the WebSocket is being opened ----
+
+  /**
+   * Asks for the queries in use so far over HTTP. The WebSocket asks for all of them as always, and
+   * whatever comes from it ends this. So nothing waits for these answers, and none replaces a newer one.
+   */
+  private askFirst() {
+    const { first } = this;
+    if (!first) return;
+    first.timer = undefined;
+    // Another provider's token is fetched when the WebSocket is open, once.
+    if (this.ready || this.exchanging || (this.fetchToken && this.fetchToken !== this.sessionFetcher)) return;
+    const token = this.fetchToken ? this.sessionToken : null;
+    for (const sub of this.subs.values()) {
+      if (first.asked.size === FIRST_QUERIES) return;
+      if (first.asked.has(sub) || sub.server) continue;
+      first.asked.add(sub);
+      void this.askOverHttp(first, sub, token);
+    }
+  }
+
+  private async askOverHttp(first: NonNullable<typeof this.first>, sub: Sub, token: string | null) {
+    try {
+      const body = JSON.stringify({ path: sub.path, args: sub.args });
+      const res = await fetch(`${this.httpUrl}/api/query`, { method: "POST", headers: token ? { Authorization: `Bearer ${token}` } : {}, body, signal: first.ended.signal, cache: "no-store" });
+      const answer = res.ok ? await res.json() : null;
+      if (this.first !== first || answer?.status !== "success") return; // what's wrong comes over the WebSocket
+      if (token) this.updateAuth({ isLoading: false, isAuthenticated: true, error: null }); // or it would have been refused
+      if (this.subs.get(sub.key) !== sub) return;
+      this.apply([{ type: "update", id: sub.id, ok: true, value: answer.value }], []);
+      sub.overHttp = true;
+    } catch {} // the WebSocket brings it
+  }
+
+  private endFirst() {
+    clearTimeout(this.first?.timer);
+    this.first?.ended.abort();
+    this.first = null;
+  }
+
   /**
    * One frame from the server. Anything that isn't a message this client understands (protocol
    * skew across a deploy, a proxy answering on the same path, a truncated frame) is skipped with
@@ -789,6 +849,7 @@ export class OnebaseClient {
   }
 
   private handle(msg: Record<string, any>, text: string) {
+    if (msg.type !== "auth") this.endFirst();
     if (msg.type === "update") this.apply([msg], [], text);
     else if (msg.type === "result") this.apply([], [msg]);
     else if (msg.type === "transition") {
@@ -802,6 +863,7 @@ export class OnebaseClient {
   private onAuthAnswer(msg: { ok: boolean; ended?: boolean; identity?: unknown; error?: string }) {
     if (this.authAcks > 0) this.authAcks--;
     if (this.authAcks > 0) return; // a newer token is on the way
+    if (!msg.ok) this.endFirst();
     this.endKept();
     for (const sub of this.subs.values()) if (sub.server) this.earlier.add(sub.server);
     if (msg.ok) {
@@ -1309,6 +1371,13 @@ export class OnebaseClient {
         if (result.ok) this.cacheResult(sub.key, result.value);
         this.earlier.delete(result); // the same as before, and now this user's for sure
         if (result === sub.server) continue;
+        // The WebSocket's first result, after the one over HTTP: most often the same, and shown already.
+        const again = sub.overHttp && result.ok && sub.server?.ok && sameJson(result.value, sub.server.value);
+        sub.overHttp = false;
+        if (again) {
+          this.earlier.delete(sub.server!);
+          continue;
+        }
         sub.server = result;
         changed.add(sub);
       }
@@ -1385,6 +1454,7 @@ export class OnebaseClient {
     this.endKept();
     if (token === null) this.forgetPages();
     else this.endEarly();
+    if (token !== null || this.fetchToken) this.endFirst(); // someone else than who it's for
     this.fetchToken = token === null ? null : typeof token === "function" ? token : () => token;
     this.authSubject = undefined; // unknown until the server answers for this token
     // Not connected yet: the next connection authenticates first anyway.
@@ -1495,7 +1565,7 @@ export class OnebaseClient {
       }
       if (this.ready) {
         this.sendSub(sub);
-      }
+      } else if (this.first) this.first.timer ??= setTimeout(() => this.askFirst(), 0); // with the others of this moment
     }
     sub.listeners.add(listener);
     const s = sub;
@@ -1604,6 +1674,7 @@ export class OnebaseClient {
 
   close() {
     this.closed = true;
+    this.endFirst();
     this.endKept();
     this.endEarly();
     clearTimeout(this.learnTimer);

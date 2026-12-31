@@ -103,6 +103,8 @@ function Tasks() {
 - **Signing in or out** ends all of them at once, and so does a dropped connection.
 - **Subscriptions of your own** (`client.onUpdate`) end when you stop them.
 
+**Opening a page:** while the WebSocket is being opened, the client also asks for the page's first queries (six at most) over the HTTP connection the browser already has, with `POST /api/query`. That saves a round trip or two; live updates come over the WebSocket as always. It's used on pages that have the same address as the server, not with `offline` or a token from `setAuth`. With `--rate-limit`, these queries count twice, once for each way. `new OnebaseClient(url, { firstOverHttp: false })` turns it off.
+
 **Opening a page again** is faster when it loads step by step (who is signed in, then a list, then one entry). The client remembers which queries a page used, and the next time asks for all of them together with the sign-in. They are ordinary live queries that start early: the server checks the token first, and nothing is shown from an old copy.
 
 - **What is remembered:** function names and arguments, next to the session token, for the last 20 addresses. Never results. Of the arguments only ids, numbers, flags and `null` are written down. Text isn't, as a person could have typed it: a query with text in its arguments is remembered only if that text is part of the page's address (`/channel/general`), and then as its place in the address.

@@ -1035,7 +1035,7 @@ const PG_SLOW_MS = 250;
 /** How long to go on asking whether a transaction was saved, when the connection was lost while saving it. */
 const PG_UNSURE_MS = 2000;
 /** Changes whose answer the engine doesn't look at, so nothing waits for it (see PgWrites). */
-const PG_UNSEEN = /^(INSERT INTO documents|UPDATE documents|DELETE FROM documents|INSERT INTO _scheduled|UPDATE _scheduled SET state = 'done|SELECT pg_notify)\b/;
+const PG_UNSEEN = /^(INSERT INTO documents|UPDATE documents|DELETE FROM documents|INSERT INTO _scheduled|UPDATE _scheduled SET state = 'done|SELECT pg_notify|INSERT INTO _auth_sessions|(INSERT INTO|UPDATE) _auth_attempts|DELETE FROM _auth_attempts(?! WHERE "key" IN))\b/;
 /** The one of them that counts all the same: a scheduled mutation has run, if the job was still this server's (see Scheduler.runJob). */
 const PG_JOB_DONE = /^UPDATE _scheduled SET state = 'done\b/;
 /** After this many of them, or this much, a write waits for the database to catch up. */
@@ -1415,8 +1415,9 @@ class PgWrites {
       loadEarly: (ids) => loaded.loadEarly(ids),
       job: () => job,
       all: async (sql, params) => {
+        const found = loaded.finding(sql);
         const rows = [...(await ask(sql, params))];
-        loaded.listed(rows);
+        found(rows);
         return rows;
       },
       get: async (sql, params) => {

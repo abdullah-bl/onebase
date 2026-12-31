@@ -56,9 +56,13 @@ export class Scheduler {
 
   constructor(private readonly runtime: Runtime) {}
 
-  /** Jobs this instance is running right now. */
-  get running() {
-    return this.runningJobs.size;
+  /**
+   * Whether this instance is running jobs, or taking some right now. Those are marked as its own
+   * by the time it knows: if it stopped before they ran, others would leave them to it until their
+   * lease ran out.
+   */
+  get busy() {
+    return this.claiming || this.runningJobs.size > 0;
   }
 
   private kindOf(fn: string): Kind {
@@ -140,7 +144,7 @@ export class Scheduler {
     return fns.sort((a, b) => a.at - b.at);
   }
 
-  /** Before a shutdown: starts no more jobs. The ones already running finish on their own (see `running`). */
+  /** Before a shutdown: starts no more jobs. The ones already running finish on their own (see `busy`). */
   drain() {
     this.draining = true;
     if (this.timer) clearTimeout(this.timer);

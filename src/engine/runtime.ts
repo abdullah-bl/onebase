@@ -2826,7 +2826,7 @@ export class Runtime {
     this.cronRunner?.stop();
     this.scheduler.drain();
     const from = Date.now();
-    while (this.calls.active > 0 || this.scheduler.running > 0) {
+    while (this.calls.active > 0 || this.scheduler.busy) {
       if (Date.now() - from >= (this.calls.mutating > 0 ? ms : othersMs)) return false;
       await new Promise((r) => setTimeout(r, 20));
     }

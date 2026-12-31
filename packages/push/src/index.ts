@@ -131,35 +131,119 @@ function fcmMessage(token: string, payload: PushPayload): FcmMessage {
 
 const MAX_SUBJECTS = 100;
 
-/** Sends to every device of one subject, routing by platform, forgetting dead tokens. */
+type Device = { token: string; platform: string; environment: string };
+type SendResult = { ok: boolean; status?: number; reason?: string; dead?: boolean; retryAfterMs?: number };
+
+type Clients = {
+  /** The config they were made from, to see when it changes. */
+  madeFrom: string;
+  apns: ReturnType<typeof createApnsClient> | null;
+  fcm: ReturnType<typeof createFcmClient> | null;
+  /** How many more sends may run at once, over the one each call always has. */
+  spare: number;
+};
+
+/** Sends that run at the same time over the first of each call, for all calls with one config together. */
+const SPARE_SENDS = 49;
+
+/** The longest `Retry-After` a call waits for; past that, the refused sends are reported. */
+const MAX_WAIT_MS = 10_000;
+
+/** One set of clients per mount, kept so that sends share the providers' access tokens. */
+const kept = new WeakMap<PushConfig, Clients>();
+
+function clientsFor(config: PushConfig): Clients {
+  if (!config.apns && !config.fcm) throw new OneBaseError("No push provider configured.");
+  // New code brings a new config object; a key changed inside the same one also gets new clients.
+  const madeFrom = JSON.stringify([config.apns, config.fcm]);
+  let clients = kept.get(config);
+  if (clients?.madeFrom !== madeFrom) {
+    clients = {
+      madeFrom,
+      apns: config.apns ? createApnsClient({ ...config.apns }) : null,
+      fcm: config.fcm ? createFcmClient({ ...config.fcm, credentials: { ...config.fcm.credentials } }) : null,
+      spare: SPARE_SENDS,
+    };
+    kept.set(config, clients);
+  }
+  return clients;
+}
+
+/** Sends to the devices, several at once, routing by platform and forgetting dead tokens. */
+async function sendToDevices(ctx: any, devices: Device[], payload: PushPayload): Promise<SendReport> {
+  const clients = clientsFor(ctx.config as PushConfig);
+  const results = new Map<Device, SendResult>();
+  const errors: unknown[] = [];
+
+  const send = async (device: Device): Promise<SendResult> => {
+    const { apns, fcm } = clients;
+    try {
+      if (device.platform === "ios") {
+        if (!apns) return { ok: false, status: 0, reason: "no apns configured" };
+        return await apns.send(device.token, (device.environment as ApnsEnvironment) ?? "production", apnsPayload(payload));
+      }
+      if (!fcm) return { ok: false, status: 0, reason: "no fcm configured" };
+      return await fcm.send(fcmMessage(device.token, payload));
+    } catch (err) {
+      // The network, or signing in with Google. It mustn't stop or hide the other sends.
+      errors.push(err);
+      return { ok: false, status: 0, reason: err instanceof Error ? err.message : String(err) };
+    }
+  };
+
+  const record = async (device: Device, result: SendResult) => {
+    results.set(device, result);
+    // A token that couldn't be forgotten now is found dead again by the next send.
+    if (result.dead) await ctx.runMutation(forget, { token: device.token }).catch(() => {});
+  };
+
+  let next = 0;
+  let tooFast = false;
+  let waitMs = 0;
+  const work = async (): Promise<void> => {
+    const helpers: Promise<void>[] = [];
+    while (next < devices.length && !tooFast) {
+      const device = devices[next++]!;
+      if (next < devices.length && clients.spare > 0) {
+        clients.spare--;
+        helpers.push(work().finally(() => clients.spare++));
+      }
+      const result = await send(device);
+      // FCM's 429 is about the pace (Apple's is about one device). Too long a wait is reported.
+      if (result.status === 429 && device.platform !== "ios" && devices.length > 1) {
+        tooFast = true;
+        const wait = result.retryAfterMs ?? 0;
+        if (wait <= MAX_WAIT_MS) {
+          waitMs = Math.max(waitMs, wait);
+          continue;
+        }
+      }
+      await record(device, result);
+    }
+    await Promise.all(helpers);
+  };
+  await work();
+
+  // Too fast for FCM: the refused ones again and the rest, now one after another.
+  if (tooFast) {
+    if (waitMs) await new Promise((resolve) => setTimeout(resolve, waitMs));
+    for (const device of devices) if (!results.has(device)) await record(device, await send(device));
+  }
+
+  const failures = devices.flatMap((device) => {
+    const result = results.get(device)!;
+    return result.ok ? [] : [{ token: device.token, reason: result.reason! }];
+  });
+  const sent = devices.length - failures.length;
+  // Nothing went out and a provider couldn't be reached: an error, so the caller can simply try again.
+  if (sent === 0 && errors.length) throw errors[0];
+  return { sent, failures };
+}
+
+/** Sends to every device of one subject. */
 const sendToUser = action({
   args: { subject: v.string(), payload: v.any() },
-  handler: async (ctx, { subject, payload }) => {
-    const config = ctx.config as PushConfig;
-    const apns = config.apns ? createApnsClient(config.apns) : null;
-    const fcm = config.fcm ? createFcmClient(config.fcm) : null;
-    if (!apns && !fcm) throw new OneBaseError("No push provider configured.");
-    const rows = await ctx.runQuery(listDevices, { subject });
-    let sent = 0;
-    const failures: { token: string; reason: string }[] = [];
-    for (const device of rows as { token: string; platform: string; environment: string }[]) {
-      const result =
-        device.platform === "ios"
-          ? apns
-            ? await apns.send(device.token, (device.environment as ApnsEnvironment) ?? "production", apnsPayload(payload))
-            : { ok: false as const, status: 0, reason: "no apns configured", dead: false }
-          : fcm
-            ? await fcm.send(fcmMessage(device.token, payload))
-            : { ok: false as const, status: 0, reason: "no fcm configured", dead: false };
-      if (result.ok) {
-        sent++;
-        continue;
-      }
-      if (result.dead) await ctx.runMutation(forget, { token: device.token });
-      failures.push({ token: device.token, reason: result.reason });
-    }
-    return { sent, failures };
-  },
+  handler: async (ctx, { subject, payload }) => sendToDevices(ctx, (await ctx.runQuery(listDevices, { subject })) as Device[], payload),
 });
 
 /** Sends to many subjects at once; at most 100 per call. */
@@ -167,14 +251,8 @@ const sendToUsers = action({
   args: { subjects: v.array(v.string()), payload: v.any() },
   handler: async (ctx, { subjects, payload }) => {
     if (subjects.length > MAX_SUBJECTS) throw new OneBaseError(`At most ${MAX_SUBJECTS} subjects per call.`);
-    let sent = 0;
-    const failures: { token: string; reason: string }[] = [];
-    for (const subject of new Set(subjects)) {
-      const result = (await ctx.runAction(sendToUser, { subject, payload })) as { sent: number; failures: { token: string; reason: string }[] };
-      sent += result.sent;
-      failures.push(...result.failures);
-    }
-    return { sent, failures };
+    const devices = await Promise.all([...new Set(subjects)].map((subject) => ctx.runQuery(listDevices, { subject })));
+    return sendToDevices(ctx, devices.flat() as Device[], payload);
   },
 });
 

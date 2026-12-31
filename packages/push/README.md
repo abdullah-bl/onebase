@@ -86,6 +86,9 @@ A payload is `{ title?, body?, sound?, data? }`. `data` is a map of strings, del
 ## Notes
 
 - A device whose provider isn't configured shows up in `failures` (for example `no apns configured`) and is kept.
+- Sends run at the same time: up to 50 for one call, and over all calls 49 more than one each, per action worker. The access tokens for Google and Apple are kept between calls.
+- A send that can't reach the provider shows up in `failures` with the error as its `reason`, and the others still go out. If nothing at all went out, the call throws that error.
+- When FCM answers `429`, the call waits as long as `Retry-After` says (10 seconds at most), sends the refused ones once more, and goes on one at a time. A longer wait, or a second refusal, shows up in `failures`.
 - Dead tokens: APNs `410`, `404`, `BadDeviceToken` or `DeviceTokenNotForTopic`; FCM `404`, `410` or an unregistered or invalid token.
 - `createApnsClient` and `createFcmClient` are exported too, for sending without the device registry.
 - Table: `devices`. It's listed under the mount name on the dashboard's Data page.

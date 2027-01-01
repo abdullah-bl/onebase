@@ -86,7 +86,7 @@ Calls a second, next to onebase 0.4.2 on the same machine. The red part of a bar
 | Find one by an index and change it | 3,500 | **6,963** | 2.0× |
 | Insert four documents | 6,447 | **9,534** | 1.5× |
 
-Writes that arrive together are saved together, and that takes many of them. **With up to about ten clients at once the two are level,** and one client on its own waits 0.3 to 0.6 ms longer for a write than with today's server.
+Writes that arrive together are saved together, and that takes many of them. **With up to about ten clients at once the two are level,** and one client on its own waits about 0.25 ms longer for a write than with today's server.
 
 ### Memory and live updates
 
@@ -103,7 +103,7 @@ Measured on December 31, 2026, on an ARM machine (NVIDIA DGX Spark): 120 clients
 Your functions run in an engine **without a compiler**.
 
 - **Functions that compute** are slower: 2 to 6 times if they work with objects and text, 10 to 40 times if they only calculate. An app like that is better off with today's server.
-- **A single client writing to Postgres** waits a little longer than with today's server: about 2.2 ms instead of 1.9 for an insert.
+- **A single client writing to Postgres** waits a little longer than with today's server: about 2.0 ms instead of 1.8 for an insert.
 - **MySQL, libSQL and Turso** stay with today's server.
 - **Up to onebase 0.4.2, don't run it beside another server on one Postgres database.** When both change the same document, a mutation that catches an error of another one can be saved twice, and live queries can show an old result. That's fixed in 0.4.3.
 - **It only runs on Linux,** with glibc 2.34 or newer (Debian 12, Ubuntu 22.04 or later). Alpine won't do.

@@ -52,6 +52,8 @@ pub struct Lines {
     pub tried: std.sync.Channel<onebase.trial.Tried>
     pub rehearsals: std.sync.Channel<onebase.rehearsal.Asked>
     pub acts: std.sync.Channel<onebase.acting.Asked>
+    /// The connections to Postgres, while nobody uses them.
+    pub database: std.sync.Channel<onebase.postgres.Line>
     /// For the engines that answer queries for a Postgres database, one for each.
     pub to_readers: Vec<std.sync.Channel<onebase.reader.Message>>
 }
@@ -60,7 +62,7 @@ pub fn Lines.new(readers: u64) -> Lines {
     let to_readers = Vec.new_linear<std.sync.Channel<onebase.reader.Message>>()
     for _ in 0..readers { to_readers.push(std.sync.Channel.unbounded<onebase.reader.Message>()) }
     Lines {
-        to_readers: move to_readers,
+        to_readers: move to_readers, database: std.sync.Channel.unbounded<onebase.postgres.Line>(),
         to_writer: std.sync.Channel.unbounded<onebase.writer.Message>(), from_writer: std.sync.Channel.unbounded<onebase.writer.News>(),
         orders: std.sync.Channel.unbounded<onebase.background.Order>(), engines: std.sync.Channel.unbounded<Option<onebase.engine.Engine>>(),
         slow: std.sync.Channel.unbounded<onebase.slow.Asked>(), from_slow: std.sync.Channel.unbounded<onebase.slow.Found>(),
@@ -69,8 +71,10 @@ pub fn Lines.new(readers: u64) -> Lines {
     }
 }
 
-pub fn Lines.release(move l: Lines) {
-    let Lines { to_writer, from_writer, orders, engines, slow, from_slow, trials, tried, rehearsals, acts, to_readers } = move l
+pub fn Lines.release(move l: Lines) needs { std.sys.Net, std.sys.Poll, onebase.engine.Js } {
+    let Lines { to_writer, from_writer, orders, engines, slow, from_slow, trials, tried, rehearsals, acts, to_readers, database } = move l
+    // Its thread has ended, and has them.
+    std.sync.Channel.close_drain<onebase.postgres.Line>(move database) { move line => onebase.postgres.drop_line(move line) }
     std.sync.Channel.release(move to_writer)
     std.sync.Channel.release(move from_writer)
     std.sync.Channel.release(move orders)
@@ -190,7 +194,7 @@ pub fn texts_of(about: str, name: str) -> Vec<str> {
 /// Starts the first engine with an app's bundle in it, and brings the database up to date with its schema.
 /// `cores`: how many queries may run at once here; `remote`: see App. Returns the engine too: writer.blood goes on with it.
 pub fn load(path: str, plan: Plan, cores: u64, remote: Option<u64>, lines: Lines) -> (App, onebase.engine.Engine)
-    needs { onebase.engine.Js, onebase.sqlite.C, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { onebase.engine.Thrown, onebase.sqlite.Failed, std.sys.IoError }
+    needs { onebase.engine.Js, onebase.sqlite.C, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, std.sys.Net, std.sys.Dns, std.sys.Poll } fails { onebase.engine.Thrown, onebase.sqlite.Failed, std.sys.IoError }
 {
     let db = onebase.store.open(path)?
     let js = onebase.engine.start(plan.script, db, onebase.store.reader(path)?, plan.limits)?

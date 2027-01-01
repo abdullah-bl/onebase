@@ -34,6 +34,7 @@ int ob_calls(int n);
 int ob_bell(void);
 void ob_ring(int bell);
 void ob_rest(int bell, int64_t ms);
+void ob_heard(int bell);
 int ob_first_bell(void);
 
 struct sqlite3;

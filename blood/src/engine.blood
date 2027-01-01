@@ -26,6 +26,8 @@ pub shareable extern service Js {
     /// that's above 0. Below 0: no longer.
     fn waits(e: Engine, bell: i32) = "ob_js_waits";
     fn shares(e: Engine, of: i32) = "ob_js_shares";
+    /// What tells its questions from those of other engines.
+    fn owner(e: Engine) -> i64 = "ob_js_owner";
     /// Only the time this engine's thread really runs counts for its limit, and this is how much that was, in ms.
     fn own_time(e: Engine) = "ob_js_own_time";
     fn time(e: Engine) -> u64 = "ob_js_time";
@@ -72,8 +74,13 @@ pub shareable extern service Js {
     fn first_bell() -> i32 = "ob_first_bell";
     fn ring(bell: i32) = "ob_ring";
     fn ring_all() = "ob_ring_all";
+    fn ring_owner(owner: i64) = "ob_ring_owner";
     /// Sleeps until it's rung or `ms` have gone by; below 0, without end.
     fn rest(bell: i32, ms: i64) = "ob_rest";
+    /// For whoever waits for a bell in another way.
+    fn heard(bell: i32) = "ob_heard";
+    /// Something has finished for this engine.
+    fn has_answers(owner: i64) -> i32 = "ob_done_waiting";
     /// Between two transactions of the first engine: starts a checkpoint, or finishes one, if it's time.
     fn tend_wal() = "ob_wal_tend";
     /// From now on "onebase backup" runs every so often. `command`: that program, and what comes before "backup", a line each, ending in a zero.
@@ -95,6 +102,12 @@ pub shareable extern service Js {
     fn postgres_self(what: i32, mut len: u64) -> Text = "ob_pg_self";
     fn postgres_prepared(@ptr password: [u8], mut len: u64) -> Option<Text> = "ob_pg_prepared";
     fn postgres_stop() = "ob_pg_stop";
+    /// Who sends and receives: see postgres.c.
+    fn postgres_alone() -> i64 = "ob_pg_alone";
+    fn postgres_leave_to(owner: i64) -> i32 = "ob_pg_leave_to";
+    fn postgres_drives(owner: i64, asked_some: i32) -> i32 = "ob_pg_drives";
+    fn postgres_take_back() = "ob_pg_take_back";
+    fn postgres_park() = "ob_pg_park";
     /// Encryption for postgres.blood: see tls.c. What a call returns or leaves in `state` is one of its OB_TLS_.
     fn tls_there() -> i32 = "ob_tls_there";
     fn tls_set(which: i32, @ptr value: [u8]) = "ob_tls_set";

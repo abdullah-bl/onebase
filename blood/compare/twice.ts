@@ -56,7 +56,12 @@ async function caught(servers: Server[], then: string, times: number) {
   const { url } = servers[0]!, [shared, ...own]: string[] = await call(url, "counts:make", { many: LANES + 1 });
   let going = true;
   const others = servers.map(async (s) => {
-    for (let i = 0; going; i++) await call(s.url, "counts:touch", { id: shared, by: `${i}` }).catch(() => {});
+    // With a pause as long as each took, or the mutations below would hardly ever get through without turns.
+    for (let i = 0; going; i++) {
+      const from = performance.now();
+      await call(s.url, "counts:touch", { id: shared, by: `${i}` }).catch(() => {});
+      await Bun.sleep(performance.now() - from);
+    }
   });
   const failed: string[] = [], done: number[] = own.map(() => 0);
   await Promise.all(own.map(async (id, lane) => {
@@ -70,7 +75,9 @@ async function caught(servers: Server[], then: string, times: number) {
   say(!failed.length && now.every((n, i) => n === done[i]), `${nameOf(servers)}: ${LANES} x ${times} mutations catch another that changes something${then && ` and ${then}`}: ${now.reduce((sum, n, i) => sum + Math.abs(n - done[i]!), 0)} not saved once, ${failed.length} failed${failed.length ? `: ${failed[0]}` : ""}`);
 }
 
-await Promise.all((given.length ? given : (["onebase", "blood", "mixed"] as Pair[])).map(async (pair, at) => {
+// One pair at a time: they share Postgres and its disk. When onebase's turn takes more than 250 ms there, it takes none for ten seconds (PG_TURN_REST_MS
+// in ../../src/engine/driver.ts). Then a longer mutation can lose to short ones until it's refused.
+for (const [at, pair] of (given.length ? given : (["onebase", "blood", "mixed"] as Pair[])).entries()) {
   const [first, second] = PAIRS[pair], database = process.env.COMPARE_DB!.replace("WHICH", pair), env = { COMPARE_DB: database };
   // One after the other: they'd set up the same database.
   const servers = [await start(first, port + at * 10, undefined, "twice", undefined, env), await start(second, port + at * 10 + 1, undefined, "twice", undefined, env)];
@@ -79,6 +86,6 @@ await Promise.all((given.length ? given : (["onebase", "blood", "mixed"] as Pair
   for (const then of ["", "reads", "asks"]) await caught(servers, then, TIMES);
   await caught(servers, "writes much", Math.ceil(TIMES / 6));
   await Promise.all(servers.map((s) => s.stop()));
-}));
+}
 console.log(bad ? `${bad} went wrong.` : "Everything was saved once.");
 process.exit(bad ? 1 : 0);

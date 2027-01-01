@@ -85,6 +85,8 @@ typedef struct {
     int own_time;     /* only the time this thread really runs counts */
     int late;         /* it was stopped then: 1, or for others 2 */
     int full;         /* it asked for more memory than it may have */
+    uint32_t ticks;   /* how often QuickJS has looked whether to stop in this turn, and when that began: see ob_js_worked() */
+    int64_t began;
     size_t memory, most;
 
     sqlite3 *db, *reader; /* the second sees only what has been committed */
@@ -1542,6 +1544,9 @@ NATIVE(strays) {
 }
 
 /* wakeAt(ms): when the next timer is due. */
+/* As ob_js_worked(), for the turn that's under way. */
+uint64_t ob_js_worked(ObEngine *e);
+NATIVE(worked) { return JS_NewInt64(ctx, ob_js_worked(engine_of(ctx))); }
 NATIVE(wake_at) { return JS_ToFloat64(ctx, &engine_of(ctx)->wake_at, argv[0]) ? JS_EXCEPTION : JS_UNDEFINED; }
 
 static double clock_ms(clockid_t which) {
@@ -2495,6 +2500,7 @@ NATIVE(hurry) {
 /* Stops the script. No `catch` in it can prevent that. */
 static int interrupt(JSContext *ctx, void *opaque) {
     ObEngine *e = opaque;
+    e->ticks++;
     return e->full || is_late(e) || is_try_late(e);
 }
 
@@ -2544,7 +2550,7 @@ ObEngine *ob_js_new(sqlite3 *db, sqlite3 *reader, uint64_t memory) {
         {"sql", native_sql, 4}, {"documents", native_documents, 1}, {"emit", native_emit, 2}, {"random", native_random, 1}, {"byteLength", native_byte_length, 1},
         {"context", native_context, 0}, {"wakeAt", native_wake_at, 1}, {"now", native_now, 0}, {"encode", native_encode, 1}, {"decode", native_decode, 1},
         {"writeFile", native_write_file, 2}, {"readFile", native_read_file, 1}, {"append", native_append, 4}, {"sha256", native_sha256, 2}, {"file", native_file, 2}, {"env", native_env, 0}, {"log", native_log, 2},
-        {"fetch", native_fetch, 1}, {"helper", native_helper, 3}, {"password", native_password, 3}, {"finished", native_finished, 0}, {"digest", native_digest, 2}, {"hmac", native_hmac, 2},
+        {"fetch", native_fetch, 1}, {"helper", native_helper, 3}, {"worked", native_worked, 0}, {"password", native_password, 3}, {"finished", native_finished, 0}, {"digest", native_digest, 2}, {"hmac", native_hmac, 2},
         {"verify", native_verify, 5}, {"sign", native_sign, 3}, {"aes", native_aes, 5}, {"postgres", native_postgres, 6}, {"rows", native_rows, 0}, {"post", native_post, 5}, {"message", native_message, 0}, {"owner", native_owner, 0}, {"postgresNow", native_postgres_now, 1},
         {"id", native_id, 1}, {"fits", native_fits, 3}, {"copy", native_copy, 2}, {"soon", native_soon, 3}, {"strays", native_strays, 0},
         {"wait", native_wait, 2}, {"last", native_last, 1}, {"settled", native_settled, 3},
@@ -2702,6 +2708,8 @@ static int turn(ObEngine *e, JSValueConst function, int argc, JSValueConst *argv
 int ob_js_step(ObEngine *e, const char *text, size_t len, const uint8_t *body, size_t body_len, uint64_t ms) {
     text_clear(&e->out);
     start_turn(e, ms);
+    e->ticks = 0;
+    e->began = e->deadline ? e->deadline - ms * 1000000 : time_of(e);
     /* Saving frees what the calls in it hold, so it mustn't fail because they hold too much. */
     size_t usual = e->most;
     if (len == sizeof "{\"commit\":1}" - 1 && !memcmp(text, "{\"commit\":1}", len)) e->most += 16 << 20;
@@ -2712,6 +2720,7 @@ int ob_js_step(ObEngine *e, const char *text, size_t len, const uint8_t *body, s
     JS_FreeValue(e->ctx, args[1]);
     e->most = usual;
     int why = e->full ? 3 : e->late == 2 ? 5 : e->late ? 2 : threw;
+    uint32_t ticks = e->ticks;
     if (why > 1) {
         /* What it left to be done isn't done. The script gets a little more to say so. */
         size_t most = e->most;
@@ -2730,6 +2739,7 @@ int ob_js_step(ObEngine *e, const char *text, size_t len, const uint8_t *body, s
         }
         e->most = most;
     }
+    e->ticks = ticks;
     if (e->calls->own || JS_IsObject(e->calls->running)) {
         /* Something went wrong in the engine itself. */
         JSValue err = JS_GetException(e->ctx);
@@ -2766,6 +2776,10 @@ int64_t ob_js_due(ObEngine *e) {
     double left = e->wake_at - clock_ms(CLOCK_MONOTONIC);
     return left <= 0 ? 0 : left > 1e9 ? 1000000000 : (int64_t)ceil(left);
 }
+
+/* How long the last turn took, in ms, if the script itself had a lot to do in it, or else 0. That's told by how many calls and rounds of loops
+   there were, in steps of 10,000. What C does for it, as reading documents, isn't among them, and a compiler wouldn't make it faster. */
+uint64_t ob_js_worked(ObEngine *e) { return e->ticks < 3 ? 0 : (time_of(e) - e->began) / 1000000; }
 
 /* How much memory the script holds. */
 uint64_t ob_js_memory(ObEngine *e) { return e->memory; }

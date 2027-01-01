@@ -94,12 +94,31 @@ pub struct Answer {
     pub tail: str
     /// What a query read, as keys.
     pub reads: Vec<str>
-    /// It ran out of time, or of memory.
+    /// It ran out of time, or of memory; and whether it was that.
     pub late: bool = false
+    pub full: bool = false
     /// The database couldn't be reached: this is no answer to the query.
     pub lost: bool = false
     /// It wasn't run: onebase's own code has to find out who is calling. See remote.ts.
     pub again: bool = false
+    /// It ran for so many ms, and the function itself had a lot to do: see heavy.blood.
+    pub worked_ms: u64 = 0
+    /// How Bun took it, and for how many ms.
+    pub there: There = .Ran
+    pub there_ms: u64 = 0
+}
+
+/// `Cannot`: nothing can run there for now. `Never`: this function can't.
+@derive(Copy, Eq)
+pub enum There { Ran, Cannot, Never }
+
+/// A query's answer, from a message that isn't read at once.
+pub fn answer_of(about: str, value: [u8]) -> Answer {
+    let there = raw_of(about, "there")
+    Answer {
+        tail: tail_of(about, value), reads: texts_of(about, "reads"), lost: has(about, "lost"), again: has(about, "again"), late: has(about, "late"), worked_ms: std.num.parse_u64(raw_of(about, "worked")) ?? 0,
+        there: if there == "\"cannot\"" { .Cannot } else if there == "\"never\"" { .Never } else { .Ran }, there_ms: std.num.parse_u64(there) ?? 0
+    }
 }
 
 /// A query to run. `kind`: what the caller takes it for, `args` and `who` is calling: as JSON. `from`: how it came, for the logs.
@@ -287,6 +306,9 @@ pub fn another(path: str, plan: Plan, memory: u64, deployment: Option<str>) -> O
     }
 }
 
+/// How long one may compute without a pause in an engine of this server, in ms.
+pub fn App.most_ms(a: App) -> u64 { onebase.times.computes(a.plan.times.query, a.plan.limits.ms) }
+
 pub fn App.count(a: App) -> u64 { a.functions.len() }
 pub fn App.is_mutation(a: App, path: str) -> bool { a.functions.get_view(path) is .Some(Kind.Mutation) }
 pub fn App.is_query(a: App, path: str) -> bool { a.functions.get_view(path) is .Some(Kind.Query) }
@@ -311,12 +333,16 @@ priv fn App.read_functions(mut a: App, about: str) {
 
 // ---------- Queries ----------
 
-/// `last`: it isn't run again if it takes too long.
-pub fn query_message(id: u64, ask: Ask, last: bool) -> str {
+/// Whether a query runs again if it's stopped: if its time is up, or if it wanted too much memory as well.
+@derive(Copy, Eq)
+pub enum Again { No, Late, Always }
+
+/// `there`: in Bun, if that works.
+pub fn query_message(id: u64, ask: Ask, again: Again, there: bool = false) -> str {
     let out = std.bytes.Bytes.with_capacity(ask.path.len() + ask.args.len() + ask.who.len() + 80)
     out.push_str("{\"id\":")
     out.push_u64(id)
-    out.push_str(",\"query\":")
+    out.push_str(if there { ",\"there\":" } else { ",\"query\":" })
     std.json.push_str(mut out, ask.path)
     out.push_str(",\"as\":")
     out.push_str(ask.kind)
@@ -329,16 +355,20 @@ pub fn query_message(id: u64, ask: Ask, last: bool) -> str {
         .Http => out.push_str(",\"from\":\"http\"")
         .Subscription => out.push_str(",\"from\":\"subscription\"")
     }
-    if last { out.push_str(",\"last\":1") }
+    match again {
+        .No => out.push_str(",\"last\":1")
+        .Late => out.push_str(",\"last\":2")
+        .Always => {}
+    }
     out.push_byte('}')
     std.bytes.Bytes.into_str_lossy(move out)
 }
 
 /// A query never waits for anything: it's over when the turn is.
-pub fn run(js: onebase.engine.Engine, id: u64, ask: Ask, ms: u64, last: bool) -> Answer needs { onebase.engine.Js } {
-    let said = js.step(query_message(id, ask, last), b"", ms)
+pub fn run(js: onebase.engine.Engine, id: u64, ask: Ask, ms: u64, again: Again) -> Answer needs { onebase.engine.Js } {
+    let said = js.step(query_message(id, ask, again), b"", ms)
     while said.next() is .Some(event) {
-        if event.about.starts_with("{\"id\":") { return Answer { tail: tail_of(event.about, said.value(event)), reads: texts_of(event.about, "reads"), late: said.ended is .Late || said.ended is .Full } }
+        if event.about.starts_with("{\"id\":") { return Answer { tail: tail_of(event.about, said.value(event)), reads: texts_of(event.about, "reads"), late: said.ended is .Late || said.ended is .Full, full: said.ended is .Full, worked_ms: onebase.engine.Js.worked(js) } }
     }
     Answer { tail: failure("Server Error", .None), reads: [], late: said.ended is .Late || said.ended is .Full }
 }
@@ -350,7 +380,7 @@ const QUICK_MS: u64 = 50
 /// Runs one query, in the event loop's own engine.
 pub fn App.run_one(mut a: App, ask: Ask) -> Answer needs { onebase.engine.Js } {
     a.calls += 1
-    run(a.engines[0], a.calls, ask, QUICK_MS, false)
+    run(a.engines[0], a.calls, ask, QUICK_MS, .Always)
 }
 
 /// Who a session's token stands for: what's to be known about that, and the identity, as JSON. None: onebase's own code has to look at it. So it
@@ -430,7 +460,7 @@ pub fn App.run_all(mut a: App, asks: [Ask], lines: Lines) -> Vec<Answer>
         if asks.len() > 1 { onebase.engine.Js.together(a.engines[0], 1) }
         for i in 0..asks.len() {
             if made > MAX_MADE { break }
-            out.push(run(a.engines[0], first + i, asks[i], QUICK_MS, false))
+            out.push(run(a.engines[0], first + i, asks[i], QUICK_MS, .Always))
             made += weight(out[i])
         }
         if asks.len() > 1 { onebase.engine.Js.together(a.engines[0], 0) }
@@ -447,7 +477,7 @@ pub fn App.run_all(mut a: App, asks: [Ask], lines: Lines) -> Vec<Answer>
         while std.sync.Atomic.load(made, .Relaxed) <= MAX_MADE {
             let at = std.sync.Atomic.fetch_add(next, 1, .Relaxed)
             if at >= asks.len() { break }
-            let answer = run(all[lane], first + at, asks[at], QUICK_MS, false)
+            let answer = run(all[lane], first + at, asks[at], QUICK_MS, .Always)
             let _ = std.sync.Atomic.fetch_add(made, weight(answer), .Relaxed)
             mine.push((at, move answer))
         }

@@ -1,6 +1,7 @@
-// Runs actions for the Blood server that compute for long: its engine for JavaScript has no compiler, and Bun's has. The server starts
+// Runs actions and queries for the Blood server that compute for long: its engine for JavaScript has no compiler, and Bun's has. The server starts
 // this process when it needs it and talks to it on file descriptor 3, a line for each message (see action-codec.ts): "<worker> <message>".
 // Each worker is a thread as in action-pool.ts, which runs over there. So what an action asks of ctx goes back to the Blood server.
+// Queries read from the database themselves, as on onebase's query workers: see query-pool.ts.
 
 import { Socket } from "node:net";
 import { SHARE_ENV } from "node:worker_threads";
@@ -64,7 +65,7 @@ export function hostActions(fd = 3) {
     const w = workers.get(id);
     if (m.t === "terminate") return void (workers.delete(id), w?.terminate());
     if (w) w.postMessage(m);
-    else if (m.t === "init") start(id).postMessage(m);
+    else if (m.t === "init" || m.t === "init-query") start(id).postMessage(m);
   };
   socket.on("data", (data: Buffer) => {
     for (let at; (at = data.indexOf(10)) >= 0; data = data.subarray(at + 1)) {

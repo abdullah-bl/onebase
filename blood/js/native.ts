@@ -193,6 +193,8 @@ export type Native = {
   fetch(id: number, method?: string, url?: string, headers?: string, body?: Uint8Array | null, redirects?: boolean): void;
   /** A process that runs actions which compute for long: see heavy.ts. 0 starts it with the command `text`, 1 tells it a line, 2 stops it. What it says comes to `id` of listen(), with the status 1. 0: it has ended. */
   helper(what: 0 | 1 | 2, id?: number, text?: string): boolean;
+  /** How long this turn has taken so far, in ms, if the script itself had a lot to do in it, or else 0. */
+  worked(): number;
   password(id: number, password: Uint8Array, hash?: string): void;
   /**
    * 0: another connection, whose number it returns. 1: a query; it returns 1 if that's when the statement is prepared. 2: the next

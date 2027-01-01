@@ -77,6 +77,11 @@ const FASTER: Record<string, [from: string, to: string][]> = {
     // A call that waits for its thread to start goes on with what AsyncLocalStorage held: see async_hooks.ts.
     [`const ok = await thread.ready;`, `const ok = await new Promise<boolean>((resolve) => void thread.ready.then(here(resolve)));`],
   ],
+  // Only Bun's have queries here: see heavy.ts.
+  "engine/query-pool.ts": [
+    [`import { availableParallelism } from "node:os";\n`, `import { availableParallelism } from "node:os";\nimport { BunWorker } from ${JSON.stringify(here("heavy.ts"))};\n`],
+    [`this.worker = new Worker(entry, { env: SHARE_ENV } as WorkerOptions);`, `this.worker = new BunWorker() as any;`],
+  ],
   // An answer that's all there goes in one message. Otherwise its parts would come one by one, and its length wouldn't be known.
   "engine/action-thread.ts": [
     // An action goes on with what AsyncLocalStorage held when it asked: see async_hooks.ts.

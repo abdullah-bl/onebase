@@ -261,7 +261,7 @@ class Query {
     if (this.over) return;
     this.leave(false);
     if (err instanceof PostgresError && err.lost) err = unreachable(err.message, err.errno === LATE, null);
-    if (!this.unknown) note(this.name, this.source, this.start, this.lines, this.known.fn.expectedMs, true, err);
+    if (!this.unknown && !this.scope.unlogged) note(this.name, this.source, this.start, this.lines, this.known.fn.expectedMs, true, err);
     host.failed(this.scope, err, { reads: host.readKeys(this.reads), lost: err instanceof Unreachable || undefined });
   }
   /** Has the event loop send the whole request to onebase's own code. */
@@ -279,7 +279,7 @@ class Query {
 }
 
 /** Returns false if onebase has to do it. `who`: as a text it's the token of a session. */
-export function query(name: string, { id, args, who, from }: Omit<Call, "who"> & { who: Identity | string }): boolean {
+export function query(name: string, { id, args, who, from, last }: Omit<Call, "who"> & { who: Identity | string; last?: number }): boolean {
   const token = typeof who === "string" ? who : null;
   const k = token && !runtime.auth ? null : find(name, "query");
   if (!k) {
@@ -287,7 +287,7 @@ export function query(name: string, { id, args, who, from }: Omit<Call, "who"> &
     return !!token;
   }
   const reads: ReadSet = { ids: new Set(), ranges: [] }, lines: any[] = [];
-  const scope: Scope = { id, name, kind: "query", over: false };
+  const scope: Scope = { id, name, kind: "query", over: false, elsewhere: last === 2 };
   const context = contextOf(scope, lines, { ...k.frame, reads });
   native.context(context);
   beginTurn(context);

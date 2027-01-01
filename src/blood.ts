@@ -100,6 +100,7 @@ export async function serveBlood(opts: BloodOptions): Promise<never> {
     throw new Error(`${program} can't be used with --blood: it's from an older release, or doesn't run on this system. Take the one from the same release as this onebase.`);
   }
   let app: string | null = null;
+  mkdirSync(opts.data, { recursive: true }); // as onebase itself does
   if (opts.dir) {
     const folder = resolve(opts.data, "blood");
     mkdirSync(folder, { recursive: true });

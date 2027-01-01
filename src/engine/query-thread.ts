@@ -1,6 +1,7 @@
 // The worker side of query workers (see query-pool.ts): loads its own copy of the project's code,
 // opens its own read-only connection to the SQLite file, and runs the queries it's given there,
-// one at a time, each in a snapshot of its own. What a query can touch through ctx (the database,
+// one at a time, each in a snapshot of its own. (For the Blood server that may be a Postgres
+// database: see action-host.ts. onebase itself has no query workers then.) What a query can touch through ctx (the database,
 // the caller's identity, file metadata, other queries, components) is all reads, so all of it
 // runs here. A query that uses a function handle is sent back to the main thread, which holds the
 // key handles are signed with.
@@ -16,14 +17,14 @@ import { addLine, type LogLine } from "./calllog";
 import { buildCatalog, TableScope, type Catalog } from "./catalog";
 import { checkArgs, checkReturn, indexCode, lookupFunction, type IndexedCode, type MountCode } from "./code";
 import { DatabaseImpl, OnebaseError, readerView, type ReadSet } from "./database";
-import { sqliteDialect } from "./dialect";
-import { allNow, openSqliteReader, whileOpen, type Exec, type Row } from "./driver";
+import { sqliteDialect, type Dialect } from "./dialect";
+import { allNow, openSqliteReader, pgCutOff, PostgresDriver, whileOpen, type Exec, type Row } from "./driver";
 import { fileMetadata } from "./files";
 import { currentFunction, installGuards } from "./guard";
 import { hookState, readProgress } from "./hooks";
 import { CallBudget } from "./limits";
 import { totalsReader } from "./totals";
-import type { FromQueryThread, ToQueryThread } from "./query-wire";
+import { DATABASE_AWAY, type FromQueryThread, type ToQueryThread } from "./query-wire";
 import type { ProjectCode } from "./runtime";
 
 type Mount = MountCode & { scope: TableScope };
@@ -38,6 +39,59 @@ const post = (message: FromQueryThread) => (self as unknown as Worker).postMessa
 
 /** A query's value as it goes to a client (as sync.ts makes it): undefined becomes null. */
 const valueJson = (value: unknown) => JSON.stringify(value) ?? "null";
+
+const noWrites = (): never => {
+  throw new OnebaseError("Queries are read-only.");
+};
+
+/** Where a worker reads. */
+type Snapshots = {
+  dialect: Dialect;
+  /** Runs `fn` on a snapshot: what has been committed when it starts. */
+  read<T>(fn: (tx: Exec) => Promise<T>): Promise<T>;
+  /** Plans with new statistics from here on. */
+  reopen(): void;
+};
+
+function sqliteSnapshots(path: string): Snapshots {
+  let sqlite: Database = openSqliteReader(path);
+  const reader: Exec = {
+    all: async (sql, params = [], choose) => allNow(sqlite, sql, params, choose),
+    get: async (sql, params = []) => (sqlite.query(sql).get(...(params as any[])) as Row | null) ?? null,
+    run: async () => noWrites(),
+  };
+  return {
+    dialect: sqliteDialect,
+    async read(fn) {
+      sqlite.run("BEGIN");
+      try {
+        return await whileOpen(reader, fn);
+      } finally {
+        sqlite.run("COMMIT");
+      }
+    },
+    reopen() {
+      const old = sqlite;
+      sqlite = openSqliteReader(path);
+      old.close();
+    },
+  };
+}
+
+function postgresSnapshots(url: string): Snapshots {
+  const driver = new PostgresDriver(url);
+  return {
+    dialect: driver.dialect,
+    async read(fn) {
+      try {
+        return await driver.read((tx) => fn({ ...tx, run: async () => noWrites() }));
+      } catch (err) {
+        throw pgCutOff(err) ? new OnebaseError(DATABASE_AWAY) : err;
+      }
+    },
+    reopen() {},
+  };
+}
 
 /**
  * Starts serving queries, once the main thread's first message (`init`) has said so. `load` gets
@@ -57,25 +111,16 @@ export async function serveQueries(init: Init, load: (source: Init["source"]) =>
   }
 
   let code: Loaded;
-  let sqlite: Database;
+  let database: Snapshots;
   try {
     const project = await load(init.source);
     const indexed = indexCode(project, (mount): Mount => ({ ...mount, scope: TableScope.component(mount.name) }));
     const catalog = buildCatalog(project.schema, [...indexed.mounts.values()].map((m) => ({ mount: m.name, schema: m.definition.schema })));
     code = { ...indexed, catalog };
-    sqlite = openSqliteReader(init.path);
+    database = /^postgres(ql)?:/.test(init.path) ? postgresSnapshots(init.path) : sqliteSnapshots(init.path);
   } catch (err) {
     return post({ t: "failed", error: err instanceof Error ? err.message : String(err) });
   }
-
-  const noWrites = (): never => {
-    throw new OnebaseError("Queries are read-only.");
-  };
-  const reader: Exec = {
-    all: async (sql, params = [], choose) => allNow(sqlite, sql, params, choose),
-    get: async (sql, params = []) => (sqlite.query(sql).get(...(params as any[])) as Row | null) ?? null,
-    run: async () => noWrites(),
-  };
 
   /** One query run: everything its ctx needs to report back. */
   type Run = { tx: Exec; readSet: ReadSet; mainThread: string | null };
@@ -198,24 +243,26 @@ export async function serveQueries(init: Init, load: (source: Init["source"]) =>
 
   const execute = async (job: Job) => {
     const started = performance.now();
-    const run: Run = { tx: reader, readSet: { ids: new Set(), ranges: [] }, mainThread: null };
+    const run: Run = { tx: null!, readSet: { ids: new Set(), ranges: [] }, mainThread: null };
     const output: LogLine[] = [];
-    sqlite.run("BEGIN");
     try {
+      const { dialect } = database;
       if (job.documents) {
-        const db = new DatabaseImpl({ tx: reader, dialect: sqliteDialect, catalog: code.catalog, scope: TableScope.admin, nextCreationTime: noWrites });
-        const json = valueJson(await documentsPage(db, job.args as DocumentsArgs));
+        const json = await database.read(async (tx) => {
+          const db = new DatabaseImpl({ tx, dialect, catalog: code.catalog, scope: TableScope.admin, nextCreationTime: noWrites });
+          return valueJson(await documentsPage(db, job.args as DocumentsArgs));
+        });
         return post({ t: "done", job: job.job, ms: performance.now() - started, ok: true, json, readSet: run.readSet, lines: output });
       }
       const fn = code.functions.get(job.name);
       if (!fn || fn.type !== "query") throw new OnebaseError(`"${job.name}" isn't a query in this worker's copy of the code.`);
       const mount = code.componentFunctions.get(job.name)?.mount ?? null;
       const budget = new CallBudget(job.name, "query", init.callLimits);
-      const value = await whileOpen(reader, (tx) => {
+      const value = await database.read((tx) => {
         run.tx = tx;
         const db = new DatabaseImpl({
           tx,
-          dialect: sqliteDialect,
+          dialect,
           catalog: code.catalog,
           nextCreationTime: noWrites,
           readSet: run.readSet,
@@ -229,8 +276,6 @@ export async function serveQueries(init: Init, load: (source: Init["source"]) =>
     } catch (err) {
       if (run.mainThread) post({ t: "done", job: job.job, ms: performance.now() - started, ok: false, mainThread: run.mainThread, lines: output });
       else post({ t: "done", job: job.job, ms: performance.now() - started, ok: false, error: toWire(err), readSet: run.readSet, lines: output });
-    } finally {
-      sqlite.run("COMMIT");
     }
   };
 
@@ -240,11 +285,7 @@ export async function serveQueries(init: Init, load: (source: Init["source"]) =>
     const m = event.data;
     if (m.t === "query") queue = queue.then(() => execute(m));
     if (m.t === "reopen") {
-      queue = queue.then(() => {
-        const old = sqlite;
-        sqlite = openSqliteReader(init.path);
-        old.close();
-      });
+      queue = queue.then(() => database.reopen());
     }
   };
   post({ t: "ready", functions: [...code.functions.keys()] });

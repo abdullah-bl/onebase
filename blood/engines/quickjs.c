@@ -1734,6 +1734,22 @@ NATIVE(append) {
     ob_file_append(id, tmp, b, n, JS_ToBool(ctx, argv[3]));
     return JS_UNDEFINED;
 }
+/* helper(what, id, text): see services.c. 0: starts it with the command `text`, 1: tells it a line, 2: stops it. */
+NATIVE(helper) {
+    int what;
+    int64_t id = 0;
+    size_t len;
+    if (JS_ToInt32(ctx, &what, argv[0])) return JS_EXCEPTION;
+    if (what == 2) return ob_helper_stop(), JS_UNDEFINED;
+    if (what == 0 && own_id(ctx, &id, argv[1])) return JS_EXCEPTION;
+    const char *text = JS_ToCStringLen(ctx, &len, argv[2]);
+    if (!text) return JS_EXCEPTION;
+    int ok = 1;
+    if (what == 0) ok = ob_helper_start(id, text);
+    else ob_helper_say(text, len);
+    JS_FreeCString(ctx, text);
+    return js_bool(ok);
+}
 /* password(id, bytes, hash): checks it, or without a hash makes one. */
 NATIVE(password) {
     int64_t id;
@@ -2528,7 +2544,7 @@ ObEngine *ob_js_new(sqlite3 *db, sqlite3 *reader, uint64_t memory) {
         {"sql", native_sql, 4}, {"documents", native_documents, 1}, {"emit", native_emit, 2}, {"random", native_random, 1}, {"byteLength", native_byte_length, 1},
         {"context", native_context, 0}, {"wakeAt", native_wake_at, 1}, {"now", native_now, 0}, {"encode", native_encode, 1}, {"decode", native_decode, 1},
         {"writeFile", native_write_file, 2}, {"readFile", native_read_file, 1}, {"append", native_append, 4}, {"sha256", native_sha256, 2}, {"file", native_file, 2}, {"env", native_env, 0}, {"log", native_log, 2},
-        {"fetch", native_fetch, 1}, {"password", native_password, 3}, {"finished", native_finished, 0}, {"digest", native_digest, 2}, {"hmac", native_hmac, 2},
+        {"fetch", native_fetch, 1}, {"helper", native_helper, 3}, {"password", native_password, 3}, {"finished", native_finished, 0}, {"digest", native_digest, 2}, {"hmac", native_hmac, 2},
         {"verify", native_verify, 5}, {"sign", native_sign, 3}, {"aes", native_aes, 5}, {"postgres", native_postgres, 6}, {"rows", native_rows, 0}, {"post", native_post, 5}, {"message", native_message, 0}, {"owner", native_owner, 0}, {"postgresNow", native_postgres_now, 1},
         {"id", native_id, 1}, {"fits", native_fits, 3}, {"copy", native_copy, 2}, {"soon", native_soon, 3}, {"strays", native_strays, 0},
         {"wait", native_wait, 2}, {"last", native_last, 1}, {"settled", native_settled, 3},

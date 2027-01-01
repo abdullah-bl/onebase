@@ -56,6 +56,9 @@ int ob_done_waiting(int64_t owner);
 ObDone *ob_done(int64_t owner);
 void ob_done_free(ObDone *d);
 void ob_done_pass(int64_t id, int status, char *head, size_t head_len, char *body, size_t body_len);
+int ob_helper_start(int64_t id, const char *command);
+void ob_helper_say(const char *text, size_t len);
+void ob_helper_stop(void);
 void ob_done_say(int64_t id, int fine, const char *text, size_t len);
 
 void ob_fetch(int64_t id, const char *method, const char *url, const char *headers, const void *body, size_t len, int redirects);

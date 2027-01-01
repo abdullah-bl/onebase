@@ -2536,7 +2536,7 @@ ObEngine *ob_js_new(sqlite3 *db, sqlite3 *reader, uint64_t memory) {
         {"query", native_query, 2}, {"order", native_order, 3}, {"token", native_token, 1}, {"asks", native_asks, 1}, {"tables", native_tables, 7}, {"settle", native_settle, 3},
 
         {"runs", native_runs, 1}, {"begin", native_begin, 1}, {"rests", native_rests, 0}, {"knows", native_knows, 9}, {"impure", native_impure, 0}, {"nested", native_nested, 1}, {"part", native_part, 1}, {"full", native_full, 1}, {"yields", native_yields, 0}, {"noted", native_noted, 0}, {"redo", native_redo, 2}, {"forget", native_forget, 0},
-        {"attempt", native_attempt, 3}, {"pause", native_pause, 0}, {"resume", native_resume, 2}, {"awaited", native_awaited, 1}, {"drop", native_drop, 1}, {"took", native_took, 0}, {"dropped", native_dropped, 0}, {"missed", native_missed, 0}, {"loads", native_loads, 0}, {"wrote", native_wrote, 1}, {"leave", native_leave, 0}, {"cut", native_cut, 0}, {"answer", native_answer, 0}, {"kept", native_kept, 0}, {"counts", native_counts, 1},
+        {"attempt", native_attempt, 3}, {"pause", native_pause, 0}, {"resume", native_resume, 2}, {"awaited", native_awaited, 1}, {"drop", native_drop, 1}, {"took", native_took, 0}, {"dropped", native_dropped, 0}, {"missed", native_missed, 0}, {"loads", native_loads, 0}, {"own", native_own, 1}, {"leave", native_leave, 0}, {"cut", native_cut, 0}, {"answer", native_answer, 0}, {"kept", native_kept, 0}, {"counts", native_counts, 1},
         {"header", native_header, 2}, {"url", native_url, 1}, {"promise", native_promise, 0}, {"fulfil", native_fulfil, 3},
         {"temporal", native_temporal, 1}, {"temporalText", native_temporalText, 1}, {"temporalZone", native_temporalZone, 1},
     };

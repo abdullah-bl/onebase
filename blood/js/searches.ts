@@ -246,8 +246,8 @@ const isSame = (a: unknown[], b: unknown[]) => a.length === b.length && a.every(
 
 // ---------- What was missing ----------
 
-/** What a mutation that was tried has stopped at. */
-export type Missing = { sql: string; params: unknown[] };
+/** What a mutation that was tried has stopped at. `more`: so many more than it wants, as it may have changed some of them itself. */
+export type Missing = { sql: string; params: unknown[]; more?: number };
 /** So many documents of a list are looked at. */
 const MOST_LISTED = 50;
 /** So far back it looks for the item that came before, as the app may leave some out. */

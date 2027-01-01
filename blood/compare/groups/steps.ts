@@ -378,10 +378,65 @@ export const early = step(async (ctx, { list, n, pin }) => {
 export const crossed = step(async (ctx, { list, n }) => {
   const from = ((n * 7) % 37) + 0.125, search = () => bounded(ctx, "by_rank", list, (q) => q.gte("rank", from)).first();
   const a = search();
+  if (n % 5) for (let i = 0; i < 20; i++) await null; // so it has surely asked, and has no answer yet
   const id = n % 4 ? await ctx.db.insert("tasks", { list, rank: from, word: "crossed", done: false, name: n }) : null;
   const b = n % 3 ? null : search(), found = [seen(await a), seen(await b)];
   if (id && n % 5) await ctx.db.delete(id);
   return [...found, n % 7 ? null : seen(await search())];
+});
+// It searches where it has just written: see native.own().
+
+/** Counts the words of a list. Some come more than once, so it finds what it has added a moment ago. */
+export const tally = step(async (ctx, { list, n }) => {
+  const all = await ranked(ctx, list).take(2 + (n % 7)), found: any[] = [];
+  for (const t of all) found.push(await counted(ctx, `${n % 2 ? t.word : t.word[0]} tally`));
+  return found;
+});
+/** Takes several away, one after another, or moves them back, or makes them as others are. */
+export const drain = step(async (ctx, { list, n }) => {
+  const found: any[] = [];
+  for (let i = 0; i < 2 + (n % 3); i++) {
+    const t = await ranked(ctx, list).order(n % 5 ? "asc" : "desc").first();
+    found.push(seen(t));
+    if (!t) break;
+    if ((n + i) % 3 === 0) await ctx.db.delete(t._id);
+    else if ((n + i) % 3 === 1) await ctx.db.patch(t._id, { rank: (t.rank ?? 0) + (n % 5 ? 17 : -17) });
+    else await ctx.db.replace(t._id, { word: t.word, name: t.name, list: n % 4 ? `list ${n % 4}` : list, done: !t.done, rank: n % 13 });
+  }
+  return [...found, ...(await ranked(ctx, list).take(3)).map(seen)];
+});
+/** Adds some, and looks for them within bounds, in both directions. Then they're changed or gone, and it looks again. */
+export const wander = step(async (ctx, { list, n }) => {
+  const from = (n * 7) % 30, found: any[] = [], ids: any[] = [];
+  for (const i of [3, 1, 2]) ids.push(await ctx.db.insert("tasks", { list, rank: from + i / 4, word: "wander", done: n % 2 === 0, name: n + i / 10 }));
+  const search = async (most: number, down = false) => found.push((await bounded(ctx, "by_rank", list, (q) => (n % 3 ? q.gt("rank", from).lte("rank", from + 2) : q.gte("rank", from + 0.25))).order(down ? "desc" : "asc").take(most)).map(seen));
+  await search(2);
+  await ctx.db.patch(ids[n % 3], n % 4 ? { rank: from + 0.6 } : { rank: null });
+  await search(1 + (n % 4), n % 2 === 0);
+  await ctx.db.delete(ids[1]);
+  if (n % 5) await ctx.db.delete(ids[2]);
+  await search(3);
+  found.push(seen(await ctx.db.query("tasks").withIndex("by_word", (q: any) => q.eq("list", list).eq("word", "wander")).first()));
+  return found;
+});
+/** What it has written is there for a function that it calls, and the other way round. */
+export const passed = step(async (ctx, { list, n }) => {
+  const key = `${list} passed ${n % 3}`, a = await counted(ctx, key);
+  const b = await ctx.runMutation(anyApi.steps.adds, { key, fails: n % 4 === 0 }).catch((e: any) => String(e.message));
+  return [a, b, await counted(ctx, key)];
+});
+export const adds = internalMutation({ args: { key: v.string(), fails: v.boolean() }, handler: async (ctx, { key, fails }) => {
+  const c = [await counted(ctx, key), await counted(ctx, `${key} too`)];
+  if (fails) throw new OneBaseError(`had ${c.join()}`);
+  return c;
+} });
+/** Two with the same key, which is one too many for some searches. */
+export const double = step(async (ctx, { n }) => {
+  const key = `double ${n}`, find = () => ctx.db.query("counters").withIndex("by_key", (q: any) => q.eq("key", key));
+  const before = await find().unique(), a = await ctx.db.insert("counters", { key, n: 0 }), one = await find().unique();
+  const b = await ctx.db.insert("counters", { key, n: 1 }), two = await find().unique().then(() => "one", () => "two");
+  await ctx.db.delete(n % 2 ? a : b);
+  return [before, one.n, two, (await find().unique()).n, (await find().collect()).length];
 });
 /** None, then some, then more of the same. */
 export const more = step(async (ctx, { list, n }) => {

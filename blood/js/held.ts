@@ -192,12 +192,12 @@ export class Held {
     }
   }
   /** `over`: it finds too much. */
-  private toAsk(asked: Asking, sql: string, params: unknown[], over: () => void) {
+  private toAsk(asked: Asking, sql: string, params: unknown[], over: () => void, more = 0) {
     const one = searchOf(sql, params);
-    if (!one || this.windows.find(one.key, one.shape, params)) return;
+    if (!one || (!more && this.windows.find(one.key, one.shape, params))) return;
     const { key, shape } = one, a = asked.get(key);
-    if (a) a.most = Math.max(a.most, Math.min(shape.most, MANY)) + 1;
-    else if (asked.size < MOST_EARLY) asked.set(key, { sql, params, over, shape, most: Math.max(1, Math.min(shape.most, MANY + 1)) });
+    if (a) a.most = Math.max(a.most, Math.min(shape.most + more, MANY)) + 1;
+    else if (asked.size < MOST_EARLY) asked.set(key, { sql, params, over, shape, most: Math.max(1, Math.min(shape.most + more, MANY + 1)) });
   }
   /** What one that's tried waits for, and what it will probably ask for after that. */
   missing(call: object): Missing[] {
@@ -222,8 +222,8 @@ export class Held {
   /** Asks for all that. Whatever was written before is sent first, if it could change the answers. */
   async get(all: Missing[], tell: Tell, seconds: number) {
     const ids = new Set<string>(), asked: Asking = new Map();
-    for (const { sql, params } of all) {
-      if (sql !== LOAD_DOCUMENT) this.toAsk(asked, sql, params, () => {});
+    for (const { sql, params, more } of all) {
+      if (sql !== LOAD_DOCUMENT) this.toAsk(asked, sql, params, () => {}, more);
       else if (!this.base.kept.has(params[0] as string)) ids.add(params[0] as string);
     }
     this.layers = [this.base];
@@ -257,13 +257,22 @@ export class Held {
     }
   }
 
-  /** What a search finds, if that's known. */
-  answer(sql: string, params: unknown[]): Row[] | undefined {
-    const search = searchOf(sql, params), found = search && this.windows.find(search.key, search.shape, params);
-    if (!found) return;
+  /** What a search finds, if that's known. `own`: what the one that asks has written there, as native.own() has it. null: only the database knows what it finds then. */
+  answer(sql: string, params: unknown[]): Row[] | undefined;
+  answer(sql: string, params: unknown[], own: unknown[] | undefined): Row[] | undefined | null;
+  answer(sql: string, params: unknown[], own?: unknown[]): Row[] | undefined | null {
+    const search = searchOf(sql, params);
+    if (!search) return;
+    let mine: Map<string, Kept | null> | undefined;
+    if (own) {
+      mine = new Map();
+      for (let i = 0; i < own.length; i += 3) mine.set(own[i] as string, own[i + 2] === null ? null : { tbl: search.shape.table, ct: own[i + 1] as number, text: own[i + 2] as string, own: true });
+    }
+    const found = mine ? this.windows.with(mine, (id) => this.find(id)?.text, search.key, search.shape, params) : this.windows.find(search.key, search.shape, params);
+    if (!found) return found;
     const rows: Row[] = [];
     for (const id of found) {
-      const row = this.find(id);
+      const row = mine?.get(id) ?? this.find(id);
       if (!row) return;
       const one: Row = { id, ct: row.ct, doc: JSON.parse(whole(id, row.ct, inStoredOrder(row))) };
       for (const [name, of] of search.shape.also) one[name] = of === "ct" ? row.ct : id;

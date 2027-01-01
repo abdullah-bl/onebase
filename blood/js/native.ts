@@ -132,8 +132,11 @@ export type Native = {
   drop(call: object): void;
   /** What that has done: what it wrote as onebase tells other servers, the ids, and then for each change what it is, the id, the table, the creation time and the text. */
   took(): [wrote: string, ids: string[] | undefined, ...changes: any[]];
-  /** Whether the one that's tried has written in this table, or is about to write something. */
-  wrote(table: string): boolean;
+  /**
+   * What the one that's tried has written in this table so far: for each document the id, the creation time, and its fields as text, or null if it's gone.
+   * The last counts. undefined: nothing. false: it can't search there.
+   */
+  own(table: string): unknown[] | undefined | false;
   /** Stops the one that's tried: it needs something that isn't here. */
   leave(): never;
   /** The id of the document that the last one that was tried asked for and that wasn't here, if that's why it left. */

@@ -1505,7 +1505,7 @@ NATIVE(pause) {
     ObEngine *e = engine_of(ctx);
     if (!e->calls || !call_of(e, e->context)) return JS_ThrowInternalError(ctx, "It's over");
     Call *root = root_call(e, e->context);
-    return root->trying && call_runs(e, root_of(e, e->context)) ? wait_for(e, e->context, JS_UNDEFINED, -1) : stop_try(e, root);
+    return root->trying && call_runs(e, e->context) ? wait_for(e, e->context, JS_UNDEFINED, -1) : stop_try(e, root);
 }
 /* resume(call, there): what it has waited for is here, and it goes on where it was. As attempt(). */
 NATIVE(resume) {
@@ -1604,15 +1604,24 @@ NATIVE(took) {
     all->notes_n = 0;
     return list;
 }
-/* wrote(table): whether the one that runs has written in this table, or is about to write something. */
-NATIVE(wrote) {
+/* own(table): what the one that's tried has written in this table so far: for each document the id, the creation time, and its fields as text or null. false: it
+   can't search there. */
+NATIVE(own) {
     ObEngine *e = engine_of(ctx);
     struct Calls *all = e->calls;
-    Call *c = JS_IsObject(all->running) ? call_of(e, all->running) : NULL;
+    Call *c = call_of(e, e->context), *root = c ? root_call(e, e->context) : NULL;
     int table = table_of(e, argv[0]);
-    if (!c || !c->trying || table < 0 || c->nesting || c->writing) return JS_TRUE;
-    for (int i = 0; i < c->n; i++) if (c->wrote[i].table == table) return JS_TRUE;
-    return JS_FALSE;
+    /* What it's about to write, or what it has called, comes first or not: that's for onebase's own code. */
+    if (!root || call_of(e, all->running) != root || !root->trying || table < 0 || c->nesting || c->writing || c->closed || root->n > 64) return JS_FALSE;
+    JSValue list = JS_UNDEFINED;
+    for (int i = 0, at = 0; i < root->n; i++) {
+        Wrote *w = &root->wrote[i];
+        if (w->table != table) continue;
+        if (!at && JS_IsException(list = JS_NewArray(ctx))) return list;
+        JSValue parts[] = {js_dup(w->id), js_number(w->ct), js_dup(w->text)};
+        for (int j = 0; j < countof(parts); j++) JS_SetPropertyUint32(ctx, list, at++, parts[j]);
+    }
+    return list;
 }
 /* leave() */
 NATIVE(leave) {

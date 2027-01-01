@@ -1,0 +1,270 @@
+/// What changed from one result of a live query to the next, for clients that ask for that instead of the whole result: see "Deltas" in
+/// docs/client-protocol.md. This is src/engine/delta.ts once more, and gives the same tags, edits and checksums.
+///
+/// Results are UTF-8 here. Clients count characters as JavaScript does: one for each UTF-16 code unit.
+namespace onebase.delta
+
+/// Results shorter than this always go whole, in characters. They have no tag.
+const MIN: u64 = 4096
+/// A delta takes at most this part of the result.
+const PART: u64 = 10
+/// More new text than this in one edit, and it's worth looking for the rows that changed.
+const ONE_EDIT: u64 = 512
+/// What a delta says besides its edits.
+const OVERHEAD: u64 = 120
+/// Between two rows of a list.
+const BETWEEN: str = "},{"
+
+/// From here to there: in the old text, or if it's `new`, in the new one.
+@derive(Copy)
+priv struct Edit { new: bool, from: u64, to: u64 }
+
+@derive(Copy)
+priv struct Row { from: u64, to: u64 }
+
+// ---------- Characters ----------
+
+/// How many characters this is. It begins and ends where one does.
+@overflow(wrap)
+pub fn units(text: [u8]) -> u64 {
+    let n: u64 = 0
+    for b in text {
+        // Every byte but those that go on with a character. One with four bytes is two characters in JavaScript.
+        n += (if b & 0xc0 == 0x80 { 0u64 } else { 1u64 }) + (if b >= 0xf0 { 1u64 } else { 0u64 })
+    }
+    n
+}
+
+priv fn inside(text: [u8], at: u64) -> bool { at < text.len() && text[at] & 0xc0 == 0x80 }
+
+/// A text's characters up to any place, without counting from the beginning each time.
+pub struct Marks { marks: Vec<u64> }
+const STEP: u64 = 1024
+
+pub fn Marks.new(text: [u8]) -> Marks {
+    let marks: Vec<u64> = [0]
+    let at: u64 = 0
+    let n: u64 = 0
+    while at + STEP <= text.len() {
+        n += units(text[at..at + STEP])
+        at += STEP
+        marks.push(n)
+    }
+    Marks { marks: move marks }
+}
+
+pub fn Marks.upto(c: Marks, text: [u8], at: u64) -> u64 { c.marks[at / STEP] + units(text[at / STEP * STEP..at]) }
+
+// ---------- Names ----------
+
+/// The result's name, or "" for one too small to need it. Equal names mean equal results, on onebase's own server too.
+pub fn tag_of(json: [u8]) -> str {
+    // Nobody needs more than three bytes for a character.
+    if json.len() < MIN || (json.len() < MIN * 3 && units(json) < MIN) { return "" }
+    let hash = std.crypto.sha256(json)
+    std.enc.base64_str(hash, .Url)[..22].clone()
+}
+
+/// Of every character. The client makes it too, of the text it put together.
+@overflow(wrap)
+pub fn checksum(json: [u8]) -> u32 {
+    let h: u32 = units(json).to_u32()
+    let i: u64 = 0
+    while i < json.len() {
+        let b = json[i].to_u32()
+        if b < 0x80 {
+            h = (h ^ b) * 0x01000193
+            i += 1
+        } else if b < 0xe0 {
+            h = (h ^ ((b & 0x1f) << 6 | json[i + 1].to_u32() & 0x3f)) * 0x01000193
+            i += 2
+        } else if b < 0xf0 {
+            h = (h ^ ((b & 0x0f) << 12 | (json[i + 1].to_u32() & 0x3f) << 6 | json[i + 2].to_u32() & 0x3f)) * 0x01000193
+            i += 3
+        } else {
+            let c = ((b & 0x07) << 18 | (json[i + 1].to_u32() & 0x3f) << 12 | (json[i + 2].to_u32() & 0x3f) << 6 | json[i + 3].to_u32() & 0x3f) - 0x10000
+            h = (h ^ (0xd800 + (c >> 10))) * 0x01000193
+            h = (h ^ (0xdc00 + (c & 0x3ff))) * 0x01000193
+            i += 4
+        }
+    }
+    h
+}
+
+// ---------- Edits ----------
+
+/// How much two texts have in common at the end, up to `most`.
+priv fn common_end(a: [u8], b: [u8], most: u64) -> u64 {
+    let n: u64 = 0
+    while n + 64 <= most {
+        let x = a[a.len() - n - 64..a.len() - n]
+        let y = b[b.len() - n - 64..b.len() - n]
+        if !std.bytes.eq(x, y) { break }
+        n += 64
+    }
+    while n < most && a[a.len() - n - 1] == b[b.len() - n - 1] { n += 1 }
+    n
+}
+
+/// One edit: everything before the first difference and after the last one stays.
+priv fn splice(a: [u8], b: [u8]) -> Vec<Edit> {
+    let shorter = std.num.min(a.len(), b.len())
+    let start = std.bytes.common_prefix_len(a, b)
+    let end = common_end(a, b, shorter - start)
+    // Never within a character.
+    while start > 0 && (inside(a, start) || inside(b, start)) { start -= 1 }
+    while end > 0 && inside(a, a.len() - end) { end -= 1 }
+    [Edit { new: false, from: 0, to: start }, Edit { new: true, from: start, to: b.len() - end }, Edit { new: false, from: a.len() - end, to: a.len() }]
+}
+
+/// Where the rows of the lists in a result are: between the first `[{` and the last `}]`. None if there are no lists.
+priv fn rows_of(json: [u8]) -> Vec<Row> {
+    let from = std.bytes.find(json, 0, json.len(), b"[{") + 2
+    let to = json.len()
+    while to >= 2 && !(json[to - 2] == '}' && json[to - 1] == ']') { to -= 1 }
+    if from > json.len() || to < 2 || to - 2 < from { return [] }
+    to -= 2
+    let rows: Vec<Row> = []
+    let at = from
+    while true {
+        let next = std.bytes.find(json, at, to, std.bytes.of_str(BETWEEN))
+        rows.push(Row { from: at, to: next })
+        if next == to { return rows }
+        at = next + BETWEEN.len()
+    }
+    rows
+}
+
+/// Only to find rows that may be the same. Should somebody make up rows with the same number, they're sent again, and that's all.
+@overflow(wrap)
+priv fn number_of(row: [u8]) -> u64 {
+    let h: u64 = row.len() ^ 0xcbf29ce484222325
+    let i: u64 = 0
+    while i + 8 <= row.len() {
+        h = (h ^ std.bytes.load_u64_le(row, i)) * 0x9e3779b97f4a7c15
+        h = h ^ (h >> 32)
+        i += 8
+    }
+    while i < row.len() {
+        h = (h ^ row[i].to_u64()) * 0x100000001b3
+        i += 1
+    }
+    h ^ (h >> 29)
+}
+
+priv fn copy(mut edits: Vec<Edit>, from: u64, to: u64) {
+    let n = edits.len()
+    if n > 0 && !edits[n - 1].new && edits[n - 1].to == from { edits[n - 1].to = to } else { edits.push(Edit { new: false, from, to }) }
+}
+
+/// All that's new goes in the order of the new text.
+priv fn add(mut edits: Vec<Edit>, from: u64, to: u64) {
+    let n = edits.len()
+    if n > 0 && edits[n - 1].new { edits[n - 1].to = to } else { edits.push(Edit { new: true, from, to }) }
+}
+
+/// Row by row, for several changes, or rows that moved: rows found in the old text are copied. Nothing if too little is. `size`: of `b`, in
+/// characters.
+priv fn by_row(a: [u8], b: [u8], size: u64, mut places: std.SecureMap<u64, u64>) -> Option<Vec<Edit>> {
+    let old = rows_of(a)
+    let now = rows_of(b)
+    if old.is_empty() || now.is_empty() { return .None }
+    let edits: Vec<Edit> = []
+    let fresh: u64 = 0
+    let first = now[0].from
+    if old[0].from == first && std.bytes.eq(a[..first], b[..first]) { copy(mut edits, 0, first) } else {
+        add(mut edits, 0, first)
+        fresh += units(b[..first])
+    }
+    // Most often the next row is the one that came next before, and nobody needs this.
+    let listed = false
+    let next: u64 = 0
+    for i in 0..now.len() {
+        // Too much is new, or there are too many pieces.
+        if (fresh + edits.len() * 4) * PART > size { return .None }
+        let row = b[now[i].from..now[i].to]
+        let found: Option<u64> = .None
+        if next < old.len() && std.bytes.eq(a[old[next].from..old[next].to], row) {
+            found = .Some(next)
+        } else {
+            if !listed {
+                places.clear()
+                for k in 0..old.len() {
+                    let number = number_of(a[old[k].from..old[k].to])
+                    if !places.contains(number) { let _ = places.put(number, k) }
+                }
+                listed = true
+            }
+            if places.get_cloned(number_of(row)) is .Some(k) && std.bytes.eq(a[old[k].from..old[k].to], row) { found = .Some(k) }
+        }
+        let gap: u64 = if i > 0 { BETWEEN.len() } else { 0 }
+        if found is .Some(k) {
+            if i > 0 && k == 0 {
+                add(mut edits, now[i].from - gap, now[i].from)
+                fresh += gap
+            }
+            copy(mut edits, old[k].from - (if k > 0 { gap } else { 0 }), old[k].to)
+            next = k + 1
+        } else {
+            add(mut edits, now[i].from - gap, now[i].to)
+            fresh += gap + units(row)
+        }
+    }
+    let last = now[now.len() - 1].to
+    let before = old[old.len() - 1].to
+    if std.bytes.eq(a[before..], b[last..]) { copy(mut edits, before, a.len()) } else { add(mut edits, last, b.len()) }
+    .Some(edits)
+}
+
+priv fn added(edits: Vec<Edit>, b: [u8]) -> u64 {
+    let n: u64 = 0
+    for e in edits {
+        if e.new { n += units(b[e.from..e.to]) }
+    }
+    n
+}
+
+/// Whether these edits make exactly `b` of `a`.
+priv fn give(a: [u8], edits: Vec<Edit>, b: [u8]) -> bool {
+    let at: u64 = 0
+    for e in edits {
+        let part = if e.new { b[e.from..e.to] } else { a[e.from..e.to] }
+        if at + part.len() > b.len() || !std.bytes.eq(b[at..at + part.len()], part) { return false }
+        at += part.len()
+    }
+    at == b.len()
+}
+
+/// What turns one result's JSON into the next one's, as the message carries it: two numbers copy characters of the old text, and a string is
+/// new. Nothing if that isn't far smaller than the result. `places`: room to work in.
+pub fn between(a: str, b: str, mut places: std.SecureMap<u64, u64>) -> Option<str> {
+    let old = std.bytes.of_str(a)
+    let now = std.bytes.of_str(b)
+    let size = units(now)
+    if size < MIN { return .None }
+    let edits = splice(old, now)
+    let new = added(edits, now)
+    if new > ONE_EDIT {
+        if by_row(old, now, size, mut places) is .Some(rows) {
+            if added(rows, now) < new { edits = rows }
+        }
+        // It won't get smaller than that.
+        if added(edits, now) * PART > size { return .None }
+    }
+    if !give(old, edits, now) { return .None }
+    let count = Marks.new(old)
+    let out = std.bytes.Bytes.with_capacity(64)
+    out.push_byte('[')
+    for e in edits {
+        if !e.new && e.to == e.from { continue }
+        if out.len() > 1 { out.push_byte(',') }
+        if e.new { std.json.push_str(mut out, b[e.from..e.to]) } else {
+            out.push_u64(count.upto(old, e.from))
+            out.push_byte(',')
+            out.push_u64(count.upto(old, e.to))
+        }
+    }
+    out.push_byte(']')
+    if (units(out.view_of()) + OVERHEAD) * PART > size { return .None }
+    .Some(std.bytes.Bytes.into_str_lossy(move out))
+}

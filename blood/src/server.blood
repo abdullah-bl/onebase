@@ -128,6 +128,11 @@ priv struct Sub {
     /// The client hasn't been sent the newest result yet. If it's behind, that waits until it has
     /// caught up, and it gets only the newest one then.
     changed: bool = false
+    /// The client wants no more than what has changed. What it was last sent, see onebase.live.Hub.sent, or the name of the result it has from
+    /// before.
+    deltas: bool = false
+    version: u64 = 0
+    tag: str = ""
 }
 
 /// What comes next of a body in chunks.
@@ -280,6 +285,9 @@ priv struct Job {
     slow: bool = false
     /// For Sub: it's one too many for now, for so many milliseconds.
     wait_ms: u64 = 0
+    /// For Sub: as in there.
+    deltas: bool = false
+    tag: str = ""
     /// Since when it has waited for room for a large answer.
     held_ns: u64 = 0
 }
@@ -342,6 +350,8 @@ pub struct Doors {
     pub origins: Option<Vec<str>>
     /// Under `onebase dev`.
     pub dev: bool
+    /// Whether live queries send only what has changed to clients that ask for it.
+    pub deltas: bool
 }
 
 priv struct Server {
@@ -557,6 +567,7 @@ pub fn serve(address: std.sys.SocketAddr, move app: onebase.app.App, ready: str,
         pending: std.SecureMap.new()?, active: [], resumed: [], leaving: [], gone: [], accepted: 0, limit, refuse_above: refuse_above(limit), waiting: [], held_back: [], retry: [], joining: [],
         slow: [], known: std.SecureMap.new()?, known_first: [], slow_paths: std.SecureMap.new()?, large_paths: std.SecureMap.new()?, texts: onebase.texts.Texts.new(UNSENT), on_their_way: [], written: std.SecureMap.new()?,
     }
+    s.hub.deltas = s.doors.deltas
     let listener = std.sys.Net.listen(address, std.sys.ListenOptions { backlog: 4096 })?
     defer std.sys.Net.close_quiet(move listener)
     std.sys.Net.set_nonblocking(listener, true)?
@@ -788,7 +799,10 @@ priv fn close_some(mut s: Server, mut fds: Vec<Option<std.os.Fd>>) needs { std.s
         if (try s.leaving.pop()) is .Ok(slot) {
             s.gone[slot] = true
             slots.push(slot)
-            for sub in s.conns[slot].subs { watched.push(sub.query) }
+            for sub in s.conns[slot].subs {
+                watched.push(sub.query)
+                s.hub.release(sub.version)
+            }
         }
     }
     let gone = std.mem.take(mut s.gone)
@@ -1713,7 +1727,10 @@ priv fn read_message(app: onebase.app.App, bytes: [u8], slot: u64) -> Job fails 
         return Job { slot, what: .Auth, socket: true, path: if token.kind()? == std.json.Kind.Str { token.as_str()? } else { "" }, renew: raw_or(c, "renew", "false")? == "true", body: move body }
     }
     if type == "sub" {
-        return Job { slot, what: .Sub, socket: true, id: raw_or(c, "id", "null")?, path: c.field("path")?.as_str()?, args: raw_or(c, "args", "{}")?, body: move body }
+        let tag = raw_or(c, "have", "")?
+        // As it's between quotes. Anything else can't be one.
+        tag = if tag.len() == 24 && tag.starts_with("\"") { tag[1..23].clone() } else { "" }
+        return Job { slot, what: .Sub, socket: true, id: raw_or(c, "id", "null")?, path: c.field("path")?.as_str()?, args: raw_or(c, "args", "{}")?, deltas: raw_or(c, "delta", "false")? == "true", tag: move tag, body: move body }
     }
     if type == "unsub" { return Job { slot, what: .Unsub, socket: true, id: raw_or(c, "id", "null")?, body: move body } }
     if type == "call" {
@@ -2163,6 +2180,14 @@ priv fn refuse_auth(mut s: Server, slot: u64, why: Refusal, renew: bool, message
     kept
 }
 
+/// The same subscription once more, for a result of another query, or for somebody else. What the client has may turn out to be the same, but
+/// it's never told what has changed since.
+priv fn again(mut s: Server, slot: u64, sub: Sub, ask: onebase.app.Ask) -> Job {
+    let tag = if sub.version > 0 { s.hub.tag_of(sub.version) } else { sub.tag.clone() }
+    s.hub.release(sub.version)
+    Job { slot, what: .Sub, socket: true, id: sub.id.clone(), path: ask.path.clone(), args: ask.args.clone(), deltas: sub.deltas, tag, body: std.bytes.Bytes.new() }
+}
+
 /// From now on the client is `who`: its queries run again as them.
 priv fn become(mut s: Server, slot: u64, who: str) {
     s.active.push(slot)
@@ -2170,8 +2195,8 @@ priv fn become(mut s: Server, slot: u64, who: str) {
     let subs = std.mem.take(mut s.conns[slot].subs)
     for sub in subs {
         let ask = s.hub.call_of(sub.query)
+        s.jobs.push(again(mut s, slot, sub, ask))
         s.hub.unwatch(sub.query, slot, sub.id)
-        s.jobs.push(Job { slot, what: .Sub, socket: true, id: sub.id.clone(), path: ask.path, args: ask.args, body: std.bytes.Bytes.new() })
     }
     // Those that had to wait start with the rest, as in onebase.
     let all = std.mem.take(mut s.refused)
@@ -2226,11 +2251,12 @@ priv fn renewed(mut s: Server, q: u64, answer: onebase.app.Answer) {
     for (w, ask) in strangers {
         for i in 0..s.conns[w.slot].subs.len() {
             if s.conns[w.slot].subs[i].id == w.id {
+                let sub = s.conns[w.slot].subs[i].clone()
+                s.jobs.push(again(mut s, w.slot, sub, ask))
                 let _ = try s.conns[w.slot].subs.remove(i)
                 break
             }
         }
-        s.jobs.push(Job { slot: w.slot, what: .Sub, socket: true, id: w.id.clone(), path: ask.path.clone(), args: ask.args.clone(), body: std.bytes.Bytes.new() })
     }
 }
 
@@ -2854,7 +2880,7 @@ priv fn read(mut s: Server, j: Job, mut spent: Vec<u64>, lines: onebase.app.Line
 
 priv fn watch(mut s: Server, j: Job, q: u64) {
     s.hub.watch(q, j.slot, j.id, s.conns[j.slot].who)
-    s.conns[j.slot].subs.push(Sub { id: j.id.clone(), query: q, changed: true })
+    s.conns[j.slot].subs.push(Sub { id: j.id.clone(), query: q, changed: true, deltas: j.deltas && s.hub.deltas, tag: j.tag.clone() })
     s.active.push(j.slot)
 }
 
@@ -2865,6 +2891,7 @@ priv fn unsubscribe(mut s: Server, j: Job) {
     for i in 0..s.conns[j.slot].subs.len() {
         if s.conns[j.slot].subs[i].id == j.id {
             let q = s.conns[j.slot].subs[i].query
+            s.hub.release(s.conns[j.slot].subs[i].version)
             s.hub.unwatch(q, j.slot, j.id)
             let _ = try s.conns[j.slot].subs.remove(i)
             return
@@ -2960,16 +2987,86 @@ priv fn start_frame(mut tx: std.bytes.Bytes, n: u64) {
     }
 }
 
-priv fn update_len(sub: Sub, tail: str) -> u64 { UPDATE_START.len() + sub.id.len() + 1 + tail.len() }
+/// How one of a round's updates goes to a client.
+priv struct Update {
+    /// Its place in `Conn.subs`.
+    sub: u64
+    way: onebase.live.Way
+    /// For .Delta: all of it, or if it's large, its place in `Server.texts`.
+    delta: str = ""
+    at: Option<u64> = .None
+}
 
-priv fn push_update(mut c: Conn, sub: Sub, mut hub: onebase.live.Hub, mut texts: onebase.texts.Texts, now: u64) {
+const NAMED: str = "\"ok\":true,\"tag\":\""
+const SAME: str = "\"ok\":true,\"same\":\""
+/// Of what goes before the value, this is the same with and without a name.
+const OK: u64 = 10
+
+/// The updates this client gets now.
+priv fn updates_for(mut c: Conn, mut hub: onebase.live.Hub, mut texts: onebase.texts.Texts) -> Vec<Update> {
+    let all: Vec<Update> = []
+    for i in 0..c.subs.len() {
+        if !c.subs[i].changed { continue }
+        c.subs[i].changed = false
+        let q = c.subs[i].query
+        let way: onebase.live.Way = if c.subs[i].deltas { hub.way(q, c.subs[i].version, c.subs[i].tag) } else { .Whole }
+        // Another subscription's may take its place before the message is made.
+        let update = Update { sub: i, way }
+        if way is .Delta {
+            if hub.queries[q].delta.len() > LARGE {
+                let at = texts.again(hub.queries[q].delta_place) ?? texts.add(hub.queries[q].delta, true)
+                hub.queries[q].delta_place = texts.place(at)
+                update.at = .Some(at)
+            } else { update.delta = hub.queries[q].delta.clone() }
+        }
+        all.push(move update)
+        if c.subs[i].deltas {
+            c.subs[i].version = hub.sent(q, c.subs[i].version)
+            c.subs[i].tag = ""
+        }
+    }
+    all
+}
+
+priv fn update_len(c: Conn, u: Update, hub: onebase.live.Hub, texts: onebase.texts.Texts) -> u64 {
+    let q = c.subs[u.sub].query
+    let n = match u.way {
+        .Whole => hub.queries[q].tail.len()
+        .Named => NAMED.len() + hub.queries[q].tag.len() + 2 + hub.queries[q].tail.len() - OK
+        .Same => SAME.len() + hub.queries[q].tag.len() + 2
+        .Delta => if u.at is .Some(at) { texts.len(at) } else { u.delta.len() }
+    }
+    UPDATE_START.len() + c.subs[u.sub].id.len() + 1 + n
+}
+
+priv fn push_update(mut c: Conn, u: Update, mut hub: onebase.live.Hub, mut texts: onebase.texts.Texts, now: u64) {
+    let q = c.subs[u.sub].query
     c.tx.push_str(UPDATE_START)
-    c.tx.push_str(sub.id)
+    c.tx.push_str(c.subs[u.sub].id)
     c.tx.push_byte(',')
-    if is_large(hub.queries[sub.query].tail) {
-        let at = text_of(mut hub, mut texts, sub.query)
-        attach(mut c, texts, at, 0, now)
-    } else { c.tx.push_str(hub.queries[sub.query].tail) }
+    match u.way {
+        .Whole | .Named => {
+            let named = u.way is .Named
+            if named {
+                c.tx.push_str(NAMED)
+                c.tx.push_str(hub.queries[q].tag)
+                c.tx.push_str("\",")
+            }
+            let from = if named { OK } else { 0 }
+            if is_large(hub.queries[q].tail) {
+                let at = text_of(mut hub, mut texts, q)
+                attach(mut c, texts, at, from, now)
+            } else { c.tx.push_str(hub.queries[q].tail[from..]) }
+        }
+        .Same => {
+            c.tx.push_str(SAME)
+            c.tx.push_str(hub.queries[q].tag)
+            c.tx.push_str("\"}")
+        }
+        .Delta => {
+            if u.at is .Some(at) { attach(mut c, texts, at, 0, now) } else { c.tx.push_str(u.delta) }
+        }
+    }
 }
 
 priv fn reply_len(r: Reply, texts: onebase.texts.Texts) -> u64 { r.start.len() + if r.text is .Some(at) { texts.len(at) } else { 0 } }
@@ -2983,36 +3080,24 @@ priv fn push_reply(mut c: Conn, r: Reply, texts: onebase.texts.Texts, now: u64) 
 /// out as one.
 priv fn pack(mut c: Conn, mut hub: onebase.live.Hub, mut texts: onebase.texts.Texts, now: u64) {
     let results = std.mem.take(mut c.results)
-    let changed: u64 = 0
     // A client that's behind gets its updates once it has caught up.
-    if unsent(c) <= BEHIND {
-        for sub in c.subs {
-            if sub.changed { changed += 1 }
-        }
-    }
-    if changed == 0 || results.is_empty() || results[0].start.starts_with("{\"type\":\"auth\"") {
+    let updates = if unsent(c) <= BEHIND { updates_for(mut c, mut hub, mut texts) } else { [] }
+    if updates.is_empty() || results.is_empty() || results[0].start.starts_with("{\"type\":\"auth\"") {
         for r in results {
             start_frame(mut c.tx, reply_len(r, texts))
             push_reply(mut c, r, texts, now)
         }
-        if changed > 0 { push_updates(mut c, mut hub, mut texts, now) }
+        push_updates(mut c, updates, mut hub, mut texts, now)
         return
     }
-    let n = TRANSITION_START.len() + TRANSITION_RESULTS.len() + 2 + (changed - 1) + (results.len() - 1)
-    for sub in c.subs {
-        if sub.changed { n += update_len(sub, hub.queries[sub.query].tail) }
-    }
+    let n = TRANSITION_START.len() + TRANSITION_RESULTS.len() + 2 + (updates.len() - 1) + (results.len() - 1)
+    for u in updates { n += update_len(c, u, hub, texts) }
     for r in results { n += reply_len(r, texts) }
     start_frame(mut c.tx, n)
     c.tx.push_str(TRANSITION_START)
-    let first = true
-    for i in 0..c.subs.len() {
-        if !c.subs[i].changed { continue }
-        c.subs[i].changed = false
-        if !first { c.tx.push_byte(',') }
-        first = false
-        let sub = c.subs[i].clone()
-        push_update(mut c, sub, mut hub, mut texts, now)
+    for i in 0..updates.len() {
+        if i > 0 { c.tx.push_byte(',') }
+        push_update(mut c, updates[i], mut hub, mut texts, now)
     }
     c.tx.push_str(TRANSITION_RESULTS)
     for i in 0..results.len() {
@@ -3022,14 +3107,11 @@ priv fn pack(mut c: Conn, mut hub: onebase.live.Hub, mut texts: onebase.texts.Te
     c.tx.push_str("]}")
 }
 
-/// Sends every changed query as a message of its own.
-priv fn push_updates(mut c: Conn, mut hub: onebase.live.Hub, mut texts: onebase.texts.Texts, now: u64) {
-    for i in 0..c.subs.len() {
-        if !c.subs[i].changed { continue }
-        c.subs[i].changed = false
-        let sub = c.subs[i].clone()
-        start_frame(mut c.tx, update_len(sub, hub.queries[sub.query].tail))
-        push_update(mut c, sub, mut hub, mut texts, now)
+/// Sends each as a message of its own.
+priv fn push_updates(mut c: Conn, updates: Vec<Update>, mut hub: onebase.live.Hub, mut texts: onebase.texts.Texts, now: u64) {
+    for u in updates {
+        start_frame(mut c.tx, update_len(c, u, hub, texts))
+        push_update(mut c, u, mut hub, mut texts, now)
     }
 }
 
@@ -3136,7 +3218,8 @@ priv fn flush(mut s: Server, fds: Vec<Option<std.os.Fd>>, mut poller: std.sys.Po
         s.conns[slot].tx = std.bytes.Bytes.new()
         s.conns[slot].sent = 0
         // It has caught up: send what it missed.
-        push_updates(mut s.conns[slot], mut s.hub, mut s.texts, s.now)
+        let updates = updates_for(mut s.conns[slot], mut s.hub, mut s.texts)
+        push_updates(mut s.conns[slot], updates, mut s.hub, mut s.texts, s.now)
         if unsent(s.conns[slot]) > 0 {
             flush(mut s, fds, mut poller, slot)
             return

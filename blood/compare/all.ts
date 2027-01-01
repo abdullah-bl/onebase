@@ -71,7 +71,7 @@ async function database(name: string) {
 
 async function run(c: (typeof chosen)[number]) {
   const from = Date.now(), db = `compare_${c.name}`;
-  if (c.db === "each") for (const which of ["onebase", "blood"]) await database(`${db}_${which}`);
+  if (c.db === "each") for (const which of ["onebase", "blood", ...(c.name === "twice" ? ["mixed"] : [])]) await database(`${db}_${which}`);
   if (c.db === "shared") await database(db);
   const env = {
     ...process.env, ...servers, QUIET: "1", COMPARE_PORT: String(c.port), ...(c.app && { BLOOD_APP: bundle(c.app) }), BLOOD_APP_NEXT: bundle("platform-next"), BLOOD_APP_WRONG: bundle("platform-wrong"),

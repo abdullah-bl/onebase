@@ -6,7 +6,7 @@ import { Held } from "./held";
 import { native } from "./native";
 import { LOAD_DOCUMENT } from "../../src/engine/loaded-documents";
 import type { Asked, Found, Missing, Search } from "./searches";
-import { hooks, isConflict, isStale, PostgresError, Transaction, type Connection, type Pool } from "./postgres";
+import { hooks, isConflict, isStale, NOT_IN_TIME, PostgresError, Transaction, type Connection, type Pool } from "./postgres";
 import { beginTurn, later, setTimeout } from "./tasks";
 
 type Outcome = { value: unknown } | { err: unknown };
@@ -40,12 +40,24 @@ const JOB = 11;
 /** As often as onebase tries when another server touches the same rows. */
 const ATTEMPTS = 20;
 /**
- * After so many, a transaction asks for its turn: each holds a lock on this table that others can share, and now it wants that alone.
- * As in driver.ts, so servers of both kinds wait for each other. Not every time: somebody may hold it for longer than this waits.
+ * After a conflict, servers take turns: each transaction holds a lock on this table that others can share, and now it wants that alone. So
+ * it waits for those that are going, and nobody's left to lose against. As in driver.ts, so servers of both kinds wait for each other.
  */
-const LOSES = 3;
-const TURN = ["SET LOCAL lock_timeout = '250ms'", "LOCK TABLE _meta IN EXCLUSIVE MODE", "SET LOCAL lock_timeout TO DEFAULT"];
+const TURN = ["SET LOCAL lock_timeout = '250ms'", "LOCK TABLE _meta IN EXCLUSIVE MODE"];
 const NO_TURN = ["LOCK TABLE _meta IN ROW SHARE MODE"];
+/** For so many transactions after a conflict: twice as many after each, and half as many once some were saved without. */
+const TURNS = 2;
+const MOST_TURNS = 64;
+/** When one didn't get its turn in time there are none for so long, as somebody holds the lock for longer. But one that has lost so often asks every second time. */
+const REST_MS = 10_000;
+const LOSES = 3;
+/**
+ * One that several writes share waits so long for a row that another server has changed. It would mostly lose anyway. Or both wait for each
+ * other, which Postgres only looks for after a second.
+ */
+const HURRIED = "SET LOCAL lock_timeout = '50ms'";
+/** But for its end it waits as long as it has to: there it's for others that are sending a notice. */
+const PATIENT = "SET LOCAL lock_timeout TO DEFAULT";
 
 /** A client's mutation that the engine tries: see attempt() in call.c. */
 export type Try = {
@@ -101,6 +113,10 @@ export class Writes {
   /** How many may share a transaction now: fewer after a conflict, since all of them have to run again then. */
   private room = GROUP;
   private attempts = 0;
+  /** How many more transactions take turns, and how many will after the next conflict. And until when none do. */
+  private turns = 0;
+  private wary = TURNS;
+  private rest = 0;
   /** The open transaction: what's done in it, what runs now, and whether it's being saved. */
   private on: Connection | null = null;
   private done: Write[] = [];
@@ -288,7 +304,7 @@ export class Writes {
   }
 
   private get inTurn() {
-    return this.attempts >= LOSES && this.attempts % 2 === LOSES % 2;
+    return (this.turns > 0 && native.now() >= this.rest) || (this.attempts >= LOSES && this.attempts % 2 === LOSES % 2);
   }
 
   private async group() {
@@ -298,8 +314,8 @@ export class Writes {
       for (const w of this.queue.splice(0)) this.tell(w, { err });
       return;
     }
-    const on = this.on;
-    await this.fill(on);
+    const on = this.on, { inTurn } = this;
+    await this.fill(on, inTurn);
     const all = this.done;
     const why = on.broken;
     if (!why) on.proven();
@@ -311,6 +327,8 @@ export class Writes {
     if (!why) {
       this.attempts = 0;
       this.room = Math.min(this.room * 2, GROUP);
+      if (inTurn) this.turns = Math.max(0, this.turns - 1);
+      else if (all.length > 1) this.wary = Math.max(TURNS, this.wary >> 1);
       if (all.some((w) => !w.over && !("err" in w.outcome!) && hooks.isDeploy(w.context))) {
         let end!: () => void;
         this.held = { over: new Promise<void>((resolve) => (end = resolve)), end };
@@ -333,12 +351,20 @@ export class Writes {
     if (isStale(on, why)) {
       this.pool.renew();
     } else if (isConflict(why)) {
-      this.room = Math.max(1, Math.min(this.room, all.length) >> 2);
+      if (inTurn) {
+        // Somebody takes none.
+        this.turns = 0;
+        if (why.errno === NOT_IN_TIME) this.rest = native.now() + REST_MS;
+      } else {
+        this.turns = this.wary;
+        this.wary = Math.min(MOST_TURNS, this.wary * 2);
+      }
       if (++this.attempts >= ATTEMPTS) {
         this.attempts = 0;
         const first = waiting.shift();
         if (first) this.tell(first, { err: why });
       }
+      if (!this.inTurn) this.room = Math.max(1, Math.min(this.room, all.length) >> 2);
     } else if (all.length > waiting.length) {
       // Ended because one of them went over a limit. It has its answer.
     } else if (why.lost || (waiting.length === 1 && waiting[0]!.careful)) {
@@ -351,7 +377,7 @@ export class Writes {
   }
 
   /** Runs writes in a transaction and saves it. If that didn't work, `on.broken` says why, and `done` has all that were in it. */
-  private async fill(on: Connection) {
+  private async fill(on: Connection, inTurn: boolean) {
     let until = native.now() + GROUP_MS;
     let turn = native.now() + TURN_MS;
     let open = false;
@@ -359,6 +385,7 @@ export class Writes {
     // called because of something that another server has saved since, so it has to wait for the next one.
     let last = 0;
     let held: Held | null = null;
+    let hurried = false;
     let looked = NONE;
     while (!on.broken && this.queue.length && this.done.length < this.room && (held?.points ?? 0) < POINTS && (!open || (this.queue[0]!.number <= last && native.now() < until))) {
       const alone = !this.done.length;
@@ -367,7 +394,8 @@ export class Writes {
       let w = this.queue.shift()!;
       if (!open) {
         // The lock comes before the first query, which is what decides how recent the data is that it sees.
-        for (const sql of ["BEGIN ISOLATION LEVEL SERIALIZABLE", ...(this.inTurn ? TURN : NO_TURN)]) on.tell(sql, [], w.seconds);
+        hurried = inTurn || (this.room > 1 && this.queue.length > 0);
+        for (const sql of ["BEGIN ISOLATION LEVEL SERIALIZABLE", ...(inTurn ? TURN : NO_TURN), ...(hurried ? [HURRIED] : [])]) on.tell(sql, [], w.seconds);
         last = this.added;
         open = true;
         held = null;
@@ -439,6 +467,7 @@ export class Writes {
     this.saving = true;
     try {
       held?.last(seconds);
+      if (hurried) on.tell(PATIENT, [], seconds);
       await on.query("COMMIT", [], seconds);
     } catch (err) {
       const e = (on.broken ??= err as PostgresError);

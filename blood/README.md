@@ -395,6 +395,7 @@ A mutation may compute what it asks for, as a hash, or go through a list and ask
 
 - **Up to four times.** After that onebase's own code runs it. Nothing of a try that stopped is kept.
 - **A list is asked for at once.** From the second document on, it's mostly clear which field the mutation asks with. So it asks for the rest of the list in the same trip (`restOf` in `js/searches.ts`).
+- **Also with something worked out from each.** What it asked with two of the documents shows how that's made: a text with numbers and words of theirs in it, also in small or capital letters, or a number that's always so much more. It counts only if it's right for both. A wrong guess costs a little time and never changes an answer.
 - **Mutations that wait find out together.** If a function mostly stops like that, up to 64 waiting ones run once only to see what's missing, and it's all asked for in one trip (`look` in `js/writes.ts`). Nothing of that is kept either. Then they run one after the other, each with what those before it wrote.
 - **Not where it doesn't pay.** A function that still stops too often goes straight to onebase's own code, and is tried again once in 1,024 calls.
 
@@ -405,9 +406,12 @@ Measured as above, medians of five rounds by turns:
 | By a key it computed | 4,297 | 3,126 | **5,437** | 2.38 | 2.79 | 2.43 |
 | Something for each of six found | 1,627 | 791 | **1,891** | 2.64 | 3.94 | 3.61 |
 | The same for five, by a key made of a text and an id | **1,993** | 871 | 1,953 | 2.16 | 3.14 | 2.71 |
-| The same for five, by a key computed from each | **1,744** | 1,094 | 914 | 3.43 | 3.82 | 3.59 |
+| The same for five, by a key made of a number and an id | 1,553 | 897 | **1,867** | 2.96 | 3.98 | 3.46 |
+| The same for five, by a key that nobody can guess | **1,575** | 762 | 860 | 2.93 | 3.67 | 3.44 |
 
-**A list with something computed from each is still slower,** at a little more than half of onebase's speed. There, one thing after another is missing, and trying costs a little too. With eight clients, lists are 0.6 to 0.9 times as many as in onebase, and a computed key 1.1 times. The kinds in the table before this one stayed as fast as they were, within about 2%.
+For the last row, both versions of this server ran three times next to each other: the difference between them is chance.
+
+**A list with something from each that can't be guessed is still slower,** as a hash of its text: about half of onebase's speed. There, one thing after another is missing, so onebase's own code runs it. Beginning again more often than now made it slower still, as each time costs more than it saves. With eight clients, lists are 0.6 to 1.1 times as many as in onebase, and a computed key 1.1 times. The kinds in the table before this one stayed as fast as they were, within about 2%.
 
 A search for none at all, `take(0)`, could be remembered as "there's nothing" and make the next search for the same in that transaction come back empty. `compare/writes.ts` found that while this was made, and it's fixed. The mistake was older, but the comparisons never ran into it before.
 

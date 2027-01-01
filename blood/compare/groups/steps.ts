@@ -305,6 +305,22 @@ export const keyed = step(async (ctx, { list, n }) => {
   for (const t of all) found.push(await counted(ctx, `${n % 2 ? "one" : "other"} of ${t._id}`));
   return found;
 });
+/** With a key that's worked out from each: numbers and words in a text, and some left out. */
+export const worded = step(async (ctx, { list, n }) => {
+  const all = await ranked(ctx, list).take(3 + (n % 5)), found: any[] = [];
+  for (const t of all) if (n % 4 || t.name % 3) found.push(await counted(ctx, n % 3 ? `${t.rank ?? "no"}:${t.word.toUpperCase()}:${list}` : `${t.word}${t.name % 5}|${t.done}`));
+  return found;
+});
+/** With a number that's a little more than each one's. */
+export const beside = step(async (ctx, { list, n }) => {
+  const all = await ranked(ctx, list).take(3 + (n % 5)), found: any[] = [];
+  for (const t of all) {
+    const next = await bounded(ctx, "by_rank", list, (q) => (n % 2 ? q.eq("rank", (t.rank ?? 0) + 1) : q.gt("rank", (t.rank ?? 0) - 0.5))).first();
+    if (next && n % 3 === 0) await ctx.db.patch(next._id, { done: !next.done });
+    found.push(seen(next));
+  }
+  return found;
+});
 /** More than is asked for one after another here. */
 export const many = step(async (ctx, { list, n, pin }) => {
   const found: any[] = [];

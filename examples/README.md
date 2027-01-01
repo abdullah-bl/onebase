@@ -17,5 +17,6 @@ Every example passes `bun ../../src/cli.ts doctor`; CI runs that check for all o
 | [`vector-search`](./vector-search) | `vectorIndex` + `ctx.vectorSearch` for "find similar items", with filters and locally computed embeddings |
 | [`jobs`](./jobs) | The work-queue component with retries and completion callbacks, the scheduler, cron jobs, HTTP routes |
 | [`offline-todo`](./offline-todo) | The client's offline mode: cached results, optimistic updates, mutations queued while disconnected and replayed on reconnect |
+| [`star-grab`](./star-grab) | A tiny multiplayer game for testing real time: live positions, updates per second, round-trip time and bots |
 
 Starting from scratch instead? The [docs](../docs/getting-started.md) walk through creating a project with `onebase dev`.

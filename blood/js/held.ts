@@ -171,7 +171,7 @@ export class Held {
       const rows = (await this.on.query(early(search.sql, most), search.params, seconds)) as unknown as { id: string; ct: number; doc: string }[];
       if ((rows.length === most && most < shape.most) || rows.reduce((n, r) => n + r.doc.length, 0) > MOST_SEARCHED) return costly(search);
       for (const { id, ct, doc } of rows) this.keep(this.base, id, { tbl: shape.table, ct, text: doc, own: false });
-      this.windows.add(key, shape, search.params as string[], rows.map((r) => ({ ...r, doc: JSON.parse(r.doc) })), most);
+      this.windows.add(key, shape, search.params, rows.map((r) => ({ ...r, doc: JSON.parse(r.doc) })), most);
     });
     const [rows] = await Promise.all([documents, ...answers]);
     for (const id of all) this.base.kept.set(id, null);
@@ -343,7 +343,7 @@ export class Held {
     this.epoch++;
     if (how === "insert" && this.isHeld(id)) this.ready(tell, true);
     const before = how === "insert" ? null : this.find(id);
-    this.windows.change(tbl ?? before?.tbl ?? null, id, ct ?? before?.ct ?? 0, how === "delete" ? null : text);
+    this.windows.change(tbl ?? before?.tbl ?? null, id, ct ?? before?.ct ?? 0, how === "delete" ? null : text, before?.text);
     const c: Change = { how, id, tbl: tbl ?? before?.tbl ?? null, ct: ct ?? before?.ct ?? 0, text };
     merge(this.top.changes, c);
     if (how === "delete") this.top.kept.set(id, null);

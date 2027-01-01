@@ -122,6 +122,65 @@ export const odd = step(async (ctx, { list, n }) => {
   return seen(t);
 });
 
+// Within bounds.
+
+const bounded = (ctx: any, index: string, list: string, by: (q: any) => any) => ctx.db.query("tasks").withIndex(index, (q: any) => by(q.eq("list", list)));
+/** The next one from a number on. Each of these moves what it finds to a bound, or right beside it. */
+export const above = step(async (ctx, { list, n }) => {
+  const t = await bounded(ctx, "by_rank", list, (q) => q.gt("rank", 5)).first();
+  if (t) await ctx.db.patch(t._id, n % 5 ? { rank: [5, 5.001, 4.999, 20, 11][n % 7] } : { done: !t.done });
+  return seen(t);
+});
+export const between = step(async (ctx, { list, n }) => {
+  const all = await bounded(ctx, "by_rank", list, (q) => q.gte("rank", 5).lte("rank", 30)).take(3);
+  for (const [i, t] of all.entries()) await ctx.db.patch(t._id, { rank: [5, 30, 4.999, 30.5, 17, null, undefined][(n + i) % 7] });
+  return all.map(seen);
+});
+export const under = step(async (ctx, { list, n }) => {
+  const t = await bounded(ctx, "by_rank", list, (q) => q.lt("rank", 25)).order("desc").first();
+  if (t && n % 3 === 0) await ctx.db.delete(t._id);
+  else if (t) await ctx.db.patch(t._id, { rank: 23.5 + (n % 4) / 2 });
+  return seen(t);
+});
+/** Null comes before every text, and numbers after them. Without a rank it's in none of these. */
+export const filled = step(async (ctx, { list, n }) => {
+  const t = await bounded(ctx, "by_rank", list, (q) => q.gt("rank", null)).first();
+  if (t) await ctx.db.patch(t._id, { rank: [null, undefined, 3, 8][n % 4] });
+  return seen(t);
+});
+export const before = step(async (ctx, { list, n }) => {
+  const t = await bounded(ctx, "by_rank", list, (q) => q.lte("rank", "a text")).first();
+  if (t) await ctx.db.patch(t._id, { rank: [undefined, 2, null, 7, undefined][n % 5] });
+  return seen(t);
+});
+/** Only the database knows the order of texts. What's changed here often has nothing to do with it. */
+export const text = step(async (ctx, { list, n }) => {
+  const t = await bounded(ctx, "by_word", list, (q) => q.gt("word", "bb")).first();
+  if (t) await ctx.db.patch(t._id, n % 6 ? { name: t.name + 0.25 } : { word: ["bb", "bbb", "cc", "g", "Zz"][n % 5]! });
+  return seen(t);
+});
+/** Mostly there's none. */
+export const rare = step(async (ctx, { list, n }) => {
+  const t = await bounded(ctx, "by_word", list, (q) => q.gte("word", "x").lt("word", "z")).first();
+  const u = t ?? (await ranked(ctx, list).first());
+  if (u) await ctx.db.patch(u._id, { word: ["x", "z", "yy", "b", "X"][n % 5]! });
+  return [seen(t), seen(u)];
+});
+export const since = step(async (ctx, { list, n }) => {
+  const a = await bounded(ctx, "by_rank", list, (q) => q.eq("rank", 5).gt("_creationTime", 0)).first();
+  const b = await ctx.db.query("tasks").withIndex("by_creation_time", (q: any) => q.gte("_creationTime", 1).lt("_creationTime", 1e15)).order("desc").first();
+  if (a) await ctx.db.patch(a._id, { rank: 5 + (n % 2) });
+  if (b && n % 3 === 0) await ctx.db.delete(b._id);
+  return [seen(a), seen(b)];
+});
+/** From another document on, as when somebody reads on from where they were. */
+export const next = step(async (ctx, { list, n }) => {
+  const t = await ranked(ctx, list).first();
+  const u = t && t.rank != null ? await bounded(ctx, "by_rank", list, (q) => q.gt("rank", t.rank)).first() : null;
+  if (u) await ctx.db.patch(u._id, { rank: t.rank });
+  return [seen(t), seen(u)];
+});
+
 export const list = query({ args: { list: v.string() }, handler: async (ctx, { list }) => (await ranked(ctx, list).collect()).map(seen) });
 export const all = query({
   args: {},

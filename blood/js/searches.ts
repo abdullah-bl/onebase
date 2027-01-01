@@ -84,7 +84,8 @@ export class Searches {
         if (kind.misses > 0) kind.misses--;
       } else {
         if (kinds.size >= MOST_KINDS) {
-          const worst = [...kinds].sort(([, a], [, b]) => b.misses - a.misses || a.times - b.times)[0]!;
+          // First one that was asked only once: a bound can be another every time, and then what's known of the others has to stay.
+          const worst = [...kinds].sort(([, a], [, b]) => Number(a.times > 1) - Number(b.times > 1) || b.misses - a.misses || a.times - b.times)[0]!;
           if (!worst[1].misses && worst[1].times > 1) continue;
           kinds.delete(worst[0]);
         }

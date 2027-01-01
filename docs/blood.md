@@ -95,8 +95,9 @@ Writes that arrive together are saved together, and that takes many of them. **W
 | Memory, idle | 52 MB | **31 MB** |
 | Memory, at most in this test | 149 MB | **63 MB** |
 | A new message reaches 500 live clients in | 4.3 ms | **2.6 ms** |
+| Memory with 10,000 active clients, at most | 418 MB | **138 MB** |
 
-Measured on December 31, 2026, on an ARM machine (NVIDIA DGX Spark): 120 clients on the same machine, every read a new one so that no cache helps, the median of three rounds that took turns. Postgres ran on other cores of that machine. Your app will gain less if its functions compute a lot: see below.
+Measured on December 31, 2026, on an ARM machine (NVIDIA DGX Spark): 120 clients on the same machine, every read a new one so that no cache helps, the median of three rounds that took turns. Postgres ran on other cores of that machine. Your app will gain less if its functions compute a lot: see below. The memory with 10,000 clients is from January 1, 2027, next to onebase 0.4.4, [measured another way](https://github.com/abdullah-bl/onebase/blob/main/blood/limits/README.md#how-little-memory-10000-active-clients-need).
 
 ## What it's worse at
 

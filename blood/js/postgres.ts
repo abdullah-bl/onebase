@@ -41,6 +41,8 @@ export const hooks = {
   waiting(_by: 1 | -1): void {},
   /** How many seconds a statement may take now, 0 for as long as it needs. */
   seconds: (): number => 0,
+  /** How many ms a turn may take in which the app writes, 0 for as long as it needs. */
+  turn: (): number => 0,
   /** Throws if nobody waits any more for what's being done. */
   check(): void {},
   /** What was being done has been saved. */
@@ -202,8 +204,10 @@ export class Connection {
     if (!this.closed && this.number) native.postgres(0, CLOSE, this.number);
     this.closed = true;
   }
+  abandoned = false;
   /** Ends the transaction, and whatever still runs in it. */
   abandon() {
+    this.abandoned = true;
     this.broken ??= new PostgresError("The transaction was given up", undefined, undefined, false);
     this.close();
   }

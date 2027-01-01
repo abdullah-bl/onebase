@@ -50,12 +50,17 @@ async function count(servers: Server[], clients: number) {
 
 /**
  * Mutations that catch what goes wrong in a mutation they call. What that one asked for may lose against the other server, which the
- * server only hears of when it's being undone anyway. `then`: what it asks after that.
+ * server only hears of when it's being undone anyway. `then`: what it asks after that. `database`: then it's a program of somebody else's that
+ * changes the same, in there. It knows of no turns, so a mutation may lose at any time.
  */
-async function caught(servers: Server[], then: string, times: number) {
+async function caught(servers: Server[], then: string, times: number, database?: string) {
   const { url } = servers[0]!, [shared, ...own]: string[] = await call(url, "counts:make", { many: LANES + 1 });
   let going = true;
-  const others = servers.map(async (s) => {
+  const others = database ? [(async () => {
+    const sql = new SQL(database, { max: 1 });
+    for (; going; await Bun.sleep(50 + Math.random() * 100)) await sql`UPDATE documents SET doc = doc WHERE id = ${shared}`;
+    await sql.end();
+  })()] : servers.map(async (s) => {
     // With a pause as long as each took, or the mutations below would hardly ever get through without turns.
     for (let i = 0; going; i++) {
       const from = performance.now();
@@ -72,7 +77,7 @@ async function caught(servers: Server[], then: string, times: number) {
   going = false;
   await Promise.all(others);
   const now: number[] = (await call(url, "counts:all", {})).slice(-LANES);
-  say(!failed.length && now.every((n, i) => n === done[i]), `${nameOf(servers)}: ${LANES} x ${times} mutations catch another that changes something${then && ` and ${then}`}: ${now.reduce((sum, n, i) => sum + Math.abs(n - done[i]!), 0)} not saved once, ${failed.length} failed${failed.length ? `: ${failed[0]}` : ""}`);
+  say(!failed.length && now.every((n, i) => n === done[i]), `${nameOf(servers)}: ${LANES} x ${times} mutations catch another that changes something${then && ` and ${then}`}${database ? ", next to another program" : ""}: ${now.reduce((sum, n, i) => sum + Math.abs(n - done[i]!), 0)} not saved once, ${failed.length} failed${failed.length ? `: ${failed[0]}` : ""}`);
 }
 
 // One pair at a time: they share Postgres and its disk. When onebase's turn takes more than 250 ms there, it takes none for ten seconds (PG_TURN_REST_MS
@@ -85,6 +90,7 @@ for (const [at, pair] of (given.length ? given : (["onebase", "blood", "mixed"] 
   for (const clients of [1, 5, 40]) await count(servers, clients);
   for (const then of ["", "reads", "asks"]) await caught(servers, then, TIMES);
   await caught(servers, "writes much", Math.ceil(TIMES / 6));
+  await caught(servers, "writes much and computes", Math.ceil(TIMES / 3), database);
   await Promise.all(servers.map((s) => s.stop()));
 }
 console.log(bad ? `${bad} went wrong.` : "Everything was saved once.");

@@ -10,6 +10,7 @@ import { S3Client } from "./s3";
 import { enqueue, setImmediate, setInterval, setTimeout, clearTimeout, whenFinished } from "./tasks";
 import * as web from "./web";
 import "./intl";
+import "./temporal";
 
 // ---------- The process, with the variables stored in the database ----------
 

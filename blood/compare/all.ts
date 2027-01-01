@@ -24,6 +24,7 @@ const CHECKS: Check[] = [
   { name: "writes", app: "writes" },
   { name: "calls", app: "calls" },
   { name: "intl", app: "intl" },
+  { name: "temporal", app: "temporal" },
   { name: "http", app: "platform" },
   { name: "doors", app: "platform" },
   { name: "streams", app: "cache", alone: true },

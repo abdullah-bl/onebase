@@ -37,7 +37,7 @@ One-off reads (`client.query()` and `POST /api/query`) reuse an earlier result w
 
 This applies on SQLite only. With Postgres, MySQL or Turso, other instances learn about commits a moment later, so every read runs. `POST /api/run` and `ctx.runQuery` always run the query too.
 
-A query that reads the clock or a random source (`Date.now()`, `new Date()`, `Math.random()`, `performance.now()`, `crypto.randomUUID()` or `crypto.getRandomValues()`) runs for every read, so its one-off results stay as fresh as before. onebase can't see other things a query might depend on, such as a file, an environment variable or a module-level variable. A result based on those stays until a write or deploy drops it, which is also how a subscribed query behaves.
+A query that reads the clock or a random source (`Date.now()`, `new Date()`, `Temporal.Now`, `Math.random()`, `performance.now()`, `crypto.randomUUID()` or `crypto.getRandomValues()`) runs for every read, so its one-off results stay as fresh as before. onebase can't see other things a query might depend on, such as a file, an environment variable or a module-level variable. A result based on those stays until a write or deploy drops it, which is also how a subscribed query behaves.
 
 There is one difference for a subscribed query that read no documents, such as one that only looks at who is signed in. No write can change its result, except through something onebase can't see (or the clock), so it re-runs for other clients' writes at most once a second. A module-level variable that changed can reach its subscribers up to a second after the write. The client that made the write still gets its own queries' results together with the write's, and signing in or out takes effect at once.
 

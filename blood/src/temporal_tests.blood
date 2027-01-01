@@ -1,0 +1,68 @@
+namespace onebase.temporal
+
+// What needs ICU, zones and the other calendars, is compared with Bun: compare/temporal.ts.
+
+priv fn text_of(what: i32, r: [f64]) -> str {
+    let out: [u8; 200] = [0; 200]
+    let n = written(what, r, mut out[..])
+    std.bytes.to_str(out[0..n]) ?? "not a text"
+}
+
+/// A duration as it's read and written again, or "" if it isn't one.
+priv fn again(text: str) -> str {
+    let r: [f64; 40] = [0.0; 40]
+    if read_duration(mut r[..], std.bytes.of_str(text).view_of()) != 0 { return "" }
+    r[10] = -1.0
+    text_of(5, r[..])
+}
+
+/// The day and the time that a text says, as texts.
+priv fn said_in(what: f64, text: str) -> str {
+    let r: [f64; 40] = [0.0; 40]
+    r[0] = what
+    if read(mut r[..], std.bytes.of_str(text).view_of()) != 0 { return "" }
+    r[2] = -1.0
+    text_of(0, r[..])
+}
+
+test "a day is its date and back, over all the years there are" {
+    assert day_of(1970, 1, 1) == 0 && day_of(2000, 3, 1) == 11_017 && day_of(-271_821, 4, 19) == FIRST_DAY && day_of(275_760, 9, 13) == LAST_DAY
+    let day = FIRST_DAY
+    while day <= LAST_DAY {
+        let c = civil(day)
+        assert day_of(c.y, c.m, c.d) == day && c.m >= 1 && c.m <= 12 && c.d >= 1 && c.d <= month_days(c.y, c.m)
+        day += 9973
+    }
+    assert month_days(1900, 2) == 28 && month_days(2000, 2) == 29 && month_days(-4, 2) == 29
+}
+
+test "a moment before 1970 rounds like one after it" {
+    let second: i64 = 1_000_000_000
+    let m = moment(0, -second * 3 / 2)
+    assert m.day == -1 && m.ns == DAY - 1_500_000_000
+    assert compare(round(m, second, FLOOR, true), moment(0, -2 * second)) == 0 && compare(round(m, second, TRUNC, true), moment(0, -2 * second)) == 0
+    assert compare(round(m, second, CEIL, true), moment(0, -second)) == 0 && compare(round(m, second, HALF_EXPAND, true), moment(0, -second)) == 0
+    // As a length of time, its sign counts.
+    assert compare(round(m, second, TRUNC, false), moment(0, -second)) == 0 && compare(round(m, second, HALF_EXPAND, false), moment(0, -2 * second)) == 0
+    assert compare(round(m, second, HALF_EVEN, false), moment(0, -2 * second)) == 0 && compare(round(moment(0, second / 2), second, HALF_EVEN, false), ZERO) == 0
+}
+
+test "a total is the closest number there is" {
+    // a + c / b, rounded once: what's in the middle goes to the even one, and anything more than the middle goes up.
+    assert quotient(1, 1, 0) == 1.0 && quotient(1, 2, 1) == 1.5 && quotient(0, 7, 0) == 0.0 && quotient(0, 10, 1) == 0.1 && quotient(0, 3, 1) == 1.0 / 3.0
+    assert quotient(9_007_199_254_740_993, 1, 0) == 9_007_199_254_740_992.0 && quotient(9_007_199_254_740_993, 86_400, 1) == 9_007_199_254_740_994.0
+}
+
+test "durations are read and written" {
+    for text in ["P1Y2M3W4DT5H6M7.008009001S", "PT0S", "-P1D", "PT0.000000001S", "P4294967295Y"] { assert again(text) == text }
+    assert again("pt1.5h") == "PT1H30M" && again("PT0,5M") == "PT30S" && again("+P1W") == "P1W"
+    for wrong in ["", "P", "PT", "P1", "1D", "P1H", "PT1D", "P1Y1Y", "P1D1Y", "PT1.5H1M", "P1.5D", "PT1.1234567891S", "P4294967296Y", "P1DT"] { assert again(wrong) == "" }
+}
+
+test "dates and times are read" {
+    assert said_in(0.0, "2024-02-29T12:30[Asia/Riyadh][u-ca=hebrew]") == "2024-02-29T12:30:00" && said_in(0.0, "20240229T123015,5") == "2024-02-29T12:30:15.5"
+    assert said_in(0.0, "-002024-02-29 23:59:60") == "-002024-02-29T23:59:59"
+    for wrong in ["2023-02-29", "2024-13-01", "-000000-01-01", "2024-02-29T24:00", "2024-0229", "2024-02-29T12:3", "2024-02-29T12:30[!x=y]", "2024-02-29T12:30[UTC][UTC]", "2024-02-29 "] { assert said_in(0.0, wrong) == "" }
+    for zone in ["UTC", "Asia/Riyadh", "+03", "-03:30", "Etc/GMT+3"] { assert is_zone(std.bytes.of_str(zone).view_of()) }
+    for wrong in ["", "+3", "+24:00", "-00:00:01", "Asia//Riyadh", "/Asia", "1x"] { assert !is_zone(std.bytes.of_str(wrong).view_of()) }
+}

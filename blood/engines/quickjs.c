@@ -142,6 +142,9 @@ typedef struct {
 
     /* call.c's. */
     struct Calls *calls;
+
+    /* temporal.c's. */
+    struct Temporal *temporal;
 } ObEngine;
 
 /* A mutation the engine runs itself: see call.c. */
@@ -2469,6 +2472,7 @@ NATIVE(hurry) {
 #include "call.c"
 #include "web.c"
 #include "intl.c"
+#include "temporal.c"
 
 /* ---------- The calls engine.blood makes ---------- */
 
@@ -2534,6 +2538,7 @@ ObEngine *ob_js_new(sqlite3 *db, sqlite3 *reader, uint64_t memory) {
         {"runs", native_runs, 1}, {"begin", native_begin, 1}, {"rests", native_rests, 0}, {"knows", native_knows, 9}, {"impure", native_impure, 0}, {"nested", native_nested, 1}, {"part", native_part, 1}, {"full", native_full, 1}, {"yields", native_yields, 0}, {"noted", native_noted, 0}, {"redo", native_redo, 2}, {"forget", native_forget, 0},
         {"attempt", native_attempt, 3}, {"took", native_took, 0}, {"dropped", native_dropped, 0}, {"wrote", native_wrote, 1}, {"leave", native_leave, 0}, {"cut", native_cut, 0}, {"answer", native_answer, 0}, {"kept", native_kept, 0}, {"counts", native_counts, 1},
         {"header", native_header, 2}, {"url", native_url, 1}, {"promise", native_promise, 0}, {"fulfil", native_fulfil, 3},
+        {"temporal", native_temporal, 1}, {"temporalText", native_temporalText, 1}, {"temporalZone", native_temporalZone, 1},
     };
     static const char *const names[NAMES] = {"kind", "isOptional", "tableName", "element", "fields", "values", "members", "value"};
     for (int i = 0; i < NAMES; i++) e->names[i] = JS_NewAtom(ctx, names[i]);
@@ -2541,6 +2546,7 @@ ObEngine *ob_js_new(sqlite3 *db, sqlite3 *reader, uint64_t memory) {
     hot_start(e);
     calls_start(e);
     icu_start(e, native);
+    temporal_start(e, native);
     JS_SetPropertyStr(ctx, global, "onebaseNative", native);
     JS_SetPropertyStr(ctx, json, "stringify", JS_NewCFunction(ctx, native_stringify, "stringify", 3));
     JS_SetPropertyStr(ctx, json, "parse", JS_NewCFunction(ctx, native_parse, "parse", 2));
@@ -2580,6 +2586,7 @@ void ob_js_free(ObEngine *e) {
        JS_FreeRuntime() looks for it. */
     JS_RunGC(e->rt);
     JS_FreeRuntime(e->rt);
+    temporal_end(e->temporal);
     free(e->stack), free(e->wide), free(e->out.at), free(e->spare.at), free(e->contexts), free(e->strays), free(e->calls), free(e);
 }
 

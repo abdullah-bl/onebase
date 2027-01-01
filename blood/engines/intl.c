@@ -344,11 +344,11 @@ ICU(stylePattern) {
     return text;
 }
 
-/* The Gregorian calendar all the way back, as JavaScript has it, and not the Julian one before 1582. Two days further than the first
-   date there is: west of London, that one is a day earlier. */
+/* The Gregorian calendar all the way back, as JavaScript has it, and not the Julian one before 1582. Twenty days further than the
+   first date there is: its month, which Temporal has, begins on the 1st. */
 static void gregorian(UCalendar *calendar) {
     UErrorCode code = U_ZERO_ERROR;
-    ucal_setGregorianChange(calendar, -8.64e15 - 2 * 864e5, &code);
+    ucal_setGregorianChange(calendar, -8.64e15 - 20 * 864e5, &code);
 }
 
 /* date(locale, pattern, zone) */

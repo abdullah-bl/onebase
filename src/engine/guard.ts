@@ -97,6 +97,7 @@ export function installGuards() {
   observe(performance, "now");
   observe(crypto, "randomUUID");
   observe(crypto, "getRandomValues");
+  for (const method of ["instant", "plainDateISO", "plainDateTimeISO", "plainTimeISO", "zonedDateTimeISO"] as const) observe(Temporal.Now, method);
   // new Date() and Date() read the clock; new Date(value) doesn't.
   globalThis.Date = new Proxy(Date, {
     construct(target, args, newTarget) {

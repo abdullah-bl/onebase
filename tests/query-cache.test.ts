@@ -68,6 +68,8 @@ const modules = {
     now: clockQuery(() => Date.now()),
     newDate: clockQuery(() => new Date().getTime()),
     dateCall: clockQuery(() => Date()),
+    instant: clockQuery(() => Temporal.Now.instant().toString()),
+    today: clockQuery(() => Temporal.Now.plainDateISO("UTC").toString()),
     random: clockQuery(() => Math.random()),
     perf: clockQuery(() => performance.now()),
     uuid: clockQuery(() => crypto.randomUUID()),
@@ -295,7 +297,7 @@ describe("one-off reads", () => {
     });
   }
 
-  for (const name of ["now", "newDate", "dateCall", "random", "perf", "uuid", "bytes", "nestedNow"]) {
+  for (const name of ["now", "newDate", "dateCall", "instant", "today", "random", "perf", "uuid", "bytes", "nestedNow"]) {
     test(`notes:${name} runs every time`, async () => {
       await read(`notes:${name}`);
       await settle();

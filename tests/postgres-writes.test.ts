@@ -875,6 +875,59 @@ describe.skipIf(!URL_)("postgres: writes share transactions", () => {
     expect((await first.read((tx) => tx.get("SELECT (doc->>'n')::int AS n FROM documents WHERE id = ?", [id])))!.n).toBe(31);
   }, 30_000);
 
+  /**
+   * A write that another server beats to the same document each time, unless it has its turn. Before that, someone's long transaction
+   * made it ask for a turn in vain, so there are none for a while. `stays`: that one goes on to the end.
+   */
+  const losing = async (stays: boolean) => {
+    const { driver } = await start(() => createDriver(URL_!));
+    const [long, other] = [new Bun.SQL(URL_!, { max: 1 }), new Bun.SQL(URL_!, { max: 1 })];
+    cleanup.push(() => other.close(), () => long.close({ timeout: 0 }));
+    const id = crypto.randomUUID();
+    await driver.write((tx) => tx.run("INSERT INTO documents (id, tbl, ct, doc) VALUES (?, ?, ?, ?::text::jsonb)", [id, "hot", 1, JSON.stringify({ n: 0 })]));
+    const open = await long.reserve();
+    await open`BEGIN`;
+    await open`LOCK TABLE _meta IN ROW SHARE MODE`;
+    const beats: Promise<unknown>[] = [];
+    const beat = () =>
+      other.begin(async (tx) => {
+        await tx`LOCK TABLE _meta IN ROW SHARE MODE`; // as every server does
+        await tx`UPDATE documents SET doc = jsonb_build_object('n', (doc->>'n')::int + 1) WHERE id = ${id}`;
+      });
+    let runs = 0;
+    const from = performance.now();
+    const failed = await driver
+      .write(async (tx) => {
+        if (++runs === 2 && !stays) await open`COMMIT`;
+        const { n } = (await tx.get("SELECT (doc->>'n')::int AS n FROM documents WHERE id = ?", [id]))!;
+        beats.push(beat());
+        await Promise.race([beats.at(-1), Bun.sleep(150)]); // it waits, if this write has its turn
+        await tx.run("UPDATE documents SET doc = ?::text::jsonb WHERE id = ?", [JSON.stringify({ n: (n as number) + 1 }), id]);
+      })
+      .then(() => null, (err) => err);
+    const ms = performance.now() - from;
+    if (stays) await open`COMMIT`;
+    open.release();
+    await Promise.all(beats);
+    const { n } = (await driver.read((tx) => tx.get("SELECT (doc->>'n')::int AS n FROM documents WHERE id = ?", [id])))!;
+    return { failed, runs, ms, n, beats: beats.length };
+  };
+
+  test("a write that keeps losing gets its turn, also while there are none because one took too long", async () => {
+    const { failed, runs, n, beats } = await losing(false);
+    expect(failed).toBeNull();
+    expect(runs).toBeGreaterThan(4);
+    expect(n).toBe(beats + 1);
+  }, 30_000);
+
+  test("but it asks for one only now and then, as the others wait meanwhile", async () => {
+    const { failed, runs, ms } = await losing(true);
+    expect(failed.errno).toMatch(/^(40001|55P03)$/);
+    // It's tried 20 times. When it asks in vain it doesn't run, and that takes 250 ms, with three times as long until the next.
+    expect(20 - runs).toBeGreaterThan(1);
+    expect(20 - runs).toBeLessThanOrEqual(1 + ms / 1000);
+  }, 30_000);
+
   test("other servers hear of what was saved, and only of that", async () => {
     const { driver } = await start(() => createDriver(URL_!));
     const other = createDriver(URL_!);

@@ -276,12 +276,62 @@ export const mine = step(async (ctx, { n }) => {
   return [await counted(ctx, n % 3 ? who.tokenIdentifier : `${me.list} of mine`), me.rank];
 });
 
+// What nobody can know before it runs: see look() in js/writes.ts.
+
+const mixed = (text: string, n: number) => [...text].reverse().join("") + (n * 31) % 7;
+export const hashed = step(async (ctx, { list, n, pin }) => {
+  const p = await ctx.db.get(pin);
+  return [p.rank, await counted(ctx, mixed(list, n))];
+});
+/** Others may just have written there, and a moment later this does too. */
+export const odds = step(async (ctx, { list, n }) => {
+  const t = await bounded(ctx, "by_rank", list, (q) => q.gte("rank", ((n * 7) % 13) + 0.5)).first();
+  if (t) await ctx.db.patch(t._id, { rank: (n * 11) % 29 });
+  const u = n % 3 ? null : await bounded(ctx, "by_rank", list, (q) => q.lt("rank", ((n * 5) % 17) + 0.25)).order("desc").first();
+  return [seen(t), seen(u)];
+});
+/** Something with each of a list: with the words in it, and with a key made of them. */
+export const each = step(async (ctx, { list, n }) => {
+  const all = await ranked(ctx, list).take(3 + (n % 4)), found: any[] = [];
+  for (const t of all) {
+    const p = await ctx.db.query("pins").withIndex("by_word", (q: any) => q.eq("word", t.word)).first();
+    if (p && n % 2) await ctx.db.patch(p._id, { rank: p.rank + 1 });
+    found.push([seen(t), p && p.rank]);
+  }
+  return found;
+});
+export const keyed = step(async (ctx, { list, n }) => {
+  const all = await ranked(ctx, list).take(2 + (n % 5)), found: any[] = [];
+  for (const t of all) found.push(await counted(ctx, `${n % 2 ? "one" : "other"} of ${t._id}`));
+  return found;
+});
+/** More than is asked for one after another here. */
+export const many = step(async (ctx, { list, n, pin }) => {
+  const found: any[] = [];
+  let p = await ctx.db.get(pin);
+  for (let i = 0; i < 2 + (n % 7); i++) found.push(await counted(ctx, mixed(list + p.word, n + i))), (p = await ctx.db.get(p.next));
+  if (n % 5 === 0) throw new OneBaseError(`too many: ${found.join()}`);
+  return found;
+});
+/** None, then some, then more of the same. */
+export const more = step(async (ctx, { list, n }) => {
+  const found: any[] = [];
+  for (const most of [0, n % 3, 2 + (n % 5)]) found.push((await ranked(ctx, list).take(most)).map(seen));
+  return found;
+});
+/** Side by side. */
+export const abreast = step(async (ctx, { list, n }) => {
+  const found = await Promise.all([0, 1, 2].map((i) => ctx.db.query("counters").withIndex("by_key", (q: any) => q.eq("key", mixed(list, n + i))).unique()));
+  if (found[0]) await ctx.db.patch(found[0]._id, { n: found[0].n + 1 });
+  return found.map((c) => c && c.n);
+});
+
 export const list = query({ args: { list: v.string() }, handler: async (ctx, { list }) => (await ranked(ctx, list).collect()).map(seen) });
 export const all = query({
   args: {},
   handler: async (ctx) => ({
     tasks: (await ctx.db.query("tasks").collect()).map((t) => [t.list, ...seen(t)]),
-    counters: (await ctx.db.query("counters").collect()).map((c) => [c.key.replace(/[0-9a-z]{20}$/, "me"), c.n]),
+    counters: (await ctx.db.query("counters").collect()).map((c) => [c.key.replace(/^(one|other) of .*/, "$1 of them").replace(/[0-9a-z]{20}$/, "me"), c.n]),
     pins: (await ctx.db.query("pins").collect()).map((p) => [p.list, p.rank, p.word]),
     notes: (await ctx.db.query("notes").collect()).map((c) => [c.text, c.of]),
   }),

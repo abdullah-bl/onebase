@@ -9,7 +9,7 @@ import type { Exec, Row } from "../../src/engine/driver";
 import { comesEarly, LOAD_DOCUMENT, LOAD_DOCUMENT_TEXT, LOAD_SMALL_DOCUMENT } from "../../src/engine/loaded-documents";
 import { native } from "./native";
 import type { Connection, Transaction } from "./postgres";
-import { type Asked, costly, paramsOf, type Search } from "./searches";
+import { type Asked, costly, type Missing, paramsOf, restOf, type Search } from "./searches";
 import { searchOf, type Shape, Windows } from "./windows";
 
 /** A document's fields as text. `own`: a write made it, so they aren't in the database's order yet. The engine reads these too: see find_there() in call.c. */
@@ -72,6 +72,8 @@ const ROUNDS = 4;
 const MANY = 50;
 const MOST_SEARCHED = 1 << 18;
 
+/** What's asked for together, by the keys of searchOf(). `most`: how many it may find. */
+type Asking = Map<string, { sql: string; params: unknown[]; over(): void; shape: Shape; most: number }>;
 /** Which documents a statement reads: of one table, or true, any. `found`: its rows are whole documents of that table. */
 type Reads = { documents: string | boolean; scheduled: boolean; found: boolean };
 const known = new Map<string, Reads>();
@@ -163,7 +165,7 @@ export class Held {
     for (const search of left) search.params = null; // from a transaction that lost
     for (let round = 0; round < ROUNDS && (all.size || left.length); round++) {
       // How often each is asked. Every write may take a document away from those that the next one finds.
-      const asked = new Map<string, { search: Search; shape: Shape; most: number }>(), later: Search[] = [];
+      const asked: Asking = new Map(), later: Search[] = [];
       for (const search of left) {
         const { sql } = search.kind, params = paramsOf(search, now, this.first);
         if (!params) {
@@ -175,11 +177,7 @@ export class Held {
           if (typeof params[0] === "string" && !this.base.kept.has(params[0])) all.add(params[0]);
           continue;
         }
-        const one = searchOf(sql, params);
-        if (!one || this.windows.has(one.key)) continue;
-        const { key, shape } = one, a = asked.get(key);
-        if (a) a.most = Math.max(a.most, Math.min(shape.most, MANY)) + 1;
-        else if (asked.size < MOST_EARLY) asked.set(key, { search, shape, most: Math.min(shape.most, MANY + 1) });
+        this.toAsk(asked, sql, params, () => costly(search));
       }
       if (all.size || asked.size) await this.ask([...all].slice(0, MOST_EARLY), asked, seconds);
       else if (later.length === left.length) return;
@@ -187,8 +185,35 @@ export class Held {
       left = later;
     }
   }
+  /** `over`: it finds too much. */
+  private toAsk(asked: Asking, sql: string, params: unknown[], over: () => void) {
+    const one = searchOf(sql, params);
+    if (!one || this.windows.find(one.key, one.shape, params)) return;
+    const { key, shape } = one, a = asked.get(key);
+    if (a) a.most = Math.max(a.most, Math.min(shape.most, MANY)) + 1;
+    else if (asked.size < MOST_EARLY) asked.set(key, { sql, params, over, shape, most: Math.max(1, Math.min(shape.most, MANY + 1)) });
+  }
+  /** What one that was tried has stopped at, and what it will ask for after that. null: that isn't clear, or it can't be had this way. */
+  missing(): Missing[] | null {
+    const id = native.missed(), one = id === undefined ? this.missed : { sql: LOAD_DOCUMENT, params: [id] };
+    this.missed = null;
+    return one && [one, ...restOf(one, this.asked ?? [], this.first)];
+  }
+  /** What the one that's tried has searched for, and what isn't known here. */
+  missed: Missing | null = null;
+  /** Asks for all that. Whatever was written before is sent first, if it could change the answers. */
+  async get(all: Missing[], tell: Tell, seconds: number) {
+    const ids = new Set<string>(), asked: Asking = new Map();
+    for (const { sql, params } of all) {
+      if (sql !== LOAD_DOCUMENT) this.toAsk(asked, sql, params, () => {});
+      else if (!this.base.kept.has(params[0] as string)) ids.add(params[0] as string);
+    }
+    this.layers = [this.base];
+    if ([...asked.values()].some(({ shape }) => this.isTouched(shape.table)) || [...ids].some(this.isHeld)) this.ready(tell, true);
+    if (ids.size || asked.size) await this.ask([...ids].slice(0, MOST_EARLY), asked, seconds);
+  }
   /** The first document that one of them has found, or the one with this id. */
-  private first = (of: Search | string) => {
+  first = (of: Search | string) => {
     let id: string | undefined;
     if (typeof of === "string") id = of;
     else if (of.params) {
@@ -198,12 +223,11 @@ export class Held {
     const row = id === undefined ? undefined : this.find(id);
     return row ? { id: id!, text: row.text } : undefined;
   };
-  private async ask(all: string[], asked: Map<string, { search: Search; shape: Shape; most: number }>, seconds: number) {
+  private async ask(all: string[], asked: Asking, seconds: number) {
     const documents = all.length ? this.on.query(LOAD_ALL, [JSON.stringify(all)], seconds) : [];
-    const answers = [...asked].map(async ([key, { search, shape, most }]) => {
-      const params = search.params!;
-      const rows = (await this.on.query(early(search.kind.sql, most), params, seconds)) as unknown as { id: string; ct: number; doc: string }[];
-      if ((rows.length === most && most < shape.most) || rows.reduce((n, r) => n + r.doc.length, 0) > MOST_SEARCHED) return costly(search);
+    const answers = [...asked].map(async ([key, { sql, params, over, shape, most }]) => {
+      const rows = (await this.on.query(early(sql, most), params, seconds)) as unknown as { id: string; ct: number; doc: string }[];
+      if ((rows.length === most && most < shape.most) || rows.reduce((n, r) => n + r.doc.length, 0) > MOST_SEARCHED) return over();
       for (const { id, ct, doc } of rows) this.keep(this.base, id, { tbl: shape.table, ct, text: doc, own: false });
       this.windows.add(key, shape, params, rows.map((r) => ({ ...r, doc: JSON.parse(r.doc) })), most);
     });
@@ -342,7 +366,7 @@ export class Held {
   asked: Asked[] | null = null;
   note(sql: string, params: unknown[]): Asked | undefined {
     if (!this.asked || this.asked.length >= MOST_NOTED) return;
-    const one = { sql, params, at: Date.now() };
+    const one: Asked = { sql, params, at: Date.now() };
     this.asked.push(one);
     return one;
   }

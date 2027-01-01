@@ -6,12 +6,15 @@
 // A value that it asks with comes from the call, from the clock, or from a document that it read before: whose task is it, and then what
 // else is theirs. Only that is remembered here, never an answer. So a wrong guess costs a little time, and nothing else.
 
+import type { Row } from "../../src/engine/driver";
 import { LOAD_DOCUMENT } from "../../src/engine/loaded-documents";
 import { ID_PATTERN } from "../../src/ids";
 import { covers, shapeOf } from "./windows";
 
-/** What a call has asked for. `at`: when. `first`: the first document that was found, with its fields as text. */
-export type Asked = { sql: string; params: unknown[]; at: number; first?: { id: string; text: string } };
+/** What a call has asked for. `at`: when. `first`: the first document that was found, with its fields as text. `after`: how many others it had got by its
+ * ids before, if those aren't among these. `found`: all that it got, if the first one isn't here. */
+export type Asked = { sql: string; params: unknown[]; at: number; first?: Found; after?: number; found?: Row[] };
+export type Found = { id: string; text: string };
 /** One that's asked for early. `params`: once they're known. `call`: all those of the same call, and `values`: what there is in that. */
 export type Search = { kind: Kind; values: Map<string, unknown>; call: Search[]; params: unknown[] | null };
 /**
@@ -30,7 +33,11 @@ const COSTLY = 8;
 /** So many calls that asked something else are learned from, and then one in so many: with most of them, nobody can know it early. */
 const LEARN = 32;
 const LEARN_AGAIN = 16;
+/** The same if there was nothing new among its searches, and only documents may have been. */
+const LEARN_RARELY = 256;
 const MOST_KINDS = 16;
+/** So many documents of a call are learned from. */
+const MOST_LOADED = 8;
 const MOST_FUNCTIONS = 1000;
 const MOST_VALUES = 100;
 const DEPTH = 3;
@@ -56,7 +63,7 @@ function valuesIn(args: unknown, found = new Map<string, unknown>(), at = ""): M
 }
 /** What's known of who calls comes after the arguments, which are all below "." or "". */
 const ofCall = (args: unknown, user: unknown) => valuesIn(user, valuesIn(args), "user");
-const ofDocument = ({ id, text }: { id: string; text: string }) => valuesIn(JSON.parse(text), new Map([["._id", id]]));
+const ofDocument = ({ id, text }: Found) => valuesIn(JSON.parse(text), new Map([["._id", id]]));
 
 /** By what it's asked with: the value itself, or that as JSON. Of several places with the same, it's the first. */
 type Places = Map<unknown, Place & { json: boolean }>;
@@ -83,8 +90,17 @@ function madeOf(p: unknown, places: Places): Source | undefined {
   if (known.length) return { parts, json };
 }
 
+const inJson = ({ json }: { json: boolean }, value: unknown) => (json && value !== undefined ? JSON.stringify(value) : value);
+/** What comes from one place, or is made of several. undefined: it isn't known. */
+function valueOf(s: Source, at: (place: Place) => unknown): unknown {
+  if ("path" in s) return inJson(s, at(s));
+  if (!("parts" in s)) return;
+  const parts = s.parts.map((part) => (typeof part === "string" ? part : at(part)));
+  return parts.every((part) => typeof part === "string") ? inJson(s, parts.join("")) : undefined;
+}
+
 /** The parameters of one that's asked for early, if they're known already. `first`: the first document that another one found, or the one with this id. */
-export function paramsOf({ kind, values, call }: Search, now: number, first: (of: Search | string) => { id: string; text: string } | undefined): unknown[] | null {
+export function paramsOf({ kind, values, call }: Search, now: number, first: (of: Search | string) => Found | undefined): unknown[] | null {
   const valueAt = ({ path, doc }: Place): unknown => {
     if (doc === undefined) return values.get(path);
     const of = doc[0] === "@" ? (values.get(doc.slice(1)) as string | undefined) : call.find((other) => other.kind.key === doc);
@@ -97,15 +113,9 @@ export function paramsOf({ kind, values, call }: Search, now: number, first: (of
       params.push(s.same);
       continue;
     }
-    let value: unknown;
-    if ("ago" in s) value = now - s.ago + (isUpper(kind.sql, i) ? LATER_MS : 0);
-    else if ("path" in s) value = valueAt(s);
-    else {
-      const parts = s.parts.map((part) => (typeof part === "string" ? part : valueAt(part)));
-      value = parts.every((part) => typeof part === "string") ? parts.join("") : undefined;
-    }
+    const value = "ago" in s ? inJson(s, now - s.ago + (isUpper(kind.sql, i) ? LATER_MS : 0)) : valueOf(s, valueAt);
     if (value === undefined) return null;
-    params.push(s.json ? JSON.stringify(value) : value);
+    params.push(value);
   }
   return params;
 }
@@ -131,27 +141,37 @@ export class Searches {
     return call;
   }
 
-  /** The call is over. `early`: what was asked for it, `asked`: what it has asked for, of the kind that can be asked early. `loaded`: documents that it had too. */
-  learn(name: string, args: unknown, user: unknown, early: Search[], asked: readonly Asked[], loaded: readonly string[] = []) {
+  /**
+   * The call is over. `early`: what was asked for it, `asked`: what it has asked for, of the kind that can be asked early. `loaded`: documents that it
+   * got too, by their ids, and `first` has those.
+   */
+  learn(name: string, args: unknown, user: unknown, early: Search[], asked: readonly Asked[], loaded: readonly string[] = [], first?: (id: string) => Found | undefined) {
     const isFor = (s: Search, a: Asked) => s.params !== null && a.sql === s.kind.sql && (isSame(a.params, s.params) || covers(a.sql, s.params, a.params));
     for (const s of early) {
       if (!s.params) continue;
       if (asked.some((a) => isFor(s, a)) || (s.kind.sql === LOAD_DOCUMENT && loaded.includes(s.params[0] as string))) s.kind.misses = Math.max(0, s.kind.misses - 1);
       else s.kind.misses++;
     }
-    const fresh = asked.map((a) => !early.some((s) => isFor(s, a)));
-    if (!fresh.includes(true)) return;
+    const isFresh = (a: Asked) => !early.some((s) => isFor(s, a));
+    const fresh = asked.some(isFresh);
+    if (!loaded.length && !fresh) return;
     let fn = this.functions.get(name);
     if (!fn) {
       if (this.functions.size >= MOST_FUNCTIONS) return;
       this.functions.set(name, (fn = { kinds: new Map(), runs: 0 }));
     }
-    if (fn.runs++ >= LEARN && fn.runs % LEARN_AGAIN) return;
+    if (fn.runs++ >= LEARN && fn.runs % (fresh ? LEARN_AGAIN : LEARN_RARELY)) return;
     const call = placesOf(ofCall(args, user)), documents: Places = new Map();
-    for (const [i, a] of asked.entries()) {
-      const key = this.note(fn.kinds, a, call, documents, fresh[i]!);
-      if (a.first && key) placesOf(ofDocument(a.first), key, documents);
-    }
+    const take = (a: Asked) => {
+      const key = this.note(fn.kinds, a, call, documents, isFresh(a)), one = key && (a.first ?? (a.found?.length ? first?.(a.found[0]!.id as string) : undefined));
+      if (one) placesOf(ofDocument(one), key, documents);
+    };
+    let n = 0;
+    const load = (to: number) => {
+      for (; n < Math.min(to, MOST_LOADED, loaded.length); n++) if (loaded.indexOf(loaded[n]!) === n) take({ sql: LOAD_DOCUMENT, params: [loaded[n]], at: 0, first: first?.(loaded[n]!) });
+    };
+    for (const a of asked) load(a.after ?? 0), take(a);
+    load(Infinity);
   }
 
   /**
@@ -223,6 +243,39 @@ function counts(kind: Kind, from: Source[], at: number): boolean {
 }
 
 const isSame = (a: unknown[], b: unknown[]) => a.length === b.length && a.every((v, i) => v === b[i]);
+
+// ---------- What was missing ----------
+
+/** What a mutation that was tried has stopped at. */
+export type Missing = { sql: string; params: unknown[] };
+/** So many documents of a list are looked at. */
+const MOST_LISTED = 50;
+/**
+ * One that goes through what it found asks for something with each. From the second on, this has what it will ask with the others, too.
+ * `asked`: what it has found so far.
+ */
+export function restOf({ sql, params }: Missing, asked: readonly Asked[], first: (id: string) => Found | undefined): Missing[] {
+  for (const { found } of asked) {
+    if (!found || found.length < 3) continue;
+    const ids = found.slice(0, MOST_LISTED).map((r) => r.id as string);
+    const values = (id: string | undefined) => {
+      const doc = id === undefined ? undefined : first(id);
+      return doc && ofDocument(doc);
+    };
+    // Which one it's at: it asks with something that only this one has.
+    for (let at = 1; at < ids.length - 1; at++) {
+      const own = values(ids[at]), before = values(ids[at - 1]);
+      if (!own || !before) break;
+      const places = placesOf(new Map([...own].filter(([path, value]) => before.get(path) !== value))), from = params.map((p): Source | undefined => places.get(p) ?? madeOf(p, places));
+      if (!from.some(Boolean)) continue;
+      return ids.slice(at + 1).flatMap((id) => {
+        const its = values(id), all = params.map((p, i) => (from[i] ? valueOf(from[i], ({ path }) => its?.get(path)) : p));
+        return all.includes(undefined) ? [] : [{ sql, params: all }];
+      });
+    }
+  }
+  return [];
+}
 
 /** It finds more than is worth asking for nothing. */
 export const costly = (s: Search) => void (s.kind.misses = COSTLY);

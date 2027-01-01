@@ -178,6 +178,7 @@ export class Windows {
 
   /** `asked`: how many documents the database was asked for. */
   add(key: string, shape: Shape, params: unknown[], rows: { id: string; ct: number; doc: any }[], asked: number) {
+    if (asked === 0) return; // that says nothing
     const w = new Window(key, shape, params, [], null);
     for (const { id, ct, doc } of rows) w.entries.push(w.entry(id, ct, doc));
     const full = rows.length < asked ? w : new Window(key, shape, params, w.entries, w.entries[w.entries.length - 1]!);
@@ -199,7 +200,6 @@ export class Windows {
       if (ids) return ids;
     }
   }
-  has = (key: string) => this.all.has(key);
   /** A document is another now. `text`: its fields, or null if it's gone. `before`: those it had, if that's known. */
   change(table: string | null, id: string, ct: number, text: string | null, before: string | undefined) {
     if (!this.all.size) return;

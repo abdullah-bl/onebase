@@ -7,7 +7,7 @@ import { OnebaseClient } from "../../src/client/index";
 import { SERVERS, start, type Which } from "./servers";
 
 const CALLS = Number(process.env.CALLS ?? 3000), SEED = Number(process.env.SEED ?? 1);
-const NAMES = ["put", "put", "put", "put", "put", "pop", "move", "move", "last", "some", "give", "word", "open", "either", "none", "newest", "count", "count", "own", "both", "fail", "nested", "later", "look", "odd", "above", "above", "atLeast", "between", "under", "filled", "before", "text", "text", "rare", "since", "next", "recent", "due", "today", "beats", "beats", "beat", "beat", "beatsGone", "after", "after", "far", "whose", "made", "mine"];
+const NAMES = ["put", "put", "put", "put", "put", "pop", "move", "move", "last", "some", "give", "word", "open", "either", "none", "newest", "count", "count", "own", "both", "fail", "nested", "later", "look", "odd", "above", "above", "atLeast", "between", "under", "filled", "before", "text", "text", "rare", "since", "next", "recent", "due", "today", "beats", "beats", "beat", "beat", "beatsGone", "after", "after", "far", "whose", "made", "mine", "hashed", "hashed", "odds", "odds", "each", "each", "keyed", "many", "abreast", "more"];
 
 /** The same numbers for the same seed. */
 let state = SEED * 2654435761;

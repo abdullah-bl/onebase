@@ -353,7 +353,7 @@ onebase 0.4.0 learned to save many Postgres writes in one transaction, and for a
 Reads and SQLite are as fast as before. What does it:
 
 - **What the group needs is asked for at once** (`js/held.ts`): the documents of all waiting mutations, by the ids in their arguments, in one trip to the database. What they write is kept here until the end, and sent together.
-- **The engine runs a mutation in C, but only as a try** (`attempt` in `engines/call.c`). It reads what's here already and what those before it wrote. If it needs anything else, that's [asked for, and it begins again](#what-nobody-can-know-early). If it takes longer than 20 ms or does anything unusual, that was all for nothing: it has changed nothing, and runs again by onebase's own code, in its place in the queue.
+- **The engine runs a mutation in C, but only as a try** (`attempt` in `engines/call.c`). It reads what's here already and what those before it wrote. If it needs anything else, it [waits for that and goes on](#what-nobody-can-know-early). If it takes longer than 20 ms or does anything unusual, that was all for nothing: it has changed nothing, and runs again by onebase's own code, in its place in the queue.
 - **Searches are asked for early too** (`js/searches.ts`): each mutation's, going by what it asked for the last times, and [where the values came from](#values-that-a-mutation-finds-out-first). When one of the group writes a document that belongs in another's result, the result is put right here (`js/windows.ts`). Where the database's order isn't certain, as with texts, it's asked again.
 
 **Searches within bounds** (`gt`, `gte`, `lt`, `lte`) are asked for early like the others since January 1, 2027. Before, a mutation with one always ran by onebase's own code. Whether a document that was just written is within the bounds is decided here for numbers, creation times, and values of different kinds. For two texts only the database knows. If the write changed neither a field of the search nor one it's sorted by, the result stays as it was. Mutations a second that search for one value, then from there on, and change a document, with two cores, the median of three rounds by turns:
@@ -391,13 +391,16 @@ With eight clients it's 1.03 to 1.4 times as many as in onebase, but for the use
 
 #### What nobody can know early
 
-A mutation may compute what it asks for, as a hash, or go through a list and ask for something with each. Until January 1, 2027, the engine gave up at the first thing that wasn't here, and onebase's own code ran the mutation from the start. Now it asks for that one thing and begins again:
+A mutation may compute what it asks for, as a hash, or go through a list and ask for something with each. Until January 1, 2027, the engine gave up at the first thing that wasn't here, and onebase's own code ran the mutation from the start. Then it asked for that one thing and began again, up to four times. Now it waits where it is, and goes on with the answer:
 
-- **Up to four times.** After that onebase's own code runs it. Nothing of a try that stopped is kept.
+- **It waits like any function that awaits something.** The engine puts it aside with all it has done so far (`wait_for` in `engines/call.c`) and wakes it up when the answer is here (`resume`). That's safe, as mutations run one after another: nobody else writes meanwhile. Only one that's about to change a document that isn't here begins again.
 - **A list is asked for at once.** From the second document on, it's mostly clear which field the mutation asks with. So it asks for the rest of the list in the same trip (`restOf` in `js/searches.ts`).
 - **Also with something worked out from each.** What it asked with two of the documents shows how that's made: a text with numbers and words of theirs in it, also in small or capital letters, or a number that's always so much more. It counts only if it's right for both. A wrong guess costs a little time and never changes an answer.
-- **Mutations that wait find out together.** If a function mostly stops like that, up to 64 waiting ones run once only to see what's missing, and it's all asked for in one trip (`look` in `js/writes.ts`). Nothing of that is kept either. Then they run one after the other, each with what those before it wrote.
-- **Not where it doesn't pay.** A function that still stops too often goes straight to onebase's own code, and is tried again once in 1,024 calls.
+- **Mutations that wait find out together.** If a function mostly has to wait, up to 64 of them run side by side only to see what's missing: each up to where it waits, then one trip for all of them, then on to the next thing (`look` in `js/writes.ts`). Nothing of that is kept. Then they run one after the other, each with what those before it wrote. The server learns how often each function waits, so it doesn't do more of this than it needs to.
+- **No guessing where it's no use.** If nobody could tell 16 times in a row how a key is made, it's only tried now and then.
+- **Not after a write in the same table.** If a mutation writes in a table and then searches it, as "find or add" in a loop does, onebase's own code runs it.
+
+While they find out together, parts of several calls of a function run by turns. So a variable outside the function may change between two lines of it, as queries and actions always could. What a mutation saves comes from the run after that, which nobody interrupts.
 
 Measured as above, medians of five rounds by turns:
 
@@ -407,11 +410,11 @@ Measured as above, medians of five rounds by turns:
 | Something for each of six found | 1,627 | 791 | **1,891** | 2.64 | 3.94 | 3.61 |
 | The same for five, by a key made of a text and an id | **1,993** | 871 | 1,953 | 2.16 | 3.14 | 2.71 |
 | The same for five, by a key made of a number and an id | 1,553 | 897 | **1,867** | 2.96 | 3.98 | 3.46 |
-| The same for five, by a key that nobody can guess | **1,575** | 762 | 860 | 2.93 | 3.67 | 3.44 |
+| The same for five, by a key that nobody can guess | **1,795** | 1,150 | 1,675 | 3.08 | 3.83 | 3.69 |
 
-For the last row, both versions of this server ran three times next to each other: the difference between them is chance.
+The last row was measured anew, over nine rounds, when a mutation learned to wait. What's "before" there began again up to four times. The other rows stayed as they were, or got a little faster.
 
-**A list with something from each that can't be guessed is still slower,** as a hash of its text: about half of onebase's speed. There, one thing after another is missing, so onebase's own code runs it. Beginning again more often than now made it slower still, as each time costs more than it saves. With eight clients, lists are 0.6 to 1.1 times as many as in onebase, and a computed key 1.1 times. The kinds in the table before this one stayed as fast as they were, within about 2%.
+**Lists still gain the least.** With a key that nobody can guess, as a hash of an item's text, 64 clients get 0.93 times as many as in onebase. It was 0.64 in the same measurement before. With 24 clients it's about 0.8, and with eight 0.87, up from 0.7. Each of the five takes a trip to the database, and the engine is slower between two trips. A list that writes inside the loop, as "find or add", gets about half as many as in onebase with 24 clients. With eight clients, the other lists are 0.6 to 1.1 times as many as in onebase, and a computed key 1.1 times. The kinds in the table before this one stayed as fast as they were, within about 2%.
 
 A search for none at all, `take(0)`, could be remembered as "there's nothing" and make the next search for the same in that transaction come back empty. `compare/writes.ts` found that while this was made, and it's fixed. The mistake was older, but the comparisons never ran into it before.
 

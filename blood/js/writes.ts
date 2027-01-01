@@ -4,6 +4,7 @@
 import type { Ahead } from "../../src/engine/driver";
 import { Held } from "./held";
 import { native } from "./native";
+import { LOAD_DOCUMENT } from "../../src/engine/loaded-documents";
 import type { Asked, Found, Missing, Search } from "./searches";
 import { hooks, isConflict, isStale, PostgresError, Transaction, type Connection, type Pool } from "./postgres";
 import { beginTurn, later, setTimeout } from "./tasks";
@@ -52,14 +53,14 @@ export type Try = {
   /** What the engine has of it, new each time that it runs. */
   message: { over?: true };
   begin(): object;
-  /** The engine tries it now, and may ask this one for what was found. */
-  starts(held: Held): void;
+  /** The engine tries it now, and may ask this one for what was found. Returns what has to be called when it goes on. */
+  starts(held: Held): () => void;
   readonly ahead: Ahead | undefined;
   /** What it will probably ask for: see searches.ts. And what it did, with the ids of documents that were here. */
   readonly searches: Search[];
   searched(asked: Asked[], loaded?: string[], first?: (id: string) => Found | undefined): void;
-  /** Of its function: how often it mostly stops to ask for something, how clear it is that fewer would do, and whether the last one stopped too often. */
-  readonly looks: { rounds: number; enough: number; often: boolean };
+  /** Of its function: how often it mostly has to wait for something, and how clear it is that fewer would do. See look(). */
+  readonly looks: { rounds: number; enough: number };
   /** Not worth trying: only its searches are asked for early. */
   readonly known: boolean;
   /** Has onebase's own code run it. */
@@ -70,19 +71,26 @@ export type Try = {
   /** What it wrote, as in took(). */
   wrote: string;
 };
-/** One stops to ask for something, and begins anew, so often at most. Then onebase's own code runs it. */
+/**
+ * How it went: done; not at all; it went over a limit; or the engine's call, which waits for something. `asked`: what it has searched for so far.
+ * `here`: to be called before it goes on.
+ */
+type Ran = { how: boolean | "stopped" | object; asked: Asked[]; here: () => void };
+const drop = (ran: Ran | null) => void (ran && typeof ran.how === "object" && native.drop(ran.how));
+/** One that can't wait where it is begins anew so often at most. Then onebase's own code runs it. */
 const STOPS = 4;
-/** So many others find out first what they'll ask for, this often at most. */
+/** So many find out first what they'll ask for. */
 const LOOKING = 64;
-const ROUNDS = 3;
-/** After so many calls more that needed fewer rounds, there's one less. One that needed more takes away a few, and if that makes it so much less, there's another. */
+/** One waits for something so often at most. */
+const MOST_WAITS = 500;
+/** They wait so often at most while they do. */
+const ROUNDS = 32;
+/** After so many calls more that waited less, there's one less. One that waited more takes away a few, and if that makes it so much less, there's another. */
 const ENOUGH = 16;
 const TAKES = 4;
 const LACKING = -8;
+const NONE: Set<Write> = new Set();
 const SAVED: Outcome = { value: null };
-/** It's asked for the same again if there's too much of that to keep it here. */
-const nameOf = (all: Missing[]) => JSON.stringify(all[0]);
-const isSame = (before: string | undefined, now: Missing[]) => before === nameOf(now);
 /** Others get their turn after so long. */
 const TURN_MS = 5;
 
@@ -121,24 +129,26 @@ export class Writes {
     if (!this.busy) this.start();
   }
   /** Who waits for the one that the engine tries now. */
-  private trying: ((how: boolean | "stopped") => void) | null = null;
-  tried(done: boolean) {
-    this.trying?.(done);
+  private trying: ((how: Ran["how"]) => void) | null = null;
+  tried(how: boolean | object) {
+    this.trying?.(how);
   }
-  /** Has the engine run it with what's here. */
-  private async once(w: Write, held: Held): Promise<boolean | "stopped"> {
-    const call = w.try!;
+  /** Has the engine run it with what's here, or go on with it. */
+  private async once(w: Write, held: Held, on: Ran | null = null): Promise<Ran> {
+    const call = w.try!, ran = on ?? { how: false, asked: [], here: () => {} };
     beginTurn(w.context);
-    held.asked = [];
-    held.missed = null;
-    call.starts(held);
-    const over = new Promise<boolean | "stopped">((resolve) => (this.trying = resolve));
+    held.asked = ran.asked;
+    held.missed = [];
+    if (on) on.here();
+    else ran.here = call.starts(held);
+    const over = new Promise<Ran["how"]>((resolve) => (this.trying = resolve));
     this.running = { write: w, tx: { stop: (err: Error) => (this.tell(w, { err }), this.trying?.("stopped")) } };
-    const how = native.attempt(call.begin(), held.there, true) && (await over);
+    const began = on ? native.resume(on.how as object, held.there) : native.attempt(call.begin(), held.there, true);
+    ran.how = began && (await over);
     this.running = this.trying = null;
-    return how;
+    return ran;
   }
-  /** Asks for what some of them have stopped at. Returns whether `w` may go on. */
+  /** Asks for what some of them wait for, or have stopped at. Returns whether `w` may go on. */
   private async get(w: Write, held: Held, all: Missing[]): Promise<boolean> {
     this.running = { write: w, tx: { stop: (err: Error) => this.tell(w, { err }) } };
     try {
@@ -149,67 +159,92 @@ export class Writes {
     return !w.over;
   }
   /**
-   * Those that mostly stop to ask for something run once only to find out for what. So that's asked for together, and then they run one after the
-   * other, each with what the ones before it have done. Nothing of this is kept.
+   * Those that mostly have to wait for something run once only to find out for what, side by side. So that's asked for together, and then they run one
+   * after the other, each with what the ones before it have done. Nothing of this is kept. Those after `last` aren't for this transaction.
    */
-  private async look(first: Write, held: Held) {
-    let all = [first, ...this.queue.slice(0, Math.min(LOOKING, this.room) - 1)].filter((w) => !w.careful && w.try && !w.try.known && w.try.looks.rounds > 0);
-    const stopped = new Map<Write, string>(), until = native.now() + GROUP_MS;
+  private async look(first: Write, last: number, held: Held): Promise<Set<Write>> {
+    const all = [first, ...this.queue.slice(0, Math.min(LOOKING, this.room) - 1)].filter((w) => w.number <= last && !w.careful && w.try && !w.try.known && w.try.looks.rounds > 0);
+    if (all.length < 2) return NONE;
+    const until = native.now() + GROUP_MS;
     let turn = native.now() + TURN_MS;
-    for (let round = 0; round < ROUNDS && all.length; round++) {
-      const missing: Missing[] = [], next: Write[] = [];
-      for (const w of all) {
-        const { looks } = w.try!;
-        if (native.now() >= turn) {
-          await new Promise<void>((resolve) => later(resolve));
-          turn = native.now() + TURN_MS;
+    let left = all.map((w) => ({ w, ran: null as Ran | null, rounds: 0 }));
+    const found = new Set(all);
+    try {
+      while (left.length && native.now() < until) {
+        const missing: Missing[] = [], next: typeof left = [];
+        for (const one of left) {
+          if (native.now() >= turn) {
+            await new Promise<void>((resolve) => later(resolve));
+            turn = native.now() + TURN_MS;
+          }
+          if (one.w.over) {
+            drop(one.ran);
+            continue;
+          }
+          const { looks } = one.w.try!, { how } = (one.ran = await this.once(one.w, held, one.ran));
+          if (typeof how === "object") missing.push(...held.missing(how));
+          else {
+            one.ran = null;
+            const id = how ? undefined : native.missed();
+            if (id === undefined || held.there.has(id)) {
+              if (how === true && ++looks.enough >= ENOUGH) looks.rounds--, (looks.enough = 0);
+              continue;
+            }
+            missing.push({ sql: LOAD_DOCUMENT, params: [id] });
+          }
+          // That was the last, most likely: what comes after it would be done for nothing.
+          if (++one.rounds >= looks.rounds) drop(one.ran);
+          else next.push(one);
         }
-        if (w.over || round >= looks.rounds || native.now() >= until) continue;
-        const how = await this.once(w, held);
-        if (how === "stopped") continue;
-        if (how) {
-          if (++looks.enough >= ENOUGH) looks.rounds--, (looks.enough = 0);
-          continue;
-        }
-        const more = held.missing();
-        if (!more || isSame(stopped.get(w), more)) continue;
-        stopped.set(w, nameOf(more));
-        missing.push(...more);
-        next.push(w);
+        left = next;
+        if (missing.length) await this.get(first, held, missing);
       }
+    } finally {
+      for (const { ran } of left) drop(ran);
       native.dropped();
-      if (missing.length) await this.get(first, held, missing);
-      all = next;
+      held.asked = null;
     }
-    held.asked = null;
+    return found;
   }
   /** Has the engine run it. Returns whether that's all, or it's for onebase's own code. */
-  private async attempt(w: Write, held: Held): Promise<boolean> {
-    const call = w.try!;
-    let how = await this.once(w, held);
-    call.looks.often = false;
-    let before: string | undefined;
-    for (let stops = 1; how === false && stops <= STOPS; stops++) {
-      const missing = held.missing();
-      if (!missing || isSame(before, missing)) break;
-      before = nameOf(missing);
-      call.looks.often ||= call.looks.rounds === ROUNDS; // it has begun so often by now that onebase's own code would have been done
-      if ((call.looks.enough -= TAKES) <= LACKING) (call.looks.rounds = Math.min(ROUNDS, call.looks.rounds + 1)), (call.looks.enough = 0);
-      if (!(await this.get(w, held, missing))) return true;
-      how = await this.once(w, held);
+  private async attempt(w: Write, held: Held, looked: boolean): Promise<boolean> {
+    const call = w.try!, { looks } = call;
+    let ran = await this.once(w, held), waited = 0;
+    for (let stops = 0; ran.how !== true; ) {
+      if (ran.how === "stopped") return true;
+      let missing: Missing[];
+      if (ran.how) {
+        // One that never ends is for onebase's own code, which has limits for that.
+        if (++waited > MOST_WAITS) {
+          drop(ran);
+          break;
+        }
+        missing = held.missing(ran.how);
+      } else {
+        // It was about to change a document that isn't here, and can begin anew.
+        const id = native.missed();
+        if (id === undefined || stops++ >= STOPS || held.there.has(id)) break;
+        missing = [{ sql: LOAD_DOCUMENT, params: [id] }];
+      }
+      if (!(await this.get(w, held, missing))) {
+        drop(ran);
+        return true;
+      }
+      ran = await this.once(w, held, ran.how ? ran : null);
     }
-    if (how === "stopped") return true;
-    if (!before && !call.looks.rounds && call.looks.enough < 0) call.looks.enough++;
-    call.tried(how && !call.looks.often);
-    if (!how) return false;
-    const asked = held.asked!;
+    // One that nobody looked at only says whether it's worth it.
+    if (waited && (looked || !looks.rounds)) {
+      if ((looks.enough -= TAKES) <= LACKING) (looks.rounds = Math.min(ROUNDS, looks.rounds + 1)), (looks.enough = 0);
+    } else if (!waited && !looks.rounds && looks.enough < 0) looks.enough++;
+    call.tried(ran.how === true);
+    if (ran.how !== true) return false;
     const [wrote, ids, ...changes] = native.took();
     if (ids && w.ahead) {
       for (const id of ids) w.ahead.loaded(id);
       w.ahead.done();
     }
     call.wrote = wrote;
-    call.searched(asked, ids, held.first);
+    call.searched(ran.asked, ids, held.first);
     held.took(changes, hooks.notices(wrote, changes.length > 0 && changes.includes(JOB)), w.seconds);
     w.outcome = SAVED;
     this.done.push(w);
@@ -317,13 +352,14 @@ export class Writes {
 
   /** Runs writes in a transaction and saves it. If that didn't work, `on.broken` says why, and `done` has all that were in it. */
   private async fill(on: Connection) {
-    const until = native.now() + GROUP_MS;
+    let until = native.now() + GROUP_MS;
     let turn = native.now() + TURN_MS;
     let open = false;
     // The database shows a transaction everything as it was at its first statement. A write that comes after that may have been
     // called because of something that another server has saved since, so it has to wait for the next one.
     let last = 0;
     let held: Held | null = null;
+    let looked = NONE;
     while (!on.broken && this.queue.length && this.done.length < this.room && (held?.points ?? 0) < POINTS && (!open || (this.queue[0]!.number <= last && native.now() < until))) {
       const alone = !this.done.length;
       let searched: Try | null = null;
@@ -341,7 +377,8 @@ export class Writes {
           try {
             const searches = [w, ...this.queue.slice(0, this.room - 1)].flatMap((w) => (w.careful ? [] : (w.try?.searches ?? [])));
             await held.early(ids, searches, w.seconds);
-            await this.look(w, held);
+            looked = await this.look(w, last, held);
+            until = native.now() + GROUP_MS; // or some that it looked at would have to wait for the next one, which looks again
           } catch (err) {
             hooks.forget();
             on.broken ??= err as PostgresError; // nothing works in this transaction any more
@@ -353,7 +390,7 @@ export class Writes {
         if (w.over) continue; // while it was looked at
         let done = false;
         try {
-          done = !!held && !w.try.known && (await this.attempt(w, held));
+          done = !!held && !w.try.known && (await this.attempt(w, held, looked.has(w)));
         } catch (err) {
           on.broken ??= err as PostgresError;
           return void this.done.push(w);

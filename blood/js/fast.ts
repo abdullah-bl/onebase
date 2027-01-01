@@ -55,8 +55,8 @@ export type Host = {
   slow: Set<string>;
   /** Whether an action or HTTP route runs in this engine, and not on a thread of its own. */
   isHere(fn: object, scope: Scope): boolean;
-  /** The engine has run what it tried, or couldn't. */
-  tried(done: boolean): void;
+  /** The engine has run what it tried, or couldn't, or that waits for something. */
+  tried(how: boolean | object): void;
   /** The rest of this turn may take as long as such a call. Returns how long it had left, or null if there's no limit of one's own. */
   beginLimit(kind: "query" | "mutation"): number | null;
   /** Whether the query that runs now won't run again if it takes too long. */
@@ -853,7 +853,7 @@ function letEngine() {
     (asked: Asked, value: unknown, later: boolean) => (later ? asked.later(() => native.fulfil(asked.promise, value, false)) : asked.answer(value, false)),
     // Each in a turn of its own: if that goes over a limit, only what it does is lost.
     () => later(proceed),
-    (done: boolean) => host.tried(done),
+    (how: boolean | object) => host.tried(how),
     inStoredOrder,
     ({ scope }: Call, value: unknown) => host.done(scope!, value),
     (table: string) => trying!.db.query(table),
@@ -896,8 +896,6 @@ export function setUp(by: Host) {
 /** After so many more calls that the engine couldn't run than it could, a mutation isn't tried any more, but for one call in so many. */
 const MISSES = 8;
 const LOOK_AGAIN = 64;
-/** The same for one that the engine could run, but only after it had stopped too often: trying that takes longer. */
-const LOOK_RARELY = 1024;
 
 /** Whether somebody here wants to hear of every write. */
 const listens = () => runtime.commitListeners.some((l: any) => !l.idle?.());
@@ -916,31 +914,38 @@ function copyOf(value: any): any {
 
 const searches = new Searches();
 export const forgetSearches = () => searches.forget();
-/** With what the engine's mutation searches: only what's here already. */
+/** With what the engine's mutation searches: what's here already, or it waits for it. */
 let trying: { db: any } | null = null;
-function searchHere(k: Known, held: Held) {
+/** Returns what to call when it goes on after others were tried. */
+function searchHere(k: Known, held: Held): () => void {
   const mine: { db: any } = { db: null };
   trying = mine;
-  const all = (sql: string, params: unknown[] = []): Row[] => {
+  /** `again`: it has been asked for, and has to be here. */
+  const all = (sql: string, params: unknown[] = [], again = false): Row[] | Promise<Row[]> => {
     if (trying !== mine) throw alreadyFinished();
     const search = searchOf(sql, params);
     if (!search) return native.leave();
-    const note = held.note(sql, params);
     if (native.wrote(search.shape.table)) return native.leave();
     const rows = held.answer(sql, params);
-    if (!rows) return (held.missed = { sql, params }), native.leave();
+    if (!rows && again) return native.leave();
+    if (!rows) return held.missed.push({ sql, params }), native.pause().then(() => all(sql, params, true));
+    const note = held.note(sql, params);
     if (note) {
       note.after = native.loads();
       note.found = rows;
     }
     return rows;
   };
-  const tx: Exec = { all: async (sql, params) => all(sql, params), get: async (sql, params) => all(sql, params)[0] ?? null, run: async () => native.leave() };
+  const tx: Exec = { all: async (sql, params) => all(sql, params), get: async (sql, params) => {
+    const rows = all(sql, params);
+    return (rows instanceof Promise ? await rows : rows)[0] ?? null;
+  }, run: async () => native.leave() };
   Object.defineProperty(mine, "db", { configurable: true, get() {
     const db = runtime.newDb(tx, { budget: Object.create(k.budget!) });
     Object.defineProperty(mine, "db", { value: db });
     return db;
   } });
+  return () => void (trying = mine);
 }
 
 /** A client's mutation, for writes.ts. null: only onebase's own code can run it. `whole` has it do so. */
@@ -950,7 +955,7 @@ export function mutationToTry(name: string, call: Call, whole: () => Promise<unk
   if (!k) return null;
   k.misses ??= 0;
   const args = call.args, user = call.who, early = searches.for(name, args, user);
-  const known = k.misses >= MISSES && k.misses++ % (k.looks?.often ? LOOK_RARELY : LOOK_AGAIN) > 0;
+  const known = k.misses >= MISSES && k.misses++ % LOOK_AGAIN > 0;
   if (known && !early.length) return null;
   const at = now(), start = native.now(), scope = call.scope!;
   const { id, who, from } = call;
@@ -963,7 +968,7 @@ export function mutationToTry(name: string, call: Call, whole: () => Promise<unk
     ahead: runtime.readAhead.for(name, args),
     searches: early,
     searched: (asked, loaded, first) => (early.length || asked.length || loaded?.length) && searches.learn(name, args, user, early, asked, loaded, first),
-    looks: k.looks ??= { rounds: 0, enough: 0, often: false },
+    looks: k.looks ??= { rounds: 0, enough: 0 },
     known,
     starts: (held) => searchHere(k, held),
     whole,

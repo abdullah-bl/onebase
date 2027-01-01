@@ -1,9 +1,10 @@
 #!/bin/sh
-# Compiles ICU, for what depends on the language, to vendor/lib/libicu.a: once, it takes the longest and nothing here changes it.
+# Compiles ICU, for what depends on the language, to vendor/lib/libicu.a: once, as it takes the
+# longest. Only the file that engines/icu.patch corrects is compiled each time.
 # And the JavaScript engine and SQLite to vendor/lib/libengine.a. package.blood links both. The engine first with counters in
 # them, to run an app and see which paths matter, then for real: every call takes 10 to 20% less than with -O3 alone.
-# Run it once, and again when quickjs.c, hot.c, call.c, web.c, intl.c, src/hot.blood, a patch or vendor/ has changed. Needs clang and its
-# llvm-profdata, patch, bun and blood.
+# Run it once, and again when one of the C files here, src/hot.blood, src/temporal.blood, a patch or vendor/ has changed. Needs clang
+# and its llvm-profdata, patch, bun and blood.
 set -e
 cd "$(dirname "$0")/.."
 work=$(mktemp -d)
@@ -40,6 +41,13 @@ if [ ! -f vendor/lib/libicu.a ]; then
     printf 'SAVE\nEND\n'; } | ar -M
   mv "$work/libicu.a" vendor/lib/libicu.a
 fi
+patch -s -F0 -o "$work/chnsecal.cpp" "$icu/i18n/chnsecal.cpp" engines/icu.patch || {
+  echo "engines/icu.patch doesn't fit vendor/icu, which must be ICU 79.1." >&2
+  exit 1
+}
+clang++ -std=c++17 -w -O2 -fPIC -ffunction-sections -fdata-sections -DU_I18N_IMPLEMENTATION -DU_STATIC_IMPLEMENTATION \
+  -DU_CHARSET_IS_UTF8=1 -I"$icu/common" -I"$icu/i18n" -c "$work/chnsecal.cpp" -o "$work/i18n-chnsecal.o"
+ar r vendor/lib/libicu.a "$work/i18n-chnsecal.o"
 # No fuzz: made for another version of QuickJS, the changes could end up in the wrong place.
 patch -s -F0 -o "$work/quickjs-amalgam.c" vendor/quickjs-amalgam.c engines/quickjs.patch || {
   echo "engines/quickjs.patch doesn't fit vendor/quickjs-amalgam.c, which must be the one of QuickJS 0.19.0." >&2
@@ -51,7 +59,7 @@ patch -s -F0 -o "$work/sqlite3.c" vendor/sqlite3.c engines/sqlite.patch || {
 }
 # What the engine calls in hot.blood, for the program that counts. The server has its own copy, from the same file.
 mkdir "$work/hot"
-cp src/hot.blood src/sqlite.blood "$work/hot/"
+cp src/hot.blood src/sqlite.blood src/temporal.blood "$work/hot/"
 cat > "$work/hot/package.blood" << 'END'
 Package {
     name: "onebase_hot"

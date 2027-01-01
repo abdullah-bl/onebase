@@ -2,6 +2,7 @@
 // this is what ECMA-402 says about the options and the results. The errors are worded as Bun's.
 
 import { native } from "./native";
+import type { Held } from "./temporal";
 
 const icu = native.icu;
 type Options = Record<string, any>;
@@ -625,7 +626,7 @@ let zones: Map<string, string> | undefined;
 function zoneNames() {
   if (!zones) {
     zones = new Map();
-    for (const name of icu.values(3, "")) if (!NOT_ZONES.test(name)) zones.set(name.toLowerCase(), name);
+    icu.values(3, "").forEach((name) => NOT_ZONES.test(name) || zones!.set(name.toLowerCase(), name));
   }
   return zones;
 }
@@ -666,9 +667,22 @@ const generator = (tag: string) => patternsOf.get(tag, () => icu.patterns(tag));
 
 type DateRecord = {
   locale: string; tag: string; ca: string; nu: string; zone: string; pattern: string; cycle?: string; shown: Options; dateStyle?: string; timeStyle?: string; one?: object; two?: object;
+  /** The date and the time that were asked for, or nothing if nobody did; what ICU writes patterns with; and this for Temporal's objects. */
+  said?: Options; hour: string; also: Options; patterns: () => object; plain?: Record<string, DateRecord>;
 };
-/** `required` and `defaults`: which of its parts somebody has to ask for, and what's there if nobody does. */
-function dateRecord(locales: any, options: any, required: "any" | "date" | "time", defaults: "date" | "time" | "all"): DateRecord {
+const DATE_PARTS = ["weekday", "year", "month", "day"], TIME_PARTS = ["dayPeriod", "hour", "minute", "second", "fraction"];
+/** What ICU makes a pattern of. `hour`: the letter for hours. */
+function skeletonOf(f: Options, hour: string): string {
+  let skeleton = "";
+  for (const name of ["weekday", "era", "year", "month", "day"]) if (f[name]) skeleton += LETTERS[name]![f[name]];
+  if (f.hour) skeleton += f.hour === "2-digit" ? hour + hour : hour;
+  for (const name of ["dayPeriod", "minute", "second"]) if (f[name]) skeleton += LETTERS[name]![f[name]];
+  if (f.fraction) skeleton += "S".repeat(f.fraction);
+  if (f.timeZoneName) skeleton += ZONE_NAMES[f.timeZoneName];
+  return skeleton;
+}
+/** `required` and `defaults`: which of its parts somebody has to ask for, and what's there if nobody does. `own`: a ZonedDateTime's zone. */
+function dateRecord(locales: any, options: any, required: "any" | "date" | "time", defaults: "date" | "time" | "all", own?: string): DateRecord {
   const tags = requested(locales), o = coerced(options);
   matcher(o);
   const ca = typed(o, "calendar"), nu = typed(o, "numberingSystem", "numbering system");
@@ -677,7 +691,9 @@ function dateRecord(locales: any, options: any, required: "any" | "date" | "time
   if (twelve !== undefined) hc = null;
   const at = resolve(languages(), tags, { ca: ca && asTag("ca", ca.toLowerCase()), hc, nu }, { ca: calendar, hc: (_data, value) => (value === undefined ? null : CYCLES.includes(value as any)), nu: numbering });
   at.ca = UNCLEAR[at.ca] ?? at.ca;
-  const zone = zoneFrom(o.timeZone);
+  const asked = o.timeZone;
+  if (own !== undefined && asked !== undefined) throw new TypeError("ZonedDateTime.toLocaleString does not accept a timeZone option; the ZonedDateTime's time zone is used");
+  const zone = own ?? zoneFrom(asked);
   const f: Options = {
     weekday: plainly(o, "weekday", WIDTHS), era: plainly(o, "era", WIDTHS), year: plainly(o, "year", COUNTS), month: plainly(o, "month", [...COUNTS, ...WIDTHS]), day: plainly(o, "day", COUNTS),
     dayPeriod: plainly(o, "dayPeriod", WIDTHS), hour: plainly(o, "hour", COUNTS), minute: plainly(o, "minute", COUNTS), second: plainly(o, "second", COUNTS),
@@ -688,7 +704,8 @@ function dateRecord(locales: any, options: any, required: "any" | "date" | "time
   const tag = `${at.data}-u-ca-${at.ca}-nu-${at.nu}`;
   // Only if somebody named the calendar: ICU writes "AP 1405" for one that's named, and "1405" where it's the usual one.
   const patterns = () => generator(ca || extension(at.locale)[1].ca ? tag : `${at.data}-u-nu-${at.nu}`);
-  let pattern: string;
+  let pattern: string, hour = "j";
+  const said = [...DATE_PARTS, ...TIME_PARTS].some((name) => f[name] !== undefined) ? { ...f } : undefined, also = { era: f.era, timeZoneName: f.timeZoneName };
   if (dateStyle || timeStyle) {
     if (Object.values(f).some((v) => v !== undefined)) throw new TypeError("dateStyle and timeStyle may not be used with other DateTimeFormat options");
     if (required === "date" && timeStyle) throw new TypeError("timeStyle is specified while formatting date is requested");
@@ -703,18 +720,14 @@ function dateRecord(locales: any, options: any, required: "any" | "date" | "time
     }
   } else {
     let missing = true;
-    if (required !== "time" && [f.weekday, f.year, f.month, f.day].some((v) => v !== undefined)) missing = false;
-    if (required !== "date" && [f.dayPeriod, f.hour, f.minute, f.second, f.fraction].some((v) => v !== undefined)) missing = false;
+    if (required !== "time" && DATE_PARTS.some((name) => f[name] !== undefined)) missing = false;
+    if (required !== "date" && TIME_PARTS.some((name) => f[name] !== undefined)) missing = false;
     if (missing && defaults !== "time") f.year = f.month = f.day = "numeric";
     if (missing && defaults !== "date") f.hour = f.minute = f.second = "numeric";
-    const cycle = at.hc as string | null, hour = cycle ? (cycle < "h2" ? "h" : "H") : twelve === undefined ? "j" : twelve ? "h" : "H";
-    let skeleton = "";
-    for (const name of ["weekday", "era", "year", "month", "day"]) if (f[name]) skeleton += LETTERS[name]![f[name]];
-    if (f.hour) skeleton += f.hour === "2-digit" ? hour + hour : hour;
-    for (const name of ["dayPeriod", "minute", "second"]) if (f[name]) skeleton += LETTERS[name]![f[name]];
-    if (f.fraction) skeleton += "S".repeat(f.fraction);
-    if (f.timeZoneName) skeleton += ZONE_NAMES[f.timeZoneName];
-    pattern = icu.pattern(patterns(), skeleton);
+    if (missing && own !== undefined) f.timeZoneName ??= "short";
+    const cycle = at.hc as string | null;
+    if (cycle || twelve !== undefined) hour = (cycle ? cycle < "h2" : twelve) ? "h" : "H";
+    pattern = icu.pattern(patterns(), skeletonOf(f, hour));
     if (f.hour && cycle) pattern = withHour(pattern, cycle);
   }
   const shown: Options = Object.create(null);
@@ -735,7 +748,7 @@ function dateRecord(locales: any, options: any, required: "any" | "date" | "time
     else if (letter === "S") shown.fractionalSecondDigits = n;
     else if ("zOv".includes(letter)) shown.timeZoneName = Object.keys(ZONE_NAMES).find((name) => ZONE_NAMES[name] === (n < 4 ? letter : letter.repeat(4)));
   }
-  return { locale: at.locale, tag, ca: at.ca, nu: at.nu, zone, pattern, ...(cycle && { cycle }), shown: dateStyle || timeStyle ? {} : shown, dateStyle, timeStyle };
+  return { locale: at.locale, tag, ca: at.ca, nu: at.nu, zone, pattern, ...(cycle && { cycle }), shown: dateStyle || timeStyle ? {} : shown, dateStyle, timeStyle, said, hour: at.hc ? `${hour}${at.hc}` : hour, also, patterns };
 }
 const dateFor = (kind: string, locales: any, options: any, required: "any" | "date" | "time", defaults: "date" | "time" | "all"): DateRecord =>
   same(kind, locales, options, () => dateRecord(locales, options, required, defaults));
@@ -774,9 +787,89 @@ function bothMonths(all: [string, ...number[]]): [string, ...number[]] {
 }
 const MONTH = 2, MONTH_ALONE = 26;
 
+// Which letters of a pattern each of Temporal's classes can fill, and what's shown if nobody asks for anything.
+const NUMERIC = "numeric", DAY_LETTERS = "GyMLEecd", CLOCK_LETTERS = "BbahHkKmsS";
+const PLAIN: Record<string, { parts: string[]; letters: string; usual: Options }> = {
+  PlainDate: { parts: DATE_PARTS, letters: DAY_LETTERS, usual: { year: NUMERIC, month: NUMERIC, day: NUMERIC } },
+  PlainYearMonth: { parts: ["year", "month"], letters: "GyML", usual: { year: NUMERIC, month: NUMERIC } },
+  PlainMonthDay: { parts: ["month", "day"], letters: "MLd", usual: { month: NUMERIC, day: NUMERIC } },
+  PlainTime: { parts: TIME_PARTS, letters: CLOCK_LETTERS, usual: { hour: NUMERIC, minute: NUMERIC, second: NUMERIC } },
+  PlainDateTime: { parts: [...DATE_PARTS, ...TIME_PARTS], letters: DAY_LETTERS + CLOCK_LETTERS, usual: { year: NUMERIC, month: NUMERIC, day: NUMERIC, hour: NUMERIC, minute: NUMERIC, second: NUMERIC } },
+};
+PLAIN.Instant = { ...PLAIN.PlainDateTime!, letters: `${PLAIN.PlainDateTime!.letters}zOv` };
+/** The same formatter for one of Temporal's objects: only with what that has, and as it is, in no zone. */
+function plainFor(r: DateRecord, { kind, cal }: Held): DateRecord {
+  if (kind === "ZonedDateTime") throw new TypeError("Temporal.ZonedDateTime is not supported in Intl.DateTimeFormat; use toLocaleString() or convert to PlainDateTime first");
+  const ca = shownTemporal.calendarName(cal), month = kind === "PlainYearMonth" || kind === "PlainMonthDay";
+  if (kind !== "Instant" && kind !== "PlainTime" && ca !== r.ca && (month || ca !== "iso8601")) throw new RangeError("Temporal object's calendar does not match DateTimeFormat calendar");
+  return ((r.plain ??= {})[kind] ??= plainRecord(r, kind));
+}
+function plainRecord(r: DateRecord, kind: string): DateRecord {
+  const { parts, letters: fits, usual } = PLAIN[kind]!, exact = kind === "Instant";
+  let pattern = "";
+  if (r.dateStyle || r.timeStyle) {
+    if (exact) return r;
+    if ([...letters(r.pattern)].every(([letter]) => fits.includes(letter))) return { ...r, zone: "UTC", one: undefined, two: undefined, plain: undefined };
+    const skeleton = icu.skeleton(r.pattern).replace(/[A-Za-z]/g, (letter) => (fits.includes(letter) ? letter : ""));
+    if (skeleton) pattern = icu.pattern(r.patterns(), skeleton);
+  } else {
+    if (exact && r.said) return r;
+    const f: Options = {};
+    for (const name of parts) f[name] = r.said ? r.said[name] : usual[name];
+    if (Object.values(f).some((v) => v !== undefined)) {
+      if (fits.includes("G")) f.era = r.also.era;
+      if (exact) f.timeZoneName = r.also.timeZoneName;
+      pattern = icu.pattern(r.patterns(), skeletonOf(f, r.hour[0]!));
+    }
+  }
+  if (!pattern) throw new TypeError("DateTimeFormat has no fields applicable to this Temporal type");
+  const cycle = r.cycle ?? (r.hour.length > 1 ? r.hour.slice(1) : undefined), hours = [...letters(pattern)].some(([letter]) => "hHkK".includes(letter));
+  if (hours && cycle) pattern = withHour(pattern, cycle);
+  const { one: _one, two: _two, plain: _plain, cycle: _cycle, ...same } = r;
+  return { ...same, pattern, zone: exact ? r.zone : "UTC", ...(hours && cycle && { cycle }) };
+}
+const plainTime = (h: Held) => h.day * 86_400_000 + Math.floor(h.ns / 1_000_000);
+
+/** What js/temporal.ts needs of this, and for what this asks there. */
+export const shownTemporal = {
+  heldBy: (_value: unknown): Held | undefined => undefined,
+  calendarName: (_cal: number): string => "iso8601",
+  hostZone,
+  icuZone,
+  /** As the list has it, whichever letters are large in `name`. */
+  zoneName: (name: string): string | undefined => zoneNames().get(name.toLowerCase()),
+  /** The same for all names of a place. */
+  canonicalZone(name: string): string {
+    const as = CITIES[name] ?? icu.zone(name) ?? name;
+    return /^(?:Etc\/)?(?:UTC|UCT|GMT|GMT0|Greenwich|Zulu|Universal)$/.test(as) ? "UTC" : as;
+  },
+  /** toLocaleString() */
+  date(h: Held, locales: any, options: any): string {
+    if (h.kind === "ZonedDateTime") {
+      const r = same(`z${h.zone.name} `, locales, options, () => dateRecord(locales, options, "any", "all", h.zone.name)), ca = shownTemporal.calendarName(h.cal);
+      if (ca !== "iso8601" && ca !== r.ca) throw new RangeError("ZonedDateTime calendar does not match locale calendar");
+      return formatDate(r, plainTime(h));
+    }
+    const required = h.kind === "PlainTime" ? "time" : h.kind === "Instant" || h.kind === "PlainDateTime" ? "any" : "date";
+    return formatDate(plainFor(dateFor({ time: "dt", any: "da", date: "dd" }[required], locales, options, required, required === "any" ? "all" : required), h), plainTime(h));
+  },
+  duration(all: number[], locales: any, options: any): string {
+    return durationParts(durationFormat(locales, options), all).map((p) => p.value).join("");
+  },
+};
+
 function between(r: DateRecord, from: any, to: any, method: string): Part[] {
   if (from === undefined || to === undefined) throw new TypeError("startDate or endDate is undefined");
-  const a = timeOf(+from, method), b = timeOf(+to, method);
+  let x = shownTemporal.heldBy(from), y = shownTemporal.heldBy(to), a: number, b: number;
+  if (x?.kind === "Duration") x = undefined;
+  if (y?.kind === "Duration") y = undefined;
+  if (!x) from = +from;
+  if (!y) to = +to;
+  if (x || y) {
+    if (x?.kind !== y?.kind) throw new TypeError("formatRange requires both arguments to be the same Temporal type");
+    r = plainFor(r, x!), plainFor(r, y!);
+    a = plainTime(x!), b = plainTime(y!);
+  } else (a = timeOf(from, method)), (b = timeOf(to, method));
   if (!r.two) {
     let skeleton = icu.skeleton(r.pattern);
     if (r.cycle) skeleton = skeleton.replace(/[hHkK]/g, r.cycle < "h2" ? "h" : r.cycle === "h24" ? "k" : "H");
@@ -788,10 +881,15 @@ function between(r: DateRecord, from: any, to: any, method: string): Part[] {
   return dateParts(all);
 }
 
+function shownAt<T>(r: DateRecord, date: any, method: string, show: (r: DateRecord, ms: number) => T): T {
+  const h = shownTemporal.heldBy(date);
+  return h && h.kind !== "Duration" ? show(plainFor(r, h), plainTime(h)) : show(r, timeOf(date, method));
+}
+
 const DateTimeFormat = define("DateTimeFormat", 0, (locales?: any, options?: any) => dateFor("d", locales, options, "any", "date"), {
   get format() {
     const slot = its("DateTimeFormat", "format", this);
-    return (slot.bound ??= anonymous(icu.formatter(dateHandle(slot.r), (date) => formatDate(slot.r, timeOf(date, "format")))));
+    return (slot.bound ??= anonymous(icu.formatter(dateHandle(slot.r), (date) => shownAt(slot.r, date, "format", formatDate))));
   },
   formatRange(from: any, to: any) {
     return between(its("DateTimeFormat", "formatRange", this).r, from, to, "formatRange").map((p) => p.value).join("");
@@ -801,7 +899,7 @@ const DateTimeFormat = define("DateTimeFormat", 0, (locales?: any, options?: any
   },
   formatToParts(date?: any) {
     const { r } = its("DateTimeFormat", "formatToParts", this);
-    return dateParts(pieces(icu.formatDate(dateHandle(r), timeOf(date, "formatToParts"), true))).map(({ type, value }) => ({ type, value }));
+    return dateParts(pieces(shownAt(r, date, "formatToParts", (r, ms) => icu.formatDate(dateHandle(r), ms, true)))).map(({ type, value }) => ({ type, value }));
   },
   resolvedOptions() {
     const { r } = its("DateTimeFormat", "resolvedOptions", this) as { r: DateRecord };
@@ -1042,7 +1140,7 @@ Object.defineProperty(segmentIterator, Symbol.toStringTag, { value: "Segmenter S
 
 const TIMES = ["years", "months", "weeks", "days", "hours", "minutes", "seconds", "milliseconds", "microseconds", "nanoseconds"];
 type DurationRecord = { locale: string; tag: string; nu: string; style: string; units: { name: string; style: string; display: string }[]; digits?: number };
-const DurationFormat = define("DurationFormat", 0, (locales?: any, options?: any): DurationRecord =>
+const durationFormat = (locales?: any, options?: any): DurationRecord =>
   same("u", locales, options, () => {
     const tags = requested(locales), o = strict(options);
     matcher(o);
@@ -1074,7 +1172,8 @@ const DurationFormat = define("DurationFormat", 0, (locales?: any, options?: any
     });
     const digits = whole(o.fractionalDigits, "fractionalDigits", 0, 9);
     return { locale: at.locale, tag: `${at.data}-u-nu-${at.nu}`, nu: at.nu, style: base, units, ...(digits !== undefined && { digits }) };
-  }), {
+  });
+const DurationFormat = define("DurationFormat", 0, durationFormat, {
   format(duration: any) {
     const { r } = its("DurationFormat", "format", this);
     return durationParts(r, durationFrom(duration, "format")).map((p) => p.value).join("");
@@ -1095,28 +1194,17 @@ const DurationFormat = define("DurationFormat", 0, (locales?: any, options?: any
   },
 }, languages);
 
-const WRITTEN = (() => {
-  const part = (letter: string, more = "") => `(?:(\\d+)${more}${letter})?`, small = "(?:[.,](\\d{1,9}))?";
-  return new RegExp(`^([+-]?)P(?=.)${part("Y")}${part("M")}${part("W")}${part("D")}(?:T(?=.)${part("H", small)}${part("M", small)}${part("S", small)})?$`, "i");
-})();
-/** "P1DT2H30M": a day and two and a half hours. Only the last number can have a point. */
-function durationIn(text: string): number[] {
-  const found = WRITTEN.exec(text), all = new Array<number>(10).fill(0);
-  if (!found) throw new RangeError(`'${text}' is not a valid Duration string`);
-  for (let i = 0; i < 4; i++) all[i] = Number(found[i + 2] ?? 0);
-  const clock = [found[6], found[8], found[10]], after = [found[7], found[9], found[11]], pointed = after.findIndex((n) => n !== undefined);
-  if (pointed >= 0 && clock.slice(pointed + 1).some((n) => n !== undefined)) throw new RangeError(`'${text}' is not a valid Duration string`);
-  for (let i = 0; i < 3; i++) all[i + 4] = Number(clock[i] ?? 0);
-  if (pointed >= 0) {
-    let rest = Number(after[pointed]!.padEnd(9, "0")) * [3600, 60, 1][pointed]!;
-    for (const [i, size] of [60e9, 1e9, 1e6, 1e3, 1].entries()) (all[i + 5]! += Math.floor(rest / size)), (rest %= size);
-  }
-  return found[1] === "-" ? all.map((n) => -n + 0) : all;
-}
 /** ToDurationRecord(): the ten numbers. */
 function durationFrom(value: any, method: string): number[] {
-  const all = typeof value === "string" ? durationIn(value) : durationOf(value, method), sign = Math.sign(all.find((n) => n) ?? 0);
-  if (all.some((n) => n && Math.sign(n) !== sign) || all.slice(0, 3).some((n) => Math.abs(n) >= 2 ** 32) || !fits(all)) throw new RangeError("Temporal.Duration properties must be finite and of consistent sign");
+  const h = shownTemporal.heldBy(value);
+  if (h?.kind === "Duration") return h.all;
+  let all: number[];
+  if (typeof value === "string") {
+    const wrong = native.temporal(22, value);
+    if (wrong && wrong !== -4) throw new RangeError(`'${value}' is not a valid Duration string`);
+    all = wrong ? [NaN] : [...native.registers.subarray(0, 10)];
+  } else all = durationOf(value, method);
+  if (native.temporal(8, all)) throw new RangeError("Temporal.Duration properties must be finite and of consistent sign");
   return all;
 }
 function durationOf(value: any, method: string): number[] {
@@ -1138,10 +1226,6 @@ const nanoseconds = (all: number[], from: number) => {
   let n = 0n;
   for (const [i, unit] of [86_400_000_000_000n, 3_600_000_000_000n, 60_000_000_000n, 1_000_000_000n, 1_000_000n, 1000n, 1n].entries()) if (i + 3 >= from) n += BigInt(all[i + 3]!) * unit;
   return n;
-};
-const fits = (all: number[]) => {
-  const n = nanoseconds(all, 3), most = 2n ** 53n * 1_000_000_000n;
-  return n < most && n > -most;
 };
 
 const separators = new Kept<string>(100);

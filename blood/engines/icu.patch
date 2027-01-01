@@ -1,0 +1,63 @@
+What onebase corrects in ICU 79.1, as Bun does. engines/build.sh applies it to a copy.
+- Eight new moons and three leap months of the Chinese calendar between 1900 and 2100 were on the wrong day. New Year 2027 is on February 6.
+--- a/source/i18n/chnsecal.cpp
++++ b/source/i18n/chnsecal.cpp
+@@ -647,7 +647,7 @@
+  * @return days after January 1, 1970 0:00 Asia/Shanghai of the nearest
+  * new moon after or before <code>days</code>
+  */
+-int32_t newMoonNear(const TimeZone* timeZone, double days, UBool after, UErrorCode& status) {
++int32_t calculatedNewMoonNear(const TimeZone* timeZone, double days, UBool after, UErrorCode& status) {
+     if (U_FAILURE(status)) {
+         return 0;
+     }
+@@ -662,6 +662,35 @@
+               status));
+ }
+ 
++// onebase: the calculation is a few minutes off, and of a new moon or a solar term that near to midnight it has the wrong day.
++// These are the ones in China between 1900 and 2100, after 1970-01-01: the day that is calculated, and the right one.
++const int32_t MISPLACED_MOONS[][2] = {
++    {-5810, -5811}, {-5426, -5427}, {10609, 10608}, {15570, 15569}, {17842, 17843}, {20856, 20855}, {21947, 21948}, {36596, 36595},
++};
++// New moons before whose day the sun hasn't reached the term that is calculated.
++const int32_t EARLY_TERMS[] = {-19248, -17328, 6444};
++
++int32_t newMoonNear(const TimeZone* timeZone, double days, UBool after, UErrorCode& status) {
++    if (timeZone->getRawOffset() != CHINA_OFFSET) {
++        return calculatedNewMoonNear(timeZone, days, after, status);
++    }
++    for (const auto& [calculated, right] : MISPLACED_MOONS) {
++        if (after ? calculated < days && days <= right : right < days && days <= calculated) {
++            return right;
++        }
++    }
++    int32_t moon = calculatedNewMoonNear(timeZone, days, after, status);
++    for (const auto& [calculated, right] : MISPLACED_MOONS) {
++        if (moon == calculated) {
++            if (after ? right >= days : right < days) {
++                return right;
++            }
++            return calculatedNewMoonNear(timeZone, after ? moon + SYNODIC_GAP : moon - SYNODIC_GAP, after, status);
++        }
++    }
++    return moon;
++}
++
+ /**
+  * Return the nearest integer number of synodic months between
+  * two dates.
+@@ -695,6 +724,13 @@
+     if (U_FAILURE(status)) {
+         return 0;
+     }
++    if (timeZone->getRawOffset() == CHINA_OFFSET) {
++        for (int32_t early : EARLY_TERMS) {
++            if (days == early) {
++                term--;
++            }
++        }
++    }
+     if (term < 1) {
+         term += 12;
+     }

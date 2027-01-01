@@ -104,7 +104,6 @@ Your functions run in an engine **without a compiler**.
 - **Functions that compute** are slower: 2 to 6 times if they work with objects and text, 10 to 40 times if they only calculate. An app like that is better off with today's server.
 - **A single client writing to Postgres** waits a little longer than with today's server: about 2.2 ms instead of 1.9 for an insert.
 - **MySQL, libSQL and Turso** stay with today's server.
-- **`Temporal`** is missing.
 - **Up to onebase 0.4.2, don't run it beside another server on one Postgres database.** When both change the same document, a mutation that catches an error of another one can be saved twice, and live queries can show an old result. That's fixed in 0.4.3.
 - **It only runs on Linux,** with glibc 2.34 or newer (Debian 12, Ubuntu 22.04 or later). Alpine won't do.
 - **Cryptography in Blood is unaudited.** So passwords, signatures and encryption are left to libraries people trust, and HTTPS to a proxy in front.

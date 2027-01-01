@@ -1,0 +1,1652 @@
+/// JavaScript's Temporal: dates, times, zones, calendars and durations. js/temporal.ts has the classes, reads what an app passes and
+/// words the errors; everything that is calculated, read from a text or written as one is here. Only what changes from year to year
+/// comes from elsewhere: ICU knows when clocks change, and when a year begins in calendars that follow the moon or a table.
+///
+/// The names are the standard's where it has one: https://tc39.es/proposal-temporal/
+namespace onebase.temporal
+
+pub shareable extern service Places {
+    /// How far a zone's clocks are from UTC, in ms. `zone`: one that the engine has opened.
+    fn offset(e: onebase.hot.Engine, zone: i32, ms: f64) -> i32 = "ob_temporal_offset"
+    /// When they change next after `ms`, or last before it. NaN: never.
+    fn change(e: onebase.hot.Engine, zone: i32, ms: f64, after: i32) -> f64 = "ob_temporal_change"
+    /// A year as ICU has it: its first day, how many months it has, which of them is the leap month, and how long each is. 0: it can't say.
+    fn year(e: onebase.hot.Engine, calendar: i32, year: i32, mut out: [i32]) -> i32 = "ob_temporal_year"
+}
+
+// ---------- What can go wrong ----------
+
+/// js/temporal.ts says it in words.
+pub struct Wrong { pub code: i32 }
+
+const DATE_RANGE: i32 = 1
+const DATETIME_RANGE: i32 = 2
+const INSTANT_RANGE: i32 = 3
+const DURATION_RANGE: i32 = 4
+const NO_MONTH: i32 = 5
+const NO_DAY: i32 = 6
+const NO_CODE: i32 = 7
+const NO_CODE_IN_YEAR: i32 = 8
+const MONTH_IS_NOT_CODE: i32 = 9
+const NO_ERA: i32 = 10
+const YEAR_IS_NOT_ERA: i32 = 11
+const TEXT: i32 = 12
+const TWICE: i32 = 13
+const SKIPPED: i32 = 14
+const WRONG_OFFSET: i32 = 15
+const SKIPPED_DAY: i32 = 16
+const NO_START: i32 = 17
+const MONTH_RANGE: i32 = 18
+
+// ---------- A point in time, or how long something takes ----------
+
+/// In ns. 2^53 seconds of them don't fit into 64 bits, so whole days are counted apart. Below zero the day is, and never `ns`.
+@derive(Copy)
+pub struct Moment { pub day: i64, pub ns: i64 }
+
+const DAY: i64 = 86_400_000_000_000
+const ZERO: Moment = Moment { day: 0, ns: 0 }
+
+priv fn floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b
+    if a % b != 0 && (a < 0) != (b < 0) { q - 1 } else { q }
+}
+priv fn floor_mod(a: i64, b: i64) -> i64 { a - floor_div(a, b) * b }
+
+pub fn moment(day: i64, ns: i64) -> Moment { Moment { day: day + floor_div(ns, DAY), ns: floor_mod(ns, DAY) } }
+pub fn plus(a: Moment, b: Moment) -> Moment { moment(a.day + b.day, a.ns + b.ns) }
+pub fn minus(a: Moment, b: Moment) -> Moment { moment(a.day - b.day, a.ns - b.ns) }
+pub fn sign(m: Moment) -> i64 { if m.day < 0 { -1 } else if m.day == 0 && m.ns == 0 { 0 } else { 1 } }
+priv fn negated(m: Moment) -> Moment { minus(ZERO, m) }
+priv fn size(m: Moment) -> Moment { if m.day < 0 { negated(m) } else { m } }
+pub fn compare(a: Moment, b: Moment) -> i64 { sign(minus(a, b)) }
+priv fn signum(n: i64) -> i64 { if n < 0 { -1 } else if n > 0 { 1 } else { 0 } }
+priv fn even(n: i64) -> bool { n % 2 == 0 }
+
+// ---------- Limits ----------
+
+/// 100,000,000 days from 1970 both ways, and for what has no zone the day before too.
+const FIRST_DAY: i64 = -100_000_001
+const LAST_DAY: i64 = 100_000_000
+
+priv fn is_day(day: i64) -> bool { day >= FIRST_DAY && day <= LAST_DAY }
+priv fn checked_day(day: i64) -> i64 fails { Wrong } {
+    if !is_day(day) { fail Wrong { code: DATE_RANGE } }
+    day
+}
+/// A month is in range if a day of it is, in the Gregorian month that it begins in.
+priv fn checked_month(day: i64) -> i64 fails { Wrong } {
+    if day < -100_000_019 || day > 100_000_017 { fail Wrong { code: MONTH_RANGE } }
+    day
+}
+priv fn checked_local(m: Moment) -> Moment fails { Wrong } {
+    if !is_day(m.day) || (m.day == FIRST_DAY && m.ns == 0) { fail Wrong { code: DATETIME_RANGE } }
+    m
+}
+priv fn is_instant(m: Moment) -> bool { m.day >= -LAST_DAY && (m.day < LAST_DAY || (m.day == LAST_DAY && m.ns == 0)) }
+priv fn checked_instant(m: Moment) -> Moment fails { Wrong } {
+    if !is_instant(m) { fail Wrong { code: INSTANT_RANGE } }
+    m
+}
+
+// ---------- The Gregorian calendar ----------
+
+priv fn is_leap(y: i64) -> bool { y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) }
+pub fn month_days(y: i64, m: i64) -> i64 { if m == 2 { if is_leap(y) { 29 } else { 28 } } else if m == 4 || m == 6 || m == 9 || m == 11 { 30 } else { 31 } }
+
+/// The day's number, from 1970 on.
+pub fn day_of(year: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { year - 1 } else { year }
+    let era = floor_div(y, 400)
+    let in_era = y - era * 400
+    let in_year = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1
+    era * 146_097 + in_era * 365 + in_era / 4 - in_era / 100 + in_year - 719_468
+}
+
+@derive(Copy)
+pub struct Civil { pub y: i64, pub m: i64, pub d: i64 }
+
+pub fn civil(day: i64) -> Civil {
+    let z = day + 719_468
+    let era = floor_div(z, 146_097)
+    let in_era = z - era * 146_097
+    let yoe = (in_era - in_era / 1460 + in_era / 36_524 - in_era / 146_096) / 365
+    let doy = in_era - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    Civil { y: yoe + era * 400 + (if m <= 2 { 1 } else { 0 }), m, d: doy - (153 * mp + 2) / 5 + 1 }
+}
+
+/// 1 is Monday.
+priv fn weekday(day: i64) -> i64 { floor_mod(day + 3, 7) + 1 }
+
+// ---------- Calendars ----------
+
+// In the order of CALENDARS in js/temporal.ts.
+const ISO: i64 = 0
+const BUDDHIST: i64 = 1
+const CHINESE: i64 = 2
+const COPTIC: i64 = 3
+const DANGI: i64 = 4
+const ETHIOAA: i64 = 5
+const ETHIOPIC: i64 = 6
+const GREGORY: i64 = 7
+const HEBREW: i64 = 8
+const INDIAN: i64 = 9
+const ISLAMIC_CIVIL: i64 = 10
+const ISLAMIC_TBLA: i64 = 11
+const ISLAMIC_UMALQURA: i64 = 12
+const JAPANESE: i64 = 13
+const PERSIAN: i64 = 14
+const ROC: i64 = 15
+
+/// A year of a calendar. `leap`: which of its months is one that other years don't have, or 0.
+@derive(Copy)
+pub struct Year { pub start: i64, pub months: i64, pub leap: i64, pub length: i64, pub days: [i64; 13] }
+
+/// A day in its calendar. `month` counts from the year's first.
+@derive(Copy)
+pub struct Place { pub y: i64, pub month: i64, pub d: i64, pub year: Year }
+
+/// The Gregorian months, with other years.
+priv fn is_gregorian(cal: i64) -> bool { cal == ISO || cal == GREGORY || cal == JAPANESE || cal == BUDDHIST || cal == ROC }
+priv fn follows_moon(cal: i64) -> bool { cal == CHINESE || cal == DANGI }
+priv fn has_leap_months(cal: i64) -> bool { cal == HEBREW || follows_moon(cal) }
+priv fn has_13(cal: i64) -> bool { cal == COPTIC || cal == ETHIOPIC || cal == ETHIOAA }
+/// What its years are ahead of the Gregorian ones, or of the Coptic ones.
+priv fn ahead(cal: i64) -> i64 { if cal == BUDDHIST { 543 } else if cal == ROC { -1911 } else if cal == ETHIOPIC { 276 } else if cal == ETHIOAA { 5776 } else { 0 } }
+
+const MOON_MONTH: f64 = 29.530588853
+
+priv fn year_from(start: i64, months: i64, leap: i64, days: [i64; 13]) -> Year {
+    let length: i64 = 0
+    for d in days { length += d }
+    Year { start, months, leap, length, days }
+}
+priv fn gregorian_year(y: i64) -> Year {
+    year_from(day_of(y, 1, 1), 12, 0, [31, month_days(y, 2), 31, 30, 31, 30, 31, 31, 30, 31, 30, 31, 0])
+}
+
+/// How many days there are before a Hebrew year, without what depends on its neighbours.
+priv fn hebrew_days(y: i64) -> i64 {
+    let months = floor_div(235 * y - 234, 19)
+    let parts = 12_084 + 13_753 * months
+    let day = months * 29 + floor_div(parts, 25_920)
+    if floor_mod(3 * (day + 1), 7) < 3 { day + 1 } else { day }
+}
+priv fn hebrew_start(y: i64) -> i64 {
+    let before = hebrew_days(y - 1)
+    let here = hebrew_days(y)
+    let after = hebrew_days(y + 1)
+    day_of(-3760, 9, 7) + here + (if after - here == 356 { 2 } else if here - before == 382 { 1 } else { 0 })
+}
+
+/// Chinese and Korean years that nobody can know any more are written as Gregorian ones: Bun does so too.
+const MOON_YEARS: i64 = 10_000
+
+pub fn year_of(e: onebase.hot.Engine, cal: i64, y: i64) -> Year needs { Places } {
+    if is_gregorian(cal) { return gregorian_year(y - ahead(cal)) }
+    if has_13(cal) {
+        let c = y - ahead(cal)
+        return year_from(day_of(284, 8, 29) + 365 * (c - 1) + floor_div(c, 4), 13, 0, [30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, if floor_mod(c, 4) == 3 { 6 } else { 5 }])
+    }
+    if cal == INDIAN {
+        let leap = is_leap(y + 78)
+        return year_from(day_of(y + 78, 3, if leap { 21 } else { 22 }), 12, 0, [if leap { 31 } else { 30 }, 31, 31, 31, 31, 31, 30, 30, 30, 30, 30, 30, 0])
+    }
+    if cal == ISLAMIC_CIVIL || cal == ISLAMIC_TBLA {
+        let first = day_of(622, 7, if cal == ISLAMIC_CIVIL { 19 } else { 18 })
+        let long = floor_mod(14 + 11 * y, 30) < 11
+        return year_from(first + 354 * (y - 1) + floor_div(3 + 11 * y, 30), 12, 0, [30, 29, 30, 29, 30, 29, 30, 29, 30, 29, 30, if long { 30 } else { 29 }, 0])
+    }
+    if cal == HEBREW {
+        let start = hebrew_start(y)
+        let length = hebrew_start(y + 1) - start
+        let second: i64 = if length % 10 == 5 { 30 } else { 29 }
+        let third: i64 = if length % 10 == 3 { 29 } else { 30 }
+        if length > 360 { return year_from(start, 13, 6, [30, second, third, 29, 30, 30, 29, 30, 29, 30, 29, 30, 29]) }
+        return year_from(start, 12, 0, [30, second, third, 29, 30, 29, 30, 29, 30, 29, 30, 29, 0])
+    }
+    if follows_moon(cal) && (y > MOON_YEARS || y < -MOON_YEARS) { return gregorian_year(y) }
+    let out: [i32; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    if Places.year(e, cal.to_i32(), y.to_i32(), mut out) == 0 { return gregorian_year(y) }
+    let days: [i64; 13] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    for i in 0..13u64 { days[i] = out[i + 3].to_i64() }
+    year_from(out[0].to_i64(), out[1].to_i64(), out[2].to_i64(), days)
+}
+
+/// The year that a day is in, or the one before or after it.
+priv fn year_near(cal: i64, day: i64) -> i64 {
+    if has_13(cal) { return floor_div((day - day_of(284, 8, 29)) * 4, 1461) + 1 + ahead(cal) }
+    if cal == ISLAMIC_CIVIL || cal == ISLAMIC_TBLA || cal == ISLAMIC_UMALQURA { return floor_div((day - day_of(622, 7, 19)) * 30, 10_631) + 1 }
+    let c = civil(day)
+    if cal == HEBREW { return c.y + (if c.m >= 9 { 3761 } else { 3760 }) }
+    if cal == INDIAN { return c.y - (if c.m < 3 || (c.m == 3 && c.d < 22) { 79 } else { 78 }) }
+    if cal == PERSIAN { return c.y - (if c.m < 3 || (c.m == 3 && c.d < 21) { 622 } else { 621 }) }
+    if c.m == 1 && c.d < 21 && c.y <= MOON_YEARS && c.y > -MOON_YEARS { c.y - 1 } else { c.y }
+}
+
+pub fn place(e: onebase.hot.Engine, cal: i64, day: i64) -> Place needs { Places } {
+    if is_gregorian(cal) {
+        let c = civil(day)
+        return Place { y: c.y + ahead(cal), month: c.m, d: c.d, year: gregorian_year(c.y) }
+    }
+    let y = year_near(cal, day)
+    let year = year_of(e, cal, y)
+    while day < year.start {
+        y -= 1
+        year = year_of(e, cal, y)
+    }
+    while day >= year.start + year.length {
+        y += 1
+        year = year_of(e, cal, y)
+    }
+    let left = day - year.start
+    let month: u64 = 0
+    while month < 12 && left >= year.days[month] {
+        left -= year.days[month]
+        month += 1
+    }
+    Place { y, month: month.to_i64() + 1, d: left + 1, year }
+}
+
+priv fn days_in(year: Year, month: i64) -> i64 { year.days[(month - 1).to_u64()] }
+priv fn month_start(year: Year, month: i64) -> i64 {
+    let at = year.start
+    for i in 0..(month - 1).to_u64() { at += year.days[i] }
+    at
+}
+
+/// A month's code as a number: M05 is 10, and M05L 11.
+priv fn code_of(year: Year, month: i64) -> i64 {
+    if year.leap == 0 || month < year.leap { month * 2 } else if month == year.leap { month * 2 - 1 } else { month * 2 - 2 }
+}
+priv fn is_code(cal: i64, code: i64) -> bool {
+    let n = code / 2
+    if n < 1 || n > (if has_13(cal) { 13 } else { 12 }) { return false }
+    even(code) || follows_moon(cal) || (cal == HEBREW && n == 5)
+}
+/// Which month that is in a year. A leap month that it hasn't is the one it's named after, or in Hebrew the one after that.
+priv fn month_of(cal: i64, year: Year, code: i64, reject: bool) -> i64 fails { Wrong } {
+    let n = code / 2
+    if !even(code) {
+        if year.leap == n + 1 { return n + 1 }
+        if reject { fail Wrong { code: NO_CODE_IN_YEAR } }
+        if cal == HEBREW { return 6 }
+    }
+    if year.leap != 0 && n >= year.leap { n + 1 } else { n }
+}
+
+// ---------- Eras ----------
+
+// In the order of ERAS in js/temporal.ts.
+const AA: i64 = 0
+const AH: i64 = 1
+const AM: i64 = 2
+const AP: i64 = 3
+const BCE: i64 = 4
+const BE: i64 = 5
+const BH: i64 = 6
+const BROC: i64 = 7
+const CE: i64 = 8
+const HEISEI: i64 = 9
+const MEIJI: i64 = 10
+const REIWA: i64 = 11
+const ROC_ERA: i64 = 12
+const SHAKA: i64 = 13
+const SHOWA: i64 = 14
+const TAISHO: i64 = 15
+
+@derive(Copy)
+struct Era { era: i64, year: i64 }
+
+priv fn is_islamic(cal: i64) -> bool { cal == ISLAMIC_CIVIL || cal == ISLAMIC_TBLA || cal == ISLAMIC_UMALQURA }
+
+priv fn era_of(cal: i64, y: i64, day: i64) -> Option<Era> {
+    if cal == ISO || follows_moon(cal) { return .None }
+    if cal == JAPANESE {
+        if day >= day_of(2019, 5, 1) { return .Some(Era { era: REIWA, year: y - 2018 }) }
+        if day >= day_of(1989, 1, 8) { return .Some(Era { era: HEISEI, year: y - 1988 }) }
+        if day >= day_of(1926, 12, 25) { return .Some(Era { era: SHOWA, year: y - 1925 }) }
+        if day >= day_of(1912, 7, 30) { return .Some(Era { era: TAISHO, year: y - 1911 }) }
+        if day >= day_of(1873, 1, 1) { return .Some(Era { era: MEIJI, year: y - 1867 }) }
+    }
+    if cal == GREGORY || cal == JAPANESE { return .Some(if y > 0 { Era { era: CE, year: y } } else { Era { era: BCE, year: 1 - y } }) }
+    if cal == ROC { return .Some(if y > 0 { Era { era: ROC_ERA, year: y } } else { Era { era: BROC, year: 1 - y } }) }
+    if is_islamic(cal) { return .Some(if y > 0 { Era { era: AH, year: y } } else { Era { era: BH, year: 1 - y } }) }
+    if cal == ETHIOPIC && y <= 0 { return .Some(Era { era: AA, year: y + 5500 }) }
+    let era = if cal == ETHIOAA { AA } else if cal == BUDDHIST { BE } else if cal == INDIAN { SHAKA } else if cal == PERSIAN { AP } else { AM }
+    .Some(Era { era, year: y })
+}
+
+/// The year that a year of an era is.
+priv fn year_in_era(cal: i64, era: i64, n: i64) -> i64 fails { Wrong } {
+    if cal == JAPANESE {
+        if era == REIWA { return n + 2018 }
+        if era == HEISEI { return n + 1988 }
+        if era == SHOWA { return n + 1925 }
+        if era == TAISHO { return n + 1911 }
+        if era == MEIJI { return n + 1867 }
+    }
+    if cal == GREGORY || cal == JAPANESE {
+        if era == CE { return n }
+        if era == BCE { return 1 - n }
+    }
+    if cal == ROC {
+        if era == ROC_ERA { return n }
+        if era == BROC { return 1 - n }
+    }
+    if is_islamic(cal) {
+        if era == AH { return n }
+        if era == BH { return 1 - n }
+    }
+    if cal == ETHIOPIC && era == AA { return n - 5500 }
+    if (cal == ETHIOAA && era == AA) || (cal == BUDDHIST && era == BE) || (cal == INDIAN && era == SHAKA) || (cal == PERSIAN && era == AP) { return n }
+    if era == AM && (cal == COPTIC || cal == ETHIOPIC || cal == HEBREW) { return n }
+    fail Wrong { code: NO_ERA }
+}
+
+// ---------- Dates from their parts ----------
+
+/// What an app said. What it didn't say is .None.
+@derive(Copy)
+pub struct Parts { pub era: Option<i64> = .None, pub era_year: Option<i64> = .None, pub y: Option<i64> = .None, pub month: Option<i64> = .None, pub code: Option<i64> = .None, pub d: i64 = 1 }
+
+/// No calendar has as many years in Temporal's range. Anything beyond would be out of range too, and is long before it's calculated.
+const MOST_YEARS: i64 = 400_000
+
+priv fn year_said(cal: i64, p: Parts) -> Option<i64> fails { Wrong } {
+    let .Some(n) = p.era_year else { return p.y }
+    let .Some(era) = p.era else { return p.y }
+    let y = year_in_era(cal, era, n)?
+    if p.y is .Some(said) { if said != y { fail Wrong { code: YEAR_IS_NOT_ERA } } }
+    .Some(y)
+}
+
+priv fn month_said(cal: i64, year: Year, p: Parts, reject: bool) -> i64 fails { Wrong } {
+    let .Some(code) = p.code else {
+        let month = p.month ?? 1
+        if month > year.months {
+            if reject { fail Wrong { code: NO_MONTH } }
+            return year.months
+        }
+        return month
+    }
+    if !is_code(cal, code) { fail Wrong { code: NO_CODE } }
+    let month = month_of(cal, year, code, reject)?
+    if p.month is .Some(said) { if said != month { fail Wrong { code: MONTH_IS_NOT_CODE } } }
+    month
+}
+
+priv fn day_said(year: Year, month: i64, d: i64, reject: bool) -> i64 fails { Wrong } {
+    let most = days_in(year, month)
+    if d > most && reject { fail Wrong { code: NO_DAY } }
+    month_start(year, month) + std.num.min(d, most) - 1
+}
+
+pub fn date_from(e: onebase.hot.Engine, cal: i64, p: Parts, reject: bool) -> i64 needs { Places } fails { Wrong } {
+    let y = year_said(cal, p)? ?? 0
+    if p.code is .Some(code) { if !is_code(cal, code) { fail Wrong { code: NO_CODE } } }
+    if y > MOST_YEARS || y < -MOST_YEARS { fail Wrong { code: DATE_RANGE } }
+    let year = year_of(e, cal, y)
+    day_said(year, month_said(cal, year, p, reject)?, p.d, reject)?
+}
+
+/// The day that stands for a month and day without a year: the last one that is until 1972, a leap year.
+pub fn month_day(e: onebase.hot.Engine, cal: i64, p: Parts, reject: bool) -> i64 needs { Places } fails { Wrong } {
+    let said = year_said(cal, p)?
+    let code: i64 = 0
+    let d = p.d
+    if cal == ISO {
+        // The year only says whether there's a February 29th.
+        let y = said ?? 1972
+        let month = if p.code is .Some(c) {
+            if !is_code(cal, c) { fail Wrong { code: NO_CODE } }
+            if p.month is .Some(m) { if m != c / 2 { fail Wrong { code: MONTH_IS_NOT_CODE } } }
+            c / 2
+        } else { p.month ?? 1 }
+        if month > 12 && reject { fail Wrong { code: NO_MONTH } }
+        let m = std.num.min(month, 12)
+        let most = month_days(y, m)
+        if d > most && reject { fail Wrong { code: NO_DAY } }
+        return day_of(1972, m, std.num.min(d, most))
+    }
+    if said is .Some(y) {
+        if p.code is .Some(c) { if !is_code(cal, c) { fail Wrong { code: NO_CODE } } }
+        if y > MOST_YEARS || y < -MOST_YEARS { fail Wrong { code: DATE_RANGE } }
+        let year = year_of(e, cal, y)
+        let month = month_said(cal, year, p, reject)?
+        let day = checked_day(day_said(year, month, d, reject)?)?
+        code = code_of(year, month)
+        d = day - month_start(year, month) + 1
+    } else {
+        code = p.code ?? 0
+        if !is_code(cal, code) { fail Wrong { code: NO_CODE } }
+    }
+    let last = day_of(1972, 12, 31)
+    let newest = place(e, cal, last).y
+    // The longest that this month is in any year.
+    let longest: i64 = 0
+    // First back, as far as the moon's months are known well, and then on: a few leap months are rare.
+    for i in 0..136i64 {
+        let y = if i <= 73 { newest - i } else { newest + i - 73 }
+        let year = year_of(e, cal, y)
+        if !even(code) && year.leap != code / 2 + 1 { continue }
+        let month = month_of(cal, year, code, true)?
+        longest = std.num.max(longest, days_in(year, month))
+        if even(code) && longest < d && i > 8 { break }
+        let day = month_start(year, month) + d - 1
+        if d <= days_in(year, month) && (day <= last || i > 73) { return day }
+    }
+    if reject { fail Wrong { code: if longest == 0 { NO_CODE_IN_YEAR } else { NO_DAY } } }
+    // A leap month that isn't known to have been as long: the one it's named after.
+    if !even(code) && longest < 30 { return month_day(e, cal, Parts { code: .Some(code - 1), d }, false)? }
+    month_day(e, cal, Parts { code: .Some(code), d: longest }, true)?
+}
+
+// ---------- Adding to dates, and what's between them ----------
+
+/// A duration's dates and its time. All of them point one way, or are zero.
+@derive(Copy)
+pub struct Span { pub y: i64 = 0, pub mo: i64 = 0, pub w: i64 = 0, pub d: i64 = 0, pub time: Moment = Moment { day: 0, ns: 0 } }
+
+// Units, as in js/temporal.ts.
+const YEAR: i64 = 0
+const MONTH: i64 = 1
+const WEEK: i64 = 2
+const DAYS: i64 = 3
+const HOUR: i64 = 4
+const MINUTE: i64 = 5
+const SECOND: i64 = 6
+const NANOSECOND: i64 = 9
+
+priv fn is_date_unit(unit: i64) -> bool { unit <= DAYS }
+/// How long a day or something shorter is.
+priv fn unit_ns(unit: i64) -> i64 { if unit == DAYS { DAY } else if unit == HOUR { 3_600_000_000_000 } else if unit == MINUTE { 60_000_000_000 } else if unit == SECOND { 1_000_000_000 } else if unit == 7 { 1_000_000 } else if unit == 8 { 1000 } else { 1 } }
+
+/// The month that is `n` months after this one: its year and number.
+priv fn months_on(e: onebase.hot.Engine, cal: i64, y: i64, year: Year, month: i64, n: i64) -> (i64, i64) needs { Places } fails { Wrong } {
+    if n == 0 { return (y, month) }
+    if !has_leap_months(cal) {
+        let per: i64 = if has_13(cal) { 13 } else { 12 }
+        let all = month - 1 + n
+        return (y + floor_div(all, per), floor_mod(all, per) + 1)
+    }
+    if n > 8_000_000 || n < -8_000_000 { fail Wrong { code: DATE_RANGE } }
+    // Moons are so regular that a day in the middle of the right one is never missed.
+    let day = month_start(year, month) + (n.to_f64() * MOON_MONTH).round().to_i64() + 14
+    if day > LAST_DAY + 400 || day < FIRST_DAY - 400 { fail Wrong { code: DATE_RANGE } }
+    let there = place(e, cal, day)
+    (there.y, there.month)
+}
+
+pub fn add(e: onebase.hot.Engine, cal: i64, day: i64, s: Span, reject: bool) -> i64 needs { Places } fails { Wrong } {
+    let from = day
+    if s.y != 0 || s.mo != 0 {
+        let p = place(e, cal, day)
+        let y = p.y + s.y
+        if y > MOST_YEARS || y < -MOST_YEARS { fail Wrong { code: DATE_RANGE } }
+        let year = year_of(e, cal, y)
+        let month = if s.y == 0 { p.month } else { month_of(cal, year, code_of(p.year, p.month), reject)? }
+        let (to, at) = months_on(e, cal, y, year, month, s.mo)?
+        if to > MOST_YEARS || to < -MOST_YEARS { fail Wrong { code: DATE_RANGE } }
+        from = day_said(if to == y { year } else { year_of(e, cal, to) }, at, p.d, reject)?
+    }
+    checked_day(from + s.w * 7 + s.d)?
+}
+
+/// Whether a month and day are past others in the same year, going the way of `way`. `d` needn't be a day that the month has.
+priv fn is_past(way: i64, month: i64, d: i64, other: i64, its: i64) -> bool { way * (if month != other { month - other } else { d - its }) > 0 }
+
+pub fn until(e: onebase.hot.Engine, cal: i64, a: i64, b: i64, largest: i64) -> Span needs { Places } fails { Wrong } {
+    if largest >= DAYS { return Span { d: b - a } }
+    if largest == WEEK { return Span { w: (b - a) / 7, d: (b - a) % 7 } }
+    if a == b { return Span {} }
+    let way: i64 = if a < b { 1 } else { -1 }
+    let p = place(e, cal, a)
+    let q = place(e, cal, b)
+    let code = code_of(p.year, p.month)
+    let years: i64 = 0
+    if largest == YEAR {
+        years = q.y - p.y
+        // In that year the month may be another one.
+        let there = month_of(cal, q.year, code, false)?
+        if years != 0 && (is_past(way, code, p.d, code_of(q.year, q.month), q.d) || is_past(way, there, p.d, q.month, q.d)) { years -= way }
+    }
+    let y = p.y + years
+    let year = if years == 0 { p.year } else { year_of(e, cal, y) }
+    let month = if years == 0 { p.month } else { month_of(cal, year, code, false)? }
+    let months: i64 = 0
+    if !has_leap_months(cal) {
+        months = (q.y - y) * (if has_13(cal) { 13 } else { 12 }) + q.month - month
+    } else if y == q.y {
+        months = q.month - month
+    } else {
+        months = ((month_start(q.year, q.month) - month_start(year, month)).to_f64() / MOON_MONTH).round().to_i64()
+    }
+    if months * way > 0 && (p.d - q.d) * way > 0 { months -= way }
+    let middle = add(e, cal, a, Span { y: years, mo: months }, false)?
+    Span { y: years, mo: months, d: b - middle }
+}
+
+// ---------- Zones ----------
+
+/// None: dates and times without one.
+const NO_ZONE: i64 = -1
+/// Those below it are a fixed number of minutes from UTC.
+const FIXED: i64 = -20_000
+priv fn is_fixed(zone: i64) -> bool { zone < -10_000 }
+
+priv fn ms_of(m: Moment) -> f64 { m.day.to_f64() * 86_400_000.0 + (m.ns / 1_000_000).to_f64() }
+
+/// How far its clocks are from UTC then, in ns.
+pub fn offset_at(e: onebase.hot.Engine, zone: i64, at: Moment) -> i64 needs { Places } {
+    if is_fixed(zone) { return (zone - FIXED) * 60_000_000_000 }
+    if zone == 0 { return 0 }
+    Places.offset(e, zone.to_i32(), ms_of(at)).to_i64() * 1_000_000
+}
+
+/// What the clocks there show.
+pub fn local_of(e: onebase.hot.Engine, zone: i64, at: Moment) -> Moment needs { Places } { moment(at.day, at.ns + offset_at(e, zone, at)) }
+
+/// When clocks there show this: once, or not at all, or twice. `before` and `after`: how far they are from UTC a day earlier and later.
+@derive(Copy)
+struct Times { count: i64, first: Moment, second: Moment, before: i64, after: i64 }
+
+priv fn times_of(e: onebase.hot.Engine, zone: i64, local: Moment) -> Times needs { Places } {
+    let before = offset_at(e, zone, moment(local.day - 1, local.ns))
+    let after = offset_at(e, zone, moment(local.day + 1, local.ns))
+    let one = moment(local.day, local.ns - before)
+    let is_one = offset_at(e, zone, one) == before
+    if before == after && is_one { return Times { count: 1, first: one, second: one, before, after } }
+    let other = moment(local.day, local.ns - after)
+    let is_other = before != after && offset_at(e, zone, other) == after
+    if is_one && is_other { return if compare(one, other) < 0 { Times { count: 2, first: one, second: other, before, after } } else { Times { count: 2, first: other, second: one, before, after } } }
+    if is_one { return Times { count: 1, first: one, second: one, before, after } }
+    Times { count: if is_other { 1 } else { 0 }, first: other, second: other, before, after }
+}
+
+// What to do with a time that there is twice or not at all.
+const COMPATIBLE: i64 = 0
+const EARLIER: i64 = 1
+const LATER: i64 = 2
+const REJECT: i64 = 3
+
+priv fn chosen(e: onebase.hot.Engine, zone: i64, local: Moment, t: Times, which: i64) -> Moment needs { Places } fails { Wrong } {
+    if t.count == 1 { return checked_instant(t.first)? }
+    if which == REJECT { fail Wrong { code: if t.count == 0 { SKIPPED } else { TWICE } } }
+    if t.count == 2 { return checked_instant(if which == LATER { t.second } else { t.first })? }
+    // The clocks skipped it: as far from where they stopped, or from where they went on.
+    checked_instant(moment(local.day, local.ns - (if which == EARLIER { t.after } else { t.before })))?
+}
+
+pub fn exact(e: onebase.hot.Engine, zone: i64, local: Moment, which: i64) -> Moment needs { Places } fails { Wrong } {
+    if local.day > LAST_DAY + 1 || local.day < FIRST_DAY - 1 { fail Wrong { code: INSTANT_RANGE } }
+    chosen(e, zone, local, times_of(e, zone, local), which)?
+}
+
+// What to do with an offset that came with the time.
+const USE: i64 = 0
+const PREFER: i64 = 1
+const IGNORE: i64 = 2
+
+priv fn exact_with(e: onebase.hot.Engine, zone: i64, local: Moment, offset: i64, how: i64, which: i64, to_minutes: bool) -> Moment needs { Places } fails { Wrong } {
+    if how == IGNORE { return exact(e, zone, local, which)? }
+    if how == USE { return checked_instant(moment(local.day, local.ns - offset))? }
+    if local.day < -LAST_DAY || local.day > LAST_DAY { fail Wrong { code: DATETIME_RANGE } }
+    let t = times_of(e, zone, local)
+    for i in 0..t.count {
+        let one = if i == 0 { t.first } else { t.second }
+        let is = offset_at(e, zone, one)
+        if is == offset || (to_minutes && round_ns(is, 60_000_000_000) == offset) { return checked_instant(one)? }
+    }
+    if how == REJECT { fail Wrong { code: WRONG_OFFSET } }
+    chosen(e, zone, local, t, which)?
+}
+/// To the nearest, and half of one away from zero.
+priv fn round_ns(n: i64, unit: i64) -> i64 { if n < 0 { -((-n + unit / 2) / unit * unit) } else { (n + unit / 2) / unit * unit } }
+
+/// When its clocks are set differently next after `at`, or last before it.
+priv fn change(e: onebase.hot.Engine, zone: i64, at: Moment, after: bool) -> Option<Moment> needs { Places } {
+    if is_fixed(zone) || zone == 0 { return .None }
+    // Before the first ms after it, if it's in the middle of one.
+    let ms = ms_of(at) + (if !after && at.ns % 1_000_000 != 0 { 1.0 } else { 0.0 })
+    for _ in 0..1000u64 {
+        let t = Places.change(e, zone.to_i32(), ms, if after { 1 } else { 0 })
+        if t.is_nan() || t.abs() > 8.64e15 { return .None }
+        let there = at_ms(t)
+        // A zone's rules may change when its clocks don't.
+        if offset_at(e, zone, there) != offset_at(e, zone, at_ms(t - 1.0)) { return .Some(there) }
+        ms = t
+    }
+    .None
+}
+priv fn at_ms(ms: f64) -> Moment {
+    let day = (ms / 86_400_000.0).floor()
+    Moment { day: day.to_i64(), ns: (ms - day * 86_400_000.0).to_i64() * 1_000_000 }
+}
+
+pub fn start_of_day(e: onebase.hot.Engine, zone: i64, day: i64) -> Moment needs { Places } fails { Wrong } {
+    let local = Moment { day, ns: 0 }
+    let t = times_of(e, zone, local)
+    if t.count > 0 { return checked_instant(t.first)? }
+    let .Some(at) = change(e, zone, moment(day - 1, -t.before), true) else { fail Wrong { code: NO_START } }
+    checked_instant(at)?
+}
+
+// ---------- Rounding ----------
+
+// Ways to round, as in js/temporal.ts.
+const CEIL: i64 = 0
+const FLOOR: i64 = 1
+const EXPAND: i64 = 2
+const TRUNC: i64 = 3
+const HALF_CEIL: i64 = 4
+const HALF_FLOOR: i64 = 5
+const HALF_EXPAND: i64 = 6
+const HALF_TRUNC: i64 = 7
+const HALF_EVEN: i64 = 8
+
+/// Whether it goes away from zero: `part` of `whole` is over what's below it, `is_even`.
+priv fn away(part: Moment, whole: Moment, negative: bool, mode: i64, is_even: bool) -> bool {
+    if sign(part) == 0 { return false }
+    if mode == CEIL { return !negative }
+    if mode == FLOOR { return negative }
+    if mode == EXPAND { return true }
+    if mode == TRUNC { return false }
+    let c = compare(plus(part, part), whole)
+    if c != 0 { return c > 0 }
+    if mode == HALF_CEIL { !negative } else if mode == HALF_FLOOR { negative } else if mode == HALF_EXPAND { true } else if mode == HALF_TRUNC { false } else { !is_even }
+}
+
+/// To `step` ns, of which a day has a whole number. `as_positive`: as a date, for which nothing is below zero.
+pub fn round(m: Moment, step: i64, mode: i64, as_positive: bool) -> Moment {
+    let negative = !as_positive && m.day < 0
+    let n = if negative { negated(m) } else { m }
+    let part = n.ns % step
+    let is_even = even(floor_mod(n.day, 2) * (DAY / step % 2) + n.ns / step)
+    let to = moment(n.day, n.ns - part + (if away(Moment { day: 0, ns: part }, moment(0, step), negative, mode, is_even) { step } else { 0 }))
+    if negative { negated(to) } else { to }
+}
+priv fn round_days(m: Moment, step: i64, mode: i64) -> Moment {
+    let n = size(m)
+    let part = n.day % step
+    let to = n.day - part + (if away(Moment { day: part, ns: n.ns }, Moment { day: step, ns: 0 }, m.day < 0, mode, even(n.day / step)) { step } else { 0 })
+    Moment { day: if m.day < 0 { -to } else { to }, ns: 0 }
+}
+priv fn round_time(m: Moment, unit: i64, step: i64, mode: i64) -> Moment { if unit == DAYS { round_days(m, step, mode) } else { round(m, unit_ns(unit) * step, mode, false) } }
+
+/// Days without what's left of the last one, whichever way it goes.
+priv fn whole_days(m: Moment) -> i64 { if m.day < 0 && m.ns != 0 { m.day + 1 } else { m.day } }
+
+/// Where something begins that is rounded or compared: a date and a time in a calendar, and maybe in a zone.
+@derive(Copy)
+pub struct Origin { pub cal: i64, pub zone: i64, pub local: Moment }
+
+priv fn instant_of(e: onebase.hot.Engine, o: Origin, day: i64) -> Moment needs { Places } fails { Wrong } {
+    let local = Moment { day, ns: o.local.ns }
+    if o.zone == NO_ZONE { local } else { exact(e, o.zone, local, COMPATIBLE)? }
+}
+
+/// What came of rounding. `whole`, `part` and `of`: the number of units is whole and part / of.
+@derive(Copy)
+struct Nudged { span: Span, at: Moment, expanded: bool, whole: i64 = 0, part: Moment = Moment { day: 0, ns: 0 }, of: Moment = Moment { day: 1, ns: 0 } }
+
+priv fn nudge_calendar(e: onebase.hot.Engine, way: i64, s: Span, from: Moment, to: Moment, o: Origin, step: i64, unit: i64, mode: i64) -> Nudged needs { Places } fails { Wrong } {
+    let n = s.d
+    let base = Span {}
+    if unit == YEAR { n = s.y }
+    if unit == MONTH {
+        n = s.mo
+        base = Span { y: s.y }
+    }
+    if unit == WEEK {
+        base = Span { y: s.y, mo: s.mo }
+        let weeks_from = add(e, o.cal, o.local.day, base, false)?
+        let _ = checked_day(weeks_from + s.d)?
+        n = s.w + s.d / 7
+    }
+    if unit == DAYS { base = Span { y: s.y, mo: s.mo, w: s.w } }
+    let low = n / step * step
+    let start = ZERO
+    let end = ZERO
+    let shifted = false
+    while true {
+        start = if low == 0 && sign_of(base) == 0 { from } else { instant_of(e, o, add(e, o.cal, o.local.day, with_unit(base, unit, low), false)?)? }
+        end = instant_of(e, o, add(e, o.cal, o.local.day, with_unit(base, unit, low + step * way), false)?)?
+        // Clocks that change, and months that are shorter, can put it just outside.
+        if shifted || compare(to, end) * way <= 0 { break }
+        low += step * way
+        shifted = true
+    }
+    let whole = size(minus(end, start))
+    if sign(whole) == 0 { fail Wrong { code: SKIPPED_DAY } }
+    let part = size(minus(to, start))
+    let up = compare(part, whole) >= 0 || away(part, whole, way < 0, mode, even(low / step))
+    Nudged { span: with_unit(base, unit, if up { low + step * way } else { low }), at: if up { end } else { start }, expanded: up || shifted, whole: low, part, of: whole }
+}
+priv fn with_unit(s: Span, unit: i64, n: i64) -> Span {
+    if unit == YEAR { Span { y: n, ..s } } else if unit == MONTH { Span { mo: n, ..s } } else if unit == WEEK { Span { w: n, ..s } } else { Span { d: n, ..s } }
+}
+priv fn sign_of(s: Span) -> i64 {
+    if s.y != 0 { signum(s.y) } else if s.mo != 0 { signum(s.mo) } else if s.w != 0 { signum(s.w) } else if s.d != 0 { signum(s.d) } else { sign(s.time) }
+}
+
+/// Hours and less in a zone, where a day can have 23 or 25 of them.
+priv fn nudge_zoned(e: onebase.hot.Engine, way: i64, s: Span, o: Origin, step: i64, unit: i64, mode: i64) -> Nudged needs { Places } fails { Wrong } {
+    let first = add(e, o.cal, o.local.day, Span { time: ZERO, ..s }, false)?
+    let start = instant_of(e, o, first)?
+    let end = instant_of(e, o, checked_day(first + way)?)?
+    let day = minus(end, start)
+    if sign(day) != way { fail Wrong { code: SKIPPED_DAY } }
+    let rounded = round_time(s.time, unit, step, mode)
+    let beyond = minus(rounded, day)
+    if sign(beyond) == -way { return Nudged { span: Span { time: rounded, ..s }, at: plus(start, rounded), expanded: false } }
+    rounded = round_time(beyond, unit, step, mode)
+    Nudged { span: Span { d: s.d + way, time: rounded, ..s }, at: plus(end, rounded), expanded: true }
+}
+
+priv fn nudge_time(s: Span, to: Moment, largest: i64, step: i64, unit: i64, mode: i64) -> Nudged {
+    let time = moment(s.time.day + s.d, s.time.ns)
+    let rounded = round_time(time, unit, step, mode)
+    let days = whole_days(rounded)
+    let more = days - whole_days(time)
+    let keeps = is_date_unit(largest)
+    Nudged {
+        span: Span { d: if keeps { days } else { 0 }, time: if keeps { moment(rounded.day - days, rounded.ns) } else { rounded }, ..s }
+        at: plus(to, minus(rounded, time))
+        expanded: more != 0 && signum(more) == sign(time)
+    }
+}
+
+/// RoundRelativeDuration(): of what's between two moments, in units that aren't always the same length.
+pub fn round_span(e: onebase.hot.Engine, s: Span, from: Moment, to: Moment, o: Origin, largest: i64, step: i64, smallest: i64, mode: i64) -> Span needs { Places } fails { Wrong } {
+    let way: i64 = if sign_of(s) < 0 { -1 } else { 1 }
+    let n = if smallest < DAYS || (smallest == DAYS && o.zone != NO_ZONE) { nudge_calendar(e, way, s, from, to, o, step, smallest, mode)? }
+        else if o.zone != NO_ZONE { nudge_zoned(e, way, s, o, step, smallest, mode)? }
+        else { nudge_time(s, to, largest, step, smallest, mode) }
+    let out = n.span
+    if !n.expanded || smallest == WEEK { return out }
+    // 11 months and 31 days are a year.
+    let unit = std.num.min(smallest, DAYS) - 1
+    while unit >= largest {
+        if unit != WEEK || largest == WEEK {
+            let end = if unit == YEAR { Span { y: out.y + way } } else if unit == MONTH { Span { y: out.y, mo: out.mo + way } } else { Span { y: out.y, mo: out.mo, w: out.w + way } }
+            let at = instant_of(e, o, add(e, o.cal, o.local.day, end, false)?)?
+            if compare(n.at, at) * way < 0 { break }
+            out = end
+        }
+        unit -= 1
+    }
+    out
+}
+
+// ---------- What's between two times ----------
+
+priv fn between_locals(e: onebase.hot.Engine, cal: i64, a: Moment, b: Moment, largest: i64) -> Span needs { Places } fails { Wrong } {
+    let ns = b.ns - a.ns
+    let day = b.day
+    // The time goes the same way as the days.
+    if ns != 0 && signum(ns) == signum(a.day - b.day) {
+        day += signum(ns)
+        ns -= signum(ns) * DAY
+    }
+    let s = until(e, cal, a.day, day, std.num.min(largest, DAYS))?
+    if is_date_unit(largest) { Span { time: moment(0, ns), ..s } } else { Span { time: moment(s.d, ns) } }
+}
+
+priv fn between_zoned(e: onebase.hot.Engine, cal: i64, zone: i64, a: Moment, b: Moment, largest: i64) -> Span needs { Places } fails { Wrong } {
+    if compare(a, b) == 0 { return Span {} }
+    let way: i64 = if compare(a, b) < 0 { 1 } else { -1 }
+    let from = local_of(e, zone, a)
+    let to = local_of(e, zone, b)
+    if from.day == to.day { return Span { time: minus(b, a) } }
+    let less: i64 = if signum(to.ns - from.ns) == -way { 1 } else { 0 }
+    let most: i64 = if way > 0 { 2 } else { 1 }
+    while less <= most {
+        let day = to.day - less * way
+        let time = minus(b, exact(e, zone, Moment { day, ns: from.ns }, COMPATIBLE)?)
+        if sign(time) != -way { return Span { time, ..until(e, cal, from.day, day, std.num.min(largest, DAYS))? } }
+        less += 1
+    }
+    fail Wrong { code: SKIPPED_DAY }
+}
+
+/// Two dates with times, without a zone.
+pub fn difference(e: onebase.hot.Engine, cal: i64, a: Moment, b: Moment, largest: i64, smallest: i64, step: i64, mode: i64) -> Span needs { Places } fails { Wrong } {
+    if compare(a, b) == 0 { return Span {} }
+    let s = between_locals(e, cal, a, b, largest)?
+    if smallest == NANOSECOND && step == 1 { return s }
+    round_span(e, s, a, b, Origin { cal, zone: NO_ZONE, local: a }, largest, step, smallest, mode)?
+}
+
+pub fn difference_zoned(e: onebase.hot.Engine, cal: i64, zone: i64, a: Moment, b: Moment, largest: i64, smallest: i64, step: i64, mode: i64) -> Span needs { Places } fails { Wrong } {
+    if !is_date_unit(largest) { return Span { time: round_time(minus(b, a), smallest, step, mode) } }
+    let s = between_zoned(e, cal, zone, a, b, largest)?
+    if smallest == NANOSECOND && step == 1 { return s }
+    round_span(e, s, a, b, Origin { cal, zone, local: local_of(e, zone, a) }, largest, step, smallest, mode)?
+}
+
+pub fn add_zoned(e: onebase.hot.Engine, cal: i64, zone: i64, at: Moment, s: Span, reject: bool) -> Moment needs { Places } fails { Wrong } {
+    if s.y == 0 && s.mo == 0 && s.w == 0 && s.d == 0 { return checked_instant(plus(at, s.time))? }
+    let local = local_of(e, zone, at)
+    let day = add(e, cal, local.day, s, reject)?
+    checked_instant(plus(exact(e, zone, checked_local(Moment { day, ns: local.ns })?, COMPATIBLE)?, s.time))?
+}
+
+// ---------- Durations as ten numbers ----------
+
+/// 2^53 seconds: a duration is shorter.
+const LONGEST: Moment = Moment { day: 104_249_991_374, ns: 27_392_000_000_000 }
+
+/// `n` units of which a day has `per`. Exact, also if `n` is too large for 64 bits.
+priv fn time_from(n: f64, per: f64) -> Moment {
+    let rest = n % per
+    moment(((n - rest) / per).round().to_i64(), rest.to_i64() * (86_400_000_000_000.0 / per).to_i64())
+}
+/// Hours and less, from numbers that are no longer than a duration.
+priv fn clock_of(r: [f64], at: u64) -> Moment {
+    let t = time_from(r[at + 4], 24.0)
+    t = plus(t, time_from(r[at + 5], 1440.0))
+    t = plus(t, time_from(r[at + 6], 86_400.0))
+    t = plus(t, time_from(r[at + 7], 86_400_000.0))
+    t = plus(t, time_from(r[at + 8], 86_400_000_000.0))
+    plus(t, time_from(r[at + 9], 86_400_000_000_000.0))
+}
+
+/// IsValidDuration(). All are whole numbers.
+pub fn is_duration(r: [f64], at: u64) -> bool {
+    let way: f64 = 0.0
+    for i in 0..10u64 {
+        let n = r[at + i]
+        if !n.is_finite() { return false }
+        if n != 0.0 {
+            if way != 0.0 && (n < 0.0) != (way < 0.0) { return false }
+            way = n
+        }
+    }
+    if r[at].abs() >= 4_294_967_296.0 || r[at + 1].abs() >= 4_294_967_296.0 || r[at + 2].abs() >= 4_294_967_296.0 { return false }
+    let per: [f64; 7] = [1.0, 24.0, 1440.0, 86_400.0, 86_400_000.0, 86_400_000_000.0, 86_400_000_000_000.0]
+    for i in 0..7u64 { if r[at + 3 + i].abs() / per[i] > 1.1e11 { return false } }
+    let t = size(moment(clock_of(r, at).day + r[at + 3].to_i64(), clock_of(r, at).ns))
+    compare(t, LONGEST) < 0
+}
+
+priv fn span_from(r: [f64], at: u64) -> Span { Span { y: r[at].to_i64(), mo: r[at + 1].to_i64(), w: r[at + 2].to_i64(), d: r[at + 3].to_i64(), time: clock_of(r, at) } }
+priv fn minus_span(s: Span) -> Span { Span { y: -s.y, mo: -s.mo, w: -s.w, d: -s.d, time: negated(s.time) } }
+
+/// Writes it as ten numbers, the time from `largest` on.
+priv fn put_span(mut r: [f64], s: Span, largest: i64) -> i32 {
+    let t = size(s.time)
+    let way = if s.time.day < 0 { -1.0 } else { 1.0 }
+    for i in 0..10u64 { r[i] = 0.0 }
+    r[0] = s.y.to_f64()
+    r[1] = s.mo.to_f64()
+    r[2] = s.w.to_f64()
+    r[3] = s.d.to_f64()
+    let unit = std.num.max(largest, DAYS)
+    if unit == DAYS { r[3] += way * t.day.to_f64() }
+    let left = t.ns
+    for u in std.num.max(unit, HOUR)..=NANOSECOND {
+        let one = unit_ns(u)
+        // All the days go into the largest. One rounding, to the nearest number that JavaScript has.
+        let days = if u == unit { t.day.to_f64() } else { 0.0 }
+        r[u.to_u64()] = way * std.f64.fma(days, (DAY / one).to_f64(), (left / one).to_f64())
+        left = left % one
+    }
+    // No -0.
+    for i in 0..10u64 { r[i] = r[i] + 0.0 }
+    if is_duration(r, 0) { 0 } else { -DURATION_RANGE }
+}
+
+// ---------- Exact division ----------
+
+priv fn times_128(a: u64, b: u64) -> (u64, u64) {
+    let (ah, al, bh, bl) = (a >> 32, a & 0xffff_ffff, b >> 32, b & 0xffff_ffff)
+    let low = al * bl
+    let mid = ah * bl + (low >> 32)
+    let more = al * bh + (mid & 0xffff_ffff)
+    (ah * bh + (mid >> 32) + (more >> 32), (more << 32) | (low & 0xffff_ffff))
+}
+
+/// (a * b + c) / b to the nearest number that JavaScript has: c can be more than b. None of them is below zero, and b is below 2^62.
+pub fn quotient(a: i64, b: i64, c: i64) -> f64 {
+    let d = b.to_u64()
+    let (high, product) = times_128(a.to_u64(), d)
+    let low = product.wrapping_add(c.to_u64())
+    if low < product { high += 1 }
+    let rest: u64 = 0
+    let found: u64 = 0
+    let bits: u64 = 0
+    let below: i64 = 0
+    // Bit by bit, as on paper: 128 of them, and then those after the point, until there are two more than a number holds.
+    for i in 0..1200u64 {
+        if i >= 128 && (bits >= 55 || (found == 0 && rest == 0)) { break }
+        let next = if i < 64 { (high >> (63 - i)) & 1 } else if i < 128 { (low >> (127 - i)) & 1 } else { 0 }
+        rest = rest * 2 + next
+        let one: u64 = if rest >= d { 1 } else { 0 }
+        if one == 1 { rest -= d }
+        if bits < 62 {
+            found = found * 2 + one
+            if found != 0 { bits += 1 }
+            if i >= 128 { below += 1 }
+        } else {
+            // Only whether there was anything matters.
+            found |= one
+            below -= 1
+        }
+    }
+    if rest != 0 { found |= 1 }
+    // `found` may have more than 53 bits, the last of which stands for all that's after it: rounding once is right.
+    let n = found.to_f64()
+    while below > 0 {
+        n = n / 2.0
+        below -= 1
+    }
+    while below < 0 {
+        n = n * 2.0
+        below += 1
+    }
+    n
+}
+
+/// How many of a unit that is.
+priv fn total_time(t: Moment, unit: i64) -> f64 {
+    let n = size(t)
+    let one = unit_ns(unit)
+    // Whole days are a whole number of every unit. In ns there can be more of them than fit in a product.
+    let out = if one <= 1000 { if one == 1 { std.f64.fma(n.day.to_f64(), DAY.to_f64(), n.ns.to_f64()) } else { micros(n) } } else { quotient(n.day * (DAY / one) + n.ns / one, one, n.ns % one) }
+    if t.day < 0 { -out } else { out }
+}
+/// In µs: up to 9e21, and up to 999 thousandths.
+priv fn micros(n: Moment) -> f64 {
+    // (day * 86_400_000_000 + µs) is at most 74 bits, so it's put in as day * DAY / 1000, with the rest as what's over.
+    let a = n.day * 86_400
+    if a < 4_000_000_000_000 { return quotient(a * 1_000_000 + n.ns / 1000, 1000, n.ns % 1000) }
+    // Numbers this large have no thousandths: what's over only says which way it's rounded.
+    let whole = std.f64.fma(n.day.to_f64(), 86_400_000_000.0, (n.ns / 1000).to_f64())
+    whole
+}
+
+// ---------- Texts that are read ----------
+
+/// What an ISO 8601 text says. `zone` and `calendar` are where their names are in it.
+struct Found {
+    y: i64 = 0, m: i64 = 0, d: i64 = 0
+    time: i64 = -1
+    utc: bool = false
+    has_offset: bool = false, offset: i64 = 0, has_seconds: bool = false
+    zone: u64 = 0, zone_end: u64 = 0, calendar: u64 = 0, calendar_end: u64 = 0
+    short: bool = false
+}
+
+priv fn byte_at(t: [u8], at: u64) -> u8 { if at < t.len() { t[at] } else { 0 } }
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+/// A number of that many digits, or -1.
+priv fn number(t: [u8], mut at: u64, digits: u64) -> i64 {
+    let n: i64 = 0
+    for i in 0..digits {
+        let c = byte_at(t, at + i)
+        if !is_digit(c) { return -1 }
+        n = n * 10 + (c - '0').to_i64()
+    }
+    at += digits
+    n
+}
+priv fn takes(t: [u8], mut at: u64, c: u8) -> bool {
+    if byte_at(t, at) != c { return false }
+    at += 1
+    true
+}
+
+priv fn read_year(t: [u8], mut at: u64) -> Option<i64> {
+    let c = byte_at(t, at)
+    if c != '+' && c != '-' {
+        let y = number(t, mut at, 4)
+        return if y < 0 { .None } else { .Some(y) }
+    }
+    at += 1
+    let y = number(t, mut at, 6)
+    if y < 0 || (y == 0 && c == '-') { return .None }
+    .Some(if c == '-' { -y } else { y })
+}
+priv fn read_date(t: [u8], mut at: u64, mut f: Found) -> bool {
+    let .Some(y) = read_year(t, mut at) else { return false }
+    let dashes = takes(t, mut at, '-')
+    f.y = y
+    f.m = number(t, mut at, 2)
+    if f.m < 1 || f.m > 12 || (dashes && !takes(t, mut at, '-')) { return false }
+    f.d = number(t, mut at, 2)
+    f.d >= 1 && f.d <= month_days(y, f.m)
+}
+/// After a point or comma: one to nine digits, as ns.
+priv fn read_fraction(t: [u8], mut at: u64) -> i64 {
+    let n: i64 = 0
+    let count: u64 = 0
+    while count < 9 && is_digit(byte_at(t, at)) {
+        n = n * 10 + (t[at] - '0').to_i64()
+        at += 1
+        count += 1
+    }
+    if count == 0 || is_digit(byte_at(t, at)) { return -1 }
+    for _ in count..9 { n *= 10 }
+    n
+}
+/// An hour, and maybe minutes, seconds and a fraction, in ns. -1: none. `seconds`: whether it had any.
+priv fn read_clock(t: [u8], mut at: u64, mut seconds: bool, most: i64) -> i64 {
+    let h = number(t, mut at, 2)
+    if h < 0 || h > 23 { return -1 }
+    let ns = h * 3_600_000_000_000
+    let colons = byte_at(t, at) == ':'
+    if !colons && !is_digit(byte_at(t, at)) { return ns }
+    if colons { at += 1 }
+    let m = number(t, mut at, 2)
+    if m < 0 || m > 59 { return -1 }
+    ns += m * 60_000_000_000
+    if colons { if !takes(t, mut at, ':') { return ns } } else if !is_digit(byte_at(t, at)) { return ns }
+    let s = number(t, mut at, 2)
+    if s < 0 || s > most { return -1 }
+    seconds = true
+    // A leap second is the one before it.
+    ns += std.num.min(s, 59) * 1_000_000_000
+    let c = byte_at(t, at)
+    if c != '.' && c != ',' { return ns }
+    at += 1
+    let rest = read_fraction(t, mut at)
+    if rest < 0 { -1 } else { ns + rest }
+}
+priv fn read_offset(t: [u8], mut at: u64, mut seconds: bool) -> Option<i64> {
+    let c = byte_at(t, at)
+    if c != '+' && c != '-' { return .None }
+    at += 1
+    let ns = read_clock(t, mut at, mut seconds, 59)
+    if ns < 0 { .None } else { .Some(if c == '-' { -ns } else { ns }) }
+}
+
+priv fn is_letter(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+/// Asia/Riyadh, or +03:00 without seconds.
+pub fn is_zone(t: [u8]) -> bool {
+    let c = byte_at(t, 0)
+    if c == '+' || c == '-' {
+        let at: u64 = 0
+        let seconds = false
+        return read_offset(t, mut at, mut seconds) is .Some(_) && at == t.len() && !seconds
+    }
+    let first = true
+    for c in t {
+        if c == '/' {
+            if first { return false }
+            first = true
+            continue
+        }
+        if !(is_letter(c) || c == '.' || c == '_' || (!first && (is_digit(c) || c == '-' || c == '+'))) { return false }
+        first = false
+    }
+    !first
+}
+
+/// [Asia/Riyadh][u-ca=hebrew]
+priv fn read_notes(t: [u8], mut at: u64, mut f: Found) -> bool {
+    let first = true
+    let calendars: u64 = 0
+    let must = false
+    while byte_at(t, at) == '[' {
+        at += 1
+        let critical = takes(t, mut at, '!')
+        let from = at
+        let equals: u64 = 0
+        while at < t.len() && t[at] != ']' {
+            if t[at] == '=' && equals == 0 { equals = at }
+            at += 1
+        }
+        if at >= t.len() { return false }
+        let to = at
+        at += 1
+        if equals == 0 {
+            if !first || !is_zone(t[from..to]) { return false }
+            f.zone = from
+            f.zone_end = to
+            first = false
+            continue
+        }
+        first = false
+        for i in from..equals {
+            let c = t[i]
+            if !((c >= 'a' && c <= 'z') || c == '_' || (i > from && (is_digit(c) || c == '-'))) { return false }
+        }
+        if equals == from || equals + 1 == to { return false }
+        let begins = true
+        for i in equals + 1..to {
+            if t[i] == '-' {
+                if begins { return false }
+                begins = true
+            } else if !is_letter(t[i]) && !is_digit(t[i]) { return false } else { begins = false }
+        }
+        if begins { return false }
+        let key: [u8] = "u-ca"
+        if t[from..equals] == key {
+            calendars += 1
+            must = must || critical
+            if calendars == 1 {
+                f.calendar = equals + 1
+                f.calendar_end = to
+            } else if must { return false }
+        } else if critical { return false }
+    }
+    at == t.len()
+}
+
+priv fn read_rest(t: [u8], mut at: u64, mut f: Found) -> bool {
+    let seconds = false
+    f.time = read_clock(t, mut at, mut seconds, 60)
+    if f.time < 0 { return false }
+    if byte_at(t, at) == 'Z' || byte_at(t, at) == 'z' {
+        at += 1
+        f.utc = true
+    } else if byte_at(t, at) == '+' || byte_at(t, at) == '-' {
+        let .Some(offset) = read_offset(t, mut at, mut f.has_seconds) else { return false }
+        f.has_offset = true
+        f.offset = offset
+    }
+    read_notes(t, mut at, mut f)
+}
+priv fn read_datetime(t: [u8], mut f: Found) -> bool {
+    let at: u64 = 0
+    if !read_date(t, mut at, mut f) { return false }
+    let c = byte_at(t, at)
+    if c == 'T' || c == 't' || c == ' ' {
+        at += 1
+        return read_rest(t, mut at, mut f)
+    }
+    read_notes(t, mut at, mut f)
+}
+priv fn read_year_month(t: [u8], mut at: u64, mut f: Found) -> bool {
+    let .Some(y) = read_year(t, mut at) else { return false }
+    let _ = takes(t, mut at, '-')
+    f.y = y
+    f.m = number(t, mut at, 2)
+    f.d = 1
+    f.short = true
+    f.m >= 1 && f.m <= 12
+}
+priv fn read_month_day(t: [u8], mut at: u64, mut f: Found) -> bool {
+    if byte_at(t, 0) == '-' && byte_at(t, 1) == '-' { at = 2 }
+    f.y = 1972
+    f.m = number(t, mut at, 2)
+    if f.m < 1 || f.m > 12 { return false }
+    let _ = takes(t, mut at, '-')
+    f.d = number(t, mut at, 2)
+    f.short = true
+    f.d >= 1 && f.d <= month_days(1972, f.m)
+}
+/// Whether all before its notes is a month and year, or a month and day.
+priv fn is_ambiguous(t: [u8]) -> bool {
+    let end: u64 = 0
+    while end < t.len() && t[end] != '[' { end += 1 }
+    let f = Found {}
+    let at: u64 = 0
+    if read_year_month(t[0..end], mut at, mut f) && at == end { return true }
+    at = 0
+    read_month_day(t[0..end], mut at, mut f) && at == end
+}
+priv fn read_time(t: [u8], mut f: Found) -> bool {
+    let at: u64 = 0
+    if byte_at(t, 0) == 'T' || byte_at(t, 0) == 't' {
+        at = 1
+        return read_rest(t, mut at, mut f)
+    }
+    if read_rest(t, mut at, mut f) && !is_ambiguous(t) { return true }
+    f = Found {}
+    read_datetime(t, mut f) && f.time >= 0
+}
+
+// What a text should be, as in js/temporal.ts.
+const A_TIME: i64 = 1
+const A_YEAR_MONTH: i64 = 2
+const A_MONTH_DAY: i64 = 3
+
+const NAN: f64 = 0.0 / 0.0
+
+priv fn read(mut r: [f64], t: [u8]) -> i32 {
+    let what = r[0].to_i64()
+    let f = Found {}
+    let at: u64 = 0
+    let fine = false
+    if what == A_TIME { fine = read_time(t, mut f) }
+    if what == A_YEAR_MONTH { fine = read_year_month(t, mut at, mut f) && read_notes(t, mut at, mut f) }
+    if what == A_MONTH_DAY { fine = read_month_day(t, mut at, mut f) && read_notes(t, mut at, mut f) }
+    if !fine && what != A_TIME {
+        f = Found {}
+        fine = read_datetime(t, mut f)
+    }
+    if !fine { return -TEXT }
+    r[0] = if f.m == 0 { NAN } else { day_of(f.y, f.m, f.d).to_f64() }
+    r[1] = if f.time < 0 { NAN } else { f.time.to_f64() }
+    r[2] = if f.utc { 1.0 } else { 0.0 }
+    r[3] = if f.has_offset { f.offset.to_f64() } else { NAN }
+    r[4] = if f.has_seconds { 1.0 } else { 0.0 }
+    r[5] = f.zone.to_f64()
+    r[6] = f.zone_end.to_f64()
+    r[7] = f.calendar.to_f64()
+    r[8] = f.calendar_end.to_f64()
+    r[9] = if f.short { 1.0 } else { 0.0 }
+    0
+}
+
+/// "P1DT2H30M": a day and two and a half hours. Only the last number can have a point.
+priv fn read_duration(mut r: [f64], t: [u8]) -> i32 {
+    let at: u64 = 0
+    let way: f64 = 1.0
+    if byte_at(t, 0) == '-' || byte_at(t, 0) == '+' {
+        if t[0] == '-' { way = -1.0 }
+        at = 1
+    }
+    if (byte_at(t, at) | 32) != 'p' { return -TEXT }
+    at += 1
+    for i in 0..10u64 { r[i] = 0.0 }
+    let units: [u8] = "ymwdhms"
+    let next: u64 = 0
+    let timed = false
+    let any = false
+    let pointed = false
+    while at < t.len() {
+        if !timed && (t[at] | 32) == 't' {
+            timed = true
+            next = 4
+            any = false
+            at += 1
+            continue
+        }
+        if pointed { return -TEXT }
+        let from = at
+        while is_digit(byte_at(t, at)) { at += 1 }
+        if at == from { return -TEXT }
+        let .Ok(n) = try std.num.parse_f64_bytes(t[from..at]) else { return -TEXT }
+        let rest: i64 = 0
+        if byte_at(t, at) == '.' || byte_at(t, at) == ',' {
+            at += 1
+            rest = read_fraction(t, mut at)
+            if rest < 0 || !timed { return -TEXT }
+            pointed = true
+        }
+        let unit = byte_at(t, at) | 32
+        let end: u64 = if timed { 7 } else { 4 }
+        while next < end && units[next] != unit { next += 1 }
+        if next == end { return -TEXT }
+        r[next] = n * way
+        if rest != 0 {
+            let ns = rest * (if next == 4 { 3600 } else if next == 5 { 60 } else { 1 })
+            for u in next.to_i64() + 1..10 {
+                r[u.to_u64()] = (ns / unit_ns(u)).to_f64() * way
+                ns = ns % unit_ns(u)
+            }
+        }
+        next += 1
+        at += 1
+        any = true
+    }
+    if !any { return -TEXT }
+    for i in 0..10u64 { r[i] = r[i] + 0.0 }
+    if is_duration(r, 0) { 0 } else { -DURATION_RANGE }
+}
+
+// ---------- Texts that are written ----------
+
+priv fn put(mut out: [u8], mut at: u64, c: u8) {
+    out[at] = c
+    at += 1
+}
+priv fn put_number(mut out: [u8], mut at: u64, n: i64, digits: u64) {
+    let left = n
+    for i in 0..digits {
+        out[at + digits - 1 - i] = '0' + (left % 10).to_u8()
+        left = left / 10
+    }
+    at += digits
+}
+priv fn put_plain(mut out: [u8], mut at: u64, n: i64) {
+    let digits: u64 = 1
+    let left = n / 10
+    while left > 0 {
+        digits += 1
+        left = left / 10
+    }
+    put_number(mut out, mut at, n, digits)
+}
+priv fn put_year(mut out: [u8], mut at: u64, y: i64) {
+    if y >= 0 && y <= 9999 { return put_number(mut out, mut at, y, 4) }
+    put(mut out, mut at, if y < 0 { '-' } else { '+' })
+    put_number(mut out, mut at, y.abs(), 6)
+}
+// How exactly: as many digits as it takes, only minutes, or so many digits.
+const ALL: i64 = -1
+const MINUTES: i64 = -2
+priv fn put_fraction(mut out: [u8], mut at: u64, ns: i64, precision: i64) {
+    if precision == 0 || (precision == ALL && ns == 0) { return }
+    put(mut out, mut at, '.')
+    put_number(mut out, mut at, ns, 9)
+    if precision > 0 { at -= (9 - precision).to_u64() } else { while out[at - 1] == '0' { at -= 1 } }
+}
+priv fn put_clock(mut out: [u8], mut at: u64, ns: i64, precision: i64) {
+    put_number(mut out, mut at, ns / 3_600_000_000_000, 2)
+    put(mut out, mut at, ':')
+    put_number(mut out, mut at, ns / 60_000_000_000 % 60, 2)
+    if precision == MINUTES { return }
+    put(mut out, mut at, ':')
+    put_number(mut out, mut at, ns / 1_000_000_000 % 60, 2)
+    put_fraction(mut out, mut at, ns % 1_000_000_000, precision)
+}
+priv fn put_offset(mut out: [u8], mut at: u64, ns: i64) {
+    put(mut out, mut at, if ns < 0 { '-' } else { '+' })
+    put_clock(mut out, mut at, ns.abs(), if ns % 60_000_000_000 == 0 { MINUTES } else { ALL })
+}
+priv fn put_duration(mut out: [u8], mut at: u64, r: [f64], precision: i64) {
+    let seconds = size(plus(plus(time_from(r[6], 86_400.0), time_from(r[7], 86_400_000.0)), plus(time_from(r[8], 86_400_000_000.0), time_from(r[9], 86_400_000_000_000.0))))
+    let any = false
+    for i in 0..10u64 { if r[i] < 0.0 { any = true } }
+    if any { put(mut out, mut at, '-') }
+    put(mut out, mut at, 'P')
+    let units: [u8] = "YMWDHM"
+    let timed = false
+    let nothing = true
+    for i in 0..6u64 {
+        let n = r[i].abs().to_i64()
+        if n == 0 { continue }
+        if i >= 4 && !timed {
+            put(mut out, mut at, 'T')
+            timed = true
+        }
+        put_plain(mut out, mut at, n)
+        put(mut out, mut at, units[i])
+        nothing = false
+    }
+    if sign(seconds) == 0 && !nothing && precision == ALL { return }
+    if !timed { put(mut out, mut at, 'T') }
+    put_plain(mut out, mut at, seconds.day * 86_400 + seconds.ns / 1_000_000_000)
+    put_fraction(mut out, mut at, seconds.ns % 1_000_000_000, precision)
+    put(mut out, mut at, 'S')
+}
+
+// ---------- What the script asks for ----------
+
+priv fn int(x: f64) -> i64 { std.f64.clamp(x, -9_007_199_254_740_991.0, 9_007_199_254_740_991.0).to_i64() }
+priv fn said(x: f64) -> Option<i64> { if x.is_nan() { .None } else { .Some(int(x)) } }
+priv fn moment_at(r: [f64], at: u64) -> Moment { Moment { day: int(r[at]), ns: int(r[at + 1]) } }
+priv fn put_moment(mut r: [f64], m: Moment) -> i32 {
+    r[0] = m.day.to_f64()
+    r[1] = m.ns.to_f64()
+    0
+}
+priv fn put_one(mut r: [f64], n: f64) -> i32 {
+    r[0] = n
+    0
+}
+
+// A part of a date, as in js/temporal.ts.
+priv fn field(e: onebase.hot.Engine, cal: i64, day: i64, which: i64) -> f64 needs { Places } {
+    if which == 4 { return weekday(day).to_f64() }
+    if which == 6 || which == 7 {
+        if cal != ISO { return NAN }
+        // The week is in the year that its Thursday is in.
+        let thursday = day - weekday(day) + 4
+        let y = civil(thursday).y
+        return (if which == 7 { y } else { (thursday - day_of(y, 1, 1)) / 7 + 1 }).to_f64()
+    }
+    let p = place(e, cal, day)
+    if which == 12 || which == 13 {
+        let .Some(era) = era_of(cal, p.y, day) else { return NAN }
+        return (if which == 12 { era.era } else { era.year }).to_f64()
+    }
+    let usual: i64 = if is_islamic(cal) { 354 } else { 365 }
+    let n: i64 = match which {
+        0 => p.y
+        1 => p.month
+        2 => code_of(p.year, p.month)
+        3 => p.d
+        5 => day - p.year.start + 1
+        8 => days_in(p.year, p.month)
+        9 => p.year.length
+        10 => p.year.months
+        _ => if has_leap_months(cal) { if p.year.leap != 0 { 1 } else { 0 } } else if p.year.length > usual { 1 } else { 0 }
+    }
+    n.to_f64()
+}
+
+/// What a duration is rounded from, compared with or counted in: r[at] is its calendar, then its zone, the day and the time. A zone of
+/// NO_ZONE: a date. A calendar below zero: nothing.
+priv fn origin_at(e: onebase.hot.Engine, r: [f64], at: u64) -> Origin needs { Places } {
+    let zone = int(r[at + 1])
+    let m = moment_at(r, at + 2)
+    Origin { cal: int(r[at]), zone, local: if zone == NO_ZONE { m } else { local_of(e, zone, m) } }
+}
+/// When something that begins there ends.
+priv fn end_of(e: onebase.hot.Engine, o: Origin, at: Moment, s: Span) -> Moment needs { Places } fails { Wrong } {
+    if o.zone != NO_ZONE { return add_zoned(e, o.cal, o.zone, at, s, false)? }
+    let day = add(e, o.cal, o.local.day, Span { d: s.d + s.time.day, time: ZERO, ..s }, false)?
+    Moment { day, ns: s.time.ns }
+}
+
+priv fn rounded_duration(e: onebase.hot.Engine, mut r: [f64]) -> i32 needs { Places } fails { Wrong } {
+    let s = span_from(r, 0)
+    let (largest, smallest, step, mode) = (int(r[10]), int(r[11]), int(r[12]), int(r[13]))
+    if r[14] < 0.0 {
+        let all = round_time(moment(s.time.day + s.d, s.time.ns), smallest, step, mode)
+        return put_span(mut r, Span { time: all }, largest)
+    }
+    let o = origin_at(e, r, 14)
+    let from = moment_at(r, 16)
+    let to = end_of(e, o, from, s)?
+    if o.zone != NO_ZONE { return put_span(mut r, difference_zoned(e, o.cal, o.zone, from, to, largest, smallest, step, mode)?, if is_date_unit(largest) { HOUR } else { largest }) }
+    if compare(from, to) == 0 { return put_span(mut r, Span {}, largest) }
+    let _ = checked_local(from)?
+    let _ = checked_local(to)?
+    put_span(mut r, difference(e, o.cal, from, to, largest, smallest, step, mode)?, largest)
+}
+
+priv fn total(e: onebase.hot.Engine, r: [f64]) -> f64 needs { Places } fails { Wrong } {
+    let s = span_from(r, 0)
+    let unit = int(r[10])
+    if r[14] < 0.0 { return total_time(moment(s.time.day + s.d, s.time.ns), unit) }
+    let o = origin_at(e, r, 14)
+    let from = moment_at(r, 16)
+    let to = end_of(e, o, from, s)?
+    if o.zone != NO_ZONE && !is_date_unit(unit) { return total_time(minus(to, from), unit) }
+    if o.zone == NO_ZONE {
+        if compare(from, to) == 0 { return 0.0 }
+        let _ = checked_local(from)?
+        let _ = checked_local(to)?
+    }
+    let between = if o.zone == NO_ZONE { between_locals(e, o.cal, from, to, unit)? } else { between_zoned(e, o.cal, o.zone, from, to, unit)? }
+    if unit > DAYS || (unit == DAYS && o.zone == NO_ZONE) { return total_time(moment(between.time.day + between.d, between.time.ns), unit) }
+    let way: i64 = if sign_of(between) < 0 { -1 } else { 1 }
+    let n = nudge_calendar(e, way, between, from, to, o, 1, unit, TRUNC)?
+    let out = quotient(n.whole.abs(), n.of.day * DAY + n.of.ns, n.part.day * DAY + n.part.ns)
+    if way < 0 { -out } else { out }
+}
+
+priv fn order(e: onebase.hot.Engine, r: [f64]) -> i64 needs { Places } fails { Wrong } {
+    let a = span_from(r, 0)
+    let b = span_from(r, 18)
+    if r[14] >= 0.0 {
+        let o = origin_at(e, r, 14)
+        let from = moment_at(r, 16)
+        let dated = a.y != 0 || a.mo != 0 || a.w != 0 || a.d != 0 || b.y != 0 || b.mo != 0 || b.w != 0 || b.d != 0
+        if o.zone != NO_ZONE && dated { return compare(add_zoned(e, o.cal, o.zone, from, a, false)?, add_zoned(e, o.cal, o.zone, from, b, false)?) }
+        if a.y != 0 || a.mo != 0 || a.w != 0 || b.y != 0 || b.mo != 0 || b.w != 0 {
+            a = Span { d: add(e, o.cal, o.local.day, Span { time: ZERO, ..a }, false)? - o.local.day, time: a.time }
+            b = Span { d: add(e, o.cal, o.local.day, Span { time: ZERO, ..b }, false)? - o.local.day, time: b.time }
+        }
+    }
+    let (x, y) = (moment(a.time.day + a.d, a.time.ns), moment(b.time.day + b.d, b.time.ns))
+    if compare(size(x), LONGEST) >= 0 || compare(size(y), LONGEST) >= 0 { fail Wrong { code: DURATION_RANGE } }
+    compare(x, y)
+}
+
+/// One question. Its numbers are in `r`, and so is the answer. Returns 0, or what's wrong below zero.
+@export("ob_blood_temporal")
+pub fn ask(e: onebase.hot.Engine, what: i32, mut r: [f64], text: [u8]) -> i32 needs { Places } {
+    answer(e, what, mut r, text) catch { Wrong { code } => -code }
+}
+
+priv fn answer(e: onebase.hot.Engine, what: i32, mut r: [f64], text: [u8]) -> i32 needs { Places } fails { Wrong } {
+    match what {
+        // The day of a Gregorian date: y, m, d, whether to reject what there isn't, and 1 if it's only a month that has to be in range.
+        1 => {
+            let y = int(r[0])
+            let m = int(r[1])
+            let d = int(r[2])
+            let reject = r[3] != 0.0
+            if reject && (m < 1 || m > 12) { fail Wrong { code: NO_MONTH } }
+            m = std.num.clamp(m, 1, 12)
+            let most = month_days(y, m)
+            if reject && (d < 1 || d > most) { fail Wrong { code: NO_DAY } }
+            if y > MOST_YEARS || y < -MOST_YEARS { fail Wrong { code: DATE_RANGE } }
+            let day = day_of(y, m, std.num.clamp(d, 1, most))
+            put_one(mut r, (if r[4] == 1.0 { checked_month(day)? } else { checked_day(day)? }).to_f64())
+        }
+        // A part of a date: calendar, day, which.
+        2 => put_one(mut r, field(e, int(r[0]), int(r[1]), int(r[2])))
+        // The day that its parts say: calendar, whether to reject, era, its year, year, month, code, day, and 1 for one without a year.
+        3 => {
+            let parts = Parts { era: said(r[2]), era_year: said(r[3]), y: said(r[4]), month: said(r[5]), code: said(r[6]), d: int(r[7]) }
+            let day = if r[8] == 1.0 { month_day(e, int(r[0]), parts, r[1] != 0.0)? } else { date_from(e, int(r[0]), parts, r[1] != 0.0)? }
+            put_one(mut r, (if r[8] == 2.0 { checked_month(day)? } else { checked_day(day)? }).to_f64())
+        }
+        // A date and a duration: calendar, day, whether to reject; then from 10 on the duration.
+        4 => {
+            let s = span_from(r, 10)
+            put_one(mut r, add(e, int(r[0]), int(r[1]), Span { d: s.d + whole_days(s.time), time: ZERO, ..s }, r[2] != 0.0)?.to_f64())
+        }
+        // A date with a time and a duration: calendar, day, ns, whether to reject; then from 10 on the duration.
+        5 => {
+            let s = span_from(r, 10)
+            let time = moment(s.time.day, s.time.ns + int(r[2]))
+            let day = add(e, int(r[0]), int(r[1]), Span { d: s.d + time.day, time: ZERO, ..s }, r[3] != 0.0)?
+            put_moment(mut r, checked_local(Moment { day, ns: time.ns })?)
+        }
+        // The same in a zone: calendar, zone, day, ns, whether to reject.
+        6 => put_moment(mut r, add_zoned(e, int(r[0]), int(r[1]), moment_at(r, 2), span_from(r, 10), r[4] != 0.0)?)
+        // What's between two of them: calendar, zone, day, ns, day, ns, largest unit, smallest, how many of it, how to round, and -1 to
+        // turn it round.
+        7 => {
+            let (cal, zone, a, b) = (int(r[0]), int(r[1]), moment_at(r, 2), moment_at(r, 4))
+            let (largest, smallest, step, mode, back) = (int(r[6]), int(r[7]), int(r[8]), int(r[9]), r[10] < 0.0)
+            let s = if cal < 0 { Span { time: round_time(minus(b, a), smallest, step, mode) } }
+                else if compare(a, b) == 0 { Span {} }
+                else if zone != NO_ZONE { difference_zoned(e, cal, zone, a, b, largest, smallest, step, mode)? }
+                else { difference(e, cal, a, b, largest, smallest, step, mode)? }
+            put_span(mut r, if back { minus_span(s) } else { s }, if zone != NO_ZONE && cal >= 0 && is_date_unit(largest) { HOUR } else { largest })
+        }
+        // Whether ten numbers are a duration.
+        8 => if is_duration(r, 0) { 0 } else { -DURATION_RANGE }
+        // The sum of two, the second from 10 on, in units up to r[20].
+        9 => {
+            let a = span_from(r, 0)
+            let b = span_from(r, 10)
+            let all = plus(a.time, b.time)
+            put_span(mut r, Span { time: moment(all.day + a.d + b.d, all.ns) }, int(r[20]))
+        }
+        10 => rounded_duration(e, mut r)?
+        11 => put_one(mut r, total(e, r)?)
+        12 => put_one(mut r, order(e, r)?.to_f64())
+        // To a number of ns: day, ns, how many, how to round.
+        13 => put_moment(mut r, round(moment_at(r, 0), int(r[2]), int(r[3]), true))
+        // A time that's moved by a duration, from 10 on: day, ns.
+        14 => put_moment(mut r, plus(moment_at(r, 0), clock_of(r, 10)))
+        // What clocks show: zone, day, ns. And how far they are from UTC.
+        15 => {
+            let offset = offset_at(e, int(r[0]), moment_at(r, 1))
+            let _ = put_moment(mut r, moment(int(r[1]), int(r[2]) + offset))
+            r[2] = offset.to_f64()
+            0
+        }
+        // When they show something: zone, day, ns, which if there are two or none; an offset or NaN, what to do with it, and whether
+        // it was only given to the minute.
+        16 => {
+            let local = moment_at(r, 1)
+            let m = if r[4].is_nan() { exact(e, int(r[0]), local, int(r[3]))? } else { exact_with(e, int(r[0]), local, int(r[4]), int(r[5]), int(r[3]), r[6] != 0.0)? }
+            put_moment(mut r, m)
+        }
+        // When a day begins there: zone, day.
+        17 => put_moment(mut r, start_of_day(e, int(r[0]), int(r[1]))?)
+        // When the clocks change: zone, day, ns, whether after that.
+        18 => {
+            let .Some(m) = change(e, int(r[0]), moment_at(r, 1), r[3] != 0.0) else { return put_one(mut r, NAN) }
+            put_moment(mut r, m)
+        }
+        // To a day in a zone: zone, day, ns, how to round.
+        19 => {
+            let (zone, at) = (int(r[0]), moment_at(r, 1))
+            let day = local_of(e, zone, at).day
+            let start = start_of_day(e, zone, day)?
+            let end = start_of_day(e, zone, day + 1)?
+            put_moment(mut r, if away(minus(at, start), minus(end, start), false, int(r[3]), true) { end } else { start })
+        }
+        // How many hours a day has there: zone, day, ns.
+        20 => {
+            let day = local_of(e, int(r[0]), moment_at(r, 1)).day
+            put_one(mut r, total_time(minus(start_of_day(e, int(r[0]), checked_day(day + 1)?)?, start_of_day(e, int(r[0]), day)?), HOUR))
+        }
+        21 => read(mut r, text)
+        22 => read_duration(mut r, text)
+        23 => if is_zone(text) { 0 } else { -TEXT }
+        // An offset, in ns.
+        24 => {
+            let at: u64 = 0
+            let seconds = false
+            let .Some(ns) = read_offset(text, mut at, mut seconds) else { return -TEXT }
+            if at != text.len() { return -TEXT }
+            r[1] = if seconds { 1.0 } else { 0.0 }
+            put_one(mut r, ns.to_f64())
+        }
+        // Whether a point in time or a date with a time is in range: day, ns, 1 for the latter.
+        25 => {
+            let _ = if r[2] != 0.0 { checked_local(moment_at(r, 0))? } else { checked_instant(moment_at(r, 0))? }
+            0
+        }
+        // The same month's first day: calendar, day.
+        26 => {
+            let p = place(e, int(r[0]), int(r[1]))
+            put_one(mut r, checked_month(int(r[1]) - p.d + 1)?.to_f64())
+        }
+        _ => -TEXT
+    }
+}
+
+/// Writes something as a text: 0 a date, with the time in r[1] unless that's NaN; 1 a year and month; 2 a month and day; 3 a time;
+/// 4 an offset; 5 a duration. Returns how long it is.
+@export("ob_blood_temporal_text")
+pub fn write(what: i32, r: [f64], mut out: [u8]) -> u64 { written(what, r, mut out) }
+priv fn written(what: i32, r: [f64], mut out: [u8]) -> u64 {
+    let at: u64 = 0
+    match what {
+        0 => {
+            let c = civil(int(r[0]))
+            put_year(mut out, mut at, c.y)
+            put(mut out, mut at, '-')
+            put_number(mut out, mut at, c.m, 2)
+            put(mut out, mut at, '-')
+            put_number(mut out, mut at, c.d, 2)
+            if !r[1].is_nan() {
+                put(mut out, mut at, 'T')
+                put_clock(mut out, mut at, int(r[1]), int(r[2]))
+            }
+        }
+        1 => {
+            let c = civil(int(r[0]))
+            put_year(mut out, mut at, c.y)
+            put(mut out, mut at, '-')
+            put_number(mut out, mut at, c.m, 2)
+        }
+        2 => {
+            let c = civil(int(r[0]))
+            put_number(mut out, mut at, c.m, 2)
+            put(mut out, mut at, '-')
+            put_number(mut out, mut at, c.d, 2)
+        }
+        3 => put_clock(mut out, mut at, int(r[1]), int(r[2]))
+        4 => put_offset(mut out, mut at, int(r[0]))
+        _ => put_duration(mut out, mut at, r, int(r[10]))
+    }
+    at
+}

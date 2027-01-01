@@ -59,9 +59,11 @@ async function test(s: Server) {
     const values = await Promise.all(Array.from({ length: 200 }, () => ask(way, "random")));
     say(new Set(values).size === 200, `${s.name}: ${new Set(values).size} different random numbers for 200 calls over ${way}`);
   }
-  const times: number[] = [];
-  for (let i = 0; i < 5; i++) times.push(await ask("run", "clock")), await Bun.sleep(15);
-  say(times.every((t, i) => !i || t >= times[i - 1]! + 10), `${s.name}: the clock goes on`);
+  for (const clock of ["clock", "instant"]) {
+    const times: number[] = [];
+    for (let i = 0; i < 5; i++) times.push(await ask("run", clock)), await Bun.sleep(15);
+    say(times.every((t, i) => !i || t >= times[i - 1]! + 10), `${s.name}: the ${clock} goes on`);
+  }
 
   // Two people and a stranger ask the same.
   const people = await Promise.all(["ada", "bob"].map(async (name) => {

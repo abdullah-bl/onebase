@@ -207,6 +207,11 @@ export type Native = {
   hmac(key: ArrayBufferView, data: ArrayBufferView): Uint8Array<ArrayBuffer>;
   verify(digest: string | null, pss: boolean, key: Uint8Array, signature: Uint8Array, data: Uint8Array): boolean;
   sign(digest: string | null, key: Uint8Array, data: Uint8Array): Uint8Array<ArrayBuffer>;
+  /** src/temporal.blood's: its numbers, and those of lists, go in and come out in `registers`. Returns 0, or what's wrong below zero. */
+  temporal(what: number, ...values: (number | string | number[])[]): number;
+  temporalText(what: number, ...values: (number | number[])[]): string;
+  temporalZone(name: string): number;
+  registers: Float64Array;
   aes(seal: boolean, key: Uint8Array, iv: Uint8Array, more: Uint8Array, data: Uint8Array): Uint8Array<ArrayBuffer> | null;
 };
 

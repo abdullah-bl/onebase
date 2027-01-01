@@ -500,10 +500,31 @@ Requests per second on December 28, 2026, one core, 50 clients, the median of th
 
 These still differ from onebase:
 
-- **The Chinese calendar.** ICU computes the new moons, and Bun corrects some of them. Without that, 12 of 2,487 months from 1900 to 2100 begin a day off or have another number. The New Years of 2027 and 2030 are among them.
 - **Years before a calendar's first,** in the Islamic and Coptic ones: `669 Before Hijra` in onebase is the year -668 here.
 - **Ranges of dates that run backwards** to before 1582. Bun writes the end in the Julian calendar, this server doesn't.
 - **Time zones long ago.** Where clocks weren't a whole number of minutes from UTC, as in Riyadh before 1947, `toString()` of a `Date` is up to a minute off. `Intl` has it right.
+
+The Chinese calendar was among them: ICU computes the new moons and puts some of them on the wrong day, which Bun corrects. Now `engines/icu.patch` does too, and every day from 1899 to 2100 has the same date in both servers. Chinese New Year 2027 is on February 6.
+
+## Dates and times with `Temporal`
+
+`Temporal` is JavaScript's newer way to work with dates, times, durations and time zones. Bun has it and QuickJS doesn't, so here it's written in Blood, with all 16 calendars that Bun knows:
+
+- `temporal.blood` does the calculating: days and months, rounding, differences, and reading and writing ISO 8601.
+- `engines/temporal.c` connects it with the engine, and asks ICU when a time zone changes its clocks and how long the months of a calendar are.
+- `js/temporal.ts` has the classes, and what JavaScript's rules say about options, defaults and errors.
+
+It passes all 6,725 of test262's tests for it. Bun passes 6,724.
+
+A call takes 0.5 to 3 µs. That's slower than in Bun, where most take less than 0.6, and little next to reading a document. With Chinese dates it's faster: 2 µs instead of 60 to add a month. All of it together makes the server start 6 ms later and take 1 MB more memory.
+
+Where the two give different answers, onebase's is a mistake of Bun's:
+
+- **`Duration.total()`** in months or years counts calendars with 13 months as if they had 12: 4,000 days back in the Coptic calendar are -147.9 months there and -142.4 here. Bun's own `until()` says 142 months and 12 days.
+- **`Duration.toString()`** with nine digits turns `PT100H90M` into `PT101H30M`. It should only do that when it rounds.
+- **The day that Samoa and Kiritimati skipped:** rounding a few seconds next to it gives a day and a few seconds. Here it's an error.
+
+The errors are of the same type, but not always worded the same. And `Temporal.Now` counts in milliseconds, as `Date.now()` does, where Bun's has nanoseconds.
 
 ## Stopping it
 
@@ -536,7 +557,7 @@ With `--backup`, onebase takes them, not this program: it's started for each one
 
 ## What's missing
 
-- **`Temporal`,** which Bun has. For languages and regions [little is missing](#languages-and-regions).
+- **For languages and regions** [very little](#languages-and-regions).
 - **The dashboard** doesn't say when a newer onebase is out. Queries appear in its logs up to a quarter of a second late, and when there are very many, only the first 250 of each quarter of a second from each engine. The counts have them all.
 - **Live queries** run again in a few cases where onebase knows better: for a document created in the same moment as the last one of a page, and for one that reads more than 200 parts of indexes. Clients don't notice: an answer that didn't change isn't sent.
 - MySQL and libSQL.
@@ -576,6 +597,7 @@ Each of these makes the same calls to onebase and to this server and compares ev
 - [`compare/streams.ts`](compare/streams.ts), 13 checks: parts that arrive as they're made, answers that break off, clients that leave or don't read, 200 MB, and the dashboard's live events.
 - [`compare/deploy.ts`](compare/deploy.ts), 185 answers: pushes by onebase's CLI, 20 that are refused, rollbacks, restarts, variables, and a database passed on to the other server and back. Then 30 deploys while 30 clients read, write and watch, about 900,000 calls each time. No answer came from old code after a deploy was confirmed, and no confirmed write or index entry was lost. After 110 deploys memory was where it was after 10. And 17 deploys while 120 mutations at a time wait (`waiting`): none ran old code after a deploy, and none was missing from a new search index. And 9 deploys that add and drop an index while its documents change (`editing`).
 - [`compare/intl.ts`](compare/intl.ts), 32,441 answers: numbers, prices, units, dates in 13 time zones and 11 calendars, ranges, lists, plurals, durations, sorting and names in 73 languages, with options drawn at random, and what's said about wrong ones. All were the same. Another 74,000 were compared with Bun directly: besides [what's known to differ](#languages-and-regions), two ranges in Turkish lira did, and the wording of one error. Of test262's 1,509 tests for languages, 1,386 pass, one more than in Bun, and 90 don't apply. With the compiler's checks for wrong use of memory nothing was found.
+- [`compare/temporal.ts`](compare/temporal.ts), 33,000 answers of `Temporal` to questions drawn at random, in 16 calendars and 18 time zones, many of them close to where the clocks change. All were the same, as were another 297,000 but for nine: seven were Chinese and Korean dates tens of thousands of years ahead, where nobody knows the calendar, and in two Bun is wrong. The official tests were also run with the compiler's checks for wrong use of memory. Nothing was found.
 - [`compare/cache.ts`](compare/cache.ts): results older than a confirmed write, shared random numbers, somebody else's answer, and memory. None were found, and memory stayed level for 600,000 calls.
 - [`compare/postgres.ts`](compare/postgres.ts), 62 checks: 40 clients writing one document, made-up documents that have to come back as the same text, endless queries next to other calls, how many connections there are, two servers on one database, where each write has to see what the other server has just confirmed, 400 writes at once of which some fail, `kill -9` during writes, and a database that restarts or freezes. No answered write was lost. The first three comparisons were also run on Postgres, with the same result; of `writes.ts` that's 1,051 answers. Besides, connections were cut in the middle of an answer and right before or after a `COMMIT`, and the database was killed seven times: every confirmed write was there once, and none that was said to have failed.
 - [`compare/sessions.ts`](compare/sessions.ts), 83 checks on Postgres: every kind of request with a good and a wrong token, endless queries, several over one connection in one go or in pieces, sessions that are over, about to be, long unused or gone, a user who is removed or changed, and 50 sessions that end at another server while they're used here. None was still good after that, nor any of 1,000 more under load.

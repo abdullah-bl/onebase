@@ -70,7 +70,8 @@ const FASTER: Record<string, [from: string, to: string][]> = {
     [`const call = { name, args: checked,`, `const call = { fn, name, args: checked,`],
   ],
   // Its threads are engines here.
-  "engine/action-pool.ts": [[`import { availableParallelism } from "node:os";\n`, `import { availableParallelism } from "node:os";\nimport { bodyOf, Worker } from ${JSON.stringify(here("workers.ts"))};\nimport { here } from ${JSON.stringify(here("tasks.ts"))};\n`],
+  "engine/action-pool.ts": [[`import { availableParallelism } from "node:os";\n`, `import { availableParallelism } from "node:os";\nimport { bodyOf, Worker } from ${JSON.stringify(here("workers.ts"))};\nimport { here } from ${JSON.stringify(here("tasks.ts"))};\nimport { BUN, BunWorker } from ${JSON.stringify(here("heavy.ts"))};\n`],
+    [`this.worker = new Worker(entry, { env: SHARE_ENV } as WorkerOptions);`, `this.worker = (entry === BUN ? new BunWorker() : new Worker(entry, { env: SHARE_ENV } as WorkerOptions)) as any;`],
     // A body that comes bit by bit goes on like that.
     [`? await request.arrayBuffer() : null;`, `? await bodyOf(request) : null;`],
     // A call that waits for its thread to start goes on with what AsyncLocalStorage held: see async_hooks.ts.

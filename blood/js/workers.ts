@@ -89,23 +89,35 @@ const FAILED = 0, GONE = 1; // 3: a message
  * runs in the first engine, by its function: it has ended this often without computing for long in between. Whenever it does, more
  * are needed. If it was so long that it may as well never end, no number is enough, until the next deploy.
  */
-const known = new WeakMap<object, { runs: number; need: number }>();
+const known = new WeakMap<object, { runs: number; need: number; /** How much it looks like one that always computes for long: see isHeavy(). */ long?: number }>();
 const NEED = 20, MOST_NEEDED = 1000;
 /** What's long, in ms, and what's endless. On a busy server a turn may take a while only because its thread waits for a core. */
 export const LONG_MS = 50, ENDLESS_MS = 1000;
+/** What may be worth another process, if it takes that long almost every time: see heavy.ts. */
+export const HEAVY_MS = 20;
 
 export function isQuick(fn: object) {
   const k = known.get(fn);
-  return !!k && k.runs >= k.need;
+  if (!k || k.runs < k.need) return false;
+  if (k.long) less(k);
+  return true;
 }
+/**
+ * Whether it's worth a process with a compiler: see heavy.ts. Each run that takes long counts one, and every run takes a half away. So it's
+ * one that takes long three times in a row, and never one that had to wait for a core now and then. It stays one until the next deploy.
+ */
+export const isHeavy = (fn: object) => (known.get(fn)?.long ?? 0) >= HEAVY;
+const HEAVY = 2;
+const less = (k: { long?: number }) => void (k.long && k.long < HEAVY && (k.long = Math.max(0, k.long - 0.5)));
 function ended(fn: object) {
   const k = known.get(fn);
-  if (k) k.runs++;
+  if (k) k.runs++, less(k);
   else known.set(fn, { runs: 1, need: NEED });
 }
 export function tookLong(fn: object, ms: number) {
-  const { need } = known.get(fn) ?? { need: NEED };
-  known.set(fn, { runs: 0, need: ms >= ENDLESS_MS || need === Infinity ? Infinity : Math.min(need * 4, MOST_NEEDED) });
+  const { need, long = 0, runs = 0 } = known.get(fn) ?? { need: NEED };
+  if (ms < LONG_MS) return void known.set(fn, { runs, need, long: long + 1 });
+  known.set(fn, { runs: 0, long: long + 1, need: ms >= ENDLESS_MS || need === Infinity ? Infinity : Math.min(need * 4, MOST_NEEDED) });
 }
 
 // ---------- In the first engine ----------
@@ -127,6 +139,8 @@ export class Worker {
   private over = false;
   /** The functions of the calls under way. */
   private readonly calls = new Map<number, object>();
+  /** The one that ended last. That it took long is only said after that, if it did everything in one go. */
+  private last: { job: number; fn: object } | null = null;
   /** The bodies that they're still reading. */
   private readonly bodies = new Map<number, ReadableStreamDefaultReader<Uint8Array>>();
   private readonly id = listen((status, about) => this.hear(status, about));
@@ -146,9 +160,13 @@ export class Worker {
       if (data.t === "take") return void this.give(job);
       if (data.t === "done" || data.t === "end") this.drop(job);
       const fn = this.calls.get(job);
-      if (fn && data.t === "long") tookLong(fn, data.ms);
-      else if (fn && (data.t === "done" || data.t === "end")) {
+      if (data.t === "long") {
+        const long = fn ?? (this.last?.job === job ? this.last.fn : null);
+        return void (long && tookLong(long, data.ms));
+      }
+      if (fn && (data.t === "done" || data.t === "end")) {
         this.calls.delete(job);
+        this.last = { job, fn };
         if (data.ok !== false) ended(fn);
       }
       return this.over || this.onmessage?.({ data });
@@ -225,6 +243,7 @@ export class Worker {
 export function tellVariables(names: string[]) {
   const now = Object.fromEntries(names.map((name) => [name, env[name] ?? null]));
   for (const w of workers) w.postMessage({ t: "env", now });
+  return now;
 }
 
 // ---------- In the engine for actions ----------

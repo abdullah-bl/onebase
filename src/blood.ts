@@ -27,6 +27,8 @@ export type BloodOptions = {
   deploys: boolean;
   /** The browser origins that may call it, as --cors has them. */
   cors?: string;
+  /** What starts a process that runs actions which compute for long: see engine/action-host.ts. */
+  bun?: string[];
   /** Backups of the SQLite database. This program takes them, each in a process of its own: `command` starts it. */
   backup?: { url: string; every: string; keep: number; keepDaily: number; command: string[] };
   dev: boolean;
@@ -76,6 +78,7 @@ export function bloodCommand(opts: BloodOptions, app: string | null, env: Record
     ONEBASE_DEPLOY: opts.deploys ? undefined : "off",
     ONEBASE_CORS: opts.cors,
     ONEBASE_DEV: opts.dev ? "1" : undefined,
+    ONEBASE_BUN: opts.bun?.join("\n"),
     ONEBASE_BACKUP: opts.backup?.url,
     ONEBASE_BACKUP_EVERY: opts.backup?.every,
     ONEBASE_BACKUP_KEEP: opts.backup && String(opts.backup.keep),

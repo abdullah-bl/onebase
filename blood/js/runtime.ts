@@ -29,11 +29,12 @@ import * as notes from "./log";
 import { native } from "./native";
 import { basename, extname, join } from "./node/path";
 import { format } from "./node/util";
+import { heavyPool, tellBun } from "./heavy";
 import { hooks } from "./postgres";
 import { identifyFaster, query as queryThere, statementsTake, type Reading } from "./remote";
 import { beginTurn, clearTimeout, enqueue, here, later, resumes, runNext, sayWhen, setInterval, setTimeout, since, turn, whenFinished } from "./tasks";
 import { AbortController, type AbortSignal, Headers, ReadableStream, Request, Response } from "./web";
-import { act, isQuick, LONG_MS, tellLong, tellVariables, tookLong, turns } from "./workers";
+import { act, HEAVY_MS, isHeavy, isQuick, tellLong, tellVariables, tookLong, turns } from "./workers";
 
 // ---------- Messages ----------
 
@@ -338,7 +339,7 @@ function sayLong(scope: Scope | undefined, ms: number) {
 /** Nothing is left to do in this turn: whatever hasn't ended waits for something outside. Returns whether that led to more. */
 function idle(): boolean {
   const took = native.now() - since;
-  if (took > LONG_MS) sayLong(scopes.within(turn), took);
+  if (took > HEAVY_MS) sayLong(scopes.within(turn), took);
   const strays = ready ? native.strays() : undefined;
   for (let i = 0; strays && i < strays.length; i += 2) logStray(strays[i], strays[i + 1]);
   let more = false;
@@ -732,6 +733,15 @@ async function boot(deployment: string | null, pushed?: Uint8Array) {
   };
   (runtime as any).poolFor = (fn: object) => {
     const scope = scopes.getStore();
+    if (isHeavy(fn) && !options.reader && startupEnv.ONEBASE_BUN) {
+      const other = runtime.actionPool, size = Math.min(options.cores, MOST_WORKERS);
+      const code = async (id: string) => {
+        if (!runtime.deployment) return native.decode(native.readFile(startupEnv.ONEBASE_APP!) as any);
+        return (await driver.read((tx) => tx.get("SELECT code FROM _deployments WHERE id = ?", [id])))!.code as string;
+      };
+      const bun = other && heavyPool(other, () => ({ command: startupEnv.ONEBASE_BUN!, id: runtime.deployment?.id ?? "app", size, log: runtime.log, functions: () => runtime.functions.keys(), code, other }));
+      if (bun) return bun;
+    }
     if (!isQuick(fn) || !scope) return runtime.actionPool;
     scope.fn = fn;
     return null;
@@ -756,7 +766,7 @@ async function boot(deployment: string | null, pushed?: Uint8Array) {
   const apply = envVars.apply.bind(envVars);
   envVars.apply = (stored) => {
     const changed = apply(stored);
-    if (changed.length) tellVariables(changed);
+    if (changed.length) tellBun(tellVariables(changed));
     return changed;
   };
   watchDeploys();

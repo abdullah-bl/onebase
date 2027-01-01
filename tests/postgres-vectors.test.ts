@@ -374,7 +374,8 @@ describe.skipIf(!postgres)("postgres: vector searches with a filter", () => {
     // The app drops its own index: the filter needs one now.
     expect(await change(own())).toEqual({ created: ["vf_own__near.owner"], dropped: ["cl_own__by_owner"] });
     expect(await change(table().vectorIndex("near", vectors(D, ["owner"])))).toEqual({ created: [], dropped: ["vf_own__near.meta.lang"] });
-    expect(await change(table())).toEqual({ created: [], dropped: ["vx_own__near", "vf_own__near.owner"] });
+    const both = await change(table()); // the database lists them in any order
+    expect({ ...both, dropped: both.dropped.sort() }).toEqual({ created: [], dropped: ["vf_own__near.owner", "vx_own__near"] });
     expect((await change(schema.tables.own)).created.sort()).toEqual(["cl_own__by_owner", "vf_own__near.meta.lang", "vx_own__near"]);
   }, 30_000);
 });

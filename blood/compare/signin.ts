@@ -49,22 +49,28 @@ async function open(s: Server) {
       const requestId = ++asked;
       send({ type: "call", requestId, kind: "mutation", path: "who:me", args: {} });
       await until(() => got.some((m) => m.requestId === requestId || m.results?.some((r: any) => r.requestId === requestId)));
-      await Bun.sleep(100);
+      await Bun.sleep(300);
     },
     close: () => ws.close(),
   };
 }
 type Client = Awaited<ReturnType<typeof open>>;
 
-/** A mutation's answer may come in one message with the results that changed meanwhile, or after them. That's a matter of timing. */
-const plain = (m: any) => (m.type === "transition" ? [...m.updates, ...m.results] : [m]);
+/**
+ * Who the connection is, and its live results, in the order they came. Then the answers to its calls: whether one comes before, after or
+ * in one message with results that change at that moment is a matter of timing.
+ */
+const inOrder = (got: any[]) => {
+  const all = got.flatMap((m) => (m.type === "transition" ? [...m.updates, ...m.results] : [m]));
+  return [...all.filter((m) => m.type !== "result"), ...all.filter((m) => m.type === "result")];
+};
 const normal = (text: string) => text.replace(/\b[a-z0-9]{20}\b/g, "ID").replace(/in \d+ seconds?/g, "in N seconds");
 async function same(name: string, play: (c: Client, s: Server, i: number) => Promise<unknown>, servers: readonly [Server, Server] = both) {
   const [want, got] = await Promise.all(servers.map(async (s, i) => {
     const c = await open(s);
     const more = await play(c, s, i);
     c.close();
-    return [...c.got.flatMap(plain), ...(more === undefined ? [] : [more])].map((m) => normal(JSON.stringify(m)));
+    return [...inOrder(c.got), ...(more === undefined ? [] : [more])].map((m) => normal(JSON.stringify(m)));
   }));
   const fine = want!.join("\n") === got!.join("\n");
   say(fine, name, fine ? `(${want!.length} messages)` : `\n     onebase\n       ${want!.join("\n       ")}\n     blood\n       ${got!.join("\n       ")}`);

@@ -23,6 +23,8 @@ test("the options become arguments and variables, and the app keeps its own", ()
     ONEBASE_TRUST_PROXY: "2", ONEBASE_MAX_UPLOAD: "5mb", ONEBASE_ADMIN_HOST: "admin.example", ONEBASE_DASHBOARD: "off", ONEBASE_DEPLOY: "off",
     ONEBASE_CORS: "https://b.example", ONEBASE_DEV: "1",
   });
+  expect(bloodCommand({ ...base, bun: ["/bin/bun", "/src/cli.ts", "action-host"] }, null, { ONEBASE_BUN: "/elsewhere" }).env.ONEBASE_BUN).toBe("/bin/bun\n/src/cli.ts\naction-host");
+  expect(bloodCommand(base, null, { ONEBASE_BUN: "/elsewhere" }).env.ONEBASE_BUN).toBeUndefined();
 });
 
 test("a flag wins over the variable it stands for", () => {

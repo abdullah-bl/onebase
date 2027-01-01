@@ -401,6 +401,7 @@ async function serveOnBlood(opts: ReturnType<typeof options>, local: boolean, pu
     deploys: !opts["no-deploy"],
     cors: opts.cors,
     backup: backup && { url: backup.url, every: opts["backup-every"], keep: backup.keep, keepDaily: backup.keepDaily!, command: selfCommand() },
+    bun: ["off", "0", "false", "no"].includes(process.env.ONEBASE_HEAVY?.trim().toLowerCase() ?? "") ? undefined : [...selfCommand(), "action-host"],
     dev: opts.dev,
   });
 }
@@ -598,6 +599,9 @@ export async function main(argv = process.argv.slice(2)) {
       return restoreCommand(opts);
     case "vacuum":
       return vacuumCommand(opts);
+    // The Blood server starts this for actions that compute for long.
+    case "action-host":
+      return (await import("./engine/action-host")).hostActions();
     case "version":
       return console.log(VERSION);
     default:

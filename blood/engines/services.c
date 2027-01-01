@@ -1401,3 +1401,132 @@ void ob_backups_end(void) {
     while (backup_runs > 0 && pthread_cond_timedwait(&backup_over, &backing_up, &until) != ETIMEDOUT);
     pthread_mutex_unlock(&backing_up);
 }
+
+/* ---------- A helper ----------
+
+   Actions that compute for long run in a process with a JavaScript engine that has a compiler: see src/engine/action-host.ts. The two
+   talk over a socket, which is 3 over there, with a line for each message. If one ends, the socket does too, and so the other knows. */
+
+typedef struct Line { struct Line *next; size_t len; char text[]; } Line;
+static struct Helper {
+    pthread_mutex_t lock;
+    pthread_cond_t more;
+    int fd; /* 0: there's none */
+    int64_t run, id;
+    Line *first, **last;
+} helper = {.lock = PTHREAD_MUTEX_INITIALIZER, .more = PTHREAD_COND_INITIALIZER};
+typedef struct { int fd; int64_t run, id; pid_t pid; } HelperRun;
+
+static void *helper_writes(void *with) {
+    HelperRun run = *(HelperRun *)with;
+    free(with);
+    signal(SIGPIPE, SIG_IGN);
+    pthread_mutex_lock(&helper.lock);
+    while (helper.run == run.run) {
+        Line *l = helper.first;
+        if (!l) {
+            pthread_cond_wait(&helper.more, &helper.lock);
+            continue;
+        }
+        if (!(helper.first = l->next)) helper.last = &helper.first;
+        pthread_mutex_unlock(&helper.lock);
+        for (size_t at = 0; at < l->len;) {
+            ssize_t n = send(run.fd, l->text + at, l->len - at, MSG_NOSIGNAL);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) break; /* the other thread notices it */
+            at += n;
+        }
+        free(l);
+        pthread_mutex_lock(&helper.lock);
+    }
+    pthread_mutex_unlock(&helper.lock);
+    close(run.fd);
+    return NULL;
+}
+static void *helper_reads(void *with) {
+    HelperRun run = *(HelperRun *)with;
+    free(with);
+    size_t room = 1 << 16, len = 0;
+    char *buf = malloc(room);
+    for (;;) {
+        if (len == room && !(buf = realloc(buf, room *= 2))) abort();
+        ssize_t n = recv(run.fd, buf + len, room - len, 0);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        char *from = buf, *end, *stop = buf + len + n, *look = buf + len;
+        for (; (end = memchr(look, '\n', stop - look)); look = from = end + 1) {
+            char *line = malloc(end - from + 1);
+            if (!line) abort();
+            memcpy(line, from, end - from);
+            line[end - from] = 0;
+            ob_done_pass(run.id, 1, line, end - from, NULL, 0);
+        }
+        memmove(buf, from, len = stop - from);
+    }
+    free(buf);
+    /* It may have closed the socket and go on. */
+    kill(run.pid, SIGKILL);
+    while (waitpid(run.pid, NULL, 0) < 0 && errno == EINTR);
+    pthread_mutex_lock(&helper.lock);
+    if (helper.run == run.run) helper.run++, helper.fd = 0;
+    pthread_cond_broadcast(&helper.more);
+    pthread_mutex_unlock(&helper.lock);
+    close(run.fd); /* only now: its number may be another's right after */
+    ob_done_say(run.id, 0, "", 0);
+    return NULL;
+}
+/* Starts it, and passes its lines to `id`. Returns whether it could. `command`: the program and its arguments, a line each. */
+int ob_helper_start(int64_t id, const char *command) {
+    int ends[2], n = 0;
+    char *args[9], *all = strdup(command), *rest = all, *one;
+    while (rest && n < 8 && (one = strsep(&rest, "\n"))) if (*one) args[n++] = one;
+    args[n] = NULL;
+    if (!n || socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, ends)) return free(all), 0;
+    pid_t pid = fork();
+    if (!pid) {
+        sigset_t none;
+        sigemptyset(&none);
+        signal(SIGPIPE, SIG_DFL);
+        signal(SIGTERM, SIG_IGN); /* it ends with the server, which lets actions finish first */
+        signal(SIGINT, SIG_IGN);
+        sigprocmask(SIG_SETMASK, &none, NULL);
+        if (ends[1] == 3) fcntl(3, F_SETFD, 0);
+        else dup2(ends[1], 3);
+#ifdef SYS_close_range
+        syscall(SYS_close_range, 4, ~0u, 0);
+#endif
+        execv(args[0], args);
+        _exit(127);
+    }
+    free(all), close(ends[1]);
+    if (pid < 0) return close(ends[0]), 0;
+    HelperRun *reads = malloc(sizeof *reads), *writes = malloc(sizeof *writes);
+    if (!reads || !writes) abort();
+    pthread_mutex_lock(&helper.lock);
+    for (Line *l; (l = helper.first); free(l)) helper.first = l->next;
+    helper.last = &helper.first;
+    helper.fd = ends[0], helper.id = id;
+    *reads = (HelperRun){ends[0], ++helper.run, id, pid};
+    *writes = *reads;
+    writes->fd = fcntl(ends[0], F_DUPFD_CLOEXEC, 0);
+    pthread_cond_broadcast(&helper.more); /* the one that wrote to the last process can go */
+    pthread_mutex_unlock(&helper.lock);
+    if (spawn(helper_reads, reads) || spawn(helper_writes, writes)) abort();
+    return 1;
+}
+void ob_helper_say(const char *text, size_t len) {
+    Line *l = malloc(sizeof *l + len + 1);
+    if (!l) abort();
+    *l = (Line){NULL, len + 1};
+    memcpy(l->text, text, len);
+    l->text[len] = '\n';
+    pthread_mutex_lock(&helper.lock);
+    if (helper.fd) *helper.last = l, helper.last = &l->next, pthread_cond_broadcast(&helper.more);
+    else free(l);
+    pthread_mutex_unlock(&helper.lock);
+}
+void ob_helper_stop(void) {
+    pthread_mutex_lock(&helper.lock);
+    if (helper.fd) shutdown(helper.fd, SHUT_RDWR);
+    pthread_mutex_unlock(&helper.lock);
+}

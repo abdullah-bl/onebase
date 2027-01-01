@@ -62,6 +62,28 @@ onebase runs actions and HTTP routes on threads, and so does this server, with o
 
 Next to endless actions and routes, other writes took up to 31 ms.
 
+### Actions that compute a lot
+
+QuickJS has no compiler, and Bun's engine has one. So an action or route that computes for more than 20 ms in one go, three times in a row, runs in Bun from then on, until the next deploy. That's with `onebase serve --blood` only: Bun is in `onebase`, and the program on its own doesn't know where that is.
+
+On January 1, 2027, on two cores with SQLite:
+
+| One at a time, in ms | onebase | Blood, without this | **Blood** |
+|---|---|---|---|
+| Go through a text letter by letter | 1.9 to 2.0 | 81 | **2.1** |
+| Sort, group and add up objects | 10.1 | 23 | **10.5** |
+| Compute, then write and read | 2.4 | 82 | **2.7 to 3.0** |
+
+With eight at once it's 1,170, 204 and 697 a second, next to 1,214, 207 and 837 in onebase, and 29, 49 and 27 without this.
+
+- **How:** `onebase` starts once more, with its ordinary threads for actions (`src/engine/action-host.ts`). The two processes talk over a socket, a line of JSON for each message (`action-codec.ts`), and `js/heavy.ts` is a thread to the action pool like any other. What an action asks of `ctx` is done here. A message there and back takes about 0.05 ms.
+- **Memory:** that process takes 117 MB, and it's only there while it's needed. It starts in about 0.15 seconds, and stops after 30 seconds without work. Together that was 160 MB, next to 245 in onebase. An app without such actions stays at 27 MB, also on a core that's shared with others.
+- **If it's killed or crashes,** the actions in it fail as they do when a thread of onebase's stops, and the next one starts it again. If it can't start, they run here, and the log says so.
+- **Turn it off** with `ONEBASE_HEAVY=off`, for a server that doesn't have the memory. `ONEBASE_ACTION_WORKERS=0` does so too.
+- **Queries and mutations stay here,** however much they compute: they need the data at hand.
+
+JavaScriptCore alone, without the rest of Bun, would take less memory: 46 MB instead of 114 after light work, but 128 instead of 143 after much. It computes about as fast or up to four times slower, in the build that Linux has. It was left out because everything around it would have to be built and looked after here, such as `fetch`, files and `AsyncLocalStorage`, while `onebase serve --blood` has Bun anyway.
+
 ## What running TypeScript costs
 
 Requests per second on December 27, 2026, by turns with onebase on the same machine, the median of three or four rounds:
@@ -105,7 +127,7 @@ How long some took on December 28, 2026, in ms on one core, once they had run of
 | Going through a text letter by letter | 0.2 | 6.0 | 29x |
 | Multiplying matrices | 0.2 | 6.1 | 38x |
 
-What an app does between two calls to the database looks like the upper rows. For the lower ones, QuickJS spends its time on getting from one instruction to the next. Quicker ways for comparing, adding and hashing numbers that aren't whole or are very large were tried in the engine and taken out again: only one loop of twenty got faster, by 17%. More would take a compiler.
+What an app does between two calls to the database looks like the upper rows. For the lower ones, QuickJS spends its time on getting from one instruction to the next. Quicker ways for comparing, adding and hashing numbers that aren't whole or are very large were tried in the engine and taken out again: only one loop of twenty got faster, by 17%. More would take a compiler, and so [actions like that run in Bun](#actions-that-compute-a-lot).
 
 ### How writes got faster
 
@@ -282,7 +304,7 @@ When a little changes in a large result of a live query, clients that ask for it
 
 ### JavaScriptCore
 
-An earlier version could also use JavaScriptCore, which Bun uses. It computed ten times faster than QuickJS, but needed 76 MB of libraries and several times the memory. It was dropped: these threads and limits need an engine that can be stopped and started cheaply.
+An earlier version could also use JavaScriptCore, which Bun uses. It computed ten times faster than QuickJS, but needed 76 MB of libraries and several times the memory. It was dropped: these threads and limits need an engine that can be stopped and started cheaply. For [actions that compute a lot](#actions-that-compute-a-lot) that's different.
 
 ## Vector search
 
@@ -681,6 +703,7 @@ Each of these makes the same calls to onebase and to this server and compares ev
 - [`compare/actions.ts`](compare/actions.ts), 159 answers: actions and HTTP routes, every kind of value they can get and give, URLs and headers, what they call, their errors and what they log. Once on threads of their own and once in the first engine, and on SQLite and Postgres. In the first engine a function, a symbol or an object of the app's own class may pass between functions, which threads refuse: those nine cases are left out there. Then endless and greedy ones next to other calls, also one that used to be quick and one that calls something endless. After 60,000 short ones memory is where it was. On SQLite also mutations side by side, one of which goes over a limit, and `kill -9` in the middle of many.
 - [`compare/bodies.ts`](compare/bodies.ts), 81 answers: large bodies for an app's own routes, with and without a length, read whole, bit by bit, halfway or not at all, sent back while they arrive, and clients that leave. Then memory, and how long others wait.
 - [`compare/platform.ts`](compare/platform.ts), 91 answers: scheduler, crons, HTTP routes, variables, `fetch`, timers, components, accounts over HTTP and sockets, files, `kill -9`, and a new schema.
+- [`compare/heavy.ts`](compare/heavy.ts): actions and routes that compute a lot, which run in Bun, against onebase's: values of every kind, errors, files, variables, calls, bodies, an endless one and one that quits. Then that process is killed, stopped with the server and without it, left without work, turned off, and can't start. On SQLite and Postgres.
 - [`compare/groups.ts`](compare/groups.ts): 47 kinds of mutations that search and change the same documents, also within bounds and right at them, by the time, by what another document says, and by what they compute, called in bursts, against the same calls one by one on onebase. Every answer, the live queries and all tables have to be the same. Then two servers on one database, also onebase and Blood: no task taken twice, no number counted twice. On SQLite and Postgres.
 - [`compare/ranges.ts`](compare/ranges.ts): live queries that read a part of an index, which only run again if something is written there. 120 made-up ones at a time are followed while documents of every kind come, go and move, and after each write all are asked again and compared. In more than 50,000 rounds of writes on SQLite, 4,000 of them with deploys that change the indexes meanwhile, and 5,000 on Postgres with a second server, no answer was old. It also counts which run again for a write that concerns some of 240. Then 100 clients come at once, three times, half of them are cut off, and what the rest have is worked out from the documents.
 - [`compare/files.ts`](compare/files.ts), 363 answers: files in S3-compatible storage, here SeaweedFS, also in parts, 24 at once, and when it's down, silent or cut off halfway. 41 signed links are the same as those of Bun's own client. AWS and R2 themselves weren't tested.

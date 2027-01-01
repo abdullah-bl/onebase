@@ -120,6 +120,29 @@ Two cores and 512 MB, 6 seconds of requests, one run each and two for the last:
 
 About 1,200 confirmed messages were looked for after each run, and all were there. The numbers of answers say little about speed: they depend on how many of the clients happen to send at the same time. At 50,000 every request is usually answered, but it's close: in one run of three, 5% were told to try again.
 
+### How little memory 10,000 active clients need
+
+On January 1, 2027, with one core and SQLite. Each of 10,000 clients has a WebSocket and a live query on a list of up to 50 messages. First each calls something every 5 seconds: together 2,000 calls a second, a fifth of them writes, which are sent to 50 clients each. Then all call as fast as they can for 5 seconds. Memory without files, at most, one run each, with onebase 0.4.4:
+
+| No limit | onebase | Blood |
+|---|---|---|
+| 10,000 connected | 125 MB | 87 MB |
+| A call every 5 seconds | 152 MB | 76 MB |
+| As fast as they can | 418 MB | **138 MB** |
+
+With a limit on the server's memory and no swap:
+
+| Limit | onebase | Blood |
+|---|---|---|
+| 256 MB | all let in, stays up | all let in, stays up |
+| 192 MB | not tested | all let in, stays up |
+| 160 MB | not tested | 9,900 let in, stays up |
+| 128 MB | 7,900 let in, then out of memory | 6,143 let in, stays up |
+| 96 MB | not tested | 2,000 let in, stays up |
+| 64 MB | not tested | none let in, stays up |
+
+Nobody who was let in by Blood was cut off. At full speed, with 192 MB and less, many calls were told to try again. The limit is for the server alone: a machine also needs room for its system, so 512 MB is a comfortable size for this, and 256 MB a tight one. Larger messages and results need more.
+
 ## Read these with care
 
 - Most levels ran once. The steps between them are wide, so small differences mean nothing.

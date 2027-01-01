@@ -7,7 +7,7 @@ import { OnebaseClient } from "../../src/client/index";
 import { SERVERS, start, type Which } from "./servers";
 
 const CALLS = Number(process.env.CALLS ?? 3000), SEED = Number(process.env.SEED ?? 1);
-const NAMES = ["put", "put", "put", "put", "put", "pop", "move", "move", "last", "some", "give", "word", "open", "either", "none", "newest", "count", "count", "own", "both", "fail", "nested", "later", "look", "odd"];
+const NAMES = ["put", "put", "put", "put", "put", "pop", "move", "move", "last", "some", "give", "word", "open", "either", "none", "newest", "count", "count", "own", "both", "fail", "nested", "later", "look", "odd", "above", "above", "between", "under", "filled", "before", "text", "text", "rare", "since", "next"];
 
 /** The same numbers for the same seed. */
 let state = SEED * 2654435761;

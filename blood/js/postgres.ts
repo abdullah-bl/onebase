@@ -379,8 +379,8 @@ export class Pool {
   try(call: Try) {
     this.writes.try(call);
   }
-  /** The engine has run one, or it can't. */
-  tried = (done: boolean) => this.writes.tried(done);
+  /** The engine has run one, or can't, or that waits. */
+  tried = (how: boolean | object) => this.writes.tried(how);
 
   /** Whether a call has asked for something to be saved, and doesn't know yet if it was. */
   resume = () => this.writes.resume();

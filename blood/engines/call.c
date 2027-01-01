@@ -49,6 +49,13 @@ typedef struct {
     size_t keys_len;
 } Wrote;
 
+/* Something that one that's tried waits for, as it isn't here: see wait_for(). */
+typedef struct {
+    JSValue promise, context;
+    JSValue call, id; /* of ctx.db.get(): who asks for which document. undefined: the script asks again itself */
+    int wanted;       /* the table it has to be in, or -1 */
+} Wait;
+
 /* A function that another one called is a Call too: what they've read and written is all in the outermost. */
 struct Call {
     Known *k;
@@ -66,6 +73,9 @@ struct Call {
     int scheduled;        /* it has something to do for later */
     int last;             /* of a batch: see kept() in driver.ts */
     int trying, gone;     /* see attempt() */
+    Wait *waits;
+    int waits_n;
+    double generation;    /* of the code, when it began */
     int64_t note;         /* where its notes begin */
     Wrote *wrote;
     int n, room;
@@ -126,6 +136,7 @@ struct Calls {
 
     int tries;                /* the database is Postgres: see attempt() */
     int trying, untold;       /* it's called now; the one that runs has left, and the script hasn't heard of it */
+    int stopped;              /* code of one that was tried has been stopped, and what that threw hasn't been taken away */
     JSValue there, loaded;    /* the documents that are here already, by their ids; and the ids of those that the call has asked for */
     JSValue missed;           /* the id of the one that wasn't there */
     int loaded_n;
@@ -158,13 +169,23 @@ static int has_left(ObEngine *e, JSValueConst v) { return !JS_IsUndefined(root_c
 
 /* Whether it's tried here, or was: then fast.ts can't go on with it. */
 static int is_try(ObEngine *e, JSValueConst v) { return root_call(e, v)->trying || root_call(e, v)->gone; }
-/* The call that's tried has asked for something that isn't here. */
+static void waits_drop(JSRuntime *rt, Call *c) {
+    Wait *all = c->waits;
+    int n = c->waits_n;
+    c->waits = NULL, c->waits_n = 0;
+    for (int i = 0; i < n; i++) JS_FreeValueRT(rt, all[i].promise), JS_FreeValueRT(rt, all[i].context), JS_FreeValueRT(rt, all[i].call), JS_FreeValueRT(rt, all[i].id);
+    js_free_rt(rt, all);
+}
+/* The call that's tried has asked for something that isn't here. If it isn't the one that runs, nobody has to hear of it. */
 static void leave(ObEngine *e, Call *c) {
-    if (c->trying) c->trying = 0, c->gone = 1, e->calls->untold = 1;
+    if (!c->trying) return;
+    c->trying = 0, c->gone = 1;
+    if (call_of(e, e->calls->running) == c) e->calls->untold = 1;
 }
 /* Stops it there. No `catch` in it can prevent that. */
 static JSValue stop_try(ObEngine *e, Call *root) {
     leave(e, root);
+    e->calls->stopped = 1;
     JS_ThrowInternalError(e->ctx, "not here");
     JS_SetUncatchableError(e->ctx, e->ctx->rt->current_exception);
     return JS_EXCEPTION;
@@ -204,6 +225,7 @@ static void call_free(JSRuntime *rt, JSValueConst v) {
         js_free_rt(rt, w->keys);
     }
     js_free_rt(rt, c->wrote);
+    waits_drop(rt, c);
     JS_FreeValueRT(rt, c->known); /* not by way of c->k, which may be gone if both are garbage */
     js_free_rt(rt, c);
 }
@@ -214,6 +236,7 @@ static void call_mark(JSRuntime *rt, JSValueConst v, JS_MarkFunc *mark) {
     JS_MarkValue(rt, c->outer, mark), JS_MarkValue(rt, c->caller, mark), JS_MarkValue(rt, c->promise, mark), JS_MarkValue(rt, c->child, mark);
     for (int i = 0; i < PARTS; i++) JS_MarkValue(rt, c->parts[i], mark);
     for (int i = 0; i < c->n; i++) JS_MarkValue(rt, c->wrote[i].before, mark);
+    for (int i = 0; i < c->waits_n; i++) JS_MarkValue(rt, c->waits[i].promise, mark), JS_MarkValue(rt, c->waits[i].context, mark), JS_MarkValue(rt, c->waits[i].call, mark);
 }
 static const JSClassDef call_class = {"Call", .finalizer = call_free, .gc_mark = call_mark};
 
@@ -430,8 +453,9 @@ static void call_over(ObEngine *e, JSValueConst v) {
 }
 
 static int call_runs(ObEngine *e, JSValueConst db) {
-    Call *c = call_of(e, db);
+    Call *c = call_of(e, db), *root;
     if (!c || has_left(e, db)) return 0;
+    if ((root = root_call(e, db))->trying && call_of(e, e->calls->running) != root) return 0; /* it waits, and another one's code has called its */
     /* What a query does goes by who asked. */
     while (c->k->query && JS_IsObject(c->outer)) c = call_of(e, c->outer);
     return !c->closed && !c->nesting;
@@ -667,6 +691,19 @@ static int write_document(ObEngine *e, JSValueConst v, int which, int table, JSV
     return 0;
 }
 
+/* A promise for something that isn't here. Once there's nothing else to do in the call, it's told to the script: that it waits. Then resume() goes on. */
+static JSValue wait_for(ObEngine *e, JSValueConst v, JSValueConst id, int wanted) {
+    JSContext *ctx = e->ctx;
+    Call *root = root_call(e, v);
+    e->calls->missed = (JS_FreeValue(ctx, e->calls->missed), JS_UNDEFINED);
+    Wait *more = js_realloc(ctx, root->waits, (root->waits_n + 1) * sizeof *more);
+    if (!more) return JS_EXCEPTION;
+    root->waits = more;
+    JSValue promise = new_promise(ctx);
+    if (!JS_IsException(promise)) more[root->waits_n++] = (Wait){js_dup(promise), js_dup(e->context), JS_IsUndefined(id) ? JS_UNDEFINED : js_dup(v), js_dup(id), wanted};
+    return promise;
+}
+
 static JSValue get_document(ObEngine *e, JSValueConst v, int argc, JSValueConst *argv) {
     JSContext *ctx = e->ctx;
     int named = argc > 1, wanted = -1, table;
@@ -682,6 +719,7 @@ static JSValue get_document(ObEngine *e, JSValueConst v, int argc, JSValueConst 
     double ct;
     int64_t row;
     int query = is_query(e, v), found = find_document(e, query, id, &doc, &ct, &table, &row);
+    if (found < 0 && e->calls->tries && !JS_IsUndefined(e->calls->missed)) return wait_for(e, v, id, wanted);
     if (found < 0 || (found && named && table != wanted) || !call_read(e, v, found)) return JS_FreeValue(ctx, doc), JS_UNDEFINED;
     if (query) {
         Text *key = &e->made;
@@ -1144,14 +1182,16 @@ static JSValue query_close(ObEngine *e, JSValueConst v, JSValueConst value) {
     return JS_IsException(full) ? JS_EXCEPTION : free_result(e, host(e, CLOSE, 2, (JSValueConst[]){full, value}));
 }
 
-/* The one that was tried is done, or has left: writes.ts goes on, as itself. */
-static void tell_tried(ObEngine *e, int done) {
+/* The one that was tried is done, or has left, or waits: writes.ts goes on, as itself. */
+enum { LEFT, DONE, WAITS };
+static void tell_tried(ObEngine *e, int how) {
     JSContext *ctx = e->ctx;
     contexts_keep(e); /* what's queued so far is the call's */
-    JSValue before = e->context, running = done ? JS_UNDEFINED : e->calls->running;
-    if (!done) e->calls->running = JS_UNDEFINED, e->calls->untold = 0;
+    JSValue before = e->context, running = how == DONE ? JS_UNDEFINED : e->calls->running;
+    if (how != DONE) e->calls->running = JS_UNDEFINED, e->calls->untold = 0;
+    if (how == LEFT && call_of(e, running)) waits_drop(e->rt, call_of(e, running));
     e->context = JS_UNDEFINED;
-    JSValue r = host(e, TRIED, 1, (JSValueConst[]){js_bool(done)});
+    JSValue r = host(e, TRIED, 1, (JSValueConst[]){how == WAITS ? (JSValueConst)running : js_bool(how)});
     contexts_keep(e);
     e->context = before;
     JS_FreeValue(ctx, JS_IsException(r) ? JS_GetException(ctx) : r);
@@ -1161,11 +1201,12 @@ static void tell_tried(ObEngine *e, int done) {
 /* A job has ended. Returns whether a call that's tried has left in it: then that was all, whatever it threw. */
 static int calls_left(ObEngine *e, int threw) {
     if (!e->calls || !e->calls->tries) return 0;
-    int untold = e->calls->untold;
-    /* What it had begun side by side ends later, each with an error of its own. */
-    if (!untold && !(threw && call_of(e, e->context) && root_call(e, e->context)->gone)) return 0;
+    int untold = e->calls->untold, stopped = e->calls->stopped;
+    e->calls->stopped = 0;
+    /* What it had begun side by side ends later, each with an error of its own. So does what others of its waited for. */
+    if (!untold && !(threw && (stopped || (call_of(e, e->context) && root_call(e, e->context)->gone)))) return 0;
     if (threw) JS_FreeValue(e->ctx, JS_GetException(e->ctx));
-    if (untold) tell_tried(e, 0);
+    if (untold) tell_tried(e, LEFT);
     return 1;
 }
 
@@ -1175,6 +1216,7 @@ static JSValue call_close(ObEngine *e, JSValueConst v, JSValueConst value) {
     struct Calls *all = e->calls;
     Call *c = call_of(e, v);
     if (c->gone) return JS_UNDEFINED;
+    if (c->trying && call_of(e, all->running) != c) return leave(e, c), JS_UNDEFINED;
     if (c->k->query) return query_close(e, v, value);
     if (JS_IsUndefined(c->full) && !c->writing && !c->nesting) {
         JSValue checked = c->k->returns ? host(e, CHECKED, 2, (JSValueConst[]){c->k->k, value}) : JS_IsUndefined(value) ? JS_NULL : js_dup(value);
@@ -1202,7 +1244,7 @@ static JSValue call_close(ObEngine *e, JSValueConst v, JSValueConst value) {
         }
         all->kept[all->kept_n++] = all->running;
         all->running = JS_UNDEFINED;
-        if (c->trying) return c->trying = 0, all->batch = 1, tell_tried(e, 1), JS_UNDEFINED;
+        if (c->trying) return c->trying = 0, all->batch = 1, waits_drop(e->rt, c), tell_tried(e, DONE), JS_UNDEFINED;
         e->hurry = 0;
         all->others = 1;
         call_next(e);
@@ -1364,7 +1406,7 @@ static int call_start(ObEngine *e, JSValueConst message, int inside) {
     if (JS_IsException(v)) return JS_FreeValue(ctx, args), -1;
     Call *c = call_of(e, v);
     c->at = floor(clock_ms(CLOCK_REALTIME)), c->start = clock_ms(CLOCK_MONOTONIC);
-    c->trying = all->trying;
+    c->trying = all->trying, c->generation = all->generation;
     all->running = js_dup(v);
     if (inside) contexts_keep(e); /* what's queued so far is the action's */
     else all->turn = js_dup(v), all->own = 1, all->looked = 0;
@@ -1413,8 +1455,36 @@ NATIVE(begin) {
    that isn't here, or anything about it is out of the ordinary, that was all for nothing. It has changed nothing, and runs again by
    onebase's own code, as it would after a conflict with another server. */
 
+/* One has begun, or goes on. What to tell the script if it has left already. */
+static JSValue tried_now(ObEngine *e, int began) {
+    struct Calls *all = e->calls;
+    /* It has called a part of another one that was tried, and was stopped there. */
+    if (all->stopped && call_of(e, all->running)) leave(e, call_of(e, all->running));
+    if (!all->untold || e->late || e->full) return began < 0 ? JS_EXCEPTION : js_bool(began);
+    if (began < 0) JS_FreeValue(e->ctx, JS_GetException(e->ctx));
+    all->untold = all->stopped = 0;
+    JSValue running = all->running;
+    all->running = JS_UNDEFINED;
+    if (call_of(e, running)) waits_drop(e->rt, call_of(e, running));
+    JS_FreeValue(e->ctx, running);
+    return JS_FALSE;
+}
+/* A document that one waited for. If it still isn't here, it never will be. */
+static int document_came(ObEngine *e, const Wait *w) {
+    JSContext *ctx = e->ctx;
+    JSValue doc = JS_NULL;
+    double ct;
+    int table, found = find_there(e, w->id, &doc, &ct, &table);
+    int fine = found >= 0 && (!found || w->wanted < 0 || table == w->wanted) && call_read(e, w->call, found);
+    int bad = fine && answer(ctx, js_int32(4), w->promise, doc, false, JS_UNDEFINED, JS_UNDEFINED);
+    if (!fine) leave(e, root_call(e, w->call));
+    JS_FreeValue(ctx, doc);
+    return bad;
+}
+
 /* attempt(message, there, look): runs a mutation. `there`: the documents that are here, a Map of what held.ts keeps by their ids. `look`: took() has to say
-   which of them it asked for. False: it can't. Otherwise TRIED hears in the same turn whether it could. */
+   which of them it asked for. False: it can't. Otherwise TRIED hears in the same turn whether it could,
+   or gets the call: then it waits for something, and resume() goes on with it. */
 NATIVE(attempt) {
     ObEngine *e = engine_of(ctx);
     struct Calls *all = e->calls;
@@ -1423,17 +1493,63 @@ NATIVE(attempt) {
     all->missed = JS_UNDEFINED;
     all->there = js_dup(argv[1]), all->loaded = JS_ToBool(ctx, argv[2]) ? JS_NewArray(ctx) : JS_UNDEFINED, all->loaded_n = 0;
     notes_drop(e); /* what the one before had done until it left */
+    all->stopped = 0;
     all->until = time_of(e) + TRY_NS, all->left = TRY_MOST, all->writes = 1;
     all->trying = 1;
     int began = call_start(e, argv[0], 1);
     all->trying = 0;
-    if (!all->untold || e->late || e->full) return began < 0 ? JS_EXCEPTION : js_bool(began);
-    if (began < 0) JS_FreeValue(ctx, JS_GetException(ctx));
-    all->untold = 0;
-    JSValue running = all->running;
-    all->running = JS_UNDEFINED;
-    JS_FreeValue(ctx, running);
-    return JS_FALSE;
+    return tried_now(e, began);
+}
+/* pause(): for the script, a promise for what one that's tried has searched for. */
+NATIVE(pause) {
+    ObEngine *e = engine_of(ctx);
+    if (!e->calls || !call_of(e, e->context)) return JS_ThrowInternalError(ctx, "It's over");
+    Call *root = root_call(e, e->context);
+    return root->trying && call_runs(e, root_of(e, e->context)) ? wait_for(e, e->context, JS_UNDEFINED, -1) : stop_try(e, root);
+}
+/* resume(call, there): what it has waited for is here, and it goes on where it was. As attempt(). */
+NATIVE(resume) {
+    ObEngine *e = engine_of(ctx);
+    struct Calls *all = e->calls;
+    Call *c = call_of(e, argv[0]);
+    if (!c || !c->trying || JS_IsObject(all->running)) return JS_FALSE;
+    all->stopped = 0;
+    /* A deploy came in between: what it knows of the tables is from before. */
+    if (c->generation != all->generation || number_of(ctx, all->runtime, all->atoms[A_GENERATION]) != all->generation) return waits_drop(e->rt, c), leave(e, c), JS_FALSE;
+    JS_FreeValue(ctx, all->there), JS_FreeValue(ctx, all->missed);
+    all->missed = JS_UNDEFINED, all->there = js_dup(argv[1]);
+    all->until = time_of(e) + TRY_NS;
+    all->running = js_dup(argv[0]);
+    Wait *waits = c->waits;
+    int n = c->waits_n, bad = 0;
+    c->waits = NULL, c->waits_n = 0;
+    contexts_keep(e); /* what's queued so far is the script's */
+    JSValue before = e->context;
+    for (int i = 0; i < n; i++) {
+        Wait *w = &waits[i];
+        e->context = js_dup(w->context);
+        if (!bad && c->trying) bad = JS_IsUndefined(w->id) ? fulfill_or_reject_promise(ctx, w->promise, JS_UNDEFINED, false), 0 : document_came(e, w);
+        contexts_keep(e);
+        JS_FreeValue(ctx, e->context);
+        JS_FreeValue(ctx, w->promise), JS_FreeValue(ctx, w->context), JS_FreeValue(ctx, w->call), JS_FreeValue(ctx, w->id);
+    }
+    js_free(ctx, waits);
+    e->context = before;
+    return tried_now(e, bad ? -1 : 1);
+}
+/* awaited(call): the ids of the documents it waits for. */
+NATIVE(awaited) {
+    Call *c = call_of(engine_of(ctx), argv[0]);
+    JSValue list = JS_NewArray(ctx);
+    for (int i = 0, n = 0; c && i < c->waits_n; i++) if (!JS_IsUndefined(c->waits[i].id)) JS_SetPropertyUint32(ctx, list, n++, js_dup(c->waits[i].id));
+    return list;
+}
+/* drop(call): it doesn't go on. */
+NATIVE(drop) {
+    ObEngine *e = engine_of(ctx);
+    Call *c = call_of(e, argv[0]);
+    if (c) leave(e, c), waits_drop(e->rt, c);
+    return JS_UNDEFINED;
 }
 
 static int add_text(ObEngine *e, Text *t, JSValueConst v, size_t from) {
@@ -1532,8 +1648,9 @@ static int call_rests(ObEngine *e, int last) {
     int done = 1;
     if (all->tries) {
         if (!JS_IsObject(all->running)) return 0;
+        if (!last && call_of(e, all->running)->trying && call_of(e, all->running)->waits_n) return tell_tried(e, WAITS), 2;
         leave(e, call_of(e, all->running));
-        if (!last) return tell_tried(e, 0), 2;
+        if (!last) return tell_tried(e, LEFT), 2;
         JSValue v = all->running;
         all->running = JS_UNDEFINED, all->untold = 0;
         JS_FreeValue(e->ctx, v);

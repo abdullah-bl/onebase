@@ -329,6 +329,60 @@ export const many = step(async (ctx, { list, n, pin }) => {
   if (n % 5 === 0) throw new OneBaseError(`too many: ${found.join()}`);
   return found;
 });
+/** With each of a list, by a key that nobody can guess. It waits for each, and goes on. */
+export const hashes = step(async (ctx, { list, n }) => {
+  const all = await ranked(ctx, list).take(2 + (n % 6)), found: any[] = [];
+  const key = (t: any) => mixed(`${t.word}${t.name % 9}`, n % 3);
+  if (n % 3 === 0) for (const t of all) found.push(await counted(ctx, key(t)));
+  // Or it writes once it has them all.
+  else for (const t of all) found.push((await ctx.db.query("counters").withIndex("by_key", (q: any) => q.eq("key", key(t))).unique())?.n ?? null);
+  if (n % 3 === 1 && all[0]) await ctx.db.patch(all[0]._id, { rank: n % 31 });
+  return found;
+});
+/** It waits in a function that it calls, after it has written. What that has done is undone if it fails, and it goes on. */
+export const waiter = internalMutation({ args: { ...of, fails: v.boolean() }, handler: async (ctx, { list, n, fails, pin }) => {
+  if (n % 3 && pin) {
+    const p = await ctx.db.get(pin), next = p && p.next && (await ctx.db.get(p.next));
+    if (next) await ctx.db.patch(next._id, { rank: next.rank + 1 });
+    if (fails) throw new OneBaseError(`waited for ${next?.rank}`);
+    return [p!.rank, next?.word ?? null];
+  }
+  const found = [await counted(ctx, mixed(list, n)), await counted(ctx, mixed(list, n + 1))];
+  if (fails) throw new OneBaseError(`waited for ${found.join()}`);
+  return found;
+} });
+export const waits = step(async (ctx, { list, n, pin }) => {
+  await ctx.db.insert("notes", { text: "waits", of: n });
+  const a = await ctx.runMutation(anyApi.steps.waiter, { list, n, pin, fails: n % 2 === 0 }).catch((e: any) => String(e.message));
+  const p = await ctx.db.get(pin), b = await counted(ctx, mixed(p.word + list, n));
+  return [a, b];
+});
+/** Several ways at once, each with something to wait for, and one may fail while others still wait. */
+export const ways = step(async (ctx, { list, n, pin }) => {
+  const way = async (i: number) => {
+    const p = await ctx.db.get(pin), q = await ctx.db.get(p.next);
+    const c = await ctx.db.query("counters").withIndex("by_key", (x: any) => x.eq("key", mixed(list + (i % 2 ? q.word : ""), n + i))).unique();
+    if (n % 4 === 0 && i === 1) throw new OneBaseError(`way ${i}: ${c?.n}`);
+    return c && c.n;
+  };
+  const found = n % 8 === 0 ? await Promise.allSettled([0, 1, 2].map(way)).then((all) => all.map((r: any) => r.value ?? String(r.reason?.message))) : await Promise.all([0, 1, 2].map(way));
+  return [found, await counted(ctx, mixed(list, n))];
+});
+/** What was asked for and never waited for, and what it found too late. */
+export const early = step(async (ctx, { list, n, pin }) => {
+  const late = ctx.db.query("counters").withIndex("by_key", (q: any) => q.eq("key", mixed(list, n + 2))).unique().then((c: any) => c && c.n);
+  const p = await ctx.db.get(pin), b = n % 2 ? await counted(ctx, mixed(p.word, n)) : null;
+  return [b, n % 3 ? await late : null];
+});
+/** It writes what it's just searching for. */
+export const crossed = step(async (ctx, { list, n }) => {
+  const from = ((n * 7) % 37) + 0.125, search = () => bounded(ctx, "by_rank", list, (q) => q.gte("rank", from)).first();
+  const a = search();
+  const id = n % 4 ? await ctx.db.insert("tasks", { list, rank: from, word: "crossed", done: false, name: n }) : null;
+  const b = n % 3 ? null : search(), found = [seen(await a), seen(await b)];
+  if (id && n % 5) await ctx.db.delete(id);
+  return [...found, n % 7 ? null : seen(await search())];
+});
 /** None, then some, then more of the same. */
 export const more = step(async (ctx, { list, n }) => {
   const found: any[] = [];

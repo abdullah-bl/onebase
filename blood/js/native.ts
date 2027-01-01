@@ -119,9 +119,17 @@ export type Native = {
   begin(call: object): 0 | 1 | 2;
   /**
    * With Postgres: tries a client's mutation with the documents that are here, a Map of what held.ts keeps. false: it can't. Otherwise a host hears in the
-   * same turn if it could. `look`: took() is to say which documents it asked for.
+   * same turn if it could, or gets the call itself: then that waits for something, and resume() goes on with it. `look`: took() is to say which documents it asked for.
    */
   attempt(call: object, there: Map<string, unknown>, look: boolean): boolean;
+  /** For the one that's tried, something that it waits for. */
+  pause(): Promise<void>;
+  /** What one waited for is here. As attempt(). */
+  resume(call: object, there: Map<string, unknown>): boolean;
+  /** The ids of the documents that it waits for. */
+  awaited(call: object): string[];
+  /** One that waits won't go on. */
+  drop(call: object): void;
   /** What that has done: what it wrote as onebase tells other servers, the ids, and then for each change what it is, the id, the table, the creation time and the text. */
   took(): [wrote: string, ids: string[] | undefined, ...changes: any[]];
   /** Whether the one that's tried has written in this table, or is about to write something. */

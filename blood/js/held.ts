@@ -39,6 +39,12 @@ const NOTIFY = "SELECT pg_notify(?, ?)";
 const SCHEDULE = "INSERT INTO _scheduled (id, fn, run_at, args, state) VALUES (?, ?, ?, ?, 'pending')";
 /** By their numbers in call.c. Any other is a job for later. */
 const CHANGES: (Change["how"] | undefined)[] = [undefined, "insert", "update", "delete"];
+/** For each search, how often in a row nobody could tell what it's made of. Trying to takes long, so then it's only tried now and then. */
+const unclear = new Map<string, number>();
+/** From so often on it's only tried every so many times, and it's known of so many searches. */
+const UNCLEAR = 16;
+const TRY_AGAIN = 61; // no multiple of how often one asks, or it would always be the same one
+const MOST_UNCLEAR = 1000;
 /** Sent later as it is: nobody looks at the answer. */
 const LATER = /^INSERT INTO _scheduled \([\w, ]+\) VALUES \([^()]*\)$/;
 const POINT = /^(SAVEPOINT|RELEASE SAVEPOINT|ROLLBACK TO SAVEPOINT) \w+$/;
@@ -193,14 +199,26 @@ export class Held {
     if (a) a.most = Math.max(a.most, Math.min(shape.most, MANY)) + 1;
     else if (asked.size < MOST_EARLY) asked.set(key, { sql, params, over, shape, most: Math.max(1, Math.min(shape.most, MANY + 1)) });
   }
-  /** What one that was tried has stopped at, and what it will ask for after that. null: that isn't clear, or it can't be had this way. */
-  missing(): Missing[] | null {
-    const id = native.missed(), one = id === undefined ? this.missed : { sql: LOAD_DOCUMENT, params: [id] };
-    this.missed = null;
-    return one && [one, ...restOf(one, this.asked ?? [], this.first)];
+  /** What one that's tried waits for, and what it will probably ask for after that. */
+  missing(call: object): Missing[] {
+    const all = [...native.awaited(call).map((id) => ({ sql: LOAD_DOCUMENT, params: [id] })), ...this.missed];
+    this.missed = [];
+    return all.length === 1 ? [...all, ...this.rest(all[0]!)] : all;
+  }
+  private rest(one: Missing): Missing[] {
+    const asked = this.asked ?? [], often = unclear.get(one.sql) ?? 0;
+    if (often >= UNCLEAR && often % TRY_AGAIN) return unclear.set(one.sql, often + 1), [];
+    const rest = restOf(one, asked, this.first);
+    if (rest.length) unclear.delete(one.sql);
+    // With the first two it may not be clear yet.
+    else if (often >= UNCLEAR || asked.filter((a) => a.sql === one.sql).length >= 2) {
+      if (unclear.size >= MOST_UNCLEAR) unclear.clear();
+      unclear.set(one.sql, often + 1);
+    }
+    return rest;
   }
   /** What the one that's tried has searched for, and what isn't known here. */
-  missed: Missing | null = null;
+  missed: Missing[] = [];
   /** Asks for all that. Whatever was written before is sent first, if it could change the answers. */
   async get(all: Missing[], tell: Tell, seconds: number) {
     const ids = new Set<string>(), asked: Asking = new Map();

@@ -37,6 +37,8 @@ pub struct News {
 
 pub struct Writer {
     priv js: onebase.engine.Engine
+    /// See onebase.engine.Js.owner.
+    priv owner: i64
     priv limits: onebase.engine.Limits
     /// How long a client's mutation may compute, if that isn't `limits.ms`.
     pub mutation_ms: Option<u64> = .None
@@ -59,7 +61,7 @@ const PATIENT_NS: u64 = 1_000_000
 /// News is held back this long at most while there's more to do.
 const HOLD_NS: u64 = 3_000_000
 
-pub fn Writer.new(js: onebase.engine.Engine, limits: onebase.engine.Limits) -> Writer { Writer { js, limits, opened: false, news: nothing() } }
+pub fn Writer.new(js: onebase.engine.Engine, limits: onebase.engine.Limits) -> Writer needs { onebase.engine.Js } { Writer { js, owner: onebase.engine.Js.owner(js), limits, opened: false, news: nothing() } }
 
 pub fn Writer.news(mut w: Writer) -> News { std.mem.replace(mut w.news, nothing()) }
 
@@ -69,7 +71,7 @@ priv fn is_empty(n: News) -> bool { n.done.is_empty() && n.wrote.is_empty() && n
 
 /// Follows messages until it's told to stop. The event loop is woken for its news.
 pub fn work(js: onebase.engine.Engine, limits: onebase.engine.Limits, times: onebase.times.Times, lines: onebase.app.Lines)
-    needs { onebase.engine.Js, std.sys.Clock, std.sys.Stdio }
+    needs { onebase.engine.Js, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random }
 {
     let w = Writer.new(js, onebase.engine.Limits { ms: onebase.times.at_least(times.mutation, limits.ms), memory: limits.memory })
     w.mutation_ms = times.mutation
@@ -127,7 +129,7 @@ pub fn work(js: onebase.engine.Engine, limits: onebase.engine.Limits, times: one
         if w.opened { let _ = w.save(lines) }
         w.tell(lines.from_writer)
         onebase.engine.Js.tend_wal()
-        if lines.to_writer.len() == 0 && later.is_empty() && running { onebase.engine.Js.rest(bell, if w.opened { AGAIN_MS } else { onebase.engine.Js.due(w.js) }) }
+        if lines.to_writer.len() == 0 && later.is_empty() && running { onebase.postgres.rest(lines.database, w.owner, bell, if w.opened { AGAIN_MS } else { onebase.engine.Js.due(w.js) }) }
     }
 }
 
@@ -139,11 +141,12 @@ pub fn Writer.tell(mut w: Writer, out: std.sync.Channel<News>) needs { onebase.e
 }
 
 /// Has the engine take a message, and notes what comes of it.
-pub fn Writer.step(mut w: Writer, message: str, body: [u8], lines: onebase.app.Lines) -> onebase.engine.Ended needs { onebase.engine.Js, std.sys.Clock, std.sys.Stdio } {
+pub fn Writer.step(mut w: Writer, message: str, body: [u8], lines: onebase.app.Lines) -> onebase.engine.Ended needs { onebase.engine.Js, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll } {
     let calls = message.starts_with("{\"id\":")
     let ms = w.limits.ms
     if calls && w.mutation_ms is .Some(own) && onebase.app.raw_of(message, "kind") == "\"mutation\"" { ms = own }
     let said = w.js.step(message, body, ms)
+    onebase.postgres.send_now(lines.database, w.owner)
     if said.ended is .Threw || said.ended is .Lost { std.sys.Stdio.eprintln("The engine failed: ${w.js.thrown()}") }
     let id = if calls { number_of(message, "id") } else { 0 }
     let answered = false
@@ -200,7 +203,7 @@ pub fn Writer.step(mut w: Writer, message: str, body: [u8], lines: onebase.app.L
 
 /// Commits. Returns whether it could: not if the engine's memory is full. Then it has to be tried again, or everything
 /// that waits for it would stay there for good, and the memory full.
-priv fn Writer.save(mut w: Writer, lines: onebase.app.Lines) -> bool needs { onebase.engine.Js, std.sys.Clock, std.sys.Stdio } {
+priv fn Writer.save(mut w: Writer, lines: onebase.app.Lines) -> bool needs { onebase.engine.Js, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll } {
     w.opened = false
     let ended = w.step("{\"commit\":1}", b"", lines)
     if !(ended is .Well || ended is .Threw) { w.opened = true }
@@ -210,7 +213,7 @@ priv fn Writer.save(mut w: Writer, lines: onebase.app.Lines) -> bool needs { one
 /// Does what the engine has to do on its own: timers, answers from the network, mutations that an action called. At most
 /// `most` such things, and none after `until` if there are messages, but always one. What those write is saved together. Returns
 /// how many it did.
-pub fn Writer.work(mut w: Writer, most: u64, until: u64, lines: onebase.app.Lines) -> u64 needs { onebase.engine.Js, std.sys.Clock, std.sys.Stdio } {
+pub fn Writer.work(mut w: Writer, most: u64, until: u64, lines: onebase.app.Lines) -> u64 needs { onebase.engine.Js, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll } {
     let n: u64 = 0
     let since: u64 = 0
     // Whoever waits for what has been written goes first.

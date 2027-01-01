@@ -53,13 +53,67 @@ static void note_text(const char *s) {
     if (n) add(&asked, s, n);
 }
 
-/* Has postgres.blood look at what was asked. That's at the end of a turn, so all of it goes to the database at once. */
-void ob_pg_ring(void) {
-    uint64_t one = 1;
+/* Who sends and receives: postgres.blood on a thread of its own, or an engine that has been the only one to ask for a while, whenever
+   it has nothing else to do. That spares it waking another thread and being woken by it, for every trip to the database. */
+enum { ALONE = 16 };             /* turns in a row in which nobody else asked for anything */
+static int64_t driver = -1;      /* that engine; -1, the thread */
+static int64_t asker = -1;       /* who asked last, and how many times in a row */
+static int times_asked, parked;  /* what the thread waits on meanwhile */
+static int64_t willing[OB_OWNERS]; /* engines that wait with onebase.postgres.rest(), and so can do it. 1 more than their number */
+
+static void ring(void) {
+    if (!rung) rung = 1, ob_ring(bell);
+}
+/* The thread goes on. If the engine is waiting, it notices by the bell. Wants `lock`. */
+static void take_back(void) {
+    if (driver < 0) return;
+    driver = -1, times_asked = 0;
+    ring(), ob_ring(parked);
+}
+
+/* Has postgres.blood look at what `owner` asked. That's at the end of a turn, so all of it goes to the database at once. */
+void ob_pg_ring(int64_t owner) {
     pthread_mutex_lock(&lock);
-    if (asked.len && !rung) rung = write(bell, &one, sizeof one) > 0;
+    if (asked.len) {
+        if (owner != asker) asker = owner, times_asked = 0;
+        else if (owner >= 0 && willing[owner % OB_OWNERS] == owner + 1 && times_asked < ALONE) times_asked++;
+        if (driver != owner) take_back();
+        if (driver < 0) ring();
+    }
     pthread_mutex_unlock(&lock);
 }
+/* The engine that could do it, or -1. */
+int64_t ob_pg_alone(void) {
+    pthread_mutex_lock(&lock);
+    int64_t who = times_asked == ALONE ? asker : -1;
+    pthread_mutex_unlock(&lock);
+    return who;
+}
+/* From now on that engine does, unless something has been asked meanwhile. Returns whether it does. */
+int ob_pg_leave_to(int64_t owner) {
+    pthread_mutex_lock(&lock);
+    if (!asked.len && asker == owner && times_asked == ALONE) driver = owner;
+    int left = driver == owner;
+    pthread_mutex_unlock(&lock);
+    return left;
+}
+/* Whether it's up to this engine. `asked_some`: and something was asked that hasn't been sent. Otherwise it's about to wait. */
+int ob_pg_drives(int64_t owner, int asked_some) {
+    if (!there) return 0;
+    pthread_mutex_lock(&lock);
+    if (!asked_some) willing[owner % OB_OWNERS] = owner + 1;
+    int yes = driver == owner && (!asked_some || asked.len);
+    pthread_mutex_unlock(&lock);
+    return yes;
+}
+/* It's for the thread again. */
+void ob_pg_take_back(void) {
+    pthread_mutex_lock(&lock);
+    take_back();
+    pthread_mutex_unlock(&lock);
+}
+/* The thread waits here until it may be its turn. */
+void ob_pg_park(void) { ob_rest(parked, -1); }
 
 int ob_pg_bell(void) { return bell; }
 
@@ -270,6 +324,9 @@ void ob_pg_leave(int64_t owner) {
     Told told[OB_OWNERS * 4] = {0};
     size_t n = 0;
     pthread_mutex_lock(&lock);
+    if (driver == owner) take_back();
+    if (asker == owner) asker = -1, times_asked = 0;
+    willing[owner % OB_OWNERS] = 0;
     for (Link **at = &links, *l; (l = *at);) {
         if (l->owner == owner) *at = l->next, l->next = mine, mine = l;
         else at = &l->next;
@@ -288,7 +345,7 @@ void ob_pg_leave(int64_t owner) {
     pthread_mutex_unlock(&lock);
     for (Link *l; (l = mine);) mine = l->next, close_it(l->number), free_link(l);
     for (size_t i = 0; i < n; i++) tell(&told[i]);
-    ob_pg_ring();
+    ob_pg_ring(-1);
 }
 
 /* The number of a statement on a connection, or -1 if it isn't kept. `fresh`: the database hasn't seen it there. */
@@ -322,7 +379,7 @@ void ob_pg_forget(int conn, const char *sql) {
 /* There is a Postgres database, and postgres.blood knows which. */
 void ob_pg_use(void) {
     there = 1;
-    if ((bell = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)) < 0) abort();
+    bell = ob_bell(), parked = ob_bell();
 }
 
 /* Writes a request down for postgres.blood. */
@@ -387,7 +444,7 @@ void ob_pg_close(int conn) {
 /* The server stops, and postgres.blood with it. */
 void ob_pg_stop(void) {
     request(4, 0, 0);
-    ob_pg_ring();
+    ob_pg_ring(-1);
 }
 
 /* Asks one thing and waits for it: only for the start. Returns 1, 0 if it failed, or -1 without a Postgres database. */
@@ -404,7 +461,7 @@ int ob_pg_now(const char *sql, char **out) {
         pthread_mutex_unlock(&lock);
         if (step) ob_pg_query(w.id, conn, sql, 0, 10, 0, NULL);
         else conn = ob_pg_open(w.id);
-        ob_pg_ring();
+        ob_pg_ring(-1);
         pthread_mutex_lock(&lock);
         while (!w.text) pthread_cond_wait(&answered, &lock);
         for (Wait **at = &waits; *at; at = &(*at)->next)

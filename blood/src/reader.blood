@@ -41,7 +41,7 @@ const TASKS: u64 = 64
 
 /// Follows messages until it's told to stop. `at`: which of them this is.
 pub fn work(at: u64, bell: i32, path: str, plan: onebase.app.Plan, lines: onebase.app.Lines)
-    needs { onebase.engine.Js, onebase.sqlite.C, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
+    needs { onebase.engine.Js, onebase.sqlite.C, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.tasks.Tasks }
 {
     // One, or none.
     let w: Vec<onebase.writer.Writer> = []
@@ -80,7 +80,7 @@ pub fn work(at: u64, bell: i32, path: str, plan: onebase.app.Plan, lines: onebas
             w[0].tell(lines.from_writer)
         }
         if engine is .Some(e) { due = onebase.engine.Js.due(e) }
-        if lines.to_readers[at].len() == 0 && running { onebase.engine.Js.rest(bell, due) }
+        if lines.to_readers[at].len() == 0 && running { if engine is .Some(e) { onebase.postgres.rest(lines.database, onebase.engine.Js.owner(e), bell, due) } else { onebase.engine.Js.rest(bell, due) } }
     }
     if engine is .Some(e) { onebase.engine.Js.end(e) }
 }

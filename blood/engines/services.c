@@ -81,19 +81,27 @@ void ob_ring(int bell) {
     uint64_t one = 1;
     if (write(bell, &one, sizeof one) < 0) {} /* it has been rung often enough */
 }
+/* For the thread with this engine. */
+void ob_ring_owner(int64_t id) {
+    pthread_mutex_lock(&lock);
+    struct Owner *o = owner_of(id);
+    if (o && o->bell > 0) ob_ring(o->bell);
+    pthread_mutex_unlock(&lock);
+}
 /* For every thread with an engine: there's something new to see. */
 void ob_ring_all(void) {
     pthread_mutex_lock(&lock);
     for (int i = 0; i < OB_OWNERS; i++) if (owners[i].bell > 0) ob_ring(owners[i].bell);
     pthread_mutex_unlock(&lock);
 }
-static void slept(int bell) {
+/* It has been heard. */
+void ob_heard(int bell) {
     uint64_t n;
     if (read(bell, &n, sizeof n) < 0) {}
 }
 void ob_rest(int bell, int64_t ms) {
     struct pollfd p = {.fd = bell, .events = POLLIN};
-    if (poll(&p, 1, ms < 0 || ms > 60000 ? 60000 : (int)ms) > 0) slept(bell);
+    if (poll(&p, 1, ms < 0 || ms > 60000 ? 60000 : (int)ms) > 0) ob_heard(bell);
 }
 int ob_first_bell(void) {
     pthread_mutex_lock(&lock);
@@ -119,7 +127,7 @@ int ob_loop_idle(void) {
 }
 static atomic_int calls;
 int ob_calls(int n) { return atomic_fetch_add_explicit(&calls, n, memory_order_relaxed) + n; }
-void ob_loop_woken(void) { slept(loop_wake); }
+void ob_loop_woken(void) { ob_heard(loop_wake); }
 
 void ob_done_free(ObDone *d) { free(d->head), free(d->body), free(d); }
 

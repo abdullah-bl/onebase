@@ -2624,6 +2624,7 @@ void ob_js_waits(ObEngine *e, int bell) {
 }
 /* It answers queries for a Postgres database, as one of `of` engines. */
 void ob_js_shares(ObEngine *e, int of) { ob_pg_share(e->owner, of); }
+int64_t ob_js_owner(ObEngine *e) { return e->owner; }
 
 static void start_turn(ObEngine *e, uint64_t ms) {
     drop_thrown(e);
@@ -2722,7 +2723,7 @@ int ob_js_step(ObEngine *e, const char *text, size_t len, const uint8_t *body, s
     e->deadline = e->hurry = 0;
     /* Left alone, it looks for garbage each time the heap has grown by half, and the heap is small. */
     if (e->rt->malloc_gc_threshold < GARBAGE) e->rt->malloc_gc_threshold = GARBAGE;
-    ob_pg_ring();
+    ob_pg_ring(e->owner);
     return why;
 }
 

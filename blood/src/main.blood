@@ -192,7 +192,7 @@ priv fn run(address: std.sys.SocketAddr, path: str, target: Option<onebase.targe
     onebase.engine.Js.give_back()
     let _ = onebase.engine.Js.loop_fd()
     scope {
-        let database = fork { if target is .Some(t) { onebase.postgres.work(t) } }
+        let database = fork { if target is .Some(t) { onebase.postgres.work(t, lines.database) } }
         defer {
             onebase.engine.Js.postgres_stop()
             std.tasks.Task.join_ok(move database)

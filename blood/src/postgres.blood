@@ -1,4 +1,4 @@
-/// Connections to Postgres, without a C library in between: one task waits for all of them and never for just one. What
+/// Connections to Postgres, without a C library in between: one thread at a time waits for all of them and never for just one. What
 /// the script asks for comes from engines/postgres.c, which also says what the answers look like. Pools and transactions are
 /// up to js/postgres.ts.
 ///
@@ -115,7 +115,11 @@ priv struct Conn {
     spoiled: std.bytes.Bytes
 }
 
+/// What the poller calls them: the bell for new questions, and that of an engine. Sockets come after these.
 const BELL: u64 = 0
+const ENGINE: u64 = 1
+/// OB_OWN in services.h: the part of a question's number that says whose it is is above that.
+const OWN: i64 = 40
 const READ: u64 = 65_536
 const SECOND: u64 = 1_000_000_000
 /// The most that Postgres itself puts in one message.
@@ -1099,25 +1103,185 @@ priv fn send_it(mut c: Conn, id: i64, mut a: Asked, now: u64) fails { Unsent } {
     try { send(mut c, id, mut a, now)? } catch { _ => fail Unsent { message: "a statement is too large" } }
 }
 
-/// Follows what's asked until it's told to stop.
-pub fn work(target: onebase.target.Target) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, onebase.engine.Js } {
-    for i in 0..target.encryption.len() { onebase.engine.Js.tls_set(i.to_i32(), std.bytes.of_str("${target.encryption[i]}\0").view_of()) }
-    let all = All { target: target.clone(), conns: [], tokens: BELL, now: 0 }
-    let fds = Vec.new_linear<Option<std.os.Fd>>()
-    while (try follow_all(mut all, mut fds)) is .Err(e) {
-        // It has happened to nobody yet. Whoever waits hears of it, and there may be another chance.
-        std.sys.Stdio.eprintln("Waiting for the database failed: ${e.kind}")
-        for at in 0..all.conns.len() {
-            if all.conns[at].phase == .Free { continue }
-            end_encryption(mut all.conns[at])
-            let number = all.conns[at].number
-            fail_all(mut all.conns[at], "$LOST: ${e.kind}", "")
-            all.conns[at] = fresh(number, if number == 0 { .Free } else { .Gone })
-            let old = std.mem.replace<Option<std.os.Fd>>(mut fds[at], .None)
-            if move old is .Some(open) { std.sys.Net.close_quiet(move open) }
-        }
-        std.sys.Clock.sleep(std.time.seconds(1))
+/// All of it: what it says is up to whoever has it. That's the database's own thread, or an engine that has been the only one to ask for
+/// a while, when it has nothing else to do. Then a question needn't wake another thread, nor its answer wake this one again. In between it lies
+/// in the slot. Who may take it says engines/postgres.c.
+pub linear struct Line {
+    priv all: All
+    priv fds: Vec<Option<std.os.Fd>>
+    priv poller: std.sys.Poller
+    priv events: Vec<std.sys.PollEvent>
+    /// The bell of the engine that had it last, or -1. The poller waits for that too.
+    priv bell: i32
+    /// The server stops.
+    priv stopped: bool
+    /// Why it can't be waited for.
+    priv broken: Option<str>
+}
+
+/// Waits until something happens, or for so many ns at most, and takes what has arrived. Returns whether the engine's bell was rung.
+priv fn look(mut l: Line, most: Option<u64>) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, onebase.engine.Js } fails { std.sys.IoError } {
+    let next: u64 = 0
+    let more = false
+    for c in l.all.conns {
+        if c.until > 0 && (next == 0 || c.until < next) { next = c.until }
+        if c.more { more = true }
     }
+    let before = std.sys.Clock.now()
+    let rest: Option<u64> = if more { .Some(0) } else if next == 0 { most } else {
+        let left = if next > before { next - before } else { 0 }
+        .Some(if most is .Some(m) { std.num.min(m, left) } else { left })
+    }
+    let _ = std.sys.Poll.wait(mut l.poller, mut l.events, rest)?
+    let now = std.sys.Clock.now()
+    l.all.now = now
+    if more { for at in 0..l.all.conns.len() { if l.all.conns[at].more { receive(mut l.all, mut l.fds, mut l.poller, at, now) } } }
+    let rung = false
+    for e in l.events {
+        if e.token.raw == ENGINE { rung = true }
+        for at in 0..l.all.conns.len() {
+            if l.all.conns[at].token != e.token.raw || e.token.raw == BELL { continue }
+            if l.all.conns[at].phase == .Dialing { dialed(mut l.all, mut l.fds, mut l.poller, at) }
+            else if l.all.conns[at].phase == .Shaking { shake(mut l.all, mut l.fds, mut l.poller, at) }
+            else if e.readable || e.hangup || e.error || l.all.conns[at].read_writes { receive(mut l.all, mut l.fds, mut l.poller, at, now) }
+            break
+        }
+    }
+    rung
+}
+
+/// Sends what has been asked, and sees to what has taken too long. `dials`: it may look for the address of a server, which can take a while.
+priv fn send_all(mut l: Line, dials: bool) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, onebase.engine.Js } {
+    let now = l.all.now
+    if !follow(mut l.all, mut l.fds, mut l.poller, now) { l.stopped = true }
+    if l.stopped { return }
+    if dials { for at in 0..l.all.conns.len() { approach(mut l.all, mut l.fds, mut l.poller, at) } }
+    for at in 0..l.all.conns.len() {
+        if l.all.conns[at].until > 0 && now >= l.all.conns[at].until {
+            if l.all.conns[at].phase == .Open {
+                // If it's only busy with this, it's told to stop.
+                cancel(mut l.all, mut l.fds, mut l.poller, at, now)
+                drop_it(mut l.all, mut l.fds, mut l.poller, at, "The database didn't answer in time", "LATE", .Gone)
+            } else { lose(mut l.all, mut l.fds, mut l.poller, at, "no answer in ${l.all.target.patience} seconds") }
+            if dials { approach(mut l.all, mut l.fds, mut l.poller, at) }
+        }
+        if !l.all.conns[at].tx.is_empty() || l.all.conns[at].quiet { flush(mut l.all, mut l.fds, mut l.poller, at) }
+    }
+}
+
+/// Whether nothing is under way but what this engine has asked over connections that are open.
+priv fn is_calm(all: All, owner: i64) -> bool {
+    for c in all.conns {
+        if c.phase != .Open && c.phase != .Free { return false }
+        for i in c.first..c.asked.len() { if c.asked[i].id != 0 && c.asked[i].id >> OWN != owner { return false } }
+    }
+    true
+}
+
+/// Has the poller wait for this engine's bell, and no longer for another's.
+priv fn mind(mut l: Line, bell: i32) needs { std.sys.Poll } fails { std.sys.IoError } {
+    if l.bell == bell { return }
+    if l.bell >= 0 { std.sys.Poll.deregister(mut l.poller, l.bell)? }
+    l.bell = -1
+    if bell >= 0 { std.sys.Poll.register(mut l.poller, bell, std.sys.Token { raw: ENGINE }, std.sys.Interest.of(.Readable))? }
+    l.bell = bell
+}
+
+/// Puts it back. There's always room.
+priv fn leave(slot: std.sync.Channel<Line>, move l: Line) needs { std.sys.Net, std.sys.Poll, onebase.engine.Js } {
+    match slot.try_send(move l) {
+        .Ok(_) => {}
+        .Err(.Full { item }) => drop_line(move item)
+        .Err(.Closed { item }) => drop_line(move item)
+    }
+}
+
+/// An engine has nothing to do until something has finished for it, its bell is rung, or `ms` have gone by; below 0, without end.
+pub fn rest(slot: std.sync.Channel<Line>, owner: i64, bell: i32, ms: i64) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, onebase.engine.Js } {
+    if onebase.engine.Js.postgres_drives(owner, 0) == 1 {
+        if slot.try_recv() is .Ok(l) {
+            let line = move l
+            let until: Option<u64> = if ms < 0 { .None } else { .Some(std.sys.Clock.now() + ms.to_u64() * 1_000_000) }
+            try { drive(mut line, owner, bell, until)? } catch { std.sys.IoError { kind, .. } => {
+                line.broken = .Some("$kind")
+                onebase.engine.Js.postgres_take_back()
+            } }
+            leave(slot, move line)
+            return
+        }
+    }
+    onebase.engine.Js.rest(bell, ms)
+}
+
+priv fn drive(mut l: Line, owner: i64, bell: i32, until: Option<u64>) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, onebase.engine.Js } fails { std.sys.IoError } {
+    mind(mut l, bell)?
+    l.all.now = std.sys.Clock.now()
+    while true {
+        send_all(mut l, false)
+        if l.stopped || !is_calm(l.all, owner) { onebase.engine.Js.postgres_take_back() }
+        if onebase.engine.Js.has_answers(owner) == 1 {
+            onebase.engine.Js.heard(bell)
+            return
+        }
+        if onebase.engine.Js.postgres_drives(owner, 0) == 0 { return }
+        let left: Option<u64> = .None
+        if until is .Some(end) {
+            if l.all.now >= end { return }
+            left = .Some(end - l.all.now)
+        }
+        if look(mut l, left)? {
+            onebase.engine.Js.heard(bell)
+            return
+        }
+    }
+}
+
+/// After a turn of an engine: if it sends what it asks, it does so now. The database can work on it while this engine goes on.
+pub fn send_now(slot: std.sync.Channel<Line>, owner: i64) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, onebase.engine.Js } {
+    if onebase.engine.Js.postgres_drives(owner, 1) == 0 { return }
+    if slot.try_recv() is .Ok(l) {
+        let line = move l
+        line.all.now = std.sys.Clock.now()
+        send_all(mut line, false)
+        if line.stopped || !is_calm(line.all, owner) { onebase.engine.Js.postgres_take_back() }
+        leave(slot, move line)
+    }
+}
+
+/// On a thread of its own: does all that no engine does itself, until it's told to stop.
+pub fn work(target: onebase.target.Target, slot: std.sync.Channel<Line>) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, onebase.engine.Js } {
+    for i in 0..target.encryption.len() { onebase.engine.Js.tls_set(i.to_i32(), std.bytes.of_str("${target.encryption[i]}\0").view_of()) }
+    let l = Line {
+        all: All { target: target.clone(), conns: [], tokens: ENGINE, now: 0 }, fds: Vec.new_linear<Option<std.os.Fd>>(),
+        poller: new_poller(), events: Vec.with_capacity(16), bell: -1, stopped: false, broken: .None,
+    }
+    while !l.stopped {
+        if l.broken is .Some(why) { mend(mut l, why.clone()) }
+        try { let _ = look(mut l, .None)? } catch { std.sys.IoError { kind, .. } => {
+            l.broken = .Some("$kind")
+            continue
+        } }
+        send_all(mut l, true)
+        let owner = onebase.engine.Js.postgres_alone()
+        if l.stopped || owner < 0 || !is_calm(l.all, owner) || onebase.engine.Js.postgres_leave_to(owner) == 0 { continue }
+        leave(slot, move l)
+        // It may be waiting already, for an answer that only it would hear of now.
+        onebase.engine.Js.ring_owner(owner)
+        while onebase.engine.Js.postgres_drives(owner, 0) == 1 { onebase.engine.Js.postgres_park() }
+        l = match (try slot.recv()) {
+            .Ok(back) => move back
+            .Err(_) => return
+        }
+        try { mind(mut l, -1)? } catch { std.sys.IoError { kind, .. } => { if l.broken is .None { l.broken = .Some("$kind") } } }
+        l.all.now = std.sys.Clock.now()
+        if l.broken is .None && !l.stopped { send_all(mut l, true) }
+    }
+    drop_line(move l)
+}
+
+/// The end of it: whoever still waits hears so.
+pub fn drop_line(move l: Line) needs { std.sys.Net, std.sys.Poll, onebase.engine.Js } {
+    let Line { all, fds, poller, .. } = move l
     for at in 0..all.conns.len() {
         fail_all(mut all.conns[at], "$LOST: the server stops", "")
         end_encryption(mut all.conns[at])
@@ -1125,47 +1289,40 @@ pub fn work(target: onebase.target.Target) needs { std.sys.Net, std.sys.Dns, std
     Vec.drain_with<Option<std.os.Fd>>(move fds) { move fd =>
         if move fd is .Some(open) { std.sys.Net.close_quiet(move open) }
     }
+    let _ = try std.sys.Poll.close(mut poller)
 }
 
-priv fn follow_all(mut all: All, mut fds: Vec<Option<std.os.Fd>>) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, onebase.engine.Js } fails { std.sys.IoError } {
-    let poller = std.sys.Poll.open()?
-    defer { let _ = try std.sys.Poll.close(mut poller) }
-    std.sys.Poll.register(mut poller, onebase.engine.Js.postgres_bell(), std.sys.Token { raw: BELL }, std.sys.Interest.of(.Readable))?
-    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(16)
-    while true {
-        let next: u64 = 0
-        let more = false
-        for c in all.conns {
-            if c.until > 0 && (next == 0 || c.until < next) { next = c.until }
-            if c.more { more = true }
+/// Tries until it works: without one, nobody hears of anything.
+priv fn new_poller() -> std.sys.Poller needs { std.sys.Poll, std.sys.Clock, std.sys.Stdio, onebase.engine.Js } {
+    loop {
+        match (try open_poller()) {
+            .Ok(p) => return move p
+            .Err(e) => std.sys.Stdio.eprintln("Waiting for the database failed: ${e.kind}")
         }
-        let before = std.sys.Clock.now()
-        let rest: Option<u64> = if more { .Some(0) } else if next == 0 { .None } else { .Some(if next > before { next - before } else { 0 }) }
-        let _ = std.sys.Poll.wait(mut poller, mut events, rest)?
-        let now = std.sys.Clock.now()
-        all.now = now
-        if more { for at in 0..all.conns.len() { if all.conns[at].more { receive(mut all, mut fds, mut poller, at, now) } } }
-        for e in events {
-            for at in 0..all.conns.len() {
-                if all.conns[at].token != e.token.raw || e.token.raw == BELL { continue }
-                if all.conns[at].phase == .Dialing { dialed(mut all, mut fds, mut poller, at) }
-                else if all.conns[at].phase == .Shaking { shake(mut all, mut fds, mut poller, at) }
-                else if e.readable || e.hangup || e.error || all.conns[at].read_writes { receive(mut all, mut fds, mut poller, at, now) }
-                break
-            }
-        }
-        if !follow(mut all, mut fds, mut poller, now) { return }
-        for at in 0..all.conns.len() { approach(mut all, mut fds, mut poller, at) }
-        for at in 0..all.conns.len() {
-            if all.conns[at].until > 0 && now >= all.conns[at].until {
-                if all.conns[at].phase == .Open {
-                    // If it's only busy with this, it's told to stop.
-                    cancel(mut all, mut fds, mut poller, at, now)
-                    drop_it(mut all, mut fds, mut poller, at, "The database didn't answer in time", "LATE", .Gone)
-                } else { lose(mut all, mut fds, mut poller, at, "no answer in ${all.target.patience} seconds") }
-                approach(mut all, mut fds, mut poller, at)
-            }
-            if !all.conns[at].tx.is_empty() || all.conns[at].quiet { flush(mut all, mut fds, mut poller, at) }
-        }
+        std.sys.Clock.sleep(std.time.seconds(1))
     }
+}
+priv fn open_poller() -> std.sys.Poller needs { std.sys.Poll, onebase.engine.Js } fails { std.sys.IoError } {
+    let p = std.sys.Poll.open()?
+    std.sys.Poll.register(mut p, onebase.engine.Js.postgres_bell(), std.sys.Token { raw: BELL }, std.sys.Interest.of(.Readable))?
+    p
+}
+
+/// It has happened to nobody yet. Whoever waits hears of it, and there may be another chance.
+priv fn mend(mut l: Line, why: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, onebase.engine.Js } {
+    std.sys.Stdio.eprintln("Waiting for the database failed: $why")
+    for at in 0..l.all.conns.len() {
+        if l.all.conns[at].phase == .Free { continue }
+        end_encryption(mut l.all.conns[at])
+        let number = l.all.conns[at].number
+        fail_all(mut l.all.conns[at], "$LOST: $why", "")
+        l.all.conns[at] = fresh(number, if number == 0 { .Free } else { .Gone })
+        let old = std.mem.replace<Option<std.os.Fd>>(mut l.fds[at], .None)
+        if move old is .Some(open) { std.sys.Net.close_quiet(move open) }
+    }
+    std.sys.Clock.sleep(std.time.seconds(1))
+    let _ = try std.sys.Poll.close(mut l.poller)
+    l.poller = new_poller()
+    l.bell = -1
+    l.broken = .None
 }

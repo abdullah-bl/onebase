@@ -356,7 +356,17 @@ Reads and SQLite are as fast as before. What does it:
 - **The engine runs a mutation in C, but only as a try** (`attempt` in `engines/call.c`). It reads what's here already and what those before it wrote. If it needs anything else, takes longer than 20 ms or does anything unusual, that was all for nothing: it has changed nothing, and runs again by onebase's own code, in its place in the queue.
 - **Searches are asked for early too** (`js/searches.ts`): each mutation's, going by what it searched for the last time with such arguments. When one of the group writes a document that belongs in another's result, the result is put right here (`js/windows.ts`). Where the database's order isn't certain, as with texts, it's asked again.
 
-**Few clients gain nothing.** With up to about ten at once both servers are level, from 40 on this one is ahead. One client on its own waits longer than with onebase: 2.2 ms instead of 1.9 for an insert, 2.6 instead of 2.0 for a change. The database takes equally long for both, but the connections have a thread of their own here, so each trip wakes two more threads. On one core that makes no difference.
+**Few clients gain nothing.** With up to about ten at once both servers are level, from 40 on this one is ahead. One client on its own still waits longer than with onebase, by about 0.25 ms. In ms, with two cores and with one, on January 1, 2027:
+
+| One client | Two cores: onebase 0.4.4 | Blood before | Blood | One core: onebase 0.4.4 | Blood before | Blood |
+|---|---|---|---|---|---|---|
+| Insert a document | 1.77 | 2.07 | 1.99 | 1.56 | 1.87 | 1.81 |
+| Change one field | 2.00 | 2.40 | 2.23 | 1.86 | 2.27 | 2.00 |
+| Find one by an index and change it | 1.99 | 2.44 | 2.48 | 1.81 | 2.28 | 2.12 |
+
+Nearly all of that is Postgres writing to its disk, equally long for both. The medians of a run vary by 0.1 to 0.2 ms; over two runs the distance to onebase went from 0.37 ms to 0.25. With `synchronous_commit` off, where the server itself is what counts, this one is faster: 0.10 ms instead of 0.14 for an insert, 0.15 instead of 0.19 for a change.
+
+The connections have a thread of their own, so each trip to the database woke two more threads. Now an engine that was the only one to ask for anything 16 times in a row sends and receives on its own, whenever it has nothing else to do (`rest` in `postgres.blood`). The thread sleeps meanwhile. As soon as another engine asks for something, or a connection has to be opened, it's the thread's job again. What's left is the engine itself: it has no compiler, and after each wait it starts on a core that has gone to sleep.
 
 **Two servers that change the same documents** lose against each other all the time, and then a transaction runs again. After three lost tries it asks for its turn, as onebase does, with the same lock, so servers of both kinds wait for each other. Until January 1, 2027, a mutation was given up after eight tries: one to three in ten thousand under constant fights over one document.
 

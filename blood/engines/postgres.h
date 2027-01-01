@@ -14,7 +14,7 @@ int ob_pg_query(int64_t id, int conn, const char *sql, int kept, int seconds, in
 void ob_pg_forget(int conn, const char *sql);
 void ob_pg_notified(int64_t id, int conn);
 void ob_pg_close(int conn);
-void ob_pg_ring(void);
+void ob_pg_ring(int64_t owner);
 int ob_pg_now(const char *sql, char **answer);
 
 /* For postgres.blood. */
@@ -27,3 +27,8 @@ const char *ob_pg_error(int number, size_t *len);
 const char *ob_pg_self(int what, size_t *len);
 const char *ob_pg_prepared(const char *password, size_t *len);
 void ob_pg_stop(void);
+int64_t ob_pg_alone(void);
+int ob_pg_leave_to(int64_t owner);
+int ob_pg_drives(int64_t owner, int asked_some);
+void ob_pg_take_back(void);
+void ob_pg_park(void);

@@ -37,7 +37,7 @@ It began as an experiment. Now it runs real onebase apps without changing them.
 | Dec 29 | Every change is built and compared with today's server, on Intel and on ARM |
 | Dec 30 | Programs to download, with each onebase release. The move to Blood 0.0.28 |
 | Dec 31 | Live queries that read a range run again only if something in it changes |
-| Jan 1, 2027 | `Temporal`, written in Blood. Sign-ins from outside providers are renewed before they run out |
+| Jan 1, 2027 | `Temporal`, written in Blood. Sign-ins from outside providers are renewed before they run out. Live queries send only what changed in a large result |
 
 ### What works
 

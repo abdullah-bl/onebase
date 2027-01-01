@@ -14,6 +14,10 @@ const MAX_SEEN: u64 = 20_000
 const MAX_PERSONAL: u64 = 100_000
 /// How many places to look at for each new result, once there's no room. What's then still too much goes with the next round.
 const LOOK_AT: u64 = 32
+/// How much of the room, and how many bytes at least, results may take that are over, but that a client was last sent: the next one is then
+/// sent as what has changed since. Without them it goes whole.
+const OVER_SHARE: u64 = 4
+const OVER_LEAST: u64 = 16_777_216
 /// As many readers of one key are only gone through once for all commits that are seen together.
 const MANY: u64 = 64
 /// Among a query's reads: it also read the clock or a random number.
@@ -137,6 +141,33 @@ priv fn Written.touches(w: Written, read: str, part: Part) -> bool {
     true
 }
 
+/// A result that clients were sent, who asked for no more than what changes.
+priv struct Version {
+    /// The query whose result it is, if it still is.
+    query: u64
+    current: bool = true
+    /// What it was, as `Query.tail`, once it's over. "" if there was no room to keep it.
+    tail: str = ""
+    tag: str
+    /// How many were last sent this one.
+    users: u64 = 0
+    /// Tells it apart from one that had the place before.
+    number: u64
+}
+
+/// How a client gets a query's result.
+@derive(Copy)
+pub enum Way {
+    /// As it is.
+    Whole
+    /// With its name.
+    Named
+    /// The client has it.
+    Same
+    /// Only what has changed.
+    Delta
+}
+
 pub struct Query {
     /// What to run. `who`: whoever it was last run for.
     priv ask: onebase.app.Ask
@@ -161,6 +192,15 @@ pub struct Query {
     pub wanted: u64 = 0
     /// Whoever it ran for hasn't been answered yet. The log has it already.
     priv new: bool = false
+    /// The result's name, if somebody has asked for it: see onebase.delta.
+    priv named: bool = false
+    pub tag: str = ""
+    /// Its place in `Hub.versions` plus one, or 0.
+    priv version: u64 = 0
+    /// What has changed since the version with this number, in place of `tail`. "" if the whole result is better. And where it is, as `place`.
+    priv since: u64 = 0
+    pub delta: str = ""
+    pub delta_place: onebase.texts.Place = onebase.texts.Place {}
 }
 
 /// One of what a query has read.
@@ -189,11 +229,19 @@ pub struct Hub {
     /// How many different queries are being watched.
     pub watched: u64
     priv round: u64
+    /// Whether clients that ask for it only get what has changed.
+    pub deltas: bool = true
+    priv versions: Vec<Version>
+    priv free_versions: Vec<u64>
+    priv last_version: u64 = 0
+    /// What the results that are over take, in bytes.
+    priv over: u64 = 0
+    priv places: std.SecureMap<u64, u64>
 }
 
 /// `room`: how many bytes the results that nobody watches may take.
 pub fn Hub.new(room: u64) -> Hub needs { std.sys.Random } fails { std.sys.IoError } {
-    Hub { queries: [], free: [], by_key: std.SecureMap.new()?, by_read: std.SecureMap.new()?, asked: Vec.filled(64, 0), asks: 0, personal: std.SecureMap.new()?, impure: std.SecureMap.new()?, seen: std.SecureMap.new()?, kept: 0, room, hand: 0, watched: 0, round: 1 }
+    Hub { queries: [], free: [], by_key: std.SecureMap.new()?, by_read: std.SecureMap.new()?, asked: Vec.filled(64, 0), asks: 0, personal: std.SecureMap.new()?, impure: std.SecureMap.new()?, seen: std.SecureMap.new()?, kept: 0, room, hand: 0, watched: 0, round: 1, versions: [], free_versions: [], places: std.SecureMap.new()? }
 }
 
 pub fn ask(path: str, args: str, who: str) -> onebase.app.Ask {
@@ -248,8 +296,7 @@ pub fn Hub.learn(mut h: Hub, a: onebase.app.Ask, move answer: onebase.app.Answer
     let key = h.key(a)
     if h.by_key.get_cloned_str(key) is .Some(q) {
         h.refile(q, answer.reads)
-        h.queries[q].tail = answer.tail
-        h.queries[q].place = onebase.texts.Place {}
+        h.put(q, answer.tail)
         h.queries[q].ran = h.round
         h.queries[q].new = !(a.from is .Subscription)
         h.weigh(q)
@@ -362,8 +409,101 @@ priv fn Hub.forget(mut h: Hub, q: u64) {
     h.unfile(q)
     let _ = h.by_key.remove(h.queries[q].key)
     h.kept -= h.queries[q].weight
+    h.retire(q, "")
     h.queries[q] = empty()
     h.free.push(q)
+}
+
+// ---------- What clients have ----------
+
+/// A query has another result.
+priv fn Hub.put(mut h: Hub, q: u64, tail: str) {
+    if tail == h.queries[q].tail { return }
+    let old = std.mem.replace(mut h.queries[q].tail, tail.clone())
+    h.queries[q].place = onebase.texts.Place {}
+    h.retire(q, old)
+}
+
+/// Its result is over: `tail`.
+priv fn Hub.retire(mut h: Hub, q: u64, move tail: str) {
+    h.queries[q].named = false
+    h.queries[q].tag = ""
+    h.queries[q].since = 0
+    h.queries[q].delta = ""
+    h.queries[q].delta_place = onebase.texts.Place {}
+    let v = h.queries[q].version
+    if v == 0 { return }
+    h.queries[q].version = 0
+    h.versions[v - 1].current = false
+    if h.over + tail.len() > std.num.max(h.room / OVER_SHARE, OVER_LEAST) { return }
+    h.over += tail.len()
+    h.versions[v - 1].tail = move tail
+}
+
+/// The JSON in an answer that's fine.
+priv fn value_in(tail: str) -> str { tail[onebase.app.OK_START.len()..tail.len() - 1] }
+
+/// How to send a query's result to a client that asked for what changes. It was last sent `version`, or if that's 0, says that it has `tag`.
+/// For .Delta, it's in the query's `delta`.
+pub fn Hub.way(mut h: Hub, q: u64, version: u64, tag: str) -> Way {
+    if !h.queries[q].tail.starts_with(onebase.app.OK_START) { return .Whole }
+    if !h.queries[q].named {
+        h.queries[q].named = true
+        h.queries[q].tag = onebase.delta.tag_of(std.bytes.of_str(value_in(h.queries[q].tail)))
+    }
+    if h.queries[q].tag.is_empty() { return .Whole }
+    if h.queries[q].tag == (if version > 0 { h.versions[version - 1].tag.clone() } else { tag.clone() }) { return .Same }
+    if version == 0 || h.versions[version - 1].tail.is_empty() { return .Named }
+    let number = h.versions[version - 1].number
+    if h.queries[q].since != number {
+        let json = value_in(h.queries[q].tail)
+        h.queries[q].since = number
+        h.queries[q].delta = match onebase.delta.between(value_in(h.versions[version - 1].tail), json, mut h.places) {
+            .Some(edits) => "\"ok\":true,\"from\":\"${h.versions[version - 1].tag}\",\"tag\":\"${h.queries[q].tag}\",\"check\":${onebase.delta.checksum(std.bytes.of_str(json))},\"delta\":$edits}"
+            .None => ""
+        }
+        h.queries[q].delta_place = onebase.texts.Place {}
+    }
+    if h.queries[q].delta.is_empty() { .Named } else { .Delta }
+}
+
+/// A client is sent a query's result now. Returns its version, for next time; 0 if it has none.
+pub fn Hub.sent(mut h: Hub, q: u64, before: u64) -> u64 {
+    if h.queries[q].version > 0 && h.queries[q].version == before { return before }
+    h.release(before)
+    if h.queries[q].tag.is_empty() { return 0 }
+    if h.queries[q].version == 0 {
+        h.last_version += 1
+        let fresh = Version { query: q, tag: h.queries[q].tag.clone(), number: h.last_version }
+        h.queries[q].version = match (try h.free_versions.pop()) {
+            .Ok(at) => {
+                h.versions[at] = move fresh
+                at + 1
+            }
+            .Err(_) => {
+                h.versions.push(move fresh)
+                h.versions.len()
+            }
+        }
+    }
+    let v = h.queries[q].version
+    h.versions[v - 1].users += 1
+    v
+}
+
+/// The name of a version, for a client that gets its next result from another query, or as somebody else.
+pub fn Hub.tag_of(h: Hub, version: u64) -> str { if version > 0 { h.versions[version - 1].tag.clone() } else { "" } }
+
+/// A client was sent something else since, or has left.
+pub fn Hub.release(mut h: Hub, version: u64) {
+    if version == 0 { return }
+    let v = version - 1
+    h.versions[v].users -= 1
+    if h.versions[v].users > 0 { return }
+    if h.versions[v].current { h.queries[h.versions[v].query].version = 0 }
+    h.over -= h.versions[v].tail.len()
+    h.versions[v] = Version { query: 0, current: false, tag: "", number: 0 }
+    h.free_versions.push(v)
 }
 
 /// Notes what a query read, to find it again when that is written.
@@ -495,10 +635,7 @@ pub fn Hub.renew(mut h: Hub, q: u64, answer: onebase.app.Answer, mut strangers: 
     h.refile(q, answer.reads)
     h.queries[q].ran = h.round
     let changed = answer.tail != h.queries[q].tail
-    if changed {
-        h.queries[q].tail = answer.tail.clone()
-        h.queries[q].place = onebase.texts.Place {}
-    }
+    if changed { h.put(q, answer.tail) }
     if h.queries[q].watchers.is_empty() {
         h.watched -= 1
         h.forget(q)

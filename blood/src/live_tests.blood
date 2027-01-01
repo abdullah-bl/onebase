@@ -98,3 +98,56 @@ test "the key in what was read" {
     assert key_of(part(A, "3a ", "3b ", "k|t|a=\"x!|y!|z\"")) == "k|t|a=\"x!|y!|z\""
     assert key_of(part(A, "", "~", "t|t")) == "t|t"
 }
+
+/// An answer of rows, each about 90 bytes long.
+priv fn rows(n: u64, changed: u64) -> onebase.app.Answer {
+    let all: Vec<str> = []
+    for i in 0..n { all.push("{\"_id\":\"id$i\",\"text\":\"${if i == changed { "another" } else { "the same" }} text, as long as it has to be to make up a row\"}") }
+    onebase.app.Answer { tail: "\"ok\":true,\"value\":[${std.text.join(all, ",")}]}", reads: ["t|t"] }
+}
+
+test "a client gets what has changed since what it was last sent, and nothing is kept longer than that" {
+    provide { std.sys.Host } {
+        let h = Hub.new(1_000_000)?
+        let strangers: Vec<(Watcher, onebase.app.Ask)> = []
+        let q = h.learn(ask("list", "{}", "null"), rows(200, 999))
+        h.watch(q, 0, "1", "null")
+        h.watch(q, 1, "1", "null")
+        assert h.way(q, 0, "") is .Named
+        let a = h.sent(q, 0)
+        let b = h.sent(q, 0)
+        assert a == b && h.way(q, 0, h.tag_of(a)) is .Same
+        assert h.renew(q, rows(200, 5), mut strangers)
+        assert h.over > 0
+        // One gets the next result, and the other has to wait until there's another one.
+        assert h.way(q, a, "") is .Delta
+        let first = h.queries[q].delta.clone()
+        a = h.sent(q, a)
+        assert h.renew(q, rows(200, 7), mut strangers)
+        assert h.way(q, b, "") is .Delta && h.queries[q].delta != first
+        let second = h.queries[q].delta.clone()
+        assert h.way(q, a, "") is .Delta && h.queries[q].delta != second
+        b = h.sent(q, b)
+        a = h.sent(q, a)
+        assert h.over == 0 && a == b
+        // Back to what it was: still the same name.
+        assert h.renew(q, rows(200, 5), mut strangers) && h.renew(q, rows(200, 7), mut strangers)
+        assert h.way(q, a, "") is .Same
+        a = h.sent(q, a)
+        // Too small for a name, and an error.
+        assert h.renew(q, rows(3, 1), mut strangers) && h.way(q, a, "") is .Whole
+        a = h.sent(q, a)
+        assert a == 0
+        assert h.renew(q, onebase.app.Answer { tail: "\"ok\":false,\"error\":\"x\"}", reads: ["t|t"] }, mut strangers) && h.way(q, b, "") is .Whole
+        b = h.sent(q, b)
+        assert b == 0 && h.over == 0 && h.free_versions.len() == h.versions.len()
+        // The query may be gone before the client is.
+        assert h.renew(q, rows(200, 1), mut strangers) && h.way(q, 0, "") is .Named
+        a = h.sent(q, 0)
+        h.unwatch(q, 0, "1")
+        h.unwatch(q, 1, "1")
+        assert h.tag_of(a).len() == 22
+        h.release(a)
+        assert h.over == 0 && h.free_versions.len() == h.versions.len()
+    }
+}

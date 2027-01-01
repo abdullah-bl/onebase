@@ -262,6 +262,24 @@ With SQLite, a query's result is kept and given to whoever asks for the same nex
 - **What it doesn't share:** results that depend on who asks, on the time or on a random number, and errors.
 - **With Postgres** nothing is kept for later, because other servers may write to the same database.
 
+### Changes to large results
+
+When a little changes in a large result of a live query, clients that ask for it get [only what changed](../docs/client-protocol.md#deltas-optional), as in onebase. Its own client always asks. `delta.blood` finds the changes: first as one edit, and if that's too much, row by row. This is done once for everyone who has the same result.
+
+500 clients watch one list of 200 rows, and one row changes. One core, SQLite, the median of three rounds:
+
+| | onebase | Blood, whole results | Blood, only what changed |
+|---|---|---|---|
+| Sent to each client | 0.27 KB | 19.8 KB | **0.27 KB** |
+| Until all 500 have it | 3.9 ms | 4.5 ms | **3.0 ms** |
+| The server's CPU time | 3.5 ms | 4.3 ms | **2.7 ms** |
+
+- **Every message is the same as onebase's,** byte for byte. [`compare/deltas.ts`](compare/deltas.ts) checks that.
+- **To compare,** the server keeps the last result a client was sent for as long as it needs it. Together those take at most a quarter of the cache's room, or 16 MB if that's more. Beyond that, clients get the whole result.
+- **A client that reconnects** says what it has, and gets nothing but a short confirmation if that's still right.
+- **Somebody who signs in as another user** never gets changes to what the last one saw.
+- `ONEBASE_LIVE_DELTAS=off` turns it off.
+
 ### JavaScriptCore
 
 An earlier version could also use JavaScriptCore, which Bun uses. It computed ten times faster than QuickJS, but needed 76 MB of libraries and several times the memory. It was dropped: these threads and limits need an engine that can be stopped and started cheaply.
@@ -560,7 +578,6 @@ With `--backup`, onebase takes them, not this program: it's started for each one
 - **For languages and regions** [very little](#languages-and-regions).
 - **The dashboard** doesn't say when a newer onebase is out. Queries appear in its logs up to a quarter of a second late, and when there are very many, only the first 250 of each quarter of a second from each engine. The counts have them all.
 - **Live queries** run again in a few cases where onebase knows better: for a document created in the same moment as the last one of a page, and for one that reads more than 200 parts of indexes. Clients don't notice: an answer that didn't change isn't sent.
-- **Changes to large results.** onebase sends a client that asks for it [only what changed](../docs/client-protocol.md#deltas-optional) in a live query's result. This server always sends the whole one, which every client understands.
 - MySQL and libSQL.
 
 Also, Blood calls itself early pre-alpha, changes without compatibility, and has unaudited cryptography. The C functions of SQLite and the JavaScript engine, and those in `engines/`, are outside what its compiler can check.
@@ -602,6 +619,7 @@ Each of these makes the same calls to onebase and to this server and compares ev
 - [`compare/cache.ts`](compare/cache.ts): results older than a confirmed write, shared random numbers, somebody else's answer, and memory. None were found, and memory stayed level for 600,000 calls.
 - [`compare/postgres.ts`](compare/postgres.ts), 62 checks: 40 clients writing one document, made-up documents that have to come back as the same text, endless queries next to other calls, how many connections there are, two servers on one database, where each write has to see what the other server has just confirmed, 400 writes at once of which some fail, `kill -9` during writes, and a database that restarts or freezes. No answered write was lost. The first three comparisons were also run on Postgres, with the same result; of `writes.ts` that's 1,051 answers. Besides, connections were cut in the middle of an answer and right before or after a `COMMIT`, and the database was killed seven times: every confirmed write was there once, and none that was said to have failed.
 - [`compare/signin.ts`](compare/signin.ts): every message a connection gets about who it is, in 14 situations, on SQLite and Postgres. Among them: a new token before the last one runs out, as onebase's client sends it for sign-ins from outside providers, a provider that can't be reached, a token that turns out to be void, and signing out while the last token is still being checked. That last one used to sign the client in again.
+- [`compare/deltas.ts`](compare/deltas.ts): every message with [only what changed](#changes-to-large-results) in a live query's result, on SQLite and Postgres. Rows that come, go and move, characters of every length, results around the size where it begins, clients that come back with the right or a wrong name for what they have, and somebody else signing in. Then 6,000 random changes: every message was the same. onebase's own client showed the right result after every one of 3,000 steps with random changes, lost connections and sign-ins.
 - [`compare/sessions.ts`](compare/sessions.ts), 83 checks on Postgres: every kind of request with a good and a wrong token, endless queries, several over one connection in one go or in pieces, sessions that are over, about to be, long unused or gone, a user who is removed or changed, and 50 sessions that end at another server while they're used here. None was still good after that, nor any of 1,000 more under load.
 - [`compare/tls.ts`](compare/tls.ts), 440 situations: every `sslmode` with right, wrong, expired and foreign certificates, with the system's `libpq` next to it, which has to connect or refuse in the same places. The same for several servers with one that follows, sockets, variables, password files, certificates of one's own, lists of revoked ones and odd passwords. The same for every `channel_binding`, with eight kinds of certificates, every way to sign in, and somebody in the middle who passes the sign-in along, takes the offer to tie the password out, or asks for it in the clear. Then messages slipped in before the encryption starts, connections that break off or go silent in the handshake, documents of 12 MB, 3,000 calls at once, cancelling, a restart, and 150 times all connections cut.
 - [`limits/stress.ts`](limits/stress.ts): endless and greedy functions, large uploads, clients that read large answers slowly or never, and searching while vectors change.

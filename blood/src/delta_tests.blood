@@ -1,0 +1,63 @@
+namespace onebase.delta
+
+priv fn row(i: u64, text: str) -> str { "{\"_id\":\"id$i\",\"text\":\"$text and some more, so that it is as long as rows are\"}" }
+
+priv fn list(rows: Vec<str>) -> str { "{\"rows\":[${std.text.join(rows, ",")}],\"n\":${rows.len()}}" }
+
+priv fn rows(n: u64) -> Vec<str> {
+    let all: Vec<str> = []
+    for i in 0..n { all.push(row(i, "row $i")) }
+    all
+}
+
+test "characters are counted as JavaScript does" {
+    assert units(std.bytes.of_str("aé€😀")) == 5
+    let long = std.bytes.Bytes.new()
+    for _ in 0..1000 { long.push_str("aé€😀") }
+    let count = Marks.new(long.view_of())
+    assert count.upto(long.view_of(), long.len()) == 5000
+    assert count.upto(long.view_of(), 1030) == 515
+}
+
+test "names and checksums are those of onebase's own server" {
+    // new LiveResult("é".repeat(5000)).tag, and checksum() of it and of these.
+    let long = std.bytes.Bytes.new()
+    for _ in 0..5000 { long.push_str("é") }
+    assert tag_of(long.view_of()) == "NJ5QhupJX-cluqewhhLYYO"
+    assert checksum(long.view_of()) == 2079060128
+    assert checksum(std.bytes.of_str("")) == 0
+    assert checksum(std.bytes.of_str("aé€😀")) == 4111016404
+    assert tag_of(long.view_of()[..8190]) == ""
+}
+
+test "one changed row is one edit, never within a character" {
+    provide { std.sys.Host } {
+        let places: std.SecureMap<u64, u64> = std.SecureMap.new()?
+        let old = rows(200)
+        let new = old.clone()
+        old[90] = row(90, "😀")
+        // Three of its four bytes are the same.
+        new[90] = row(90, "😁")
+        let from = list(old[..90].to_vec()).len()
+        // Without what comes after the rows, with a comma before the next one, and {"_id":"id90","text":".
+        let at = from - "],\"n\":90}".len() + 1 + "{\"_id\":\"id90\",\"text\":\"".len()
+        assert between(list(old), list(new), mut places) == .Some("[0,$at,\"😁\",${at + 2},${list(old).len() - 2}]")
+    }
+}
+
+test "rows that moved, came and went are copied from where they were" {
+    provide { std.sys.Host } {
+        let places: std.SecureMap<u64, u64> = std.SecureMap.new()?
+        let old = rows(200)
+        let new = old.clone()
+        let _ = try new.remove(0)
+        new.push("{\"_id\":\"new\"}")
+        new.push(row(0, "row 0"))
+        let _ = try new.remove(100)
+        let edits = between(list(old), list(new), mut places) ?? ""
+        assert edits.contains("{\\\"_id\\\":\\\"new\\\"}") && edits.len() < 200
+        // Nothing small, and nothing that takes more than a tenth.
+        assert between(list(rows(10)), list(rows(11)), mut places) == .None
+        assert between(list(rows(200)), list(rows(300)), mut places) == .None
+    }
+}

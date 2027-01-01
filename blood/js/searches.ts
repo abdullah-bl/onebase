@@ -250,31 +250,131 @@ const isSame = (a: unknown[], b: unknown[]) => a.length === b.length && a.every(
 export type Missing = { sql: string; params: unknown[] };
 /** So many documents of a list are looked at. */
 const MOST_LISTED = 50;
+/** So far back it looks for the item that came before, as the app may leave some out. */
+const BACK = 3;
+type Values = Map<string, unknown>;
+/** What's asked with an item, from its values. undefined: it isn't clear. */
+type Make = (values: Values) => unknown;
+
 /**
  * One that goes through what it found asks for something with each. From the second on, this has what it will ask with the others, too.
- * `asked`: what it has found so far.
+ * `asked`: what it has asked so far, and found.
  */
 export function restOf({ sql, params }: Missing, asked: readonly Asked[], first: (id: string) => Found | undefined): Missing[] {
+  const before = asked.filter((a) => a.sql === sql && !isSame(a.params, params)).slice(-MOST_LISTED);
   for (const { found } of asked) {
     if (!found || found.length < 3) continue;
-    const ids = found.slice(0, MOST_LISTED).map((r) => r.id as string);
-    const values = (id: string | undefined) => {
-      const doc = id === undefined ? undefined : first(id);
-      return doc && ofDocument(doc);
+    const ids = found.slice(0, MOST_LISTED).map((r) => r.id as string), known = new Map<string, Values | undefined>();
+    const values = (i: number) => {
+      const id = ids[i]!;
+      if (!known.has(id)) {
+        const doc = first(id);
+        known.set(id, doc && ofDocument(doc));
+      }
+      return known.get(id);
     };
+    const rest = (at: number, make: Make[]) =>
+      ids.slice(at + 1).flatMap((_, i) => {
+        const its = values(at + 1 + i), all = its && make.map((m) => m(its));
+        return !all || all.includes(undefined) ? [] : [{ sql, params: all }];
+      });
     // Which one it's at: it asks with something that only this one has.
     for (let at = 1; at < ids.length - 1; at++) {
-      const own = values(ids[at]), before = values(ids[at - 1]);
-      if (!own || !before) break;
-      const places = placesOf(new Map([...own].filter(([path, value]) => before.get(path) !== value))), from = params.map((p): Source | undefined => places.get(p) ?? madeOf(p, places));
+      const own = values(at), last = values(at - 1);
+      if (!own || !last) break;
+      const places = placesOf(new Map([...own].filter(([path, value]) => last.get(path) !== value))), from = params.map((p): Source | undefined => places.get(p) ?? madeOf(p, places));
       if (!from.some(Boolean)) continue;
-      return ids.slice(at + 1).flatMap((id) => {
-        const its = values(id), all = params.map((p, i) => (from[i] ? valueOf(from[i], ({ path }) => its?.get(path)) : p));
-        return all.includes(undefined) ? [] : [{ sql, params: all }];
-      });
+      if (!before.length) return rest(at, params.map((p, i): Make => (its) => (from[i] ? valueOf(from[i], ({ path }) => its.get(path)) : p)));
+      for (const { params: then } of before.slice(-2).reverse()) {
+        for (let b = at - 1; b >= Math.max(0, at - BACK); b--) {
+          const make = madeOfBoth(params, then, own, values(b));
+          if (make) return rest(at, make);
+        }
+      }
+      return []; // what goes for this one didn't for those before it
     }
+    // Or it has asked as often as there were others, and it's made of this one's values as the last was of that one's.
+    const at = before.length, own = at > 0 && at < ids.length - 1 ? values(at) : undefined, make = own && madeOfBoth(params, before[at - 1]!.params, own, values(at - 1));
+    if (make) return rest(at, make);
   }
   return [];
+}
+
+/** How what's asked with two items is made of their values, in the same way for both: these parameters with `own`, and `then` with `last`. */
+function madeOfBoth(params: unknown[], then: unknown[], own: Values, last: Values | undefined): Make[] | undefined {
+  if (!last || then.length !== params.length) return;
+  const all: Make[] = [];
+  for (const [i, p] of params.entries()) {
+    const make = p === then[i] ? () => p : numberOfBoth(p, then[i], own, last) ?? textOfBoth(p, then[i], own, last);
+    if (!make) return;
+    all.push(make);
+  }
+  return all;
+}
+const PLAIN_NUMBER = /^-?\d{1,15}(\.\d{1,6})?$/;
+/** A number that's always so much more than one of theirs. In SQL it may be text. */
+function numberOfBoth(p: unknown, then: unknown, own: Values, last: Values): Make | undefined {
+  const isText = typeof p === "string";
+  if (typeof p !== typeof then || (isText ? !PLAIN_NUMBER.test(p) || !PLAIN_NUMBER.test(then as string) : typeof p !== "number")) return;
+  const a = Number(p), b = Number(then);
+  for (const [path, value] of own) {
+    const before = last.get(path);
+    if (typeof value !== "number" || typeof before !== "number" || value + (a - value) !== a || before + (a - value) !== b) continue;
+    return (its) => {
+      const n = its.get(path), sum = typeof n === "number" ? n + (a - value) : undefined;
+      return isText && sum !== undefined ? String(sum) : sum;
+    };
+  }
+}
+/** What an app does to a value before it's in a text. */
+const FORMS: ((text: string) => string)[] = [(text) => text, (text) => text.toLowerCase(), (text) => text.toUpperCase()];
+const textOf = (value: unknown) => (typeof value === "string" ? value : typeof value === "number" || typeof value === "boolean" ? String(value) : undefined);
+/** So many ways to take a text apart are tried. */
+const MOST_WAYS = 50;
+function textOfBoth(p: unknown, then: unknown, own: Values, last: Values): Make | undefined {
+  if (typeof p !== "string" || typeof then !== "string" || (p[0] === '"') !== (then[0] === '"')) return;
+  const json = p[0] === '"', a: string = json ? JSON.parse(p) : p, b: string = json ? JSON.parse(then) : then;
+  if (a.length > MOST_TEXT || b.length > MOST_TEXT) return;
+  type Piece = { path: string; form: (text: string) => string; a: string; b: string; same: number };
+  const pieces: Piece[] = [];
+  for (const [path, value] of own) {
+    const one = textOf(value), other = textOf(last.get(path));
+    if (!one || !other || one === other) continue;
+    for (const form of typeof value === "string" ? FORMS : FORMS.slice(0, 1)) {
+      const a = form(one), b = form(other);
+      if (form === FORMS[0] || (a !== one && a !== b)) pieces.push({ path, form, a, b, same: alike(a, b) });
+    }
+  }
+  pieces.sort((x, y) => y.a.length - x.a.length);
+  let left = MOST_WAYS;
+  const apart = (a: string, b: string): (string | Piece)[] | undefined => {
+    if (a === b) return [a];
+    if (left-- <= 0) return;
+    // Up to where they differ it's the same text, and the value that makes the difference is there.
+    const differ = alike(a, b);
+    for (const piece of pieces) {
+      const at = differ - piece.same;
+      if (at < 0 || !a.startsWith(piece.a, at) || !b.startsWith(piece.b, at)) continue;
+      const rest = apart(a.slice(at + piece.a.length), b.slice(at + piece.b.length));
+      if (rest) return [a.slice(0, at), piece, ...rest];
+    }
+  };
+  const parts = apart(a, b);
+  return parts && ((its) => {
+    let text = "";
+    for (const part of parts) {
+      const more = typeof part === "string" ? part : textOf(its.get(part.path));
+      if (more === undefined) return;
+      text += typeof part === "string" ? more : part.form(more);
+    }
+    return json ? JSON.stringify(text) : text;
+  });
+}
+/** How many characters they begin with are the same. */
+function alike(a: string, b: string) {
+  let n = 0;
+  while (n < a.length && n < b.length && a[n] === b[n]) n++;
+  return n;
 }
 
 /** It finds more than is worth asking for nothing. */

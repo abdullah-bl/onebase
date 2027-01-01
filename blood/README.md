@@ -398,7 +398,8 @@ A mutation may compute what it asks for, as a hash, or go through a list and ask
 - **Also with something worked out from each.** What it asked with two of the documents shows how that's made: a text with numbers and words of theirs in it, also in small or capital letters, or a number that's always so much more. It counts only if it's right for both. A wrong guess costs a little time and never changes an answer.
 - **Mutations that wait find out together.** If a function mostly has to wait, up to 64 of them run side by side only to see what's missing: each up to where it waits, then one trip for all of them, then on to the next thing (`look` in `js/writes.ts`). Nothing of that is kept. Then they run one after the other, each with what those before it wrote. The server learns how often each function waits, so it doesn't do more of this than it needs to.
 - **No guessing where it's no use.** If nobody could tell 16 times in a row how a key is made, it's only tried now and then.
-- **Not after a write in the same table.** If a mutation writes in a table and then searches it, as "find or add" in a loop does, onebase's own code runs it.
+- **It finds its own writes.** A mutation may write in a table and then search it, as "find or add" for each of a list does. What it has written isn't in the database yet. So the engine says what that is (`own` in `engines/call.c`), and it's put into a copy of what the search found before (`with` in `js/windows.ts`). If the mutation fails, there's nothing to undo.
+- **What's left to onebase's own code:** a write that lands among others sorted by a text, as only the database knows that order; a search that starts while a write of the same mutation is under way; a mutation inside another that fails after it has written; and more than 64 writes.
 
 While they find out together, parts of several calls of a function run by turns. So a variable outside the function may change between two lines of it, as queries and actions always could. What a mutation saves comes from the run after that, which nobody interrupts.
 
@@ -411,10 +412,12 @@ Measured as above, medians of five rounds by turns:
 | The same for five, by a key made of a text and an id | **1,993** | 871 | 1,953 | 2.16 | 3.14 | 2.71 |
 | The same for five, by a key made of a number and an id | 1,553 | 897 | **1,867** | 2.96 | 3.98 | 3.46 |
 | The same for five, by a key that nobody can guess | **1,795** | 1,150 | 1,675 | 3.08 | 3.83 | 3.69 |
+| Find or add one for each of five | 1,513 | 521 | **1,595** | 3.51 | 5.02 | 4.42 |
+| Take the first of a list and put it last, twice | 2,725 | 1,196 | **2,878** | 3.55 | 4.56 | 3.89 |
 
-The last row was measured anew, over nine rounds, when a mutation learned to wait. What's "before" there began again up to four times. The other rows stayed as they were, or got a little faster.
+The row with a key that nobody can guess was measured anew, over nine rounds, when a mutation learned to wait. What's "before" there began again up to four times. The two below it are from when it learned to find its own writes, over seven rounds. The other rows stayed as they were, or got a little faster.
 
-**Lists still gain the least.** With a key that nobody can guess, as a hash of an item's text, 64 clients get 0.93 times as many as in onebase. It was 0.64 in the same measurement before. With 24 clients it's about 0.8, and with eight 0.87, up from 0.7. Each of the five takes a trip to the database, and the engine is slower between two trips. A list that writes inside the loop, as "find or add", gets about half as many as in onebase with 24 clients. With eight clients, the other lists are 0.6 to 1.1 times as many as in onebase, and a computed key 1.1 times. The kinds in the table before this one stayed as fast as they were, within about 2%.
+**Lists still gain the least.** With a key that nobody can guess, as a hash of an item's text, 64 clients get 0.93 times as many as in onebase. It was 0.64 in the same measurement before. With 24 clients it's about 0.8, and with eight 0.87, up from 0.7. Each of the five takes a trip to the database, and the engine is slower between two trips. A list that writes inside the loop, as "find or add", gets 0.95 times as many with eight and with 24 clients; that was less than half. With eight clients, the other lists are 0.6 to 1.1 times as many as in onebase, and a computed key 1.1 times. The kinds in the table before this one stayed as fast as they were, within about 2%.
 
 A search for none at all, `take(0)`, could be remembered as "there's nothing" and make the next search for the same in that transaction come back empty. `compare/writes.ts` found that while this was made, and it's fixed. The mistake was older, but the comparisons never ran into it before.
 

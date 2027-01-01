@@ -920,15 +920,19 @@ let trying: { db: any } | null = null;
 function searchHere(k: Known, held: Held): () => void {
   const mine: { db: any } = { db: null };
   trying = mine;
-  /** `again`: it has been asked for, and has to be here. */
-  const all = (sql: string, params: unknown[] = [], again = false): Row[] | Promise<Row[]> => {
+  /** `again`: it has been asked for, and has to be here. `own`: what it had written there by the time it asked. */
+  const all = (sql: string, params: unknown[] = [], again = false, own?: unknown[]): Row[] | Promise<Row[]> => {
     if (trying !== mine) throw alreadyFinished();
     const search = searchOf(sql, params);
     if (!search) return native.leave();
-    if (native.wrote(search.shape.table)) return native.leave();
-    const rows = held.answer(sql, params);
-    if (!rows && again) return native.leave();
-    if (!rows) return held.missed.push({ sql, params }), native.pause().then(() => all(sql, params, true));
+    if (!again) {
+      const wrote = native.own(search.shape.table);
+      if (wrote === false) return native.leave();
+      own = wrote;
+    }
+    const rows = held.answer(sql, params, own);
+    if (rows === null || (!rows && again)) return native.leave();
+    if (!rows) return held.missed.push({ sql, params, more: own && own.length / 3 }), native.pause().then(() => all(sql, params, true, own));
     const note = held.note(sql, params);
     if (note) {
       note.after = native.loads();

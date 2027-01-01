@@ -200,6 +200,26 @@ export class Windows {
       if (ids) return ids;
     }
   }
+  /** The same if these documents are others now, or gone. Nothing changes here. `before`: the fields that one had. null: that isn't clear, whatever else is known. */
+  with(others: Map<string, { ct: number; text: string } | null>, before: (id: string) => string | undefined, key: string, shape: Shape, params: unknown[]): string[] | undefined | null {
+    let docs: { id: string; ct: number; doc: any; old: any }[] | undefined, unclear = false;
+    const own = this.all.get(key);
+    for (const w of own ? [own] : shape.bounds.length ? (this.alike.get(alikeOf(shape, params)) ?? []) : []) {
+      if (this.all.get(w.key) !== w) continue;
+      docs ??= [...others].map(([id, now]) => {
+        const old = now ? before(id) : undefined;
+        return { id, ct: now?.ct ?? 0, doc: now && JSON.parse(now.text), old: old === undefined ? null : JSON.parse(old) };
+      });
+      const copy = new Window(w.key, w.shape, w.params, w.entries.slice(), w.end);
+      if (!docs.every(({ id, ct, doc, old }) => copy.change(id, ct, doc, old))) {
+        unclear = true;
+        continue;
+      }
+      const ids = w === own ? copy.first(shape.most) : copy.first(shape.most, shape, params);
+      if (ids) return ids;
+    }
+    return unclear ? null : undefined;
+  }
   /** A document is another now. `text`: its fields, or null if it's gone. `before`: those it had, if that's known. */
   change(table: string | null, id: string, ct: number, text: string | null, before: string | undefined) {
     if (!this.all.size) return;

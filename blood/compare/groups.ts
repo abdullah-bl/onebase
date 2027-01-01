@@ -1,13 +1,13 @@
 // Mutations that come at the same time and take each other's documents away: the first task of a list, a counter, the last one written.
 // On Postgres, Blood's server runs them together and knows from the first what the next one finds (see js/held.ts and js/windows.ts). Each
 // has to answer as it would have alone. So onebase gets the same calls one after another, and both have to say the same.
-//   bun compare/groups.ts, with BLOOD_APP a bundle of compare/groups. CALLS, SEED
+//   bun compare/groups.ts, with BLOOD_APP a bundle of compare/groups. CALLS, SEED, KINDS: only these
 //   bun compare/groups.ts shared     two servers on one Postgres database: no task is taken twice, and no number counted twice
 import { OnebaseClient } from "../../src/client/index";
 import { SERVERS, start, type Which } from "./servers";
 
 const CALLS = Number(process.env.CALLS ?? 3000), SEED = Number(process.env.SEED ?? 1);
-const NAMES = ["put", "put", "put", "put", "put", "pop", "move", "move", "last", "some", "give", "word", "open", "either", "none", "newest", "count", "count", "own", "both", "fail", "nested", "later", "look", "odd", "above", "above", "atLeast", "between", "under", "filled", "before", "text", "text", "rare", "since", "next", "recent", "due", "today", "beats", "beats", "beat", "beat", "beatsGone", "after", "after", "far", "whose", "made", "mine", "hashed", "hashed", "odds", "odds", "each", "each", "keyed", "worded", "worded", "beside", "beside", "many", "hashes", "hashes", "waits", "waits", "ways", "ways", "early", "crossed", "crossed", "abreast", "more"];
+const NAMES = process.env.KINDS?.split(",") ?? ["put", "put", "put", "put", "put", "pop", "move", "move", "last", "some", "give", "word", "open", "either", "none", "newest", "count", "count", "own", "both", "fail", "nested", "later", "look", "odd", "above", "above", "atLeast", "between", "under", "filled", "before", "text", "text", "rare", "since", "next", "recent", "due", "today", "beats", "beats", "beat", "beat", "beatsGone", "after", "after", "far", "whose", "made", "mine", "hashed", "hashed", "odds", "odds", "each", "each", "keyed", "worded", "worded", "beside", "beside", "many", "hashes", "hashes", "waits", "waits", "ways", "ways", "early", "crossed", "crossed", "tally", "tally", "drain", "drain", "wander", "wander", "passed", "double", "abreast", "more"];
 
 /** The same numbers for the same seed. */
 let state = SEED * 2654435761;

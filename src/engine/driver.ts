@@ -1020,6 +1020,10 @@ const PG_TURNS = 64;
 /** What a turn may cost the others: the wait for those that are going, and its own time. After one that took longer there are none for a while. */
 const PG_TURN_MS = 250;
 const PG_TURN_REST_MS = 10_000;
+/** A write that has lost this often asks for a turn all the same: next to many short ones it might lose until it's refused. */
+const PG_TURN_LOSSES = 5;
+/** But after each turn there's none for this many times as long as it took, so the others have most of the time to themselves. */
+const PG_TURN_APART = 3;
 /** A turn that has time for fewer writes than this isn't worth stopping the others for. */
 const PG_TURN_WRITES = 8;
 /** For this long after a commit of a server that knows nothing of turns, this one writes as that one does. */
@@ -1105,7 +1109,7 @@ type PgName = { id: string; up: string; at: string };
  * a conflict they take turns: every transaction holds a shared lock, and now asks for it alone.
  * That waits for the transactions already going, holds up new ones, and leaves nobody to conflict
  * with. Where that isn't worth it, because of slow writes, there's one write to a transaction, next to
- * those of the others, and it waits as long as it has to.
+ * those of the others, and it waits as long as it has to. One that keeps losing there still gets a turn now and then.
  *
  * An older onebase knows nothing of turns, and would hardly ever get to save what both change. While
  * one is running (its notices have no PG_TAKES_TURNS), nothing is shared: see PostgresDriver.apart.
@@ -1120,10 +1124,10 @@ class PgWrites {
   private single = 0;
   private wary = 2;
 
-  /** `rest`: until when nobody takes turns, and until when an older onebase counts as running. */
+  /** `rest`: until when nobody takes turns, from when one that keeps losing may all the same, and until when an older onebase counts as running. */
   constructor(
     private readonly sql: any,
-    private readonly rest: { until: number; older: number },
+    private readonly rest: { until: number; next: number; older: number },
     private readonly apart: PostgresDriver["apart"],
     private readonly readsAhead: boolean,
   ) {}
@@ -1161,7 +1165,8 @@ class PgWrites {
       const { fn, committed, answer } = this.queue.shift()!;
       return this.apart(fn).then((value) => (committed?.(value), answer({ value }))).catch((err) => answer({ err }));
     }
-    const inTurn = this.turns > 0 && performance.now() >= this.rest.until;
+    const now = performance.now();
+    const inTurn = this.turns > 0 && (now >= this.rest.until || (now >= this.rest.next && this.queue[0]!.conflicts >= PG_TURN_LOSSES));
     try {
       outcomes = await this.transaction(group, inTurn);
     } catch (err) {
@@ -1228,6 +1233,7 @@ class PgWrites {
       return group.map(() => ({ err }));
     }
     const outcomes: PgOutcome[] = [];
+    const asked = performance.now();
     /** The first failure that keeps the transaction from being saved. */
     let broken: { err: unknown } | undefined;
     const failed = (err: unknown) => void (broken ??= { err });
@@ -1330,6 +1336,7 @@ class PgWrites {
       tell(conn`ROLLBACK`);
       throw noteLost(broken?.err ?? err);
     } finally {
+      if (inTurn) this.rest.next = performance.now() + (performance.now() - asked) * PG_TURN_APART;
       conn.release();
     }
   }
@@ -1472,7 +1479,7 @@ export class PostgresDriver implements Driver {
   readonly directJobs: boolean = this.pipelined;
   private readonly sql: InstanceType<typeof Bun.SQL>;
   /** Shared by all writes, also those that run side by side. */
-  private readonly rest = { until: 0, older: 0 };
+  private readonly rest = { until: 0, next: 0, older: 0 };
   private readonly writes: PgWrites;
 
   constructor(private readonly url: string) {

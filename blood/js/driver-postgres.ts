@@ -55,8 +55,8 @@ export class HostPostgres extends PostgresDriver {
 
   /** Writes that wait for each other are saved together: see writes.ts. */
   override readonly pipelined = true;
-  /** But not as in driver.ts: it takes no turns. */
-  protected override readonly sharing = false;
+  /** They take turns with those of other servers, and every notice says so. */
+  protected override readonly sharing = true;
   /** The documents of waiting mutations are loaded together: see held.ts. Queries ask nothing ahead: see runtime.ts. */
   override readonly readsAhead = true;
   /** Every job is claimed before it runs: runtime.ts and the engine know no other way. */

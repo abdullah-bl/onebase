@@ -100,7 +100,8 @@ function parameter(value: unknown): string | null {
 }
 
 /** Another server touched the same rows, or didn't let this one have its turn: the transaction has to be done again. */
-const CONFLICTS = ["40001", "40P01", "55P03"];
+export const NOT_IN_TIME = "55P03";
+const CONFLICTS = ["40001", "40P01", NOT_IN_TIME];
 export const isConflict = (err: unknown) => CONFLICTS.includes((err as PostgresError)?.errno as string);
 
 export class Connection {

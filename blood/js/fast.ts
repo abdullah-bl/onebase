@@ -16,7 +16,7 @@ import { Turns } from "../../src/engine/turns";
 import type { RegisteredFunction, UserIdentity } from "../../src/server";
 import type { AsyncLocalStorage } from "./async_hooks";
 import { failure, PUT_OFF, READER, RUN, Tx, type HostDriver, type Write } from "./driver";
-import { type Held, inStoredOrder, MOST_TOLD } from "./held";
+import { type Held, inStoredOrder, MOST_TOLD, TAKES_TURNS } from "./held";
 import { counted, gather, lines as captured, merge, note, something, take } from "./log";
 import { native } from "./native";
 import { Searches } from "./searches";
@@ -1002,9 +1002,9 @@ export function answerTried(all: Try[]) {
 /** As onebase tells other servers of it: see broadcastMessages() in runtime.ts. */
 export function noticesOf(wrote: string, scheduled: boolean): string[] {
   if (!wrote && !scheduled) return [];
-  const text = `{"o":"${runtime.instanceId}","w":[${wrote}]${scheduled ? ',"s":true' : ""}}`;
+  const text = `{"o":"${runtime.instanceId}","w":[${wrote}]${scheduled ? ',"s":true' : ""}}${TAKES_TURNS}`;
   if (text.length * 3 <= MOST_TOLD || Buffer.byteLength(text) <= MOST_TOLD) return [text];
-  return runtime.broadcastMessages({ writes: JSON.parse(`[${wrote}]`), scheduled, direct: [], revoked: [] });
+  return runtime.broadcastMessages({ writes: JSON.parse(`[${wrote}]`), scheduled, direct: [], revoked: [] }).map((m: string) => m + TAKES_TURNS);
 }
 
 // For a function that an action calls. They return null if onebase has to do it.

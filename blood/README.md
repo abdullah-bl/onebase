@@ -459,9 +459,28 @@ Nearly all of that is Postgres writing to its disk, equally long for both. The m
 
 The connections have a thread of their own, so each trip to the database woke two more threads. Now an engine that was the only one to ask for anything 16 times in a row sends and receives on its own, whenever it has nothing else to do (`rest` in `postgres.blood`). The thread sleeps meanwhile. As soon as another engine asks for something, or a connection has to be opened, it's the thread's job again. What's left is the engine itself: it has no compiler, and after each wait it starts on a core that has gone to sleep.
 
-**Two servers that change the same documents** lose against each other all the time, and then a transaction runs again. After three lost tries it asks for its turn, as onebase does, with the same lock, so servers of both kinds wait for each other. Until January 1, 2027, a mutation was given up after eight tries: one to three in ten thousand under constant fights over one document.
+**Two servers that change the same documents** lose against each other, and then a transaction runs again. After the first time they take turns, as onebase does and with the same lock. So whoever has its turn is alone, and can't lose. That goes on for a few transactions, and for more of them if the servers keep meeting.
 
-Something worse went wrong until then. What a mutation changes is sent without waiting for the answer. If that lost against another server, and the app caught an error of the mutation that had asked for it, the `ROLLBACK TO` that undid this brought the whole transaction back to life in Postgres. It was saved, but the server had heard of the failure and ran the mutation **again**. So it was saved twice, and live queries missed the first time: they showed an old result. After such a failure, `ROLLBACK TO` isn't sent any more, and nothing can be saved (`send` in `postgres.blood`). It never happened with SQLite, nor in onebase.
+Until January 1, 2027, that hardly worked. 600 mutations from 24 clients, each of which finds or adds 6 of 90 shared words (every twelfth does 90), took this long in seconds. Medians and extremes of four rounds by turns, for one server of eleven:
+
+| | Before | Now |
+|---|---|---|
+| Two Blood servers | 6.7 (4.7 to 8.5) | **2.5** (1.8 to 2.5) |
+| Blood and onebase | 6.5 (4.8 to 7.0) | **2.5** (2.3 to 2.5) |
+| Two onebase servers | | 2.5 (2.2 to 2.6) |
+| One Blood server | 2.2 (1.9 to 3.0) | 2.2 (1.7 to 2.6) |
+
+There were three reasons, and that many mutations share a transaction wasn't one. Two Blood servers lost about one transaction in three, but only two or three mutations had to run again each time.
+
+- **Each waited for the other.** Both had changed a document that the other one wanted next. Postgres only looks for that after a second, and two to six times in a run it had to. That was most of the time lost. Now a transaction that several mutations share waits 50 ms at most for another server's document, and then runs again. One with a single mutation still waits as long as it has to. So a lock that something else holds for long is no reason to refuse a mutation.
+- **onebase didn't know that Blood takes turns.** A server says so with a space at the end of each notice to the others (`PG_TAKES_TURNS` in `../src/engine/driver.ts`), and Blood left that out. So onebase took it for an old version, saved each mutation on its own and didn't wait for anybody's turn. Blood lost even when it was its turn, up to 20 times in a row, and waited longer after each. That space alone made the two as fast as they are now.
+- **Blood only asked for its turn after three losses,** and forgot about it as soon as something was saved.
+
+It's also why a mutation was now and then refused with "Server Error", by either server: onebase gives up after eight tries when it saves each on its own, and Blood after 20. With the change, none was refused.
+
+One case got slower: mutations that compute for about 70 ms each, all on the same document, from eight clients on two Blood servers. 24 of them take 2.2 s and took 1.7. Most of what's lost there is time in which waiting mutations run only to find out what they'll ask for. That's of no use if they mostly compute, and it costs one server alone even more: 2.8 s.
+
+Something worse went wrong until the same day. What a mutation changes is sent without waiting for the answer. If that lost against another server, and the app caught an error of the mutation that had asked for it, the `ROLLBACK TO` that undid this brought the whole transaction back to life in Postgres. It was saved, but the server had heard of the failure and ran the mutation **again**. So it was saved twice, and live queries missed the first time: they showed an old result. After such a failure, `ROLLBACK TO` isn't sent any more, and nothing can be saved (`send` in `postgres.blood`). It never happened with SQLite, nor in onebase.
 
 ### Small reads
 
@@ -711,7 +730,7 @@ Each of these makes the same calls to onebase and to this server and compares ev
 - [`compare/large.ts`](compare/large.ts), 29 answers: files of 60 MB up and down, parts of files, bodies without a length or over the limit, clients that leave halfway, files missing on the disk. Then memory, and how long others wait.
 - [`compare/check.ts`](compare/check.ts), 67 checks: the protocol, limits on what one call may read and write, concurrent writes, `kill -9` during writes, a database passed from onebase to this server and back, and vector search against a plain comparison of every vector. No answered write was lost, also not in 200 more kills while the log was being moved. A power cut wasn't tested.
 - [`compare/undo.ts`](compare/undo.ts): 20,000 mutations, of which a quarter fail in one of nine ways, most after they have written, next to others in the same transaction. Then `kill -9`. Everything answered was there and nothing of the others. It was also run with a disk that refuses some writes or does half of them, and with 38 deploys meanwhile (`DEPLOYS=1`).
-- [`compare/twice.ts`](compare/twice.ts), on Postgres: clients of two servers change the same documents all the time, also in mutations that fail and are caught. Everything a client was told is saved has to be there once, and no mutation may fail for losing.
+- [`compare/twice.ts`](compare/twice.ts), on Postgres: clients of two servers, of one kind or one of each, change the same documents all the time, also in mutations that fail and are caught. Everything a client was told is saved has to be there once, no mutation may fail for losing, and every notice has to say that its server takes turns.
 - [`compare/http.ts`](compare/http.ts), 23 answers: bodies in chunks, however they're cut and with other requests behind them, connections that end after one request, and IPv6. Then 11 broken ones that a proxy in front could take for something else: each is refused and the connection closed.
 - [`compare/doors.ts`](compare/doors.ts), 59 answers: calls over the limit on every route, addresses made up by the client, live queries that have to wait, and the dashboard's files.
 - [`compare/streams.ts`](compare/streams.ts), 13 checks: parts that arrive as they're made, answers that break off, clients that leave or don't read, 200 MB, and the dashboard's live events.

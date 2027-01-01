@@ -546,9 +546,12 @@ export class Held {
 
 /** As many bytes as onebase puts in one: MAX_BROADCAST in runtime.ts. */
 export const MOST_TOLD = 7000;
+/** At the end of each: this server waits for the turns of others (see writes.ts). Without it, onebase would take it for an older one, and not
+ * wait for this one's either: PG_TAKES_TURNS in driver.ts. */
+export const TAKES_TURNS = " ";
 /** One that only says what was written, `{"o":"...","w":[{...},{...}]}`, and maybe that there's something to do for later. */
 const WROTE = /^\{"o":"[^"]*","w":\[/;
-const ENDS = ["}]}", '}],"s":true}'];
+const ENDS = [`}]}${TAKES_TURNS}`, `}],"s":true}${TAKES_TURNS}`];
 
 /** Notices of several writes in one, as if one mutation had done it all. Each costs every server a turn. */
 function together(notices: string[]): string[] {

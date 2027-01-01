@@ -87,7 +87,7 @@ export class Asked {
 // ---------- The code as it is now ----------
 
 /** One of the app's functions, and what's the same for all its calls. `inside`: clients can't call it. `misses`: see tryMutation(). For HTTP routes see acts.ts. */
-export type Known = { name: string; type: "query" | "mutation" | "action" | "http"; inside: boolean; fn: RegisteredFunction; frame: FunctionFrame; budget: CallBudget | null; misses?: number };
+export type Known = { name: string; type: "query" | "mutation" | "action" | "http"; inside: boolean; fn: RegisteredFunction; frame: FunctionFrame; budget: CallBudget | null; misses?: number; looks?: Try["looks"] };
 /** Tables whose queries the engine takes (engines/hot.c and hot.blood), by their numbers there. */
 let queried: { name: string; indexes: string[] }[] = [];
 let numbers = new Map<string, number>();
@@ -896,6 +896,8 @@ export function setUp(by: Host) {
 /** After so many more calls that the engine couldn't run than it could, a mutation isn't tried any more, but for one call in so many. */
 const MISSES = 8;
 const LOOK_AGAIN = 64;
+/** The same for one that the engine could run, but only after it had stopped too often: trying that takes longer. */
+const LOOK_RARELY = 1024;
 
 /** Whether somebody here wants to hear of every write. */
 const listens = () => runtime.commitListeners.some((l: any) => !l.idle?.());
@@ -923,8 +925,15 @@ function searchHere(k: Known, held: Held) {
     if (trying !== mine) throw alreadyFinished();
     const search = searchOf(sql, params);
     if (!search) return native.leave();
-    held.note(sql, params);
-    return (!native.wrote(search.shape.table) && held.answer(sql, params)) || native.leave();
+    const note = held.note(sql, params);
+    if (native.wrote(search.shape.table)) return native.leave();
+    const rows = held.answer(sql, params);
+    if (!rows) return (held.missed = { sql, params }), native.leave();
+    if (note) {
+      note.after = native.loads();
+      note.found = rows;
+    }
+    return rows;
   };
   const tx: Exec = { all: async (sql, params) => all(sql, params), get: async (sql, params) => all(sql, params)[0] ?? null, run: async () => native.leave() };
   Object.defineProperty(mine, "db", { configurable: true, get() {
@@ -941,7 +950,7 @@ export function mutationToTry(name: string, call: Call, whole: () => Promise<unk
   if (!k) return null;
   k.misses ??= 0;
   const args = call.args, user = call.who, early = searches.for(name, args, user);
-  const known = k.misses >= MISSES && k.misses++ % LOOK_AGAIN > 0;
+  const known = k.misses >= MISSES && k.misses++ % (k.looks?.often ? LOOK_RARELY : LOOK_AGAIN) > 0;
   if (known && !early.length) return null;
   const at = now(), start = native.now(), scope = call.scope!;
   const { id, who, from } = call;
@@ -953,7 +962,8 @@ export function mutationToTry(name: string, call: Call, whole: () => Promise<unk
     },
     ahead: runtime.readAhead.for(name, args),
     searches: early,
-    searched: (asked, loaded) => (early.length || asked.length) && searches.learn(name, args, user, early, asked, loaded),
+    searched: (asked, loaded, first) => (early.length || asked.length || loaded?.length) && searches.learn(name, args, user, early, asked, loaded, first),
+    looks: k.looks ??= { rounds: 0, enough: 0, often: false },
     known,
     starts: (held) => searchHere(k, held),
     whole,

@@ -4,7 +4,7 @@
 import type { Ahead } from "../../src/engine/driver";
 import { Held } from "./held";
 import { native } from "./native";
-import type { Asked, Search } from "./searches";
+import type { Asked, Found, Missing, Search } from "./searches";
 import { hooks, isConflict, isStale, PostgresError, Transaction, type Connection, type Pool } from "./postgres";
 import { beginTurn, later, setTimeout } from "./tasks";
 
@@ -57,18 +57,32 @@ export type Try = {
   readonly ahead: Ahead | undefined;
   /** What it will probably ask for: see searches.ts. And what it did, with the ids of documents that were here. */
   readonly searches: Search[];
-  searched(asked: Asked[], loaded?: string[]): void;
+  searched(asked: Asked[], loaded?: string[], first?: (id: string) => Found | undefined): void;
+  /** Of its function: how often it mostly stops to ask for something, how clear it is that fewer would do, and whether the last one stopped too often. */
+  readonly looks: { rounds: number; enough: number; often: boolean };
   /** Not worth trying: only its searches are asked for early. */
   readonly known: boolean;
   /** Has onebase's own code run it. */
   whole(): Promise<unknown>;
   failed(err: unknown): void;
-  /** Whether it could: so whoever sends it knows if it's worth trying. */
+  /** Whether it could, and soon enough: so whoever sends it knows if it's worth trying. */
   tried(done: boolean): void;
   /** What it wrote, as in took(). */
   wrote: string;
 };
+/** One stops to ask for something, and begins anew, so often at most. Then onebase's own code runs it. */
+const STOPS = 4;
+/** So many others find out first what they'll ask for, this often at most. */
+const LOOKING = 64;
+const ROUNDS = 3;
+/** After so many calls more that needed fewer rounds, there's one less. One that needed more takes away a few, and if that makes it so much less, there's another. */
+const ENOUGH = 16;
+const TAKES = 4;
+const LACKING = -8;
 const SAVED: Outcome = { value: null };
+/** It's asked for the same again if there's too much of that to keep it here. */
+const nameOf = (all: Missing[]) => JSON.stringify(all[0]);
+const isSame = (before: string | undefined, now: Missing[]) => before === nameOf(now);
 /** Others get their turn after so long. */
 const TURN_MS = 5;
 
@@ -111,26 +125,91 @@ export class Writes {
   tried(done: boolean) {
     this.trying?.(done);
   }
-  /** Has the engine run it. Returns whether that's all, or it's for onebase's own code. */
-  private async attempt(w: Write, held: Held): Promise<boolean> {
+  /** Has the engine run it with what's here. */
+  private async once(w: Write, held: Held): Promise<boolean | "stopped"> {
     const call = w.try!;
     beginTurn(w.context);
-    const asked: Asked[] = (held.asked = []);
+    held.asked = [];
+    held.missed = null;
     call.starts(held);
     const over = new Promise<boolean | "stopped">((resolve) => (this.trying = resolve));
     this.running = { write: w, tx: { stop: (err: Error) => (this.tell(w, { err }), this.trying?.("stopped")) } };
-    const how = native.attempt(call.begin(), held.there, !!w.ahead || call.searches.length > 0) && (await over);
+    const how = native.attempt(call.begin(), held.there, true) && (await over);
     this.running = this.trying = null;
+    return how;
+  }
+  /** Asks for what some of them have stopped at. Returns whether `w` may go on. */
+  private async get(w: Write, held: Held, all: Missing[]): Promise<boolean> {
+    this.running = { write: w, tx: { stop: (err: Error) => this.tell(w, { err }) } };
+    try {
+      await held.get(all, (sql, params) => this.on!.tell(sql, params, w.seconds), w.seconds);
+    } finally {
+      this.running = null;
+    }
+    return !w.over;
+  }
+  /**
+   * Those that mostly stop to ask for something run once only to find out for what. So that's asked for together, and then they run one after the
+   * other, each with what the ones before it have done. Nothing of this is kept.
+   */
+  private async look(first: Write, held: Held) {
+    let all = [first, ...this.queue.slice(0, Math.min(LOOKING, this.room) - 1)].filter((w) => !w.careful && w.try && !w.try.known && w.try.looks.rounds > 0);
+    const stopped = new Map<Write, string>(), until = native.now() + GROUP_MS;
+    let turn = native.now() + TURN_MS;
+    for (let round = 0; round < ROUNDS && all.length; round++) {
+      const missing: Missing[] = [], next: Write[] = [];
+      for (const w of all) {
+        const { looks } = w.try!;
+        if (native.now() >= turn) {
+          await new Promise<void>((resolve) => later(resolve));
+          turn = native.now() + TURN_MS;
+        }
+        if (w.over || round >= looks.rounds || native.now() >= until) continue;
+        const how = await this.once(w, held);
+        if (how === "stopped") continue;
+        if (how) {
+          if (++looks.enough >= ENOUGH) looks.rounds--, (looks.enough = 0);
+          continue;
+        }
+        const more = held.missing();
+        if (!more || isSame(stopped.get(w), more)) continue;
+        stopped.set(w, nameOf(more));
+        missing.push(...more);
+        next.push(w);
+      }
+      native.dropped();
+      if (missing.length) await this.get(first, held, missing);
+      all = next;
+    }
+    held.asked = null;
+  }
+  /** Has the engine run it. Returns whether that's all, or it's for onebase's own code. */
+  private async attempt(w: Write, held: Held): Promise<boolean> {
+    const call = w.try!;
+    let how = await this.once(w, held);
+    call.looks.often = false;
+    let before: string | undefined;
+    for (let stops = 1; how === false && stops <= STOPS; stops++) {
+      const missing = held.missing();
+      if (!missing || isSame(before, missing)) break;
+      before = nameOf(missing);
+      call.looks.often ||= call.looks.rounds === ROUNDS; // it has begun so often by now that onebase's own code would have been done
+      if ((call.looks.enough -= TAKES) <= LACKING) (call.looks.rounds = Math.min(ROUNDS, call.looks.rounds + 1)), (call.looks.enough = 0);
+      if (!(await this.get(w, held, missing))) return true;
+      how = await this.once(w, held);
+    }
     if (how === "stopped") return true;
-    call.tried(how);
+    if (!before && !call.looks.rounds && call.looks.enough < 0) call.looks.enough++;
+    call.tried(how && !call.looks.often);
     if (!how) return false;
+    const asked = held.asked!;
     const [wrote, ids, ...changes] = native.took();
     if (ids && w.ahead) {
       for (const id of ids) w.ahead.loaded(id);
       w.ahead.done();
     }
     call.wrote = wrote;
-    call.searched(asked, ids);
+    call.searched(asked, ids, held.first);
     held.took(changes, hooks.notices(wrote, changes.length > 0 && changes.includes(JOB)), w.seconds);
     w.outcome = SAVED;
     this.done.push(w);
@@ -262,6 +341,7 @@ export class Writes {
           try {
             const searches = [w, ...this.queue.slice(0, this.room - 1)].flatMap((w) => (w.careful ? [] : (w.try?.searches ?? [])));
             await held.early(ids, searches, w.seconds);
+            await this.look(w, held);
           } catch (err) {
             hooks.forget();
             on.broken ??= err as PostgresError; // nothing works in this transaction any more
@@ -270,7 +350,15 @@ export class Writes {
         }
       }
       if (w.try) {
-        if (held && !w.try.known && (await this.attempt(w, held))) {
+        if (w.over) continue; // while it was looked at
+        let done = false;
+        try {
+          done = !!held && !w.try.known && (await this.attempt(w, held));
+        } catch (err) {
+          on.broken ??= err as PostgresError;
+          return void this.done.push(w);
+        }
+        if (done) {
           if (native.now() >= turn) {
             await new Promise<void>((resolve) => later(resolve));
             turn = native.now() + TURN_MS;

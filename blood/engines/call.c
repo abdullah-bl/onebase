@@ -127,6 +127,7 @@ struct Calls {
     int tries;                /* the database is Postgres: see attempt() */
     int trying, untold;       /* it's called now; the one that runs has left, and the script hasn't heard of it */
     JSValue there, loaded;    /* the documents that are here already, by their ids; and the ids of those that the call has asked for */
+    JSValue missed;           /* the id of the one that wasn't there */
     int loaded_n;
     int64_t until;
 
@@ -488,7 +489,7 @@ static int find_there(ObEngine *e, JSValueConst id, JSValue *doc, double *ct, in
     if (JS_IsUndefined(text)) {
         JSMapState *there = JS_GetOpaque(all->there, JS_CLASS_MAP);
         JSMapRecord *r = there ? map_find_record(ctx, there, id) : NULL;
-        if (!r) return -1;
+        if (!r) return JS_FreeValue(ctx, all->missed), all->missed = js_dup(id), -1;
         if (JS_IsObject(all->loaded)) JS_SetPropertyUint32(ctx, all->loaded, all->loaded_n++, js_dup(id));
         if (!JS_IsObject(r->value)) return 0;
         JSObject *kept = JS_VALUE_GET_OBJ(r->value);
@@ -1418,7 +1419,8 @@ NATIVE(attempt) {
     ObEngine *e = engine_of(ctx);
     struct Calls *all = e->calls;
     if (!all->tries || JS_IsObject(all->running)) return JS_FALSE;
-    JS_FreeValue(ctx, all->there), JS_FreeValue(ctx, all->loaded);
+    JS_FreeValue(ctx, all->there), JS_FreeValue(ctx, all->loaded), JS_FreeValue(ctx, all->missed);
+    all->missed = JS_UNDEFINED;
     all->there = js_dup(argv[1]), all->loaded = JS_ToBool(ctx, argv[2]) ? JS_NewArray(ctx) : JS_UNDEFINED, all->loaded_n = 0;
     notes_drop(e); /* what the one before had done until it left */
     all->until = time_of(e) + TRY_NS, all->left = TRY_MOST, all->writes = 1;
@@ -1501,6 +1503,10 @@ NATIVE(leave) {
     ObEngine *e = engine_of(ctx);
     return e->calls && call_of(e, e->context) && is_try(e, e->context) ? stop_try(e, root_call(e, e->context)) : JS_ThrowInternalError(ctx, "It's over");
 }
+/* missed(): the id of the document that wasn't here, if that's why the last one left. */
+NATIVE(missed) { return js_dup(engine_of(ctx)->calls->missed); }
+/* loads(): how many documents the one that runs has got so far. */
+NATIVE(loads) { return js_int32(engine_of(ctx)->calls->loaded_n); }
 /* dropped(): those that are kept weren't saved, and run again. */
 NATIVE(dropped) {
     struct Calls *all = engine_of(ctx)->calls;
@@ -1929,7 +1935,7 @@ static void calls_start(ObEngine *e) {
     struct Calls *all = e->calls = calloc(1, sizeof *all);
     if (!all) abort();
     for (int i = 0; i < CALL_ATOMS; i++) all->atoms[i] = names[i] ? JS_NewAtom(e->ctx, names[i]) : JS_ATOM_NULL;
-    all->runtime = all->slow = all->ctx[0] = all->ctx[1] = all->db[0] = all->db[1] = all->running = all->turn = all->there = all->loaded = JS_UNDEFINED;
+    all->runtime = all->slow = all->ctx[0] = all->ctx[1] = all->db[0] = all->db[1] = all->running = all->turn = all->there = all->loaded = all->missed = JS_UNDEFINED;
     for (int i = 0; i < CALL_HOSTS; i++) all->hosts[i] = JS_UNDEFINED;
     for (int i = 0; i < 6; i++) all->groups[i / 2][i % 2] = JS_UNDEFINED;
     JS_NewClassID(e->rt, &all->class);
@@ -1945,7 +1951,7 @@ static void calls_end(ObEngine *e) {
     struct Calls *all = e->calls;
     forget_indexed(e);
     native_forget(ctx, JS_UNDEFINED, 0, NULL);
-    JS_FreeValue(ctx, all->running), JS_FreeValue(ctx, all->turn), JS_FreeValue(ctx, all->there), JS_FreeValue(ctx, all->loaded);
+    JS_FreeValue(ctx, all->running), JS_FreeValue(ctx, all->turn), JS_FreeValue(ctx, all->there), JS_FreeValue(ctx, all->loaded), JS_FreeValue(ctx, all->missed);
     while (all->kept_from < all->kept_n) JS_FreeValue(ctx, all->kept[all->kept_from++]);
     for (int i = 0; i < 2; i++) JS_FreeValue(ctx, native_counts(ctx, JS_UNDEFINED, 1, (JSValueConst[]){js_bool(i)})), free(all->counted[i].records);
     knowns_clear(e);

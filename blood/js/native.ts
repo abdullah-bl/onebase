@@ -128,6 +128,10 @@ export type Native = {
   wrote(table: string): boolean;
   /** Stops the one that's tried: it needs something that isn't here. */
   leave(): never;
+  /** The id of the document that the last one that was tried asked for and that wasn't here, if that's why it left. */
+  missed(): string | undefined;
+  /** How many documents the one that's tried has got so far: as many as took() would say. */
+  loads(): number;
   /** Those that were tried since the last answer() weren't saved, and run again. */
   dropped(): void;
   /** The mutation that it runs, if there's one, goes on in the script: something else wants to write. */

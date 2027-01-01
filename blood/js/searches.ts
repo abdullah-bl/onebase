@@ -1,30 +1,48 @@
-// What a mutation searches for is often clear from its arguments: the tasks of the project it was called with. On Postgres every search is a
-// trip to the database, and as writes run one after another, all others wait meanwhile. So what the writes of a group will probably search for
-// is asked for together, before the first one runs: see held.ts. onebase does the same for queries, see QueriesAhead in read-ahead.ts.
+// What a mutation asks the database for is often clear before it runs: the tasks of the project it was called with. On Postgres every
+// question is a trip to the database, and as writes run one after another, all others wait meanwhile. So what the writes of a group will
+// probably ask for is asked for together, before the first one runs: see held.ts. onebase does the same for queries, see QueriesAhead in
+// read-ahead.ts.
 //
-// Only what was asked is remembered here, never an answer.
+// A value that it asks with comes from the call, from the clock, or from a document that it read before: whose task is it, and then what
+// else is theirs. Only that is remembered here, never an answer. So a wrong guess costs a little time, and nothing else.
 
+import { LOAD_DOCUMENT } from "../../src/engine/loaded-documents";
 import { ID_PATTERN } from "../../src/ids";
+import { covers, shapeOf } from "./windows";
 
-/** One that's asked for early. `kind`: how it's remembered. */
-export type Search = { sql: string; params: unknown[]; kind: Kind };
-/** A parameter is a value in the call, or that as JSON, or it's always the same. */
-type Source = { path: string; json: boolean } | { same: unknown };
-/** `misses`: up when it was asked for nothing, down when it was of use. `times`: how many calls have asked it. */
-type Kind = { sql: string; from: Source[]; misses: number; times: number };
+/** What a call has asked for. `at`: when. `first`: the first document that was found, with its fields as text. */
+export type Asked = { sql: string; params: unknown[]; at: number; first?: { id: string; text: string } };
+/** One that's asked for early. `params`: once they're known. `call`: all those of the same call, and `values`: what there is in that. */
+export type Search = { kind: Kind; values: Map<string, unknown>; call: Search[]; params: unknown[] | null };
+/**
+ * A parameter is a value in the call; or one in a document that came before, with the id at a place in the call (`doc`: "@" and the place)
+ * or found by another of these (its key); or a text made of such values and others that are always the same; or so many ms ago, with what it
+ * `was` the last time; or it's always the same. `json`: as JSON.
+ */
+type Place = { path: string; doc?: string };
+type Source = (Place | { parts: (string | Place)[] } | { ago: number; was: number }) & { json: boolean } | { same: unknown };
+/** `misses`: up when it was asked for nothing, down when it was of use. `times`: how many calls have asked it. `since`: when the first did. */
+type Kind = { key: string; sql: string; from: Source[]; misses: number; times: number; since: number };
 
 /** From so many on it isn't asked early any more, until calls that were run without have asked it. */
 const MISSES = 3;
 const COSTLY = 8;
-const MOST_KINDS = 8;
+/** So many calls that asked something else are learned from, and then one in so many: with most of them, nobody can know it early. */
+const LEARN = 32;
+const LEARN_AGAIN = 16;
+const MOST_KINDS = 16;
 const MOST_FUNCTIONS = 1000;
 const MOST_VALUES = 100;
 const DEPTH = 3;
 const MOST_TEXT = 300;
+/** A bound no further from now than this may be made from the time. */
+const NEAR_MS = 400 * 86_400_000;
+/** What's made from the time is another number after this long. And what's so many ms ago may be off by this much, if the app did something in between. */
+const APART_MS = 1000;
+/** An upper bound that's made from the time is asked for with so much more, as it's later when the call runs. */
+const LATER_MS = 1000;
 
-function valuesIn(args: unknown, user: string | undefined): Map<string, unknown> {
-  const found = new Map<string, unknown>();
-  if (user !== undefined) found.set("user", user);
+function valuesIn(args: unknown, found = new Map<string, unknown>(), at = ""): Map<string, unknown> {
   let left = MOST_VALUES;
   const look = (value: unknown, path: string, depth: number) => {
     if (left-- <= 0) return;
@@ -33,71 +51,175 @@ function valuesIn(args: unknown, user: string | undefined): Map<string, unknown>
       for (const key in value) look((value as Record<string, unknown>)[key], `${path}.${key}`, depth + 1);
     }
   };
-  look(args, "", 0);
+  look(args, at, 0);
   return found;
 }
+/** What's known of who calls comes after the arguments, which are all below "." or "". */
+const ofCall = (args: unknown, user: unknown) => valuesIn(user, valuesIn(args), "user");
+const ofDocument = ({ id, text }: { id: string; text: string }) => valuesIn(JSON.parse(text), new Map([["._id", id]]));
+
+/** By what it's asked with: the value itself, or that as JSON. Of several places with the same, it's the first. */
+type Places = Map<unknown, Place & { json: boolean }>;
+function placesOf(values: Map<string, unknown>, doc?: string, places: Places = new Map()): Places {
+  for (const json of [false, true]) {
+    for (const [path, value] of values) {
+      const by = json ? JSON.stringify(value) : value;
+      if (!places.has(by)) places.set(by, doc === undefined ? { path, json } : { path, json, doc });
+    }
+  }
+  return places;
+}
+/** Shorter texts are in others by chance. */
+const LEAST_TEXT = 6;
+/** A text with known ones in it, as `${user}|${task}`. */
+function madeOf(p: unknown, places: Places): Source | undefined {
+  const json = typeof p === "string" && p[0] === '"', text: unknown = json ? JSON.parse(p as string) : p;
+  if (typeof text !== "string" || text.length > MOST_TEXT) return;
+  let parts: (string | Place)[] = [text];
+  const known = [...places].filter(([value, { json }]) => !json && typeof value === "string" && value.length >= LEAST_TEXT && text.includes(value)) as [string, Place][];
+  for (const [value, { path, doc }] of known.sort(([a], [b]) => b.length - a.length)) {
+    parts = parts.flatMap((part): (string | Place)[] => (typeof part !== "string" ? [part] : part.split(value).flatMap((rest, i) => (i ? [{ path, doc }, rest] : [rest])))).filter((part) => part !== "");
+  }
+  if (known.length) return { parts, json };
+}
+
+/** The parameters of one that's asked for early, if they're known already. `first`: the first document that another one found, or the one with this id. */
+export function paramsOf({ kind, values, call }: Search, now: number, first: (of: Search | string) => { id: string; text: string } | undefined): unknown[] | null {
+  const valueAt = ({ path, doc }: Place): unknown => {
+    if (doc === undefined) return values.get(path);
+    const of = doc[0] === "@" ? (values.get(doc.slice(1)) as string | undefined) : call.find((other) => other.kind.key === doc);
+    const found = of === undefined ? undefined : first(of);
+    return found && ofDocument(found).get(path);
+  };
+  const params: unknown[] = [];
+  for (const [i, s] of kind.from.entries()) {
+    if ("same" in s) {
+      params.push(s.same);
+      continue;
+    }
+    let value: unknown;
+    if ("ago" in s) value = now - s.ago + (isUpper(kind.sql, i) ? LATER_MS : 0);
+    else if ("path" in s) value = valueAt(s);
+    else {
+      const parts = s.parts.map((part) => (typeof part === "string" ? part : valueAt(part)));
+      value = parts.every((part) => typeof part === "string") ? parts.join("") : undefined;
+    }
+    if (value === undefined) return null;
+    params.push(s.json ? JSON.stringify(value) : value);
+  }
+  return params;
+}
+const boundOf = (sql: string, i: number) => {
+  const shape = shapeOf(sql);
+  return shape?.bounds[i - shape.where.length];
+};
+const placesIn = (s: Source): Place[] => ("path" in s ? [s] : "parts" in s ? s.parts.filter((part) => typeof part !== "string") : []);
+const isUpper = (sql: string, i: number) => boundOf(sql, i)?.op[0] === "<";
 
 export class Searches {
-  private readonly functions = new Map<string, Map<string, Kind>>();
+  private readonly functions = new Map<string, { kinds: Map<string, Kind>; runs: number }>();
 
-  /** What this call will probably search for. */
-  for(name: string, args: unknown, user: string | undefined): Search[] {
-    const kinds = this.functions.get(name);
-    if (!kinds?.size) return [];
-    const values = valuesIn(args, user), all: Search[] = [];
+  /** What this call will probably ask for. */
+  for(name: string, args: unknown, user: unknown): Search[] {
+    const kinds = this.functions.get(name)?.kinds, call: Search[] = [];
+    if (!kinds?.size) return call;
+    const values = ofCall(args, user);
     for (const kind of kinds.values()) {
       if (kind.misses >= MISSES || kind.times < 2) continue;
-      const params: unknown[] = [];
-      for (const s of kind.from) {
-        if ("same" in s) params.push(s.same);
-        else if (values.has(s.path)) params.push(s.json ? JSON.stringify(values.get(s.path)) : values.get(s.path));
-      }
-      if (params.length === kind.from.length) all.push({ sql: kind.sql, params, kind });
+      if (kind.from.every((s) => placesIn(s).every(({ path, doc }) => (doc === undefined ? values.has(path) : doc[0] !== "@" || values.has(doc.slice(1)))))) call.push({ kind, values, call, params: null });
     }
-    return all;
+    return call;
   }
 
-  /** The call is over. `early`: what was asked for it, `asked`: what it has searched for, of the kind that can be asked early. */
-  learn(name: string, args: unknown, user: string | undefined, early: Search[], asked: readonly [sql: string, params: unknown[]][]) {
+  /** The call is over. `early`: what was asked for it, `asked`: what it has asked for, of the kind that can be asked early. `loaded`: documents that it had too. */
+  learn(name: string, args: unknown, user: unknown, early: Search[], asked: readonly Asked[], loaded: readonly string[] = []) {
+    const isFor = (s: Search, a: Asked) => s.params !== null && a.sql === s.kind.sql && (isSame(a.params, s.params) || covers(a.sql, s.params, a.params));
     for (const s of early) {
-      if (asked.some(([sql, params]) => sql === s.sql && isSame(params, s.params))) s.kind.misses = Math.max(0, s.kind.misses - 1);
+      if (!s.params) continue;
+      if (asked.some((a) => isFor(s, a)) || (s.kind.sql === LOAD_DOCUMENT && loaded.includes(s.params[0] as string))) s.kind.misses = Math.max(0, s.kind.misses - 1);
       else s.kind.misses++;
     }
-    if (!asked.length) return;
-    let kinds = this.functions.get(name);
-    if (!kinds) {
+    const fresh = asked.map((a) => !early.some((s) => isFor(s, a)));
+    if (!fresh.includes(true)) return;
+    let fn = this.functions.get(name);
+    if (!fn) {
       if (this.functions.size >= MOST_FUNCTIONS) return;
-      this.functions.set(name, (kinds = new Map()));
+      this.functions.set(name, (fn = { kinds: new Map(), runs: 0 }));
     }
-    const values = valuesIn(args, user), places = new Map<unknown, Source>();
-    for (const [path, value] of values) places.set(JSON.stringify(value), { path, json: true });
-    for (const [path, value] of values) places.set(value, { path, json: false });
-    for (const [sql, params] of asked) {
-      if (early.some((s) => sql === s.sql && isSame(params, s.params))) continue;
-      const from = params.map((p): Source => places.get(p) ?? { same: p });
-      // An id that isn't in the call was in an earlier answer. It'll be another one the next time.
+    if (fn.runs++ >= LEARN && fn.runs % LEARN_AGAIN) return;
+    const call = placesOf(ofCall(args, user)), documents: Places = new Map();
+    for (const [i, a] of asked.entries()) {
+      const key = this.note(fn.kinds, a, call, documents, fresh[i]!);
+      if (a.first && key) placesOf(ofDocument(a.first), key, documents);
+    }
+  }
+
+  /**
+   * Remembers where its parameters may be from, each way that's possible: only what's so again the next time counts. Returns what its document
+   * goes by, or null if nobody could know that one early.
+   */
+  private note(kinds: Map<string, Kind>, { sql, params, at }: Asked, call: Places, documents: Places, fresh: boolean): string | null {
+    // Documents by ids in the arguments are asked for anyway: see ReadAhead in read-ahead.ts.
+    const inCall = sql === LOAD_DOCUMENT ? call.get(params[0])?.path : undefined;
+    if (inCall !== undefined && !inCall.startsWith("user")) return `@${inCall}`;
+    const ways = new Map<string, Source[]>();
+    const all: Places = new Map([...documents, ...call]);
+    for (const [places, ofTime] of [[call, false], [call, true], [all, false], [all, true]] as const) {
+      const from = params.map((p, i): Source => places.get(p) ?? (ofTime ? timeOf(sql, i, p, at) : undefined) ?? madeOf(p, places) ?? { same: p });
+      // An id that isn't always there will be another one the next time.
       if (from.some((s) => "same" in s && typeof s.same === "string" && (s.same.length > MOST_TEXT || ID_PATTERN.test(s.same.replace(/^"|"$/g, ""))))) continue;
-      const key = `${sql}\0${JSON.stringify(from)}`;
-      const kind = kinds.get(key);
-      if (kind) {
+      ways.set(`${sql}\0${JSON.stringify(from, (name, value) => (name === "ago" || name === "was" ? 0 : value))}`, from);
+    }
+    let best: Kind | null = null;
+    for (const [key, from] of ways) {
+      const kind = kinds.get(key) ?? (fresh ? this.add(kinds, { key, sql, from, misses: 0, times: 0, since: at }) : null);
+      if (!kind) continue;
+      if (fresh && counts(kind, from, at)) {
         kind.times++;
         if (kind.misses > 0) kind.misses--;
-      } else {
-        if (kinds.size >= MOST_KINDS) {
-          // First one that was asked only once: a bound can be another every time, and then what's known of the others has to stay.
-          const worst = [...kinds].sort(([, a], [, b]) => Number(a.times > 1) - Number(b.times > 1) || b.misses - a.misses || a.times - b.times)[0]!;
-          if (!worst[1].misses && worst[1].times > 1) continue;
-          kinds.delete(worst[0]);
-        }
-        kinds.set(key, { sql, from, misses: 0, times: 1 });
       }
+      if (!best || rank(kind) > rank(best)) best = kind;
     }
+    return best && best.key;
+  }
+
+  private add(kinds: Map<string, Kind>, kind: Kind): Kind | null {
+    if (kinds.size >= MOST_KINDS) {
+      // First one that was asked only once: a bound can be another every time, and then what's known of the others has to stay.
+      const worst = [...kinds.values()].sort((a, b) => Number(a.times > 1) - Number(b.times > 1) || b.misses - a.misses || a.times - b.times || a.since - b.since)[0]!;
+      if (!worst.misses && worst.times > 1) return null;
+      kinds.delete(worst.key);
+    }
+    kinds.set(kind.key, kind);
+    return kind;
   }
 
   /** Something that was asked early has failed, and nobody knows which. */
   forget() {
     this.functions.clear();
   }
+}
+
+/** What others are found by should be what's asked early itself. */
+const rank = (k: Kind) => (k.misses >= MISSES ? -1 : k.times);
+
+/** A bound that may be made from the time. */
+function timeOf(sql: string, i: number, p: unknown, at: number): Source | undefined {
+  const bound = boundOf(sql, i), value = typeof p === "number" ? p : bound && /^\d+(\.\d+)?$/.test(p as string) ? Number(p) : NaN;
+  if (bound && Math.abs(at - value) < NEAR_MS) return { ago: at - value, was: value, json: typeof p === "string" };
+}
+/** Whether that it's asked once more says anything: the same number within the same ms can be the time, or always that. */
+function counts(kind: Kind, from: Source[], at: number): boolean {
+  let fine = true;
+  for (const [i, s] of kind.from.entries()) {
+    const now = from[i]!;
+    if ("ago" in s && "ago" in now) {
+      if (Math.abs(now.ago - s.ago) > APART_MS) kind.times = 0, kind.from = from; // it isn't from that, or the app is another
+      else if (now.was === s.was && kind.times > 0) fine = false;
+      else (s.ago = Math.min(s.ago, now.ago)), (s.was = now.was);
+    } else if ("same" in s && kind.times > 0 && at - kind.since < APART_MS && timeOf(kind.sql, i, s.same, at)) fine = false;
+  }
+  return fine;
 }
 
 const isSame = (a: unknown[], b: unknown[]) => a.length === b.length && a.every((v, i) => v === b[i]);

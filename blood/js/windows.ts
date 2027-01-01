@@ -53,11 +53,43 @@ function compareValues(a: unknown, b: unknown): number {
 }
 const rankOf = (v: unknown) => (v === null ? 0 : typeof v === "string" ? 1 : typeof v === "number" ? 2 : typeof v === "boolean" ? 3 : NaN);
 
+/** Which of the bounds something is outside of, by its values. -1: none. undefined: that isn't clear. */
+function outside(bounds: Bound[], params: unknown[], valueOf: (field: string | null) => unknown): number | undefined {
+  let sure = true;
+  for (const [i, { field, op }] of bounds.entries()) {
+    const value = valueOf(field), bound = params[i];
+    if (value === undefined) return i;
+    const there = field === null ? (value as number) - (bound as number) : compareValues(value, JSON.parse(bound as string));
+    if (Number.isNaN(there)) sure = false;
+    else if (!(op[0] === "<" ? there < 0 : there > 0) && !(there === 0 && op.length === 2)) return i;
+  }
+  return sure ? -1 : undefined;
+}
+/** Whether all that's within `want` is within `have` too. */
+function isWider(have: Bound[], haveParams: unknown[], want: Bound[], wantParams: unknown[]): boolean {
+  return have.every(({ field, op }, i) =>
+    want.some((w, j) => {
+      if (w.field !== field || w.op[0] !== op[0]) return false;
+      const a = wantParams[j], b = haveParams[i];
+      const there = a === b ? 0 : field === null ? (a as number) - (b as number) : compareValues(JSON.parse(a as string), JSON.parse(b as string));
+      return there === 0 ? op.length === 2 || w.op.length === 1 : op[0] === "<" ? there < 0 : there > 0;
+    }),
+  );
+}
+/** Whether what this search finds with `have` says what it finds with `want`. */
+export function covers(sql: string, have: unknown[], want: unknown[]): boolean {
+  const shape = shapeOf(sql), n = shape?.where.length ?? 0;
+  return !!shape?.bounds.length && have.length === want.length && shape.where.every((_, i) => have[i] === want[i]) && isWider(shape.bounds, have.slice(n), shape.bounds, want.slice(n));
+}
+
 /** `keys`: what it's sorted by. */
 type Entry = { id: string; ct: number; keys: unknown[] };
 
 class Window {
-  constructor(readonly key: string, readonly shape: Shape, readonly params: unknown[], readonly entries: Entry[], /** The last that it knows of. null: there are no more. */ readonly end: Entry | null) {}
+  private readonly bounds: unknown[];
+  constructor(readonly key: string, readonly shape: Shape, readonly params: unknown[], readonly entries: Entry[], /** The last that it knows of. null: there are no more. */ readonly end: Entry | null) {
+    this.bounds = params.slice(shape.where.length);
+  }
 
   entry(id: string, ct: number, doc: any): Entry {
     return { id, ct, keys: this.shape.order.map(({ by, field }) => (field ? doc[by] : by === "ct" ? ct : id)) };
@@ -67,15 +99,28 @@ class Window {
   }
   /** Whether it's within the bounds. undefined: that isn't clear. */
   within(ct: number, doc: any): boolean | undefined {
-    let sure = true;
-    for (const [i, { field, op }] of this.shape.bounds.entries()) {
-      const bound = this.params[this.shape.where.length + i];
-      if (field !== null && !Object.hasOwn(doc, field)) return false;
-      const there = field === null ? ct - (bound as number) : compareValues(doc[field], JSON.parse(bound as string));
-      if (Number.isNaN(there)) sure = false;
-      else if (!(op[0] === "<" ? there < 0 : there > 0) && !(there === 0 && op.length === 2)) return false;
+    const at = outside(this.shape.bounds, this.bounds, (field) => (field === null ? ct : Object.hasOwn(doc, field) ? doc[field] : undefined));
+    return at === undefined ? undefined : at < 0;
+  }
+  /** The ids of the first `most`, or undefined if that isn't known. `of`: a search for the same with its own bounds, which may be closer. */
+  first(most: number, of?: Shape, params?: unknown[]): string[] | undefined {
+    const { entries, end, shape } = this;
+    if (!of || !params) return end && entries.length < most ? undefined : entries.slice(0, most).map((e) => e.id);
+    const { bounds } = of, own = params.slice(of.where.length);
+    if (!isWider(shape.bounds, this.bounds, bounds, own)) return;
+    // What's within the bounds comes in one piece only if it's sorted by that first.
+    const places = bounds.map(({ field }) => shape.order.findIndex((o) => o.by === (field ?? "ct") && o.field === (field !== null)));
+    if (places.some((at) => at < 0 || shape.order.slice(0, at).some((o) => !o.field || !shape.where.includes(o.by)))) return;
+    const ids: string[] = [];
+    for (const e of entries) {
+      if (ids.length === most) return ids;
+      const at = outside(bounds, own, (field) => e.keys[places[bounds.findIndex((b) => b.field === field)]!]);
+      if (at === undefined) return;
+      if (at < 0) ids.push(e.id);
+      // Past the far end there are no more. One without a value is somewhere else.
+      else if ((bounds[at]!.op[0] === "<") !== shape.order[places[at]!]!.down && e.keys[places[at]!] !== undefined) return ids;
     }
-    return sure || undefined;
+    return end && ids.length < most ? undefined : ids;
   }
   /** Whether a document that was `before` is where it was, or as little in here as it was. */
   isSame(before: any, doc: any): boolean {
@@ -126,6 +171,8 @@ const isSame = (a: unknown[], b: unknown[]) => a.every((x, i) => x === b[i] || (
 
 export class Windows {
   private readonly all = new Map<string, Window>();
+  /** By what they have in common with searches that only have other bounds. */
+  private readonly alike = new Map<string, Window[]>();
   /** Those of a table, by the first value that they go by, and by the documents in them. They may be gone from `all`. */
   private readonly tables = new Map<string, { fields: Set<string>; places: Map<string, Window[]>; holding: Map<string, Window[]> }>();
 
@@ -135,6 +182,7 @@ export class Windows {
     for (const { id, ct, doc } of rows) w.entries.push(w.entry(id, ct, doc));
     const full = rows.length < asked ? w : new Window(key, shape, params, w.entries, w.entries[w.entries.length - 1]!);
     this.all.set(key, full);
+    push(this.alike, alikeOf(shape, params), full);
     let t = this.tables.get(shape.table);
     if (!t) this.tables.set(shape.table, (t = { fields: new Set(), places: new Map(), holding: new Map() }));
     const field = shape.where[0] ?? "";
@@ -143,11 +191,15 @@ export class Windows {
     for (const { id } of rows) push(t.holding, id, full);
   }
   /** The ids that a search finds, or undefined if that's for the database to say. */
-  find(key: string, most: number): string[] | undefined {
-    const w = this.all.get(key);
-    if (!w || (w.end && w.entries.length < most)) return;
-    return w.entries.slice(0, most).map((e) => e.id);
+  find(key: string, shape: Shape, params: unknown[], most = shape.most): string[] | undefined {
+    const found = this.all.get(key)?.first(most);
+    if (found || !shape.bounds.length || !this.all.size) return found;
+    for (const w of this.alike.get(alikeOf(shape, params)) ?? []) {
+      const ids = this.all.get(w.key) === w ? w.first(most, shape, params) : undefined;
+      if (ids) return ids;
+    }
   }
+  has = (key: string) => this.all.has(key);
   /** A document is another now. `text`: its fields, or null if it's gone. `before`: those it had, if that's known. */
   change(table: string | null, id: string, ct: number, text: string | null, before: string | undefined) {
     if (!this.all.size) return;
@@ -173,9 +225,11 @@ export class Windows {
   clear() {
     if (!this.all.size) return;
     this.all.clear();
+    this.alike.clear();
     this.tables.clear();
   }
 }
+const alikeOf = (shape: Shape, params: unknown[]) => JSON.stringify([shape.table, shape.where, params.slice(0, shape.where.length), shape.order]);
 function push<T>(to: Map<string, T[]>, key: string, value: T) {
   const there = to.get(key);
   if (there) there.push(value);

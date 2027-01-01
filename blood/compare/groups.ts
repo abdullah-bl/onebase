@@ -7,7 +7,7 @@ import { OnebaseClient } from "../../src/client/index";
 import { SERVERS, start, type Which } from "./servers";
 
 const CALLS = Number(process.env.CALLS ?? 3000), SEED = Number(process.env.SEED ?? 1);
-const NAMES = ["put", "put", "put", "put", "put", "pop", "move", "move", "last", "some", "give", "word", "open", "either", "none", "newest", "count", "count", "own", "both", "fail", "nested", "later", "look", "odd", "above", "above", "between", "under", "filled", "before", "text", "text", "rare", "since", "next"];
+const NAMES = ["put", "put", "put", "put", "put", "pop", "move", "move", "last", "some", "give", "word", "open", "either", "none", "newest", "count", "count", "own", "both", "fail", "nested", "later", "look", "odd", "above", "above", "atLeast", "between", "under", "filled", "before", "text", "text", "rare", "since", "next", "recent", "due", "today", "beats", "beats", "beat", "beat", "beatsGone", "after", "after", "far", "whose", "made", "mine"];
 
 /** The same numbers for the same seed. */
 let state = SEED * 2654435761;
@@ -31,8 +31,11 @@ async function run(which: (typeof SERVERS)[number], port: number, together: bool
     client.onUpdate("steps:list" as any, { list: live.list } as any, (v: any) => void (live.last = v));
     return live;
   });
+  // Who calls is one of them, too: see auth.config.ts.
+  const pins = (await client.mutation("steps:pins" as any, {} as any)) as string[], began = Date.now();
+  client.setAuth(pins[2]!);
   const answers: unknown[] = [], from = performance.now();
-  const ask = (c: Call) => client.mutation(`steps:${c.name}` as any, c.args as any).then((v: unknown) => v ?? null, (e: Error) => ({ error: e.message }));
+  const ask = (c: Call) => client.mutation(`steps:${c.name}` as any, { ...c.args, pin: pins[c.args.n % 5 % 4], from: began } as any).then((v: unknown) => v ?? null, (e: Error) => ({ error: e.message }));
   for (const burst of bursts) {
     if (together) answers.push(...(await Promise.all(burst.map(ask))));
     else for (const c of burst) answers.push(await ask(c));
@@ -65,29 +68,31 @@ async function shared(others: Which) {
     c.onUpdate("steps:list" as any, { list } as any, (v: any) => void (l.last = v));
     return l;
   });
-  const put = new Set<number>(), taken: number[] = [], counts: number[] = [];
+  const put = new Set<number>(), taken: number[] = [], counts: number[] = [], made: number[] = [];
+  const [pin] = (await clients[0]!.mutation("steps:pins" as any, {} as any)) as string[];
   let failed = 0, n = 0;
-  const run = (c: OnebaseClient, name: string, args: { list: string; n: number }) => c.mutation(`steps:${name}` as any, args as any).catch((e: Error) => (failed++, { error: e.message })) as Promise<any>;
+  const run = (c: OnebaseClient, name: string, args: { list: string; n: number; pin?: string }) => c.mutation(`steps:${name}` as any, args as any).catch((e: Error) => (failed++, { error: e.message })) as Promise<any>;
   for (let round = 0; round < Math.ceil(CALLS / 240); round++) {
     await Promise.all(clients.flatMap((c) => Array.from({ length: 120 }, async () => {
-      const args = { list, n: ++n }, what = below(4);
-      const got = await run(c, what < 2 ? "put" : what === 2 ? "pop" : "count", args);
+      const args = { list, n: ++n, pin }, what = below(5);
+      const got = await run(c, what < 2 ? "put" : what === 2 ? "pop" : what === 3 ? "count" : "made", args);
       if (got?.error) return;
       if (what < 2) put.add(args.n);
       else if (what === 3) counts.push(got);
+      else if (what === 4) made.push(got[0]); // found by what a document says
       else if (got) taken.push(got[0]);
     })));
   }
   const left = ((await clients[0]!.query("steps:list" as any, { list } as any)) as any[]).map((t) => t[0] as number);
   const wrong = [
-    new Set(counts).size !== counts.length || Math.max(...counts) !== counts.length - 1 ? `${counts.length} counted, ${new Set(counts).size} numbers up to ${Math.max(...counts)}` : "",
+    ...[counts, made].map((all) => (new Set(all).size !== all.length || Math.max(...all) !== all.length - 1 ? `${all.length} counted, ${new Set(all).size} numbers up to ${Math.max(...all)}` : "")),
     new Set([...taken, ...left]).size !== taken.length + left.length ? "a task was taken twice" : "",
     taken.length + left.length !== put.size || [...taken, ...left].some((t) => !put.has(t)) ? `${put.size} put, ${taken.length} taken, ${left.length} left` : "",
     ...(await Promise.all(clients.map((c, i) => settled(c, [live[i]!])))).flat().map((l, i) => (l.last ? `a live query of ${servers[i]!.name} has ${l.last}` : "")),
   ].filter(Boolean);
   for (const c of clients) c.close();
   await Promise.all(servers.map((s) => s.stop()));
-  console.log(`${wrong.length ? "BAD " : "ok  "} blood + ${others}: ${put.size} put, ${taken.length} taken, ${left.length} left, ${counts.length} counted, ${failed} refused${wrong.map((w) => `\n      ${w}`).join("")}`);
+  console.log(`${wrong.length ? "BAD " : "ok  "} blood + ${others}: ${put.size} put, ${taken.length} taken, ${left.length} left, ${counts.length} and ${made.length} counted, ${failed} refused${wrong.map((w) => `\n      ${w}`).join("")}`);
   return !wrong.length;
 }
 if (process.argv[2] === "shared") {

@@ -37,7 +37,7 @@ It began as an experiment. Now it runs real onebase apps without changing them.
 | Dec 29 | Every change is built and compared with today's server, on Intel and on ARM |
 | Dec 30 | Programs to download, with each onebase release. The move to Blood 0.0.28 |
 | Dec 31 | Live queries that read a range run again only if something in it changes |
-| Jan 1, 2027 | `Temporal`, written in Blood. Sign-ins from outside providers are renewed before they run out. Live queries send only what changed in a large result |
+| Jan 1, 2027 | `Temporal`, written in Blood. Sign-ins from outside providers are renewed before they run out. Live queries send only what changed in a large result. On Postgres, mutations that first look up who calls, or another document, are more than twice as fast as before |
 
 ### What works
 
@@ -105,6 +105,7 @@ Your functions run in an engine **without a compiler**.
 
 - **Functions that compute** are slower: 2 to 6 times if they work with objects and text, 10 to 40 times if they only calculate. An app like that is better off with today's server.
 - **A single client writing to Postgres** waits a little longer than with today's server: about 2.0 ms instead of 1.8 for an insert.
+- **On Postgres, mutations that search by something they computed,** as a hash, are slower than with today's server: a little more than half as many with 64 clients.
 - **MySQL, libSQL and Turso** stay with today's server.
 - **Up to onebase 0.4.2, don't run it beside another server on one Postgres database.** When both change the same document, a mutation that catches an error of another one can be saved twice, and live queries can show an old result. That's fixed in 0.4.3.
 - **It only runs on Linux,** with glibc 2.34 or newer (Debian 12, Ubuntu 22.04 or later). Alpine won't do.

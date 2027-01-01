@@ -1,5 +1,8 @@
 // Saving to Postgres. That takes the database a few milliseconds each time, however much there is to save. So what
 // writes runs one after another in savepoints of a transaction that they share, and is answered once that is saved.
+//
+// The app's code may be stopped at any point, and then whatever its turn still had to do is gone. So this file goes on only once that code has
+// nothing more to do in the turn, and from there on the turn has no limits: see mine().
 
 import type { Ahead } from "../../src/engine/driver";
 import { Held } from "./held";
@@ -7,7 +10,7 @@ import { native } from "./native";
 import { LOAD_DOCUMENT } from "../../src/engine/loaded-documents";
 import type { Asked, Found, Missing, Search } from "./searches";
 import { hooks, isConflict, isStale, NOT_IN_TIME, PostgresError, Transaction, type Connection, type Pool } from "./postgres";
-import { beginTurn, later, setTimeout } from "./tasks";
+import { beginTurn, later, setTimeout, since, turn } from "./tasks";
 
 type Outcome = { value: unknown } | { err: unknown };
 type Write = {
@@ -103,6 +106,24 @@ const TAKES = 4;
 const LACKING = -8;
 const NONE: Set<Write> = new Set();
 const SAVED: Outcome = { value: null };
+/** What AsyncLocalStorage holds in the turns of this file, where none of the app's code runs, or only as in once(). See `resumes` in runtime.ts. */
+export const WRITER: unknown[] = [];
+/** Calls `fn` once whatever was called in this turn has nothing more to do. If that never ends, the turn is stopped, and then stop() is called. Returns whether that's later. */
+const afterAll = (fn: () => void) => native.last(fn) || (fn(), false);
+/** From here on the turn belongs to this file, and nothing may stop it. */
+function mine() {
+  native.context(WRITER);
+  if (turn === WRITER) return;
+  native.hurry(0, false);
+  native.patience(0);
+  beginTurn(WRITER, since);
+}
+/** In a turn of this file's own. */
+function laterMine(fn: () => void) {
+  const before = native.context(WRITER);
+  later(fn);
+  native.context(before);
+}
 /** Others get their turn after so long. */
 const TURN_MS = 5;
 
@@ -146,8 +167,12 @@ export class Writes {
   }
   /** Who waits for the one that the engine tries now. */
   private trying: ((how: Ran["how"]) => void) | null = null;
+  /** What that has done, if it was asked for already. */
+  private took: ReturnType<typeof native.took> | null = null;
   tried(how: boolean | object) {
-    this.trying?.(how);
+    const { trying } = this;
+    // What the app has left to be done could change what the engine says of it.
+    if (trying && afterAll(() => trying(how)) && how === true) this.took = native.took();
   }
   /** Has the engine run it with what's here, or go on with it. */
   private async once(w: Write, held: Held, on: Ran | null = null): Promise<Ran> {
@@ -157,10 +182,22 @@ export class Writes {
     held.missed = [];
     if (on) on.here();
     else ran.here = call.starts(held);
-    const over = new Promise<Ran["how"]>((resolve) => (this.trying = resolve));
-    this.running = { write: w, tx: { stop: (err: Error) => (this.tell(w, { err }), this.trying?.("stopped")) } };
-    const began = on ? native.resume(on.how as object, held.there) : native.attempt(call.begin(), held.there, true);
-    ran.how = began && (await over);
+    this.took = null;
+    const over = new Promise<Ran["how"]>((resolve) => {
+      this.trying = (how) => (mine(), resolve(how));
+      const stop = (err: Error) => {
+        this.end(w, err);
+        // It may have ended, and only what it left to be done was stopped.
+        laterMine(() => resolve(this.took ? true : "stopped"));
+      };
+      this.running = { write: w, tx: { stop } };
+    });
+    // In a job of its own: if the app's function is stopped before its first `await`, this is waiting by then.
+    void Promise.resolve().then(() => {
+      native.patience(hooks.turn());
+      if (!(on ? native.resume(on.how as object, held.there) : native.attempt(call.begin(), held.there, true))) this.tried(false);
+    });
+    ran.how = await over;
     this.running = this.trying = null;
     return ran;
   }
@@ -254,7 +291,7 @@ export class Writes {
     } else if (!waited && !looks.rounds && looks.enough < 0) looks.enough++;
     call.tried(ran.how === true);
     if (ran.how !== true) return false;
-    const [wrote, ids, ...changes] = native.took();
+    const [wrote, ids, ...changes] = this.took ?? native.took();
     if (ids && w.ahead) {
       for (const id of ids) w.ahead.loaded(id);
       w.ahead.done();
@@ -278,7 +315,7 @@ export class Writes {
       w.over = true;
       const before = native.context(undefined);
       w.try!.whole();
-      later(() => end(null)); // it waits for something else first
+      laterMine(() => end(null)); // it waits for something else first
       native.context(before);
     });
   }
@@ -287,19 +324,17 @@ export class Writes {
   /** In a turn that belongs to nobody. */
   private start() {
     this.busy = true;
-    const before = native.context(undefined);
-    later(async () => {
+    laterMine(async () => {
       while (this.queue.length) {
         if (this.held) await this.held.over;
         await this.group();
       }
       this.busy = false;
     });
-    native.context(before);
   }
 
   resume() {
-    this.held?.end();
+    if (this.held) laterMine(this.held.end);
     this.held = null;
   }
 
@@ -339,7 +374,9 @@ export class Writes {
           if (w.over) w.try!.message.over = true; // it was told something else
           w.over = true;
         }
+        const before = native.context(undefined);
         hooks.answer(tries.map((w) => w.try!));
+        native.context(before);
       }
       for (const w of all) this.tell(w, w.outcome!);
       return;
@@ -365,7 +402,7 @@ export class Writes {
         if (first) this.tell(first, { err: why });
       }
       if (!this.inTurn) this.room = Math.max(1, Math.min(this.room, all.length) >> 2);
-    } else if (all.length > waiting.length) {
+    } else if (on.abandoned || all.length > waiting.length) {
       // Ended because one of them went over a limit. It has its answer.
     } else if (why.lost || (waiting.length === 1 && waiting[0]!.careful)) {
       return waiting.forEach((w) => this.tell(w, { err: why }));
@@ -431,6 +468,7 @@ export class Writes {
           continue;
         }
         const full = await this.whole(w);
+        mine();
         if (!full) continue;
         if (held) (held.asked = []), (searched = w.try);
         w = full;
@@ -439,13 +477,11 @@ export class Writes {
       tx.held = held;
       const next = this.queue[0];
       held?.begin(alone && (this.room === 1 || !next || next.careful || next.number > last), w.ahead?.loaded);
-      this.running = { write: w, tx };
-      w.outcome = await this.run(w, tx);
-      this.running = null;
+      const well = !("err" in (await this.run(w, tx)));
       w.ahead?.done();
       searched?.searched(held!.asked!);
       if (held) held.asked = null;
-      const whole = held?.end(!("err" in w.outcome)) ?? !("err" in w.outcome);
+      const whole = held?.end(well) ?? well;
       // Also one that failed: it may have seen what the others wrote, so it's told once that is saved.
       if (whole || on.broken) this.done.push(w);
       if (on.broken) return;
@@ -475,17 +511,51 @@ export class Writes {
     }
   }
 
-  /** As the call it belongs to, in a turn of its own. */
+  /**
+   * Ends the one that runs from outside, and the transaction with it. It may have been stopped in the middle of what held.ts notes, like between a
+   * savepoint and the note that it's there. So nobody knows what undoing only this one would leave. The others run again.
+   */
+  private end(w: Write, err: Error) {
+    this.tell(w, { err });
+    this.on!.abandon();
+  }
+  /**
+   * As the call it belongs to, in a turn of its own. Until this goes on, it's the one that runs and can be undone, also when it's done already: if
+   * it's stopped then, it has failed.
+   */
   private run(w: Write, tx: Transaction): Promise<Outcome> {
     return new Promise((resolve) => {
+      w.outcome = null;
+      // None of these may refer to what holds them, or all that the call has made would stay until the engine looks for such circles.
+      const over = () => {
+        if (this.running?.write !== w) return;
+        mine();
+        this.running = null;
+        resolve(w.outcome!);
+      };
+      const ends = (how: Outcome) => {
+        if (this.running?.write !== w || w.outcome) return;
+        w.outcome = how;
+        afterAll(over);
+      };
+      // Not left to what `tx` does: that may be among what's gone.
+      const stop = (err: Error) => {
+        if (this.running?.write !== w) return;
+        w.outcome = { err };
+        tx.stop(err);
+        this.end(w, err);
+        laterMine(over);
+      };
+      this.running = { write: w, tx: { stop } };
       const before = native.context(w.context);
       later(() => {
+        if (w.outcome) return;
         try {
           hooks.check();
         } catch (err) {
-          return resolve({ err });
+          return ends({ err });
         }
-        tx.run(w.fn).then((value) => resolve({ value }), (err) => resolve({ err }));
+        tx.run(w.fn).then((value) => ends({ value }), (err) => ends({ err }));
       });
       native.context(before);
     });

@@ -11,9 +11,11 @@ export const inner = internalMutation({
   handler: async (ctx: any, { shared, by, then }) => {
     await ctx.db.patch(shared, { by });
     // More than the Blood server keeps to itself until the transaction is saved.
-    if (then === "writes much") for (let i = 0; i < 3; i++) await ctx.db.insert("counts", { n: -1, by: "x".repeat(400_000) });
+    if (then.startsWith("writes much")) for (let i = 0; i < 3; i++) await ctx.db.insert("counts", { n: -1, by: "x".repeat(400_000) });
     if (then === "reads") await ctx.db.query("counts").first();
     if (then === "asks") void ctx.db.query("counts").first().catch(() => {});
+    // Until the database has answered, and nobody here has asked for that.
+    if (then === "writes much and computes") for (const until = Date.now() + 25; Date.now() < until; );
     throw new Error("On purpose");
   },
 });
@@ -25,6 +27,14 @@ export const bump = mutation({
     await ctx.db.patch(id, { n: doc.n + 1 });
     await ctx.runMutation(counts.inner, rest).catch(() => {});
     return doc.n + 1;
+  },
+});
+/** Counts one up, and leaves something to be done that never ends. */
+export const leaves = mutation({
+  args: { id: v.id("counts") },
+  handler: async (ctx: any, { id }) => {
+    await ctx.db.patch(id, { n: (await ctx.db.get(id)).n + 1 });
+    void Promise.resolve().then(() => {}).then(() => { for (;;); });
   },
 });
 /** For good. */

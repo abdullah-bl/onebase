@@ -44,6 +44,7 @@ const CHECKS: Check[] = [
   { name: "undo", app: "kinds", db: "each", alone: true, env: { CALLS: "4000", DEPLOYS: "1" } },
   { name: "ranges", app: "ranges", db: "each", alone: true, env: { SEED: "3", WRITES: "60" } },
   { name: "twice", app: "twice", db: "each" },
+  { name: "pauses", app: "twice", db: "each", alone: true },
   { name: "deploy", app: "deploy/one", db: "shared", args: ["shared"] },
   { name: "stopping", app: "stopping" },
   { name: "stopping", app: "stopping", db: "each" },

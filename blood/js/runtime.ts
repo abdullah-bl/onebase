@@ -36,6 +36,7 @@ import { identifyFaster, query as queryThere, statementsTake, type Reading } fro
 import { beginTurn, clearTimeout, enqueue, here, later, resumes, runNext, sayWhen, setInterval, setTimeout, since, turn, whenFinished } from "./tasks";
 import { AbortController, type AbortSignal, Headers, ReadableStream, Request, Response } from "./web";
 import { act, HEAVY_MS, isHeavy, isQuick, tellLong, tellVariables, tookLong, turns } from "./workers";
+import { WRITER } from "./writes";
 
 // ---------- Messages ----------
 
@@ -257,6 +258,7 @@ function setLimits(limits: Limits) {
 }
 /** If it has a limit of its own, that goes for the rest of this turn. Returns how long the turn had left before, for native.patience(), or null. */
 function beginLimit(kind: "query" | "mutation"): number | null {
+  if (turn === WRITER) return null; // the function begins in another
   const own = options.reader ? null : options.limits[kind]; // the others have it from the start, or on the event loop much less
   return own === null ? null : native.patience(own);
 }
@@ -323,6 +325,8 @@ function endAll(scope: Scope, err: Error) {
 }
 
 hooks.seconds = () => (!ready ? 0 : scopes.getStore()?.id ? statementS : ownStatementS);
+// As `computes` in src/times.blood has it, for the first engine.
+hooks.turn = () => (options.limits.mutation === 0 ? 0 : Math.max(options.ms, options.limits.mutation ?? 0));
 hooks.saved = () => {
   const scope = scopes.getStore();
   if (scope) scope.saved = true;
@@ -689,6 +693,8 @@ async function boot(deployment: string | null, pushed?: Uint8Array) {
     database.rehearses = rehearses;
     // A mutation goes on in many turns here. Until it's being saved, each of them may be too long.
     resumes.call = (context) => {
+      // None of the app's code, and if it were stopped nothing would ever be saved again.
+      if (context === WRITER) return native.hurry(0, false), void native.patience(0);
       const scope = scopes.within(context);
       const may = !!scope?.again && !scope.over && database.writing((c) => scopes.within(c) === scope);
       native.hurry(may ? HURRY_MS : 0, may && database.others);

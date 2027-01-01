@@ -19,6 +19,8 @@ Steps 1 to 5 work: a real onebase app runs on [the new server](README.md). What 
    - An endless mutation [doesn't hold up other writes](README.md#mutations-that-take-long) any more. Nor does [an endless action or HTTP route](README.md#actions-that-take-long).
 3. **Do the rest of what onebase's engine does.** Done: scheduler, accounts, components, HTTP routes, variables, `fetch`, timers, checking documents when the schema changes, and `onebase deploy`. Comparisons with onebase decided when each was done, not its own test suite, which starts onebase from inside Bun.
    - The dashboard's logs and counts have queries too.
+   - Sign-ins from outside providers [are renewed](compare/signin.ts) before they run out, without anyone noticing, as in onebase since 0.4.2.
+   - *Open:* of a live query's result, onebase can send [only what changed](README.md#whats-missing). This server sends all of it.
 4. **Fix what the draft did badly.** Done: vector search on its own thread, its index loaded in the background and changed in place, and work turned away when memory runs low.
    - 80,000 and 120,000 busy connections on 512 MB [no longer end the server](limits/README.md#more-busy-connections-than-fit). It answers those there's room for and tells the others to try again.
    - Many large answers at once [don't end it any more](README.md#large-answers), however slowly they're read. Those there's no room for wait, and small requests go on.

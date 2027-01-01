@@ -15,7 +15,9 @@ for (const [name, file] of Object.entries(servers)) if (!existsSync(file)) throw
 
 type Check = { name: string; app?: string; args?: string[]; env?: Record<string, string>; /** On Postgres: a database for each server, or one for both. */ db?: "each" | "shared"; /** Without onebase beside it. */ alone?: true };
 const CHECKS: Check[] = [
-  // These two take the longest.
+  // These take the longest.
+  { name: "signin", app: "signin" },
+  { name: "signin", app: "signin", db: "each" },
   { name: "deploy", app: "deploy/one", args: ["waiting"] },
   { name: "postgres", app: "postgres", db: "each" },
   { name: "check", app: "onebase" },

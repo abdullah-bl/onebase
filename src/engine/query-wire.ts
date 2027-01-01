@@ -7,12 +7,15 @@ import type { LogLine } from "./calllog";
 import type { ReadSet } from "./database";
 import type { CallLimits } from "./limits";
 
+/** What a query fails with if its worker can't reach the Postgres database: then that isn't the query's answer. */
+export const DATABASE_AWAY = "The query's worker lost its connection to the database.";
+
 /** Main thread → query worker. */
 export type ToQueryThread =
   | {
       t: "init-query";
       source: CodeSource;
-      /** The SQLite file the server has open in WAL mode; the worker opens its own read-only connection. */
+      /** The SQLite file the server has open in WAL mode; the worker opens its own read-only connection. Or a Postgres database's URL. */
       path: string;
       /** For ctx.storage.getUrl(). */
       siteUrl: string;

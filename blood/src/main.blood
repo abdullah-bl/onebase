@@ -107,7 +107,7 @@ pub fn main() -> u8 {
             }
         }
         let deltas = env("ONEBASE_LIVE_DELTAS").lower()
-        let doors = onebase.server.Doors { rate, hops, fly: !env("FLY_APP_NAME").is_empty(), origins: onebase.origin.parse(env("ONEBASE_CORS")), dev: env("ONEBASE_DEV") == "1", deltas: !(deltas == "0" || deltas == "off" || deltas == "false" || deltas == "no") }
+        let doors = onebase.server.Doors { rate, hops, fly: !env("FLY_APP_NAME").is_empty(), origins: onebase.origin.parse(env("ONEBASE_CORS")), dev: env("ONEBASE_DEV") == "1", bun: !env("ONEBASE_BUN").is_empty(), deltas: !(deltas == "0" || deltas == "off" || deltas == "false" || deltas == "no") }
         let host = args.get(2) ?? "127.0.0.1"
         let address = match (try std.sys.SocketAddr.parse_ip(if host == "localhost" { "127.0.0.1" } else { host }, port.to_u16())) {
             .Ok(a) => a

@@ -1,0 +1,65 @@
+namespace onebase.heavy
+
+test "a query that takes long three times in a row goes, and one that does now and then doesn't" {
+    provide { std.sys.Host } {
+        let h = Heavy.new(true)?
+        for _ in 0..50 {
+            h.ran("now and then", 30)
+            h.ran("now and then", 0)
+        }
+        assert !h.goes("now and then", 1)
+        h.ran("always", 30)
+        h.ran("always", 30)
+        assert !h.goes("always", 1)
+        h.ran("always", 30)
+        assert h.goes("always", 1)
+        // It stays one, until there's other code.
+        h.ran("always", 0)
+        assert h.goes("always", 1)
+        h.forget()
+        assert !h.goes("always", 1)
+        // A little isn't long.
+        for _ in 0..9 { h.ran("short", 19) }
+        assert !h.goes("short", 1)
+    }
+}
+
+test "it comes back if it's no quicker there" {
+    provide { std.sys.Host } {
+        let h = Heavy.new(true)?
+        for path in ["reads", "computes"] { for _ in 0..3 { h.ran(path, 40) } }
+        // The first runs don't count.
+        for _ in 0..5 {
+            h.ran_there("reads", 500)
+            h.ran_there("computes", 500)
+        }
+        for _ in 0..7 {
+            h.ran_there("reads", 45)
+            h.ran_there("computes", 4)
+        }
+        assert !h.goes("reads", 1)
+        assert h.goes("computes", 1)
+        // For good, also if it takes long again.
+        for _ in 0..9 { h.ran("reads", 40) }
+        assert !h.goes("reads", 1)
+        assert !h.ran_out("reads", 5000, 1)
+        h.stays("computes")
+        assert !h.goes("computes", 1)
+    }
+}
+
+test "without Bun, all stay, and if it didn't start, for a minute" {
+    provide { std.sys.Host } {
+        let none = Heavy.new(false)?
+        for _ in 0..9 { none.ran("x", 900) }
+        assert !none.goes("x", 1)
+        assert !none.ran_out("x", 5000, 1)
+        let h = Heavy.new(true)?
+        assert h.ran_out("x", 5000, 1)
+        assert h.goes("x", 1)
+        h.is_away(1)
+        assert !h.goes("x", 59_000_000_000)
+        assert !h.ran_out("y", 5000, 59_000_000_000)
+        assert h.goes("x", 61_000_000_000)
+    }
+}

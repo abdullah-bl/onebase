@@ -1,4 +1,4 @@
-import { action, anyApi, httpAction, internalAction, internalMutation, mutation, query } from "onebase/server";
+import { action, anyApi, createFunctionHandle, httpAction, internalAction, internalMutation, mutation, query } from "onebase/server";
 import { OneBaseError, v } from "onebase/values";
 
 const { work } = anyApi as any;
@@ -56,6 +56,38 @@ export const endless = heavy((_, a) => {
 export const quits = heavy((_, a) => {
   if (a === "quit") process.exit(3);
 });
+
+// ---------- Queries ----------
+
+/** As `heavy`. `n` is another one each time, or the answer would be known. */
+const reads = (body: (ctx: any, a: any) => unknown) =>
+  query({ args: { a: v.optional(v.any()), n: v.optional(v.number()) }, handler: async (ctx: any, { a }: any) => ({ h: spin(), bun: inBun(), is: (await body(ctx, a)) as any }) });
+export const qValues = reads((_, a) => ({ a, odd: ODD.filter((x) => typeof x !== "bigint" && !(x instanceof ArrayBuffer)), types: say(ODD) }));
+export const qFails = reads((_, a) => {
+  if (a === "data") throw new OneBaseError({ code: 7, more: [1.5] });
+  if (a === "type") throw new TypeError("a plain one");
+  return Promise.reject(new Error("rejected"));
+});
+export const qDocs = reads(async (ctx, a) => {
+  const all = await ctx.db.query("docs").withIndex("by_key", (q: any) => q.eq("key", a)).collect(), page = await ctx.db.query("docs").paginate({ numItems: 1, cursor: null });
+  return [all.map((d: any) => [d.key, d.n, typeof d._id, (ctx.db.normalizeId("docs", d._id) === d._id)]), page.page.length, page.isDone, await ctx.db.query("docs").withIndex("by_key", (q: any) => q.gte("key", a)).order("desc").first().then((d: any) => d && d.key), await ctx.runQuery(work.sum, { key: a }), process.env.FROM_OUTSIDE ?? null];
+});
+export const qWho = reads(async (ctx) => { const who = await ctx.auth.getUserIdentity(); return who && [who.email, typeof who.subject]; });
+export const qWrites = reads((ctx) => ctx.db.insert("docs", { key: "no", n: 1 }));
+export const qWrong = query({ args: { a: v.string(), n: v.number() }, returns: v.number(), handler: async (_, { a }) => (a === "right" ? spin() : (String(spin()) as any)) });
+export const qHandle = reads(async (ctx) => ctx.runQuery(await createFunctionHandle(work.sum), { key: "one" }));
+export const qSays = reads((_, a) => void console.log("said", a));
+export const qEndless = reads((_, a) => {
+  while (a === "endless") spin();
+});
+/** Ends the process that Bun runs in, each time: process.exit() would only end its thread. */
+export const qQuits = reads((_, a) => {
+  if (a === "quit" && inBun()) process.kill(process.pid, "SIGKILL");
+});
+/** Too long for an engine without a compiler. */
+export const qLong = query({ args: { n: v.number() }, handler: async (_, { n }) => { let h = n; for (let i = 0; i < 250_000_000; i++) h = ((h * 33) ^ i) >>> 0; return { h, bun: inBun() }; } });
+/** Watched. */
+export const qLive = query({ args: { key: v.string() }, handler: async (ctx, { key }) => ({ h: spin(), sum: (await ctx.db.query("docs").withIndex("by_key", (q) => q.eq("key", key)).collect()).reduce((n, d: any) => n + d.n, 0) }) });
 
 export const light = action({ args: {}, handler: async (ctx) => [inBun(), await ctx.runQuery(work.sum, { key: "light" })] });
 export const refuses = internalMutation({ args: {}, handler: async () => { throw new OneBaseError("no"); } });

@@ -28,7 +28,7 @@ import type { Try } from "./writes";
 const now = Date.now;
 
 /** `kind`: "other", an HTTP route. */
-export type Scope = { id: number; name: string; kind: "query" | "mutation" | "action" | "other"; over: boolean; unlogged?: boolean; fn?: object };
+export type Scope = { id: number; name: string; kind: "query" | "mutation" | "action" | "other"; over: boolean; unlogged?: boolean; elsewhere?: boolean; fn?: object };
 export type Identity = UserIdentity | null;
 /** `asked`, `scope`: of the action that called it. */
 export type Call = { id: number; args: unknown; who: Identity; from?: any; asked?: Asked; scope?: Scope };
@@ -60,7 +60,7 @@ export type Host = {
   /** The rest of this turn may take as long as such a call. Returns how long it had left, or null if there's no limit of one's own. */
   beginLimit(kind: "query" | "mutation"): number | null;
   /** Whether the query that runs now won't run again if it takes too long. */
-  last(is: boolean): void;
+  last(is: number): void;
   /** With Postgres: a client begins to wait for a query, or no longer does. It isn't left to wait for long. */
   patient(scope: Scope, waits: boolean): void;
 };
@@ -713,7 +713,7 @@ class Query {
     for (const key of keys) (reads as any).keys.push(key);
     if (runs) {
       host.running.add(q);
-      if (!asked) host.last(!!last);
+      if (!asked) host.last(last ?? 0);
     } else {
       q.over = true;
       q.tx.end();

@@ -18,6 +18,7 @@ import { DEFAULT_MAX_BODY_BYTES, parseSize, serve as serveHttp } from "../../src
 import { TokenRejected } from "../../src/engine/jwt";
 import { formatMs, Runtime, type ProjectCode } from "../../src/engine/runtime";
 import type { UserIdentity } from "../../src/server";
+import { DATABASE_AWAY } from "../../src/engine/query-wire";
 import { VERSION } from "../../src/version";
 import { action, answer, type Answer, type Asking } from "./acts";
 import { AsyncLocalStorage } from "./async_hooks";
@@ -29,7 +30,7 @@ import * as notes from "./log";
 import { native } from "./native";
 import { basename, extname, join } from "./node/path";
 import { format } from "./node/util";
-import { heavyPool, tellBun } from "./heavy";
+import { heavyPool, queryInBun, tellBun } from "./heavy";
 import { hooks } from "./postgres";
 import { identifyFaster, query as queryThere, statementsTake, type Reading } from "./remote";
 import { beginTurn, clearTimeout, enqueue, here, later, resumes, runNext, sayWhen, setInterval, setTimeout, since, turn, whenFinished } from "./tasks";
@@ -53,9 +54,11 @@ type Message =
   | { boot: Options; deployment?: string | null; mb?: number; rehearses?: boolean; acts?: number }
   | Rehearsal
   | { drop: 1 }
-  /** `from`: "client" if it isn't there. `last`: nobody runs it again if it takes too long. */
+  /** `from`: "client" if it isn't there. `last`: nobody runs it again if it takes too long (1), or if it wants too much memory (2). */
   /** `who`: with Postgres it may be the token of a session. Then the answer may be `again`, for onebase's own code to find out who that is. */
-  | { id: number; query: string; as: FunctionType | null; args: unknown; who: Identity | string; from?: "http" | "subscription"; last?: 1 }
+  | { id: number; query: string; as: FunctionType | null; args: unknown; who: Identity | string; from?: "http" | "subscription"; last?: 1 | 2 }
+  /** A query that computes for long, for Bun: see heavy.ts. The answer says how long that took, or that it `cannot` run there now, or `never`. */
+  | { id: number; there: string; as: FunctionType | null; args: unknown; who: Identity | string; from?: "http" | "subscription" }
   /** To hear what queries it has run, or with a body, what others have: see log.ts. */
   | { log: 1 }
   | { id: number; call: string; kind: "mutation" | "action"; args: unknown; who: Identity; from: "client" | "http" }
@@ -109,8 +112,8 @@ const dev = startupEnv.ONEBASE_DEV === "1";
 // ---------- Calls under way, and their limits ----------
 
 /** Something a client waits for. `expired`: why it no longer does. `saved`: a Postgres database has what it wrote. `heard`: when that last answered. */
-/** `lost`, `job`: see `turns` in workers.ts. `fn`: an action or HTTP route that runs in the first engine. `again`: a mutation that can be put off, and what it takes to run it again. `tried`: one that ends, as was seen in another engine. */
-type Scope = { id: number; name: string; kind: FunctionType | "other"; over: boolean; expired?: Error; saved?: boolean; heard?: number; again?: Again; tried?: boolean; unlogged?: boolean; lost?: (err: Error) => void; job?: number; fn?: object };
+/** `lost`, `job`: see `turns` in workers.ts. `fn`: an action or HTTP route that runs in the first engine. `again`: a mutation that can be put off, and what it takes to run it again. `tried`: one that ends, as was seen in another engine. `elsewhere`: a query that runs once more, in Bun, if its time is up here. `worked`: how long it computed in earlier turns, in ms. */
+type Scope = { id: number; name: string; kind: FunctionType | "other"; over: boolean; expired?: Error; saved?: boolean; heard?: number; again?: Again; tried?: boolean; unlogged?: boolean; elsewhere?: boolean; worked?: number; lost?: (err: Error) => void; job?: number; fn?: object };
 const scopes = new AsyncLocalStorage<Scope>();
 
 function begin(id: number, name: string, kind: Scope["kind"]): Scope {
@@ -126,7 +129,7 @@ function done(scope: Scope, value: unknown, about: object = {}) {
   // Bytes go as they are, which only an HTTP answer's should.
   if (!("status" in about) && ArrayBuffer.isView(value)) value = { ...value };
   try {
-    emit({ id: scope.id, ...about }, value);
+    emit({ id: scope.id, ...about, ...tired(scope) }, value);
     scope.over = true;
   } catch (err) {
     failed(scope, err, about);
@@ -140,7 +143,12 @@ function failed(scope: Scope, err: unknown, about: object = {}) {
   // Not one that runs again in another engine: see `stopped`.
   if (!scope.unlogged) runtime.logFailure(scope.name, err);
   const { message, data } = runtime.toClientError(err, scope.name);
-  emit({ id: scope.id, ...about, failed: message, data });
+  emit({ id: scope.id, ...about, ...tired(scope), late: (scope.elsewhere && scope.unlogged) || undefined, failed: message, data });
+}
+/** With Postgres, where no engine waits for a query: how long it has computed, if that was long. See heavy.blood. */
+function tired(scope: Scope): object | undefined {
+  const ms = scope.kind === "query" && driver instanceof HostPostgres ? (scope.worked ?? 0) + native.worked() : 0;
+  return ms >= HEAVY_MS ? { worked: ms } : undefined;
 }
 
 /** A function that's running. This takes the place of onebase's Deadline, whose timer can't stop a loop: here the engine does. */
@@ -330,10 +338,11 @@ function logStray(err: unknown, context: unknown) {
   runtime.log.error(`${name ? `${name}: ` : ""}an error nobody handled (is an await missing?): ${err instanceof OnebaseError ? err.message : format(err)}`);
 }
 
-/** An action has computed for this long. It may have to run in another engine from now on. */
+/** A function has computed for this long. It may have to run elsewhere from now on. */
 function sayLong(scope: Scope | undefined, ms: number) {
   if (scope?.job) tellLong(scope.job, ms);
   else if (scope?.fn) tookLong(scope.fn, ms);
+  else if (scope?.kind === "query" && !scope.over) scope.worked = (scope.worked ?? 0) + native.worked();
 }
 
 /** Nothing is left to do in this turn: whatever hasn't ended waits for something outside. Returns whether that led to more. */
@@ -387,7 +396,8 @@ function stopped(why: number) {
   const err = why === 2 ? tooLong(name, kind) : new OnebaseError(`${name} ${over}, the limit for one call.`);
   if (rehearses) return rehearsed(scope, err.message);
   // On the event loop's engines a query gets little time, and then runs again in another.
-  if (scope?.kind === "query" && !final && driver instanceof HostDriver) scope.unlogged = true;
+  // And where it computes for too long, there may still be Bun.
+  if (scope?.kind === "query" && (driver instanceof HostDriver ? !final || (final === 2 && why === 2) : scope.elsewhere && why === 2)) scope.unlogged = true;
   for (const r of mine) {
     if (r.kind === "mutation") slow.add(r.name);
     running.delete(r);
@@ -734,12 +744,8 @@ async function boot(deployment: string | null, pushed?: Uint8Array) {
   (runtime as any).poolFor = (fn: object) => {
     const scope = scopes.getStore();
     if (isHeavy(fn) && !options.reader && startupEnv.ONEBASE_BUN) {
-      const other = runtime.actionPool, size = Math.min(options.cores, MOST_WORKERS);
-      const code = async (id: string) => {
-        if (!runtime.deployment) return native.decode(native.readFile(startupEnv.ONEBASE_APP!) as any);
-        return (await driver.read((tx) => tx.get("SELECT code FROM _deployments WHERE id = ?", [id])))!.code as string;
-      };
-      const bun = other && heavyPool(other, () => ({ command: startupEnv.ONEBASE_BUN!, id: runtime.deployment?.id ?? "app", size, log: runtime.log, functions: () => runtime.functions.keys(), code, other }));
+      const other = runtime.actionPool;
+      const bun = other && heavyPool(runtime.codeGeneration, () => ({ ...bunFor(), other }));
       if (bun) return bun;
     }
     if (!isQuick(fn) || !scope) return runtime.actionPool;
@@ -1119,8 +1125,53 @@ function writeThere(name: string, id: number, args: unknown, who: Identity, sour
   return true;
 }
 
+/** How Bun gets this app's code. */
+function bunFor() {
+  const code = async (id: string) => {
+    if (!runtime.deployment) return native.decode(native.readFile(startupEnv.ONEBASE_APP!) as any);
+    return (await driver.read((tx) => tx.get("SELECT code FROM _deployments WHERE id = ?", [id])))!.code as string;
+  };
+  return { command: startupEnv.ONEBASE_BUN!, id: runtime.deployment?.id ?? "app", size: Math.min(options.cores, MOST_WORKERS), log: runtime.log, functions: () => runtime.functions.keys(), code };
+}
+
+/** Has Bun run a query: onebase's own code, on a connection of its own. */
+async function thereIn(m: Extract<Message, { there: string }>, scope: Scope) {
+  const not = (why: "cannot" | "never") => {
+    scope.over = true;
+    emit({ id: m.id, there: why });
+  };
+  const readSet: ReadSet = { ids: new Set(), ranges: [] };
+  let name = m.there, answered: { ms: number } | null = null;
+  const start = native.now(), lines: any[] = [];
+  const noted = (ok: boolean, expectedMs?: number, err?: Error) => {
+    const log = runtime.calls as any, source = m.from ?? "client", ms = native.now() - start;
+    log.add({ id: log.nextId++, at: Date.now() - Math.round(ms), name, type: "query", source, ms, ok, error: err?.message, reason: ok ? undefined : reasonOf(err, name, source), lines }, false, expectedMs);
+  };
+  try {
+    const identity = typeof m.who === "string" ? await runtime.identify(m.who) : m.who;
+    const found = runtime.resolve(m.there, m.as, false);
+    name = found.name;
+    const outcome = await queryInBun(runtime.codeGeneration, () => ({ ...bunFor(), path: options.path, siteUrl: () => runtime.siteUrl, callLimits: runtime.callLimits }), { name, args: m.args, identity }, LIMIT_MS.query);
+    if (typeof outcome === "string") return not(outcome);
+    lines.push(...outcome.lines);
+    answered = { ms: Math.ceil(native.now() - start) };
+    Object.assign(readSet, outcome.readSet);
+    // The engines here say what it means if the database is away.
+    if (!outcome.ok && outcome.error.message === DATABASE_AWAY) return not("cannot");
+    if (!outcome.ok) throw outcome.error;
+    noted(true, found.fn.expectedMs);
+    scope.over = true;
+    native.emit(JSON.stringify({ id: m.id, there: answered.ms, reads: readKeys(readSet) }), native.encode(outcome.json));
+  } catch (err) {
+    // The session is over, or the database is away: whoever asks the usual way finds that out, too.
+    if (!answered && typeof m.who === "string") return (scope.over = true), emit({ id: m.id, again: 1 });
+    noted(false, undefined, err as Error);
+    failed(scope, err, { there: answered?.ms ?? 0, reads: readKeys(readSet) });
+  }
+}
+
 /** The query that runs now won't run again: see `last` in Message. */
-let final = false;
+let final = 0;
 
 /** With a Postgres database, engines tell of the queries they've run by themselves, this often. */
 const LOG_MS = 250;
@@ -1134,13 +1185,14 @@ function tellNotes() {
 function step(m: Message, body?: Uint8Array<ArrayBuffer>) {
   beginTurn(undefined);
   if ("query" in m) {
-    final = !!m.last;
+    final = m.last ?? 0;
     // null, from /api/run: whatever it is. It gets here only if it isn't a mutation or an action.
     if (!short && (m.as === "query" || m.as === null) && driver instanceof HostPostgres && queryThere(m.query, m)) return;
     if (short) find(m.query, "query"); // the engine takes the next one
     // Who that is comes first, also for what isn't called right.
     if (typeof m.who === "string") return emit({ id: m.id, again: 1 });
     const scope = begin(m.id, m.query, "query");
+    scope.elsewhere = m.last === 2;
     const readSet: ReadSet = { ids: new Set(), ranges: [] };
     try {
       const { name, fn, mount } = runtime.resolve(m.query, m.as, false);
@@ -1157,6 +1209,8 @@ function step(m: Message, body?: Uint8Array<ArrayBuffer>) {
     } catch (err) {
       failed(scope, err, { reads: [] });
     }
+  } else if ("there" in m) {
+    void thereIn(m, begin(m.id, m.there, "query"));
   } else if ("call" in m) {
     if (m.kind === "mutation" && slow.size && slow.has(m.call)) return runLater({ id: m.id, name: m.call, args: m.args, who: m.who, source: m.from });
     if (m.kind === "mutation" && short) find(m.call, "mutation"); // the engine takes the next one

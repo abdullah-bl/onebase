@@ -127,6 +127,16 @@ if (!postgres) {
 }
 
 /** Under `onebase dev` the folder counts, not what was pushed. */
+if (!postgres) {
+  // A new server: no app yet, and no folder for the data either.
+  const there = join(work, "new/data"), proc = Bun.spawn([join(bin, "onebase"), "serve", "--blood", "--port", String(port), "--data", there], { cwd: join(work, "empty"), env, stdout: "ignore", stderr: "ignore" });
+  process.once("exit", () => proc.kill());
+  for (const until = Date.now() + 10_000; Date.now() < until && proc.exitCode === null && !(await fetch(`${url}/api/health`).then((r) => r.ok, () => false)); ) await Bun.sleep(10);
+  same("a new server makes its data folder", [proc.exitCode, existsSync(join(there, "db.sqlite"))], [null, true]);
+  proc.kill();
+  await proc.exited;
+}
+
 const dev = Bun.spawn([join(bin, "onebase"), "dev", "--blood", "--port", String(port), "--data", data, ...(postgres ? ["--db", postgres] : [])], { cwd: app, env, stdout: "pipe", stderr: "inherit" });
 process.once("exit", () => dev.kill());
 const said = new Response(dev.stdout).text();

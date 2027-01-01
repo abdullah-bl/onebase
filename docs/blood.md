@@ -37,7 +37,7 @@ It began as an experiment. Now it runs real onebase apps without changing them.
 | Dec 29 | Every change is built and compared with today's server, on Intel and on ARM |
 | Dec 30 | Programs to download, with each onebase release. The move to Blood 0.0.28 |
 | Dec 31 | Live queries that read a range run again only if something in it changes |
-| Jan 1, 2027 | `Temporal`, written in Blood. Sign-ins from outside providers are renewed before they run out. Live queries send only what changed in a large result. On Postgres, mutations that first look up who calls, or another document, are more than twice as fast as before, and those that compute what they search for 1.7 times. Going through a list and searching by a key made from each is twice as fast as before, and about 1.5 times if that key is a hash. "Find or add" for each of a list is three times as fast as before, and level with today's server. Actions that compute a lot are about as fast as in today's server |
+| Jan 1, 2027 | `Temporal`, written in Blood. Sign-ins from outside providers are renewed before they run out. Live queries send only what changed in a large result. On Postgres, mutations that first look up who calls, or another document, are more than twice as fast as before, and those that compute what they search for 1.7 times. Going through a list and searching by a key made from each is twice as fast as before, and about 1.5 times if that key is a hash. "Find or add" for each of a list is three times as fast as before, and level with today's server. Actions and queries that compute a lot are about as fast as in today's server |
 
 ### What works
 
@@ -101,10 +101,10 @@ Measured on December 31, 2026, on an ARM machine (NVIDIA DGX Spark): 120 clients
 
 ## What it's worse at
 
-Your functions run in an engine **without a compiler**, except for actions that compute a lot.
+Your functions run in an engine **without a compiler**, except for actions and queries that compute a lot.
 
-- **Queries and mutations that compute a lot** are slower: 2 to 6 times if they work with objects and text, 10 to 40 times if they only calculate. An app with many of them is better off with today's server.
-- **Actions that compute a lot** are only fast with `onebase serve --blood`. They run in a second process then, in Bun, at about the speed of today's server. It starts when it's needed, takes about 120 MB, and stops after 30 seconds without work. Set `ONEBASE_HEAVY=off` if your server doesn't have that much memory. The same goes for HTTP routes.
+- **Mutations that compute a lot** are slower: 2 to 6 times if they work with objects and text, 10 to 40 times if they only calculate. An app with many of them is better off with today's server.
+- **Actions and queries that compute a lot** are only fast with `onebase serve --blood`. They run in a second process then, in Bun, at about the speed of today's server. It starts when it's needed, takes about 120 MB, and stops after 30 seconds without work. Set `ONEBASE_HEAVY=off` if your server doesn't have that much memory. The same goes for HTTP routes.
 - **A single client writing to Postgres** waits a little longer than with today's server: about 2.0 ms instead of 1.8 for an insert.
 - **MySQL, libSQL and Turso** stay with today's server.
 - **Up to onebase 0.4.2, don't run it beside another server on one Postgres database.** When both change the same document, a mutation that catches an error of another one can be saved twice, and live queries can show an old result. That's fixed in 0.4.3.

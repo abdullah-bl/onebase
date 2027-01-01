@@ -1067,7 +1067,7 @@ const lostConnections = new WeakSet<object>();
  * a function may throw one that looks the same, about another database. The write may have been saved all the same.
  */
 export const connectionLost = (err: unknown) => typeof err === "object" && err !== null && lostConnections.has(err);
-const pgCutOff = (err: any) => /^(57P|08)/.test(err?.errno) || /^ERR_POSTGRES_CONNECTION_/.test(err?.code);
+export const pgCutOff = (err: any) => /^(57P|08)/.test(err?.errno) || /^ERR_POSTGRES_CONNECTION_/.test(err?.code);
 /** For an error that is the driver's own. */
 function noteLost(err: any, lost = pgCutOff(err)) {
   if (lost && typeof err === "object" && err !== null) lostConnections.add(err);

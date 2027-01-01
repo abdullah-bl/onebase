@@ -42,6 +42,8 @@ pub shareable extern service Js {
     fn thrown(e: Engine, mut len: u64) -> Option<Text> = "ob_js_thrown";
     fn due(e: Engine) -> i64 = "ob_js_due";
     fn memory(e: Engine) -> u64 = "ob_js_memory";
+    /// How long the last turn took, in ms, if the script itself had a lot to do in it, or else 0.
+    fn worked(e: Engine) -> u64 = "ob_js_worked";
     /// Which indexes live queries have read a part of: see live.blood.
     fn asks(indexes: u64) = "ob_js_asks";
     fn give_back() = "ob_give_back";

@@ -1,9 +1,12 @@
-// Actions that compute for long run in Bun, in a process of its own (src/engine/action-host.ts): QuickJS has no compiler. It's started when
-// the first is needed, and stopped once none has come for a while. The action pool has the same Worker for both, and neither the action nor
-// whoever called it can tell. `onebase serve --blood` says how to start it. Without that, they run here, in an engine of their own.
+// Actions and queries that compute for long run in Bun, in a process of its own (src/engine/action-host.ts): QuickJS has no compiler. It's
+// started when the first is needed, and stopped once none has come for a while. onebase's pools have the same Worker for both, and neither
+// the function nor whoever called it can tell. `onebase serve --blood` says how to start it. Without that, they run here, in an engine of
+// their own. What an action asks of ctx comes back here. A query reads from the database itself, as on onebase's query workers.
 
 import { ActionPool } from "../../src/engine/action-pool";
 import { pack, unpack } from "../../src/engine/action-codec";
+import type { CallLimits } from "../../src/engine/limits";
+import { type QueryCall, type QueryOutcome, QueryPool } from "../../src/engine/query-pool";
 import type { Logger } from "../../src/engine/runtime";
 import { native } from "./native";
 import { env } from "./shims";
@@ -31,6 +34,8 @@ function held(v: unknown, found: Blob[] = [], depth = 0): Blob[] {
 }
 
 const workers = new Map<number, BunWorker>();
+/** How often that process has ended by itself. */
+let deaths = 0;
 /** `runs`: where the process that runs now is heard, by the number of listen(). 0: there's none. */
 let command = "", runs = 0, count = 0;
 /** The app's code, as text. */
@@ -40,6 +45,7 @@ function start(): boolean {
   const id = listen((status, line) => {
     if (status) return workers.get(parseInt(line))?.hear(unpack(line.slice(line.indexOf(" ") + 1), blobs as any));
     over();
+    deaths++;
     for (const w of [...workers.values()]) w.gone();
   });
   runs = id;
@@ -54,7 +60,9 @@ function over() {
 }
 const say = (id: number, m: unknown) => void native.helper(1, 0, `${id} ${pack(m, blobs as any)}`);
 
-/** What the action pool uses of Bun's Worker. */
+const isInit = (m: { t: string }) => m.t === "init" || m.t === "init-query";
+
+/** What onebase's pools use of Bun's Worker. */
 export class BunWorker {
   onmessage: ((event: any) => void) | null = null;
   onerror: ((event: any) => void) | null = null;
@@ -82,16 +90,16 @@ export class BunWorker {
   }
   postMessage(m: any) {
     if (m.fn) m = { ...m, fn: undefined, gone: undefined };
-    const wait = m.t === "init" || m.body instanceof ReadableStream || held(m).length > 0;
+    const wait = isInit(m) || m.body instanceof ReadableStream || held(m).length > 0;
     if (!wait && !this.before) return this.pass(m);
     const mine: Promise<void> = (this.before ?? Promise.resolve()).then(async () => {
       try {
-        if (m.t === "init") m = { t: "init", source: { bundle: await codeOf(m.source.id), id: m.source.id } };
+        if (isInit(m)) m = { ...m, source: { bundle: await codeOf(m.source.id), id: m.source.id } };
         if (m.body instanceof ReadableStream) m = { ...m, body: await new Response(m.body).arrayBuffer() };
         for (const b of held(m)) read.set(b, new Uint8Array(await b.arrayBuffer()));
         this.pass(m);
       } catch (err) {
-        if (m.t === "init") this.onmessage?.({ data: { t: "failed", error: (err as Error).message } });
+        if (isInit(m)) this.onmessage?.({ data: { t: "failed", error: (err as Error).message } });
         else if (m.job) this.onmessage?.({ data: { t: "done", job: m.job, ok: false, error: { kind: "error", message: (err as Error).message } } });
       }
       if (this.before === mine) this.before = null;
@@ -119,22 +127,25 @@ export function tellBun(now: Record<string, string | null>) {
   if (runs) say(0, { t: "env", now });
 }
 
-type How = { command: string; id: string; size: number; log: Logger; functions: () => Iterable<string>; code: (id: string) => Promise<string>; /** Where they run if Bun can't. */ other: ActionPool };
-/** `of`: the app's code that `pool` is for. `until`: when Bun may be tried again. */
-let pool: ActionPool | null = null, of: unknown, until = 0, warned = false;
+type Bun = { command: string; id: string; size: number; log: Logger; functions: () => Iterable<string>; code: (id: string) => Promise<string> };
+type How = Bun & { /** Where they run if Bun can't. */ other: ActionPool };
+/** `path`: of the database. */
+type HowToRead = Bun & { path: string; siteUrl: () => string; callLimits: CallLimits };
+/** `of`: the app's code that `pool` and `queries` are for. `until`: when Bun may be tried again. */
+let pool: ActionPool | null = null, queries: QueryPool | null = null, asked = 0, of = -1, until = 0, warned = false, log: Logger;
 /** When the last one came, and whether a timer looks at that. */
 let used = 0, looks = false;
 
-/** Where the heavy ones of `generation` run, an app's code: `how` says with what. null: there's no Bun here, or it didn't work. */
-export function heavyPool(generation: unknown, how: () => How): ActionPool | null {
+/** Whether Bun can take one of `generation`, an app's code. */
+function ready(generation: number): boolean {
   if (of !== generation) {
     pool?.retire();
-    pool = null;
+    queries?.stop();
+    pool = queries = null;
     (of = generation), (until = 0), (warned = false);
   }
   used = native.now();
-  if (used < until) return null;
-  pool ??= make(how());
+  if (used < until) return false;
   if (!looks) {
     looks = true;
     const context = native.context();
@@ -142,20 +153,60 @@ export function heavyPool(generation: unknown, how: () => How): ActionPool | nul
     setTimeout(rest, IDLE_MS);
     native.context(context);
   }
-  return pool;
+  return true;
+}
+function failed() {
+  until = native.now() + AGAIN_MS;
+  if (!warned) log.warn("Bun couldn't run the app, so functions that compute for long stay in this server for now.");
+  warned = true;
+}
+
+/** Where the heavy actions of `generation` run: `how` says with what. null: it didn't work lately. */
+export const heavyPool = (generation: number, how: () => How): ActionPool | null => (ready(generation) ? (pool ??= make(how())) : null);
+
+/** The latest of `deaths` that a query was there for, when that was, and whether another was shortly before it. */
+let seen = 0, died = -Infinity, often = false;
+/** Asked by each query that ran in a process that ended by itself. */
+function diesOften(): boolean {
+  if (seen === deaths) return often;
+  const now = native.now();
+  (often = now - died < AGAIN_MS), (seen = deaths), (died = now);
+  return often;
+}
+/** Runs a query there. "cannot": it didn't work, and this server has to do it. "never": this query won't ever. */
+export async function queryInBun(generation: number, how: () => HowToRead, call: QueryCall, limitMs: number): Promise<Exclude<QueryOutcome, { mainThread: string }> | "cannot" | "never"> {
+  if (!ready(generation)) return "cannot";
+  if (!queries) {
+    const { command: c, code, id, ...rest } = how();
+    (command = c), (codeOf = code), (log = rest.log);
+    // What goes wrong is said here, or is the query's answer.
+    queries = new QueryPool({ ...rest, entry: BUN, source: { bundle: "", id }, slowMs: 0, log: { ...log, warn: () => {}, error: () => {} } });
+  }
+  const at = queries, before = deaths;
+  asked++;
+  const outcome = await at.run(call, limitMs).finally(() => void asked--);
+  const broken = (at as unknown as { broken: string | null }).broken !== null;
+  if (!("mainThread" in outcome) && (outcome.ok || deaths === before)) return outcome;
+  if (!broken && "mainThread" in outcome) return "never";
+  // A query changes nothing, so it can run again: in another process, unless the one before ended like this a moment ago, too. Then it may
+  // be this query that ends them, or there's too little memory for them.
+  if (!broken && !diesOften()) return queryInBun(generation, how, call, limitMs);
+  if (queries === at) {
+    queries = null;
+    at.stop();
+    failed();
+  }
+  return "cannot";
 }
 function make(how: How): ActionPool {
-  command = how.command;
-  codeOf = how.code;
+  (command = how.command), (codeOf = how.code), (log = how.log);
   const bun: any = new ActionPool({ size: how.size, entry: BUN, source: { bundle: "", id: how.id }, log: { ...how.log, warn: () => {} }, functions: how.functions });
   const acquire = bun.acquire.bind(bun), others = new WeakSet<object>(), other = how.other as any;
   // If it doesn't start, or can't run the app, an engine of this server's does.
   bun.acquire = async () => {
     const thread = await acquire();
     if (thread) return thread;
-    if (pool === bun) (pool = null), (until = native.now() + AGAIN_MS);
-    if (!warned) how.log.warn("Bun couldn't run the app's actions, so those that compute for long stay in this server for now.");
-    warned = true;
+    if (pool === bun) (pool = null), failed();
     const here = await other.acquire();
     if (here) others.add(here);
     return here;
@@ -168,11 +219,12 @@ function make(how: How): ActionPool {
 }
 /** Gives the memory back. */
 function rest() {
-  const left = pool?.running ? IDLE_MS : used + IDLE_MS - native.now();
+  const left = pool?.running || asked ? IDLE_MS : used + IDLE_MS - native.now();
   if (left > 0) return void setTimeout(rest, left);
   looks = false;
   pool?.retire();
-  pool = null;
+  queries?.stop();
+  pool = queries = null;
   if (!runs) return;
   over();
   native.helper(2);

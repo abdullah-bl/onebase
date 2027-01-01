@@ -9,6 +9,8 @@ pub struct Asked {
     /// Which code and variables it should see: another number, another engine.
     pub version: u64
     pub deployment: Option<str>
+    /// If its time is up, it's tried in Bun.
+    pub again: onebase.app.Again
 }
 
 pub struct Found {
@@ -36,7 +38,7 @@ pub fn work(asked: std.sync.Channel<Asked>, found: std.sync.Channel<Found>, path
         }
         if engine is .None { engine = onebase.app.another(path, plan, plan.limits.memory, next.deployment) }
         let from = std.sys.Clock.now()
-        let answer = if engine is .Some(js) { onebase.app.run(js, next.number, next.ask, onebase.times.computes(plan.times.query, plan.limits.ms), true) }
+        let answer = if engine is .Some(js) { onebase.app.run(js, next.number, next.ask, onebase.times.computes(plan.times.query, plan.limits.ms), next.again) }
             else { onebase.app.Answer { tail: onebase.app.failure("Server Error", .None), reads: [] } }
         let _ = found.try_send(Found { number: next.number, answer: move answer, ns: std.sys.Clock.now() - from })
         onebase.engine.Js.wake_loop()

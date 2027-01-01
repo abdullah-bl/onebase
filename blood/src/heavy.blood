@@ -1,0 +1,107 @@
+/// Queries that compute for long. QuickJS has no compiler, so `onebase serve --blood` has them run in Bun: see heavy.ts. Here it's found
+/// out which ones those are, and whether that was right: a query that mostly reads is quicker in this server.
+namespace onebase.heavy
+
+/// What's known of one function.
+@derive(Copy)
+priv struct Known {
+    /// How much it looks like one that always computes for long, in halves.
+    long: u64 = 0
+    /// How long it takes here and there, in ms: an average, in which the latest run counts a quarter.
+    here_ms: u64 = 0
+    there_ms: u64 = 0
+    /// How often it has run there.
+    there: u64 = 0
+    place: Place = .Here
+}
+
+/// `Here`: until it has taken long often enough. `Stays`: for good.
+@derive(Copy, Eq)
+priv enum Place { Here, There, Stays }
+
+pub struct Heavy {
+    priv known: std.SecureMap<str, Known>
+    /// Whether there's a Bun at all, and from when on it may be tried again if it didn't start.
+    priv there: bool
+    priv again_ns: u64 = 0
+}
+
+/// A run that takes at least so many ms is a long one.
+const LONG_MS: u64 = 20
+/// Each long run counts two, and every run takes one away. So it's a query that takes long three times in a row, and never one that
+/// had to wait for a core now and then. As isHeavy() in workers.ts has it for actions.
+const ENOUGH: u64 = 4
+/// A new process is slow at first. Whether it was worth it is decided by the runs from here on,
+const WARM: u64 = 5
+/// when there have been so many.
+const SURE: u64 = 12
+/// If it didn't start, or couldn't run the app, it's tried again after this long.
+const AGAIN_NS: u64 = 60_000_000_000
+
+pub fn Heavy.new(there: bool) -> Heavy needs { std.sys.Random } fails { std.sys.IoError } { Heavy { known: std.SecureMap.new()?, there } }
+
+/// Whether the next run of this function belongs there.
+pub fn Heavy.goes(h: Heavy, path: str, now: u64) -> bool {
+    if h.known.is_empty() || now < h.again_ns { return false }
+    let k: Option<Known> = h.known.get_cloned_str(path)
+    if k is .Some(k) { k.place is .There } else { false }
+}
+
+/// It has run here. `worked_ms`: how long, if the function itself had a lot to do, or else 0: see ob_js_worked() in quickjs.c.
+pub fn Heavy.ran(mut h: Heavy, path: str, worked_ms: u64) {
+    if !h.there || (worked_ms < LONG_MS && h.known.is_empty()) { return }
+    let found: Option<Known> = h.known.get_cloned_str(path)
+    let k = found ?? Known {}
+    if !(k.place is .Here) { return }
+    if worked_ms >= LONG_MS {
+        k.long += 2
+        k.here_ms = average(k.here_ms, worked_ms)
+        if k.long >= ENOUGH { k.place = .There }
+    }
+    if k.long > 0 { k.long -= 1 }
+    if k.long == 0 && found is .None { return }
+    let _ = h.known.put(path.clone(), k)
+}
+
+/// Whether it may be tried there.
+pub fn Heavy.can(h: Heavy, path: str, now: u64) -> bool {
+    if !h.there || now < h.again_ns { return false }
+    let k: Option<Known> = h.known.get_cloned_str(path)
+    if k is .Some(k) { !(k.place is .Stays) } else { true }
+}
+
+/// It was stopped here because its time was up. There it may get to its end. Returns whether it can go there now.
+pub fn Heavy.ran_out(mut h: Heavy, path: str, ms: u64, now: u64) -> bool {
+    if !h.can(path, now) { return false }
+    let found: Option<Known> = h.known.get_cloned_str(path)
+    let k = found ?? Known {}
+    k.place = .There
+    k.here_ms = std.num.max(k.here_ms, ms)
+    let _ = h.known.put(path.clone(), k)
+    true
+}
+
+/// It has run there, for so long.
+pub fn Heavy.ran_there(mut h: Heavy, path: str, ms: u64) {
+    let found: Option<Known> = h.known.get_cloned_str(path)
+    let .Some(k) = found else { return }
+    if k.there >= SURE { return }
+    k.there += 1
+    if k.there > WARM { k.there_ms = average(k.there_ms, ms) }
+    if k.there == SURE && k.there_ms >= k.here_ms { k.place = .Stays }
+    let _ = h.known.put(path.clone(), k)
+}
+
+/// It can't run there, whatever the reason.
+pub fn Heavy.stays(mut h: Heavy, path: str) { let _ = h.known.put(path.clone(), Known { place: .Stays }) }
+
+/// Nothing can, for now.
+pub fn Heavy.is_away(mut h: Heavy, now: u64) { h.again_ns = now + AGAIN_NS }
+
+/// There's other code.
+pub fn Heavy.forget(mut h: Heavy) {
+    h.known.clear()
+    h.again_ns = 0
+}
+
+priv fn average(before: u64, ms: u64) -> u64 { if before == 0 { ms } else { (before * 3 + ms) / 4 } }

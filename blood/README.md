@@ -354,7 +354,7 @@ Reads and SQLite are as fast as before. What does it:
 
 - **What the group needs is asked for at once** (`js/held.ts`): the documents of all waiting mutations, by the ids in their arguments, in one trip to the database. What they write is kept here until the end, and sent together.
 - **The engine runs a mutation in C, but only as a try** (`attempt` in `engines/call.c`). It reads what's here already and what those before it wrote. If it needs anything else, takes longer than 20 ms or does anything unusual, that was all for nothing: it has changed nothing, and runs again by onebase's own code, in its place in the queue.
-- **Searches are asked for early too** (`js/searches.ts`): each mutation's, going by what it searched for the last time with such arguments. When one of the group writes a document that belongs in another's result, the result is put right here (`js/windows.ts`). Where the database's order isn't certain, as with texts, it's asked again.
+- **Searches are asked for early too** (`js/searches.ts`): each mutation's, going by what it asked for the last times, and [where the values came from](#values-that-a-mutation-finds-out-first). When one of the group writes a document that belongs in another's result, the result is put right here (`js/windows.ts`). Where the database's order isn't certain, as with texts, it's asked again.
 
 **Searches within bounds** (`gt`, `gte`, `lt`, `lte`) are asked for early like the others since January 1, 2027. Before, a mutation with one always ran by onebase's own code. Whether a document that was just written is within the bounds is decided here for numbers, creation times, and values of different kinds. For two texts only the database knows. If the write changed neither a field of the search nor one it's sorted by, the result stays as it was. Mutations a second that search for one value, then from there on, and change a document, with two cores, the median of three rounds by turns:
 
@@ -364,7 +364,34 @@ Reads and SQLite are as fast as before. What does it:
 | 8 | 1,187 | 933 | 1,361 |
 | 64 | 3,994 | 1,964 | 4,023 |
 
-It helps if the bounds come from the arguments or are always the same. One that's made from the time, or from a document that was just read, is another every time, and then the search can't be known early.
+#### Values that a mutation finds out first
+
+Most mutations don't ask only with what they were called with. They look up who calls and then what's theirs, or a task and then its project, or what happened in the last minute. Each of these always ran by onebase's own code, at about half of onebase's speed. Since January 1, 2027, `js/searches.ts` remembers where a value came from:
+
+- the arguments, or anything that's known of who calls, as `tokenIdentifier`;
+- a field of a document that was read before, or its id;
+- the time, as "a minute ago";
+- a text made of these, as `` `${user}|${task}` ``.
+
+What depends on a document is asked for in a second trip, or a third, for all waiting mutations together. A bound made from the time has moved on by a few ms when the mutation runs. So a little more is asked for, and a wider result answers a narrower search (`first` in `js/windows.ts`). Only where values come from is remembered, never an answer: a wrong guess costs some time, and nothing else.
+
+Mutations a second from 64 clients that read this and change one document, with two cores, and how long one client alone waits, in ms. Medians of three rounds by turns:
+
+| | 64 clients: onebase 0.4.4 | Blood before | Blood | One client: onebase 0.4.4 | Blood before | Blood |
+|---|---|---|---|---|---|---|
+| Who calls, and something of theirs | 4,075 | 1,770 | **6,065** | 2.46 | 3.17 | 2.57 |
+| A document, and the one it belongs to | 5,664 | 3,010 | **9,891** | 2.35 | 2.81 | 2.48 |
+| A document, and the next one after it | 4,879 | 2,366 | **5,833** | 2.12 | 3.10 | 2.86 |
+| A user by name, then what's theirs | 3,777 | 2,055 | **4,629** | 2.40 | 3.15 | 2.70 |
+| What happened in the last minute | 3,791 | 1,914 | **5,205** | 2.24 | 2.88 | 2.91 |
+| What's due by now | 4,147 | 2,228 | **6,083** | 2.11 | 2.85 | 2.61 |
+| By a key made of a text and an id | 3,696 | 1,747 | **5,217** | 2.22 | 2.73 | 2.34 |
+
+With eight clients it's 1.03 to 1.4 times as many as in onebase, but for the user by name, where it's 0.94. What one client waits varies by about 0.3 ms between runs.
+
+**What nobody can know early is still slower.** If a mutation computes what it asks for, as a hash, or goes through a list and asks for something with each, it runs by onebase's own code. One that searches by a key it computed is done about 2,500 times a second by 64 clients, as before, and 4,400 times in onebase.
+
+#### One client alone
 
 **Few clients gain nothing.** With up to about ten at once both servers are level, from 40 on this one is ahead. One client on its own still waits longer than with onebase, by about 0.25 ms. In ms, with two cores and with one, on January 1, 2027:
 
@@ -624,7 +651,7 @@ Each of these makes the same calls to onebase and to this server and compares ev
 - [`compare/actions.ts`](compare/actions.ts), 159 answers: actions and HTTP routes, every kind of value they can get and give, URLs and headers, what they call, their errors and what they log. Once on threads of their own and once in the first engine, and on SQLite and Postgres. In the first engine a function, a symbol or an object of the app's own class may pass between functions, which threads refuse: those nine cases are left out there. Then endless and greedy ones next to other calls, also one that used to be quick and one that calls something endless. After 60,000 short ones memory is where it was. On SQLite also mutations side by side, one of which goes over a limit, and `kill -9` in the middle of many.
 - [`compare/bodies.ts`](compare/bodies.ts), 81 answers: large bodies for an app's own routes, with and without a length, read whole, bit by bit, halfway or not at all, sent back while they arrive, and clients that leave. Then memory, and how long others wait.
 - [`compare/platform.ts`](compare/platform.ts), 91 answers: scheduler, crons, HTTP routes, variables, `fetch`, timers, components, accounts over HTTP and sockets, files, `kill -9`, and a new schema.
-- [`compare/groups.ts`](compare/groups.ts): 28 kinds of mutations that search and change the same documents, also within bounds and right at them, called in bursts, against the same calls one by one on onebase. Every answer, the live queries and all tables have to be the same. Then two servers on one database, also onebase and Blood: no task taken twice, no number counted twice. On SQLite and Postgres.
+- [`compare/groups.ts`](compare/groups.ts): 40 kinds of mutations that search and change the same documents, also within bounds and right at them, by the time, and by what another document says, called in bursts, against the same calls one by one on onebase. Every answer, the live queries and all tables have to be the same. Then two servers on one database, also onebase and Blood: no task taken twice, no number counted twice. On SQLite and Postgres.
 - [`compare/ranges.ts`](compare/ranges.ts): live queries that read a part of an index, which only run again if something is written there. 120 made-up ones at a time are followed while documents of every kind come, go and move, and after each write all are asked again and compared. In more than 50,000 rounds of writes on SQLite, 4,000 of them with deploys that change the indexes meanwhile, and 5,000 on Postgres with a second server, no answer was old. It also counts which run again for a write that concerns some of 240. Then 100 clients come at once, three times, half of them are cut off, and what the rest have is worked out from the documents.
 - [`compare/files.ts`](compare/files.ts), 363 answers: files in S3-compatible storage, here SeaweedFS, also in parts, 24 at once, and when it's down, silent or cut off halfway. 41 signed links are the same as those of Bun's own client. AWS and R2 themselves weren't tested.
 - [`compare/answers.ts`](compare/answers.ts), 42 answers: results around and far over the size from which they aren't copied, over HTTP and sockets, for clients that read slowly or leave halfway, and live ones that change meanwhile. On SQLite and Postgres.

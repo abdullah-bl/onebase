@@ -923,7 +923,7 @@ function searchHere(k: Known, held: Held) {
     if (trying !== mine) throw alreadyFinished();
     const search = searchOf(sql, params);
     if (!search) return native.leave();
-    held.asked!.push([sql, params]);
+    held.note(sql, params);
     return (!native.wrote(search.shape.table) && held.answer(sql, params)) || native.leave();
   };
   const tx: Exec = { all: async (sql, params) => all(sql, params), get: async (sql, params) => all(sql, params)[0] ?? null, run: async () => native.leave() };
@@ -940,7 +940,7 @@ export function mutationToTry(name: string, call: Call, whole: () => Promise<unk
   const k = find(name, "mutation");
   if (!k) return null;
   k.misses ??= 0;
-  const args = call.args, user = call.who?.subject, early = searches.for(name, args, user);
+  const args = call.args, user = call.who, early = searches.for(name, args, user);
   const known = k.misses >= MISSES && k.misses++ % LOOK_AGAIN > 0;
   if (known && !early.length) return null;
   const at = now(), start = native.now(), scope = call.scope!;
@@ -953,7 +953,7 @@ export function mutationToTry(name: string, call: Call, whole: () => Promise<unk
     },
     ahead: runtime.readAhead.for(name, args),
     searches: early,
-    searched: (asked) => (early.length || asked.length) && searches.learn(name, args, user, early, asked),
+    searched: (asked, loaded) => (early.length || asked.length) && searches.learn(name, args, user, early, asked, loaded),
     known,
     starts: (held) => searchHere(k, held),
     whole,

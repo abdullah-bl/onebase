@@ -3,13 +3,17 @@ import { OneBaseError, v } from "onebase/values";
 
 // For groups.ts: mutations that search for something and change it, so that the next one finds something else.
 
-const of = { list: v.string(), n: v.number() };
+/** `pin`: one of a few documents. `from`: when it all began. */
+const of = { list: v.string(), n: v.number(), pin: v.optional(v.id("pins")), from: v.optional(v.number()) };
 const ranked = (ctx: any, list: string) => ctx.db.query("tasks").withIndex("by_rank", (q: any) => q.eq("list", list));
-const step = (handler: (ctx: any, args: { list: string; n: number }) => unknown) => mutation({ args: of, handler: handler as any });
+const step = (handler: (ctx: any, args: { list: string; n: number; pin: any; from: number }) => unknown) => mutation({ args: of, handler: handler as any });
+/** Some hours before or after the beginning. No two are the same. */
+const HOUR = 3_600_000;
+const hours = (from: number, n: number) => from + (((n * 5) % 9) - 4) * HOUR + n;
 const seen = (t: any) => t && [t.name, t.rank ?? null, t.word, t.done, Object.keys(t).join()];
 
-export const put = step(async (ctx, { list, n }) => {
-  await ctx.db.insert("tasks", { word: "abcdefgh"[n % 8]!.repeat(1 + (n % 3)), rank: (n * 7) % 50, name: n, list, done: n % 3 === 0, ...(n % 40 === 0 && { text: "long ".repeat(9000) }) });
+export const put = step(async (ctx, { list, n, from }) => {
+  await ctx.db.insert("tasks", { word: "abcdefgh"[n % 8]!.repeat(1 + (n % 3)), rank: (n * 7) % 50, name: n, list, done: n % 3 === 0, ...(from && { at: hours(from, n) }), ...(n % 40 === 0 && { text: "long ".repeat(9000) }) });
 });
 /** Takes the first away. */
 export const pop = step(async (ctx, { list }) => {
@@ -131,6 +135,12 @@ export const above = step(async (ctx, { list, n }) => {
   if (t) await ctx.db.patch(t._id, n % 5 ? { rank: [5, 5.001, 4.999, 20, 11][n % 7] } : { done: !t.done });
   return seen(t);
 });
+/** Nobody knows the upper bound early. But what above() is asked for has most of this, all but those right at the lower one. */
+export const atLeast = step(async (ctx, { list, n }) => {
+  const t = await bounded(ctx, "by_rank", list, (q) => q.gte("rank", 5).lt("rank", 1000 + n / 7)).first();
+  if (t) await ctx.db.patch(t._id, { rank: [5, 6, 5, 40][n % 4] });
+  return seen(t);
+});
 export const between = step(async (ctx, { list, n }) => {
   const all = await bounded(ctx, "by_rank", list, (q) => q.gte("rank", 5).lte("rank", 30)).take(3);
   for (const [i, t] of all.entries()) await ctx.db.patch(t._id, { rank: [5, 30, 4.999, 30.5, 17, null, undefined][(n + i) % 7] });
@@ -181,12 +191,98 @@ export const next = step(async (ctx, { list, n }) => {
   return [seen(t), seen(u)];
 });
 
+// What's only known once something else is: see paramsOf() in js/searches.ts.
+
+/** Four that the calls name. Others change them meanwhile, so what they say early may not be so any more. */
+export const pins = mutation({ args: {}, handler: async (ctx) => {
+  const ids: any[] = [];
+  for (let i = 0; i < 4; i++) ids.push(await ctx.db.insert("pins", { list: `list ${i}`, rank: i * 10, word: "abcd"[i]! }));
+  for (let i = 0; i < 4; i++) await ctx.db.patch(ids[i], { next: ids[(i + 1) % 4] });
+  return ids;
+} });
+const at = (ctx: any, list: string, by: (q: any) => any) => bounded(ctx, "by_at", list, by);
+/** Of the last hour and a half. */
+export const recent = step(async (ctx, { list, n, from }) => {
+  const all = await at(ctx, list, (q) => q.gt("at", Date.now() - 1.5 * HOUR)).take(2);
+  if (all[0]) await ctx.db.patch(all[0]._id, { at: hours(from, n) });
+  return all.map(seen);
+});
+/** The last that was due, or the first. */
+export const due = step(async (ctx, { list, n, from }) => {
+  const t = await at(ctx, list, (q) => q.lte("at", Date.now() + HOUR / 2)).order(n % 3 ? "desc" : "asc").first();
+  if (t) await ctx.db.patch(t._id, { at: n % 7 ? hours(from, n) : undefined });
+  return seen(t);
+});
+export const today = step(async (ctx, { list, n, from }) => {
+  const now = Date.now(), t = await at(ctx, list, (q) => q.gte("at", now - 2.5 * HOUR).lt("at", now + 1.5 * HOUR)).first();
+  if (t) await ctx.db.patch(t._id, { at: hours(from, n + 1) });
+  return seen(t);
+});
+/** So close to now that a moment decides. It checks itself: what it finds has to be what it would have picked from all of them. */
+export const beat = step(async (ctx, { list, n }) => {
+  const now = Date.now(), down = n % 4 > 1;
+  const up = n % 2 === 0, t = await ctx.db.query("beats").withIndex("by_at", (q: any) => (up ? q.eq("list", list).lte("at", now) : q.eq("list", list).gt("at", now - 5))).order(down ? "desc" : "asc").first();
+  const all = (await ctx.db.query("beats").withIndex("by_at", (q: any) => q.eq("list", list)).collect()).filter((b: any) => (up ? b.at <= now : b.at > now - 5)), right = (down ? all.reverse() : all)[0];
+  if (t?._id !== right?._id) throw new OneBaseError(`found ${t?.at}, not ${right?.at}, at ${now}`);
+  return "right";
+});
+export const beats = step(async (ctx, { list, n }) => {
+  await ctx.db.insert("beats", { list, at: Date.now() + [-2, 0, 1, 3, 30, 900][n % 6]! });
+});
+export const beatsGone = step(async (ctx, { list }) => {
+  const now = Date.now(), t = await ctx.db.query("beats").withIndex("by_at", (q: any) => q.eq("list", list).lte("at", now)).first();
+  if (t) await ctx.db.delete(t._id);
+  return !t || t.at <= now;
+});
+/** From where a document says. Sometimes that's changed. */
+export const after = step(async (ctx, { n, pin }) => {
+  const p = await ctx.db.get(pin), t = await bounded(ctx, "by_rank", p.list, (q) => q.gt("rank", p.rank)).first();
+  if (t) await ctx.db.patch(t._id, { rank: p.rank - (n % 3) });
+  if (n % 5 === 0) await ctx.db.patch(pin, { rank: (n * 3) % 40, list: `list ${n % 4}` });
+  return [p.rank, seen(t)];
+});
+/** One after another. */
+export const far = step(async (ctx, { n, pin }) => {
+  const a = await ctx.db.get(pin), b = await ctx.db.get(a.next), c = await ctx.db.get(b.next);
+  if (n % 4 === 0) await ctx.db.patch(a._id, { next: b.next });
+  if (n % 9 === 0) await ctx.db.patch(b._id, { next: pin });
+  await ctx.db.patch(c._id, { rank: c.rank + 1 });
+  return [a.word, b.word, c.word, c.rank];
+});
+/** What a search found says what to search for next. */
+export const whose = step(async (ctx, { list, n }) => {
+  const t = await ranked(ctx, list).first();
+  const p = t && (await ctx.db.query("pins").withIndex("by_word", (q: any) => q.eq("word", t.word)).first());
+  const next = p && (await ctx.db.get(p.next)), u = next && (await ranked(ctx, next.list).order("desc").first());
+  if (t) await ctx.db.patch(t._id, { word: "abcdef"[n % 6]! });
+  if (u) await ctx.db.patch(u._id, { rank: n % 30 });
+  return [seen(t), p?.word, next?.word, seen(u)];
+});
+const counted = async (ctx: any, key: string) => {
+  const c = await ctx.db.query("counters").withIndex("by_key", (q: any) => q.eq("key", key)).unique();
+  if (c) await ctx.db.patch(c._id, { n: c.n + 1 });
+  else await ctx.db.insert("counters", { key, n: 1 });
+  return c?.n ?? 0;
+};
+/** By a key that's made of several things. */
+export const made = step(async (ctx, { list, pin }) => {
+  const p = await ctx.db.get(pin);
+  return [await counted(ctx, `of ${p.list}|${list}`), p.list];
+});
+/** By who calls. */
+export const mine = step(async (ctx, { n }) => {
+  const who = await ctx.auth.getUserIdentity(), me = await ctx.db.get(who.subject);
+  if (n % 2) await ctx.db.patch(me._id, { rank: me.rank + 1 });
+  return [await counted(ctx, n % 3 ? who.tokenIdentifier : `${me.list} of mine`), me.rank];
+});
+
 export const list = query({ args: { list: v.string() }, handler: async (ctx, { list }) => (await ranked(ctx, list).collect()).map(seen) });
 export const all = query({
   args: {},
   handler: async (ctx) => ({
     tasks: (await ctx.db.query("tasks").collect()).map((t) => [t.list, ...seen(t)]),
-    counters: (await ctx.db.query("counters").collect()).map((c) => [c.key, c.n]),
+    counters: (await ctx.db.query("counters").collect()).map((c) => [c.key.replace(/[0-9a-z]{20}$/, "me"), c.n]),
+    pins: (await ctx.db.query("pins").collect()).map((p) => [p.list, p.rank, p.word]),
     notes: (await ctx.db.query("notes").collect()).map((c) => [c.text, c.of]),
   }),
 });

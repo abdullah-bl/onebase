@@ -4,7 +4,7 @@
 import type { Ahead } from "../../src/engine/driver";
 import { Held } from "./held";
 import { native } from "./native";
-import type { Search } from "./searches";
+import type { Asked, Search } from "./searches";
 import { hooks, isConflict, isStale, PostgresError, Transaction, type Connection, type Pool } from "./postgres";
 import { beginTurn, later, setTimeout } from "./tasks";
 
@@ -55,9 +55,9 @@ export type Try = {
   /** The engine tries it now, and may ask this one for what was found. */
   starts(held: Held): void;
   readonly ahead: Ahead | undefined;
-  /** What it will probably search for: see searches.ts. And what it did. */
+  /** What it will probably ask for: see searches.ts. And what it did, with the ids of documents that were here. */
   readonly searches: Search[];
-  searched(asked: [sql: string, params: unknown[]][]): void;
+  searched(asked: Asked[], loaded?: string[]): void;
   /** Not worth trying: only its searches are asked for early. */
   readonly known: boolean;
   /** Has onebase's own code run it. */
@@ -115,22 +115,22 @@ export class Writes {
   private async attempt(w: Write, held: Held): Promise<boolean> {
     const call = w.try!;
     beginTurn(w.context);
-    const asked = (held.asked = []);
+    const asked: Asked[] = (held.asked = []);
     call.starts(held);
     const over = new Promise<boolean | "stopped">((resolve) => (this.trying = resolve));
     this.running = { write: w, tx: { stop: (err: Error) => (this.tell(w, { err }), this.trying?.("stopped")) } };
-    const how = native.attempt(call.begin(), held.there, !!w.ahead) && (await over);
+    const how = native.attempt(call.begin(), held.there, !!w.ahead || call.searches.length > 0) && (await over);
     this.running = this.trying = null;
     if (how === "stopped") return true;
     call.tried(how);
     if (!how) return false;
     const [wrote, ids, ...changes] = native.took();
-    if (ids) {
-      for (const id of ids) w.ahead!.loaded(id);
-      w.ahead!.done();
+    if (ids && w.ahead) {
+      for (const id of ids) w.ahead.loaded(id);
+      w.ahead.done();
     }
     call.wrote = wrote;
-    call.searched(asked);
+    call.searched(asked, ids);
     held.took(changes, hooks.notices(wrote, changes.length > 0 && changes.includes(JOB)), w.seconds);
     w.outcome = SAVED;
     this.done.push(w);
